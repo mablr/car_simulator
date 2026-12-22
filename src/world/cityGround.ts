@@ -3,10 +3,11 @@ import type { Ground, GroundSample } from '../physics/ground';
 import { Obstacle } from '../physics/obstacles';
 import { clamp, lerp } from '../physics/util';
 import { wallThickness } from './cityFile';
+import { type Relief, Terrain } from './relief';
 
 /** Rings of flat [x, z, x, z...] coordinates; the first is the outside, the rest are holes. */
 export type Rings = number[][];
-export type SurfaceKind = 'asphalt' | 'sett' | 'kerb' | 'grass' | 'park' | 'plaza' | 'walk' | 'lower' | 'backdrop' | 'base';
+export type SurfaceKind = 'asphalt' | 'sett' | 'kerb' | 'grass' | 'park' | 'plaza' | 'walk' | 'lower' | 'backdrop' | 'base' | 'fan' | 'stream';
 
 export interface Bridge {
   name: string;
@@ -44,10 +45,18 @@ export interface CityMap {
   cars: number[][];
   hoardings: number[][];
   streets: { n: string; p: number[] }[];
+  /** Hills, for a town that is not flat. Heights in the map are then heights in the world. */
+  relief?: Relief;
+  /** Coarser hills, out to the horizon */
+  horizon?: Relief;
 }
 
+/** Rendered, with a shop, bare rubble, modern house, metal hall, rubble church, neo-Gothic town hall, garden wall */
+export type VillageStyle = 'village' | 'shop' | 'rubble' | 'villa' | 'shed' | 'church' | 'hall' | 'wall';
+export type Roof = 'canal' | 'slate' | 'metal' | 'gravel';
+
 export interface Building {
-  s: 'haussmann' | 'old' | 'civic' | 'gothic';
+  s: 'haussmann' | 'old' | 'civic' | 'gothic' | VillageStyle;
   y0: number;
   /** Eaves */
   y1: number;
@@ -59,6 +68,9 @@ export interface Building {
   /** 1 = mansard roof: gets dormers */
   m?: number;
   c?: string;
+  /** Roof covering and its colour, for the village styles */
+  rm?: Roof;
+  rc?: string;
   /** 1 = stands on the ground */
   solid?: number;
   /**
@@ -70,7 +82,8 @@ export interface Building {
 
 export const KERB = 0.1;
 const CELL = 0.25;
-const KINDS: Record<SurfaceKind, number> = { base: 0, lower: 0, backdrop: 0, asphalt: 1, sett: 2, kerb: 3, walk: 3, plaza: 4, park: 5, grass: 6 };
+const KINDS: Record<SurfaceKind, number> = { base: 0, lower: 0, backdrop: 0, asphalt: 1, sett: 2, kerb: 3, walk: 3, plaza: 4, park: 5, grass: 6, fan: 2, stream: 8 };
+const FIELD = 7; // whatever a map with hills leaves uncovered
 const FEEL: [grip: number, drag: number, kind: GroundSample['kind'], rough: number][] = [
   [0.4, 20, 'grass', 0], // water, lower quay
   [1, 1, 'asphalt', 0],
@@ -79,9 +92,11 @@ const FEEL: [grip: number, drag: number, kind: GroundSample['kind'], rough: numb
   [0.88, 1.2, 'cobbles', 0.001],
   [0.62, 3, 'grass', 0.004],
   [0.5, 5, 'grass', 0.012],
+  [0.6, 4, 'grass', 0.006],
+  [0.4, 30, 'grass', 0.01],
 ];
 
-const carriageway = (kind: number) => kind === 1 || kind === 2;
+const carriageway = (kind: number) => kind === 1 || kind === 2 || kind >= FIELD;
 
 /** Call `span(row, from, to)` for every run of cell centres inside a polygon. */
 function scan(rings: Rings, x0: number, z0: number, columns: number, lines: number, span: (row: number, from: number, to: number) => void) {
@@ -111,9 +126,11 @@ export class CityGround implements Ground {
   private readonly kinds: Uint8Array;
   private readonly x0: number;
   private readonly z0: number;
+  readonly terrain?: Terrain;
+  readonly horizon?: Terrain;
   private readonly spans: { x: number; z: number; dx: number; dz: number; length: number; half: number; rise: number }[];
 
-  constructor(private readonly map: Pick<CityMap, 'bounds' | 'surfaces' | 'bridges' | 'level'>) {
+  constructor(private readonly map: Pick<CityMap, 'bounds' | 'surfaces' | 'bridges' | 'level' | 'relief' | 'horizon'>) {
     const [x0, z0, x1, z1] = map.bounds;
     this.x0 = x0;
     this.z0 = z0;
@@ -125,6 +142,11 @@ export class CityGround implements Ground {
       if (kind) scan(s.p, x0, z0, w, h, (r, a, b) => b >= a && this.kinds.fill(kind, r * w + a, r * w + b + 1));
     }
     this.closeCracks();
+    if (map.relief) {
+      if (map.horizon) this.horizon = new Terrain(map.horizon);
+      this.terrain = new Terrain(map.relief, this.horizon);
+      for (let i = 0; i < this.kinds.length; i++) this.kinds[i] ||= FIELD;
+    }
 
     this.spans = map.bridges.map((b) => {
       const length = Math.hypot(b.b[0] - b.a[0], b.b[1] - b.a[1]);
@@ -148,14 +170,24 @@ export class CityGround implements Ground {
     return c < 0 || r < 0 || c >= this.columns || r >= this.lines ? -1 : r * this.columns + c;
   }
 
-  /** 0 = off the streets (river, lower quay, beyond the map) */
+  /** 0 = off the streets (river, lower quay, beyond a flat map) */
   kindAt(x: number, z: number) {
     const i = this.index(x, z);
-    return i < 0 ? 0 : this.kinds[i];
+    return i < 0 ? (this.terrain ? FIELD : 0) : this.kinds[i];
   }
 
-  /** Height of the bridge humps; zero on land */
+  /** Street, pavement, park or lawn, not river or open country */
+  paved(x: number, z: number) {
+    const kind = this.kindAt(x, z);
+    return kind > 0 && kind < FIELD;
+  }
+
+  /** Height of streets: the hills and bridge humps; zero on flat land */
   hump(x: number, z: number) {
+    return this.terrain ? this.terrain.at(x, z) + this.arch(x, z) : this.arch(x, z);
+  }
+
+  private arch(x: number, z: number) {
     for (const s of this.spans) {
       const px = x - s.x;
       const pz = z - s.z;
@@ -192,20 +224,31 @@ export class CityGround implements Ground {
     const kind = this.kindAt(x, z);
     const [grip, drag, name, rough] = FEEL[kind];
     if (kind === 0) return { height: this.map.level.water, normal: new Vector3(0, 1, 0), grip, drag, kind: name };
+    const { terrain } = this;
     const height = (a: number, b: number) =>
-      this.kerbHeight(a, b) + this.hump(a, b) + (rough ? rough * Math.sin(a * 21 + Math.sin(b * 7)) * Math.sin(b * 19 + Math.sin(a * 5)) : 0);
+      this.kerbHeight(a, b) + this.arch(a, b) + (rough ? rough * Math.sin(a * 21 + Math.sin(b * 7)) * Math.sin(b * 19 + Math.sin(a * 5)) : 0);
     const e = 0.08;
     const nx = (height(x - e, z) - height(x + e, z)) / (2 * e);
     const nz = (height(x, z - e) - height(x, z + e)) / (2 * e);
-    return { height: height(x, z), normal: new Vector3(nx, 1, nz).normalize(), grip, drag, kind: name };
+    const own = height(x, z);
+    if (!terrain) return { height: own, normal: new Vector3(nx, 1, nz).normalize(), grip, drag, kind: name };
+    const tx = (terrain.at(x - e, z) - terrain.at(x + e, z)) / (2 * e);
+    const tz = (terrain.at(x, z - e) - terrain.at(x, z + e)) / (2 * e);
+    return {
+      height: own + terrain.at(x, z), normal: new Vector3(nx + tx, 1, nz + tz).normalize(), grip, drag, kind: name,
+      kerb: { height: own, slope: Math.hypot(nx, nz) },
+    };
   }
 }
 
+/** Too low to have a trunk that stops a car */
+export const isShrub = (height: number) => height > 0 && height < 3.5;
+
 export const PARAPET = { height: 0.95, thickness: 0.38 };
 
-/** Immovable box from below ground up to `height` */
-export function solidBox(x: number, z: number, heading: number, halfX: number, halfZ: number, height: number) {
-  return new Obstacle({ kind: 'box', half: new Vector3(halfX, (height + 2) / 2, halfZ) }, new Vector3(x, (height - 2) / 2, z), { heading });
+/** Immovable box from below ground up to `height` above it */
+export function solidBox(x: number, z: number, heading: number, halfX: number, halfZ: number, height: number, ground = 0) {
+  return new Obstacle({ kind: 'box', half: new Vector3(halfX, (height + 2) / 2, halfZ) }, new Vector3(x, ground + (height - 2) / 2, z), { heading });
 }
 
 export function pairs(ring: number[]) {
@@ -225,9 +268,10 @@ export function cityWalls(map: CityMap, ground: CityGround) {
       if (kind < 2) return;
       const c = ring[(i + 1) % ring.length];
       const l = Math.hypot(c[0] - a[0], c[1] - a[1]);
+      const low = ground.terrain ? Math.min(ground.hump(...a), ground.hump(...c)) : 0;
       const d = [(c[0] - a[0]) / l, (c[1] - a[1]) / l];
       const half = wallThickness(kind) / 2;
-      items.push(solidBox((a[0] + c[0]) / 2 - d[1] * half, (a[1] + c[1]) / 2 + d[0] * half, Math.atan2(d[0], d[1]), half, l / 2, Math.min(b.y1, 12)));
+      items.push(solidBox((a[0] + c[0]) / 2 - d[1] * half, (a[1] + c[1]) / 2 + d[0] * half, Math.atan2(d[0], d[1]), half, l / 2, Math.min(b.y1 - low, 12), low));
     });
   }
   for (const e of map.edges) {
@@ -240,12 +284,13 @@ export function cityWalls(map: CityMap, ground: CityGround) {
       // The box reaches out over the water, so nothing squeezes through a thin wall
       const [out, t] = [1.4, PARAPET.thickness];
       const o = (out - t) / 2;
-      const y = Math.max(ground.hump(...a), ground.hump(...c)) + KERB + 1.4;
-      items.push(solidBox((a[0] + c[0]) / 2 + n[0] * o, (a[1] + c[1]) / 2 + n[1] * o, Math.atan2(c[0] - a[0], c[1] - a[1]), (out + t) / 2, l / 2, y));
+      const low = ground.terrain ? Math.min(ground.hump(...a), ground.hump(...c)) : 0;
+      const y = Math.max(ground.hump(...a), ground.hump(...c)) - low + KERB + 1.4;
+      items.push(solidBox((a[0] + c[0]) / 2 + n[0] * o, (a[1] + c[1]) / 2 + n[1] * o, Math.atan2(c[0] - a[0], c[1] - a[1]), (out + t) / 2, l / 2, y, low));
     }
   }
-  for (const [x, z, heading] of map.hoardings) items.push(solidBox(x, z, heading, 0.4, 1.25, 2.1));
-  for (const [x, y, z] of map.trees) if (!y) items.push(new Obstacle({ kind: 'cylinder', radius: 0.2, half: 2 }, new Vector3(x, 2, z)));
+  for (const [x, z, heading] of map.hoardings) items.push(solidBox(x, z, heading, 0.4, 1.25, 2.1, ground.hump(x, z)));
+  for (const [x, y, z, h] of map.trees) if (!y && !isShrub(h)) items.push(new Obstacle({ kind: 'cylinder', radius: 0.2, half: 2 }, new Vector3(x, ground.hump(x, z) + 2, z)));
   return items;
 }
 

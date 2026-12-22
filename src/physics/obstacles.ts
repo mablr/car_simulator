@@ -26,9 +26,10 @@ export class Obstacle {
   private readonly home: { position: Vector3; rotation: Quaternion };
   private readonly inertia: number;
 
-  constructor(readonly shape: Shape, position: Vector3, options: { heading?: number; mass?: number; breakForce?: number } = {}) {
+  constructor(readonly shape: Shape, position: Vector3, options: { heading?: number; mass?: number; breakForce?: number; up?: Vector3 } = {}) {
     this.position = position.clone();
     this.rotation = new Quaternion().setFromAxisAngle(new Vector3(0, 1, 0), options.heading ?? 0);
+    if (options.up) this.rotation.premultiply(new Quaternion().setFromUnitVectors(new Vector3(0, 1, 0), options.up));
     this.mass = options.mass ?? Infinity;
     this.breakForce = options.breakForce ?? Infinity;
     this.home = { position: this.position.clone(), rotation: this.rotation.clone() };

@@ -8,6 +8,8 @@ export interface GroundSample {
   /** Rolling resistance multiplier */
   drag: number;
   kind: 'asphalt' | 'cobbles' | 'grass';
+  /** On hills, kerbs apart from the slope they stand on: how high, and how steep here */
+  kerb?: { height: number; slope: number };
 }
 
 /** The only thing the car knows about the world. Any future map just implements this. */

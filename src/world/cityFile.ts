@@ -1,4 +1,5 @@
-import type { Building, CityMap, Rings, SurfaceKind } from './cityGround';
+import type { Building, CityMap, Rings, Roof, SurfaceKind } from './cityGround';
+import type { Relief } from './relief';
 
 /**
  * The map as it is stored: gzipped JSON holding long lists of whole numbers. Lengths are in
@@ -8,8 +9,9 @@ import type { Building, CityMap, Rings, SurfaceKind } from './cityGround';
 type Lines = { count: number[]; steps: number[] };
 type Table = number[][];
 
-const KINDS: SurfaceKind[] = ['asphalt', 'sett', 'kerb', 'grass', 'park', 'plaza', 'walk', 'lower', 'backdrop', 'base'];
-const STYLES: Building['s'][] = ['haussmann', 'old', 'civic', 'gothic'];
+const KINDS: SurfaceKind[] = ['asphalt', 'sett', 'kerb', 'grass', 'park', 'plaza', 'walk', 'lower', 'backdrop', 'base', 'fan', 'stream'];
+const STYLES: Building['s'][] = ['haussmann', 'old', 'civic', 'gothic', 'village', 'shop', 'rubble', 'villa', 'shed', 'church', 'hall', 'wall'];
+const ROOFS: (Roof | undefined)[] = [undefined, 'canal', 'slate', 'metal', 'gravel'];
 const LARGEST = 9e6; // m2, for the memory the ground takes
 const cm = (v: number) => Math.round(v * 100);
 
@@ -114,6 +116,15 @@ function decodeRoofs(f: ReturnType<typeof encodeRoofs>, walls: Rings[], eaves: n
   });
 }
 
+/** Whole numbers, each as the difference from the one before */
+const changes = (values: number[]) => values.map((v, i) => v - (i ? values[i - 1] : 0));
+function undo(list: number[]) {
+  let last = 0;
+  return list.map((v) => (last += v));
+}
+const packRelief = (r?: Relief) => r && { ...r, heights: steps(r.heights), tints: changes(r.tints) };
+const unpackRelief = (r?: Relief) => r && { ...r, heights: sums(r.heights), tints: undo(r.tints) };
+
 /** Thickness of the collision box behind a wall marked 2, 3, 4... */
 export const wallThickness = (kind: number) => 1.6 / 1.4 ** (kind - 2);
 
@@ -131,6 +142,7 @@ export function encode(map: CityMap) {
       dormers: b.map((q) => q.m ?? 0),
       solid: b.map((q) => q.solid ?? 0),
       color: b.map((q) => q.c ?? 0),
+      ...(b.some((q) => q.rm) && { roofing: b.map((q) => ROOFS.indexOf(q.rm)), roofColor: b.map((q) => q.rc ?? 0) }),
       tops: b.flatMap((q, i) => (q.t ? [[i, ...steps(q.t.flat())]] : [])),
       rings: b.map((q) => q.p.length),
       lines: lines(b.flatMap((q) => q.p)),
@@ -141,6 +153,7 @@ export function encode(map: CityMap) {
     crossings: table(map.crossings), dashes: table(map.dashes), cars: table(map.cars), hoardings: table(map.hoardings),
     fence: lines(map.fence), hedge: lines(map.hedge),
     streets: { names: streets.map((s) => s.n), lines: lines(streets.map((s) => s.p)) },
+    relief: packRelief(map.relief), horizon: packRelief(map.horizon),
   };
 }
 
@@ -163,11 +176,13 @@ export function decode(f: ReturnType<typeof encode>): CityMap {
     buildings: walls.map((p, i) => ({
       s: STYLES[b.style[i]], y0: b.base[i] / 100, y1: eaves[i], p, t: tops.get(i), r: roofs[i],
       m: b.dormers[i], c: b.color[i] || undefined, solid: b.solid[i], w: sides[i],
+      rm: ROOFS[b.roofing?.[i] ?? 0], rc: b.roofColor?.[i] || undefined,
     })),
     trees: rows(f.trees), lamps: rows(f.lamps), benches: rows(f.benches), bollards: rows(f.bollards),
     crossings: rows(f.crossings), dashes: rows(f.dashes), cars: rows(f.cars), hoardings: rows(f.hoardings),
     fence: unline(f.fence), hedge: unline(f.hedge),
     streets: streets.map((p, i) => ({ n: f.streets.names[i], p })),
+    relief: unpackRelief(f.relief), horizon: unpackRelief(f.horizon),
   };
 }
 
@@ -203,7 +218,7 @@ function complete(s: Sketch): CityMap {
     const y1 = b.y1 ?? 15;
     if (b.s && !STYLES.includes(b.s)) throw new Error(`Building ${i + 1} has an unknown style`);
     return {
-      s: b.s ?? 'haussmann', y0: b.y0 ?? 0, y1, p, solid: b.solid ?? 1, c: b.c,
+      s: b.s ?? 'haussmann', y0: b.y0 ?? 0, rm: b.rm, rc: b.rc, y1, p, solid: b.solid ?? 1, c: b.c,
       r: [p.map((ring) => ring.flatMap((v, k) => (k & 1 ? [y1, v] : [v])))], // flat roof
       w: p.map((ring, k) => (k ? '0' : '2').repeat(ring.length / 2)),
     };
@@ -215,6 +230,13 @@ function complete(s: Sketch): CityMap {
     return [low, high];
   };
   const [[x0, x1], [z0, z1]] = [range(0), range(1)];
+  for (const r of [s.relief, s.horizon]) {
+    if (!r) continue;
+    const rows = r.heights?.length / r.columns;
+    if (!(r.step > 0 && r.columns > 1 && rows > 1 && Number.isInteger(rows)) || ![r.x0, r.z0, ...r.heights].every(Number.isFinite)) throw new Error('The relief is wrong');
+    r.palette ??= ['#4e6234'];
+    r.tints ??= r.heights.map(() => 0);
+  }
   return {
     name: '', credit: '', labels: [], bounds: [x0, z0, x1, z1], edges: [], lowerEdges: [], bridges: [], trees: [], lamps: [], benches: [],
     bollards: [], fence: [], hedge: [], crossings: [], dashes: [], cars: [], hoardings: [], streets: [],

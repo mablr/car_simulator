@@ -1,0 +1,118 @@
+import * as THREE from 'three';
+
+/** Paint on shutters and doors. A corner's fourth colour byte picks one. */
+export const PAINTS = ['#f1efe6', '#93a7b3', '#3f6f4c', '#7c2f33', '#7a5236', '#a9aaa4', '#9fb39a', '#4b3b30', '#d9cfb4', '#5b7386'];
+
+function colorByPart(shader: { fragmentShader: string }) {
+  const list = PAINTS.map((c) => `vec3(${new THREE.Color(c).toArray().map((v) => v.toFixed(3)).join()})`).join();
+  shader.fragmentShader = `const vec3 PAINTS[${PAINTS.length}] = vec3[](${list});\n${shader.fragmentShader}`.replace('#include <color_fragment>', `
+    vec4 part = texture2D(roughnessMap, vRoughnessMapUv);
+    diffuseColor.rgb *= mix(vec3(1.0), vColor.rgb, part.r) * mix(vec3(1.0), PAINTS[int(vColor.a * 255.0 + 0.5) % ${PAINTS.length}], part.b);`);
+}
+
+export const pick = <T>(list: readonly T[]) => list[Math.floor(Math.random() * list.length)];
+
+/** Paints colour, roughness and relief together. Units are metres, y upwards. */
+export class Painter {
+  private readonly layers: CanvasRenderingContext2D[];
+  /** What a building's own colours apply to: its walls (1), its shutters and doors (2), or everything */
+  part: 0 | 1 | 2 | null = null;
+  constructor(readonly width: number, readonly height: number, readonly scale = 100) {
+    this.layers = [0, 1, 2].map(() => {
+      const c = document.createElement('canvas');
+      // Powers of two keep the mipmaps clean
+      c.width = THREE.MathUtils.ceilPowerOfTwo(width * scale * 0.75);
+      c.height = THREE.MathUtils.ceilPowerOfTwo(height * scale * 0.75);
+      const ctx = c.getContext('2d')!;
+      ctx.setTransform(c.width / width, 0, 0, -c.height / height, 0, c.height);
+      return ctx;
+    });
+  }
+
+  /** @param rough 0..1, @param relief 0 = deep, 1 = proud */
+  shape(color: string, rough: number, relief: number, path: (ctx: CanvasRenderingContext2D) => void) {
+    const grey = (v: number) => `rgb(${v * 255} ${v * 255} ${v * 255})`;
+    this.layers.forEach((ctx, i) => {
+      const marked = this.part === null ? grey(rough) : `rgb(${this.part === 1 ? 255 : 0} ${rough * 255} ${this.part === 2 ? 255 : 0})`;
+      ctx.fillStyle = [color, marked, grey(relief)][i];
+      ctx.beginPath();
+      path(ctx);
+      ctx.fill();
+    });
+  }
+
+  rect(x: number, y: number, w: number, h: number, color: string, rough = 0.9, relief = 0.7) {
+    this.shape(color, rough, relief, (c) => c.rect(x, y, w, h));
+  }
+
+  /** Rectangle with a round (rise = w / 2), segmental or pointed top */
+  arch(x: number, y: number, w: number, h: number, rise: number, color: string, rough = 0.9, relief = 0.7, pointed = false) {
+    this.shape(color, rough, relief, (c) => {
+      c.moveTo(x, y);
+      c.lineTo(x + w, y);
+      c.lineTo(x + w, y + h - rise);
+      if (pointed) {
+        c.quadraticCurveTo(x + w, y + h - rise * 0.35, x + w / 2, y + h);
+        c.quadraticCurveTo(x, y + h - rise * 0.35, x, y + h - rise);
+      } else {
+        c.ellipse(x + w / 2, y + h - rise, w / 2, rise, 0, 0, Math.PI);
+      }
+    });
+  }
+
+  grain(amount: number) {
+    const ctx = this.layers[0];
+    const image = ctx.getImageData(0, 0, ctx.canvas.width, ctx.canvas.height);
+    for (let i = 0; i < image.data.length; i += 4) {
+      const n = (Math.random() - 0.5) * amount;
+      for (let c = 0; c < 3; c++) image.data[i + c] += n;
+    }
+    ctx.putImageData(image, 0, 0);
+  }
+
+  material(options: THREE.MeshStandardMaterialParameters = {}, bump = 3) {
+    const [map, roughnessMap, bumpMap] = this.layers.map((ctx, i) => {
+      const t = new THREE.CanvasTexture(ctx.canvas);
+      if (i === 0) t.colorSpace = THREE.SRGBColorSpace;
+      t.wrapS = t.wrapT = THREE.RepeatWrapping;
+      t.anisotropy = 8;
+      return t;
+    });
+    const material = new THREE.MeshStandardMaterial({ map, roughnessMap, bumpMap, bumpScale: bump, vertexColors: true, ...options });
+    if (this.part !== null) material.onBeforeCompile = colorByPart;
+    return material;
+  }
+}
+
+export const STONE = '#efe7d6';
+export const JOINT = '#d3c9b4';
+export const GLASS = ['#2c363d', '#36424a', '#252d33', '#414e55'];
+export const IRON = '#1d2022';
+
+/** Courses of cut stone */
+export function ashlar(p: Painter, course: number, block: number, joint = JOINT) {
+  p.rect(0, 0, p.width, p.height, STONE, 0.92, 0.7);
+  for (let y = 0, k = 0; y < p.height; y += course, k++) {
+    for (let x = (k % 2) * block * 0.5; x < p.width; x += block) {
+      const v = 226 + Math.random() * 16;
+      p.rect(x, y, block, course, `rgb(${v + 6} ${v - 2} ${v - 20})`, 0.92, 0.7);
+      p.rect(x, y, 0.015, course, joint, 0.95, 0.6);
+    }
+    p.rect(0, y, p.width, 0.018, joint, 0.95, 0.58);
+  }
+}
+
+export function sash(p: Painter, x: number, y: number, w: number, h: number, panes: number, frame = '#e9e8e3') {
+  p.rect(x, y, w, h, frame, 0.6, 0.35);
+  const gap = 0.05;
+  const leaf = (w - gap * 3) / 2;
+  const glass = pick(GLASS);
+  const curtain = Math.random();
+  for (const side of [0, 1]) {
+    const lx = x + gap + side * (leaf + gap);
+    p.rect(lx, y + gap, leaf, h - gap * 2, glass, 0.08, 0.2);
+    if (curtain < 0.45) p.rect(side ? lx + leaf * 0.35 : lx, y + gap, leaf * 0.65, h - gap * 2, '#a9a99f', 0.3, 0.2);
+    for (let k = 1; k < panes; k++) p.rect(lx, y + (h * k) / panes, leaf, 0.035, frame, 0.6, 0.35);
+  }
+}
+

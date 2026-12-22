@@ -71,7 +71,7 @@ export function pickFiles(folder = false) {
 export async function inspect(file: Blob & { name: string }) {
   if (file.size > LIMIT) throw new Error('The file is too large');
   const map = await readCity(file);
-  if (!new CityGround(map).kindAt(map.start.x, map.start.z)) throw new Error('The start is not on a street');
+  if (!new CityGround(map).paved(map.start.x, map.start.z)) throw new Error('The start is not on a street');
   return map.name || file.name.replace(/\.\w+$/, '');
 }
 

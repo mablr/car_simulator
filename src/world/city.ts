@@ -2,11 +2,13 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { Obstacle, ObstacleSet } from '../physics/obstacles';
 import { readCity } from './cityFile';
-import { BREAK, type Bridge, type Building, CityGround, type CityMap, cityWalls, KERB, pairs, PARAPET, solidBox } from './cityGround';
-import { BAY, cityMaterials, type CityMaterial, FLOOR, GROUND_FLOOR, LANCET, VARIANTS, WEST_FRONT } from './cityMaterials';
+import { BREAK, type Bridge, type Building, CityGround, type CityMap, cityWalls, isShrub, KERB, pairs, PARAPET, solidBox } from './cityGround';
+import { BAY, cityMaterials, type CityMaterial, FLOOR, GROUND_FLOOR, LANCET, type Materials, PAINT, VARIANTS, WEST_FRONT } from './cityMaterials';
 import { CHART, type Chart, type World } from './kit';
+import type { Spot, Terrain } from './relief';
+import { addVillageBuilding, isVillage } from './village';
 
-type Point = [x: number, y: number, z: number];
+export type Point = [x: number, y: number, z: number];
 const UP = new THREE.Vector3(0, 1, 0);
 
 function larger<T extends Float32Array | Int8Array | Uint8Array>(old: T): T {
@@ -28,7 +30,7 @@ class Part {
   constructor(readonly material: CityMaterial) {}
 
   /** Returns the corner's number */
-  corner(x: number, y: number, z: number, nx: number, ny: number, nz: number, u: number, v: number, tint: THREE.Color, shade = 1) {
+  corner(x: number, y: number, z: number, nx: number, ny: number, nz: number, u: number, v: number, tint: THREE.Color, shade = 1, paint = 255) {
     if (this.count === this.size) {
       this.size *= 2;
       this.position = larger(this.position);
@@ -49,7 +51,7 @@ class Part {
     color[i * 4] = Math.round(tint.r * shade * 255);
     color[i * 4 + 1] = Math.round(tint.g * shade * 255);
     color[i * 4 + 2] = Math.round(tint.b * shade * 255);
-    color[i * 4 + 3] = 255;
+    color[i * 4 + 3] = paint;
     return i;
   }
 
@@ -66,7 +68,7 @@ class Part {
 }
 
 /** Collects triangles by material and by map square, so squares out of view are skipped. */
-class Mesher {
+export class Mesher {
   private readonly parts = new Map<string, Part>();
 
   private part(material: CityMaterial, x: number, z: number) {
@@ -76,8 +78,8 @@ class Mesher {
     return p;
   }
 
-  /** Corners anticlockwise as seen from outside, starting bottom left */
-  quad(material: CityMaterial, corners: Point[], uv: number[], tint: THREE.Color, foot = 1) {
+  /** Corners anticlockwise as seen from outside, starting bottom left. `paint` picks the colour of shutters and doors. */
+  quad(material: CityMaterial, corners: Point[], uv: number[], tint: THREE.Color, foot = 1, paint = 255) {
     const [a, b, , d] = corners;
     const [ux, uy, uz] = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     const [vx, vy, vz] = [d[0] - a[0], d[1] - a[1], d[2] - a[2]];
@@ -87,7 +89,7 @@ class Mesher {
     const p = this.part(material, a[0], a[2]);
     // The lower two corners get a little grime and shade
     let i = 0;
-    for (let k = 3; k >= 0; k--) i = p.corner(corners[k][0], corners[k][1], corners[k][2], nx, ny, nz, uv[k * 2], uv[k * 2 + 1], tint, k < 2 ? foot : 1);
+    for (let k = 3; k >= 0; k--) i = p.corner(corners[k][0], corners[k][1], corners[k][2], nx, ny, nz, uv[k * 2], uv[k * 2 + 1], tint, k < 2 ? foot : 1, paint);
     p.index.push(i, i - 1, i - 2, i, i - 2, i - 3); // the first corner went in last
   }
 
@@ -123,6 +125,86 @@ class Mesher {
     }
   }
 
+  /** A flat shape laid over hills, `height` above them */
+  drape(material: CityMaterial, rings: Spot[][], terrain: Terrain, height: number, tint: THREE.Color) {
+    const flat = rings.map((r) => r.map((v) => new THREE.Vector2(...v)));
+    let triangles: number[][];
+    try {
+      triangles = THREE.ShapeUtils.triangulateShape(flat[0], flat.slice(1));
+    } catch {
+      return;
+    }
+    const points = rings.flat();
+    const corners = new Map<Part, Map<string, number>>();
+    const onRoad = height < KERB;
+    for (const t of triangles) {
+      terrain.cut(t.map((i) => points[i]), (piece) => {
+        const [gx, gz] = terrain.gradient((piece[0][0] + piece[1][0] + piece[2][0]) / 3, (piece[0][1] + piece[1][1] + piece[2][1]) / 3);
+        const steep = !onRoad && 1 / Math.hypot(gx, 1, gz) < WALL;
+        const part = this.part(steep ? 'rubble' : material, ...piece[0]);
+        let known = corners.get(part);
+        if (!known) corners.set(part, (known = new Map()));
+        const at = piece.map(([x, z]) => {
+          const key = `${Math.round(x * 200)},${Math.round(z * 200)}`;
+          let i = known.get(key);
+          if (i === undefined) known.set(key, (i = this.lay(part, x, z, terrain, height, steep ? ROCK : tint, steep)));
+          return i;
+        });
+        let turn = 0;
+        piece.forEach((a, i) => {
+          const b = piece[(i + 1) % piece.length];
+          turn += a[0] * b[1] - b[0] * a[1];
+        });
+        for (let i = 2; i < at.length; i++) {
+          if (at[0] === at[i - 1] || at[i - 1] === at[i] || at[0] === at[i]) continue;
+          if (turn > 0) part.index.push(at[0], at[i], at[i - 1]);
+          else part.index.push(at[0], at[i - 1], at[i]);
+        }
+      });
+    }
+  }
+
+  private lay(part: Part, x: number, z: number, terrain: Terrain, height: number, tint: THREE.Color, wall = false) {
+    const [gx, gz] = terrain.gradient(x, z);
+    const l = Math.hypot(gx, 1, gz);
+    const y = terrain.at(x, z) + height;
+    // Stones on a wall lie level: along it, and up
+    const s = Math.hypot(gx, gz) || 1;
+    return part.corner(x, y, z, -gx / l, 1 / l, -gz / l, wall ? (z * gx - x * gz) / s : x, wall ? y : -z, tint);
+  }
+
+  /** The hills themselves, except where `skip` says they are hidden */
+  hills(terrain: Terrain, skip: (x: number, z: number) => boolean) {
+    const { x0, z0, step, columns, tints, palette } = terrain.relief;
+    const colors = palette.map((c) => new THREE.Color(c));
+    const corners = new Map<Part, Map<number, number>>();
+    terrain.cells((cell) => {
+      const spots = cell.map(([i, j]): Spot => [x0 + i * step, z0 + j * step]);
+      const middle = [0, 1].map((k) => (spots[0][k] + spots[1][k] + spots[2][k]) / 3);
+      if (skip(middle[0], middle[1])) return;
+      const h = spots.map(([x, z]) => terrain.at(x, z));
+      const [ux, uy, uz] = [spots[1][0] - spots[0][0], h[1] - h[0], spots[1][1] - spots[0][1]];
+      const [vx, vy, vz] = [spots[2][0] - spots[0][0], h[2] - h[0], spots[2][1] - spots[0][1]];
+      const n = new THREE.Vector3(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx).normalize();
+      if (step < 10 && n.y < WALL) {
+        // Too steep for earth: the retaining walls of the terraces
+        const l = Math.hypot(n.x, n.z);
+        const part = this.part('rubble', middle[0], middle[1]);
+        part.index.push(...spots.map(([x, z], i) => part.corner(x, h[i], z, n.x, n.y, n.z, (x * n.z - z * n.x) / l, h[i], ROCK)));
+        return;
+      }
+      const part = this.part('field', middle[0], middle[1]);
+      let known = corners.get(part);
+      if (!known) corners.set(part, (known = new Map()));
+      part.index.push(...cell.map(([i, j], n) => {
+        const key = j * columns + i;
+        let at = known.get(key);
+        if (at === undefined) known.set(key, (at = this.lay(part, ...spots[n], terrain, 0, colors[tints[key]])));
+        return at;
+      }));
+    });
+  }
+
   /** Upright box standing on y0. `w` runs along `heading`'s right, `d` along `heading`. */
   box(material: CityMaterial, x: number, y0: number, z: number, w: number, h: number, d: number, heading: number, tint: THREE.Color) {
     const [s, c] = [Math.sin(heading), Math.cos(heading)];
@@ -134,10 +216,10 @@ class Mesher {
     this.quad(material, [at(-1, y1, 1), at(1, y1, 1), at(1, y1, -1), at(-1, y1, -1)], [0, 0, w, 0, w, d, 0, d], tint);
   }
 
-  build(materials: ReturnType<typeof cityMaterials>, group: THREE.Group) {
-    const flat = new Set<CityMaterial>(['asphalt', 'sett', 'walk', 'plaza', 'park', 'grass', 'lower', 'backdrop', 'base', 'kerb']);
+  build(materials: Materials, group: THREE.Group) {
+    const flat = new Set<CityMaterial>(['asphalt', 'sett', 'fan', 'walk', 'plaza', 'park', 'grass', 'lower', 'backdrop', 'base', 'kerb', 'field', 'stream', 'paint']);
     for (const p of this.parts.values()) {
-      const mesh = new THREE.Mesh(p.geometry(materials[p.material].vertexColors), materials[p.material]);
+      const mesh = new THREE.Mesh(p.geometry(materials(p.material).vertexColors), materials(p.material));
       mesh.receiveShadow = true;
       mesh.castShadow = !flat.has(p.material) && p.material !== 'rail';
       group.add(mesh);
@@ -148,7 +230,8 @@ class Mesher {
 
 const WHITE = new THREE.Color(1, 1, 1);
 const QUAY = new THREE.Color(0.86, 0.79, 0.66);
-const TINTS: Record<Building['s'], number[]> = {
+type CityStyle = 'haussmann' | 'old' | 'civic' | 'gothic';
+const TINTS: Record<CityStyle, number[]> = {
   haussmann: [0xfff4df, 0xf7ead2, 0xefe0c4, 0xfffaf0, 0xe9dcc6],
   old: [0xffffff, 0xf6efe0, 0xeadfca, 0xf4e6cf, 0xe6e2d8, 0xf0dcc0],
   civic: [0xf6e6c6, 0xeedcb8],
@@ -156,12 +239,12 @@ const TINTS: Record<Building['s'], number[]> = {
 };
 
 /** Repeatable per-building randomness, so the city looks the same every time */
-function randomFrom(seed: number) {
+export function randomFrom(seed: number) {
   let s = (Math.abs(Math.floor(seed * 7919)) % 2147483646) + 1;
   return () => (s = (s * 48271) % 2147483647) / 2147483647;
 }
 
-function addBuilding(m: Mesher, b: Building, detailed: boolean) {
+function addBuilding(m: Mesher, b: Building & { s: CityStyle }, detailed: boolean) {
   const random = randomFrom(b.p[0][0] * 3.1 + b.p[0][1]);
   const tint = new THREE.Color(b.c && /^(#|[a-z]+$)/i.test(b.c) ? b.c : TINTS[b.s][Math.floor(random() * TINTS[b.s].length)]);
   if (b.c) tint.lerp(new THREE.Color(0xfff6e6), 0.5);
@@ -300,20 +383,27 @@ function addBridge(b: Bridge, water: number, material: THREE.Material, group: TH
   group.add(mesh);
 }
 
+/** Upward part of a normal below which a slope is a wall */
+const WALL = 0.62;
+const ROCK = new THREE.Color(0xc4b49a);
+
+/** Side of the squares trees are drawn in, m */
+const GROVE = 90;
+
 /** Leaf cards spread through a ball of radius 1, lit as if it were solid */
-function crown() {
+function crown(cards: number, scale: number) {
   const position: number[] = [];
   const normal: number[] = [];
   const uv: number[] = [];
   const index: number[] = [];
   const random = randomFrom(5);
-  for (let i = 0; i < 64; i++) {
-    const y = 1 - (2 * (i + 0.5)) / 64;
+  for (let i = 0; i < cards; i++) {
+    const y = 1 - (2 * (i + 0.5)) / cards;
     const a = i * 2.39996;
     const r = Math.sqrt(1 - y * y);
     const centre = new THREE.Vector3(Math.cos(a) * r, y, Math.sin(a) * r).multiplyScalar(0.45 + 0.37 * random());
     const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(random() * 6, random() * 6, random() * 6));
-    const size = 0.36 + random() * 0.14;
+    const size = (0.36 + random() * 0.14) * scale;
     [[-1, -1], [1, -1], [1, 1], [-1, 1]].forEach(([u, v]) => {
       const p = new THREE.Vector3(u * size, v * size, 0).applyQuaternion(q).add(centre);
       const n = p.clone().normalize();
@@ -372,7 +462,7 @@ interface Fallen {
 function cityChart(map: CityMap): Chart {
   return {
     bounds: map.bounds,
-    background: CHART.water,
+    background: map.relief ? CHART.land : CHART.water,
     north: true,
     labels: map.labels,
     paint: (ctx) => {
@@ -386,12 +476,12 @@ function cityChart(map: CityMap): Chart {
         ctx.fill('evenodd');
       };
       const color: Partial<Record<CityMap['surfaces'][number]['k'], string>> = {
-        asphalt: CHART.road, sett: CHART.road, grass: CHART.green, park: CHART.green, lower: '#24292f', plaza: '#363d45',
+        asphalt: CHART.road, sett: CHART.road, fan: CHART.road, stream: CHART.water, grass: CHART.green, park: CHART.green, lower: '#24292f', plaza: '#363d45',
       };
       // Land first, streets after, so no seams show between the pieces
       for (const s of map.surfaces) if (!color[s.k]) fill(s.p, CHART.land);
       for (const s of map.surfaces) if (color[s.k]) fill(s.p, color[s.k]!);
-      for (const b of map.buildings) if (b.solid) fill(b.p, b.s === 'gothic' ? '#8a7748' : CHART.building);
+      for (const b of map.buildings) if (b.solid) fill(b.p, ['gothic', 'church', 'hall'].includes(b.s) ? '#8a7748' : CHART.building);
     },
   };
 }
@@ -403,10 +493,12 @@ export class City implements World {
   readonly obstacles = new ObstacleSet();
   readonly start: World['start'];
   readonly shadowReach = 110;
-  readonly haze: World['haze'] = [180, 1250];
+  readonly haze: World['haze'];
   readonly credit: string;
   readonly chart: Chart;
-  private readonly water: THREE.MeshStandardMaterial;
+  private readonly water?: THREE.MeshStandardMaterial;
+  /** Trees by map square: near ones have all their leaves */
+  private readonly groves: { x: number; z: number; near: THREE.Object3D; far: THREE.Object3D }[] = [];
   private readonly fragile: Fallen[] = [];
   private readonly falling = new Set<Fallen>();
   private readonly cars: { obstacle: Obstacle; index: number }[] = [];
@@ -421,44 +513,58 @@ export class City implements World {
     this.credit = map.credit;
     this.ground = new CityGround(map);
     this.start = map.start;
+    this.haze = map.horizon ? [400, 4200] : [180, 1250];
     this.chart = cityChart(map);
     const materials = cityMaterials();
-    this.water = materials.water;
     const m = new Mesher();
     this.surfaces(m);
     this.quays(m);
     const [x0, z0, x1, z1] = map.bounds;
     for (const b of map.buildings) {
       const [x, z] = b.p[0];
-      addBuilding(m, b, x > x0 && x < x1 && z > z0 && z < z1);
+      if (isVillage(b)) addVillageBuilding(m, b, this.ground);
+      else addBuilding(m, b as Building & { s: CityStyle }, x > x0 && x < x1 && z > z0 && z < z1);
     }
     this.westFront(m);
     for (const line of map.hedge) this.hedge(m, line);
+    this.markings(m);
     m.build(materials, this.group);
-    for (const b of map.bridges) addBridge(b, map.level.water, materials.stone, this.group);
+    for (const b of map.bridges) addBridge(b, map.level.water, materials('stone'), this.group);
 
-    const river = new THREE.Mesh(new THREE.PlaneGeometry(3400, 3400).rotateX(-Math.PI / 2).translate(0, map.level.water, 0), this.water);
-    this.water.normalMap!.repeat.set(180, 180);
-    river.receiveShadow = true;
-    this.group.add(river);
+    if (!map.relief) {
+      this.water = materials('water');
+      const river = new THREE.Mesh(new THREE.PlaneGeometry(3400, 3400).rotateX(-Math.PI / 2).translate(0, map.level.water, 0), this.water);
+      this.water.normalMap!.repeat.set(180, 180);
+      river.receiveShadow = true;
+      this.group.add(river);
+    }
 
     this.obstacles.items.push(...cityWalls(map, this.ground));
-    this.markings();
-    this.trees(materials.leaves);
+    this.trees(materials('leaves'));
     this.furniture(materials);
     this.parked();
   }
 
   private surfaces(m: Mesher) {
     const { map, ground } = this;
+    const { terrain, horizon } = ground;
+    if (terrain) {
+      // Leave out what streets hide
+      const { step } = terrain.relief;
+      const paved = (x: number, z: number) => [-step, 0, step].every((dx) => [-step, 0, step].every((dz) => ground.paved(x + dx, z + dz)));
+      m.hills(terrain, paved);
+      if (horizon) m.hills(horizon, (x, z) => terrain.covers(x, z));
+    }
     const levels: Partial<Record<CityMap['surfaces'][number]['k'], number>> = { asphalt: 0, sett: 0, base: -0.06, backdrop: 0.05, lower: map.level.lowerQuay };
     for (const s of map.surfaces) {
-      const y = levels[s.k] ?? KERB;
+      const y = levels[s.k] ?? (s.k === 'fan' || s.k === 'stream' ? 0 : KERB);
       const raised = (x: number, z: number) => (s.k === 'lower' || s.k === 'backdrop' ? y : y + ground.hump(x, z));
-      m.face(s.k, s.p.map((r) => pairs(r).map(([x, z]): Point => [x, raised(x, z), z])), WHITE);
+      if (terrain) m.drape(s.k, s.p.map(pairs), terrain, y, WHITE);
+      else m.face(s.k, s.p.map((r) => pairs(r).map(([x, z]): Point => [x, raised(x, z), z])), WHITE);
       if (s.k !== 'kerb') continue;
       for (const ring of s.p) {
-        const p = pairs(ring);
+        const corners = pairs(ring);
+        const p = terrain ? corners.flatMap((a, i) => terrain.along(a, corners[(i + 1) % corners.length]).slice(0, -1)) : corners;
         p.forEach((a, i) => {
           const c = p[(i + 1) % p.length];
           const [ya, yc] = [raised(...a), raised(...c)];
@@ -540,14 +646,25 @@ export class City implements World {
       const l = Math.hypot(c[0] - a[0], c[1] - a[1]);
       if (l < 0.2) continue;
       const [x, z, heading] = [(a[0] + c[0]) / 2, (a[1] + c[1]) / 2, Math.atan2(c[0] - a[0], c[1] - a[1])];
-      m.box('grass', x, KERB, z, 0.6, 0.8, l, heading, green);
-      this.obstacles.items.push(solidBox(x, z, heading, 0.3, l / 2, 0.9));
+      const { terrain } = this.ground;
+      if (!terrain) {
+        m.box('grass', x, KERB, z, 0.6, 0.8, l, heading, green);
+        this.obstacles.items.push(solidBox(x, z, heading, 0.3, l / 2, 0.9));
+        continue;
+      }
+      // Stepped down the slope, and taller: these stand round gardens
+      const n = Math.ceil(l / 3);
+      for (let k = 0; k < n; k++) {
+        const [u, v] = [a[0] + ((c[0] - a[0]) * (k + 0.5)) / n, a[1] + ((c[1] - a[1]) * (k + 0.5)) / n];
+        const low = terrain.at(u, v);
+        m.box('hedge', u, low - 0.5, v, 0.8, 2.1, l / n + 0.02, heading, green);
+        this.obstacles.items.push(solidBox(u, v, heading, 0.4, l / n / 2, 1.6, low));
+      }
     }
   }
 
-  private markings() {
+  private markings(m: Mesher) {
     const { map, ground } = this;
-    const paint = new THREE.MeshStandardMaterial({ color: 0xdcdbd4, roughness: 0.75, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -8 });
     const marks: { x: number; z: number; heading: number; w: number; l: number }[] = [];
     for (const [x, z, heading, width] of map.crossings) {
       const n = Math.floor(width + 1);
@@ -558,6 +675,15 @@ export class City implements World {
     }
     for (const [x, z, heading] of map.dashes) marks.push({ x, z, heading, w: 0.12, l: 3 });
     const kept = marks.filter((k) => [-1, 1].every((s) => ground.kindAt(k.x + (Math.sin(k.heading) * k.l * s) / 2, k.z + (Math.cos(k.heading) * k.l * s) / 2) === 1));
+    if (ground.terrain) {
+      for (const k of kept) {
+        const [s, c] = [Math.sin(k.heading) * k.l / 2, Math.cos(k.heading) * k.l / 2];
+        const [u, v] = [Math.cos(k.heading) * k.w / 2, -Math.sin(k.heading) * k.w / 2];
+        m.drape('paint', [[[k.x - s - u, k.z - c - v], [k.x - s + u, k.z - c + v], [k.x + s + u, k.z + c + v], [k.x + s - u, k.z + c - v]]], ground.terrain, 0.012, WHITE);
+      }
+      return;
+    }
+    const paint = new THREE.MeshStandardMaterial(PAINT);
     const mesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), paint, kept.length);
     const q = new THREE.Quaternion();
     kept.forEach((k, i) => {
@@ -578,27 +704,53 @@ export class City implements World {
     const { trees } = this.map;
     const random = randomFrom(3);
     const bark = new THREE.MeshStandardMaterial({ color: 0x6d6152, roughness: 1 });
-    const trunk = new THREE.InstancedMesh(lathe([[0.2, 0], [0.15, 0.4], [0.11, 1], [0.03, 1.5]], 8), bark, trees.length);
-    const top = new THREE.InstancedMesh(crown(), leaves, trees.length);
+    const stem = lathe([[0.2, 0], [0.15, 0.4], [0.11, 1], [0.03, 1.5]], 8);
     const m = new THREE.Matrix4();
-    const color = new THREE.Color();
-    trees.forEach(([x, y, z, h], i) => {
+    const placed = trees.map(([x, y, z, h]) => {
       const base = y || KERB + this.ground.hump(x, z);
-      const r = Math.min(h * 0.3, 3.4) * (0.9 + random() * 0.25);
-      const tall = h * 0.36;
-      trunk.setMatrixAt(i, m.makeScale(1 + h / 30, h * 0.5, 1 + h / 30).setPosition(x, base - 0.05, z));
-      top.setMatrixAt(i, m.compose(new THREE.Vector3(x, base + h - tall, z), new THREE.Quaternion().setFromAxisAngle(UP, random() * 6), new THREE.Vector3(r, tall, r)));
-      top.setColorAt(i, color.setHSL(0.2 + random() * 0.08, 0.25, 0.72 + random() * 0.2));
+      const r = Math.min(h * 0.3, isShrub(h) ? 1.5 : this.map.relief ? 5 : 3.4) * (0.9 + random() * 0.25);
+      const tall = h * (isShrub(h) ? 0.55 : 0.36);
+      return {
+        x, z,
+        trunk: m.makeScale(1 + h / 30, h * 0.5, 1 + h / 30).setPosition(x, base - 0.05, z).clone(),
+        top: m.compose(new THREE.Vector3(x, base + h - tall, z), new THREE.Quaternion().setFromAxisAngle(UP, random() * 6), new THREE.Vector3(r, tall, r)).clone(),
+        color: new THREE.Color().setHSL(0.2 + random() * 0.08, 0.25, 0.72 + random() * 0.2),
+      };
     });
-    for (const mesh of [trunk, top]) {
-      mesh.castShadow = mesh.receiveShadow = true;
-      mesh.frustumCulled = false;
-      this.group.add(mesh);
+    const plant = (list: typeof placed, leafy: THREE.BufferGeometry) => {
+      const trunk = new THREE.InstancedMesh(stem, bark, list.length);
+      const top = new THREE.InstancedMesh(leafy, leaves, list.length);
+      list.forEach((t, i) => {
+        trunk.setMatrixAt(i, t.trunk);
+        top.setMatrixAt(i, t.top);
+        top.setColorAt(i, t.color);
+      });
+      const grove = new THREE.Group();
+      for (const mesh of [trunk, top]) {
+        mesh.castShadow = mesh.receiveShadow = true;
+        grove.add(mesh);
+      }
+      this.group.add(grove);
+      return grove;
+    };
+    const squares = new Map<string, typeof placed>();
+    for (const t of placed) {
+      const key = `${Math.floor(t.x / GROVE)}/${Math.floor(t.z / GROVE)}`;
+      squares.set(key, [...(squares.get(key) ?? []), t]);
+    }
+    const [full, sparse] = [crown(64, 1), crown(18, 1.75)];
+    // A small map draws every leaf everywhere
+    const many = trees.length > 1500;
+    for (const list of squares.values()) {
+      const near = plant(list, full);
+      if (!many) continue;
+      const far = plant(list, sparse);
+      this.groves.push({ x: (Math.floor(list[0].x / GROVE) + 0.5) * GROVE, z: (Math.floor(list[0].z / GROVE) + 0.5) * GROVE, near, far });
     }
   }
 
   /** Lamps, bollards, benches, railings and hoardings */
-  private furniture(materials: ReturnType<typeof cityMaterials>) {
+  private furniture(materials: Materials) {
     const { map, ground } = this;
     const iron = new THREE.MeshStandardMaterial({ color: 0x20302a, roughness: 0.5, metalness: 0.4 });
     const wood = new THREE.MeshStandardMaterial({ color: 0x2f4a38, roughness: 0.7 });
@@ -649,12 +801,12 @@ export class City implements World {
     }
     const panel = new THREE.PlaneGeometry(size, 1.1).rotateY(Math.PI / 2).translate(0, 0.55, 0);
     panel.setAttribute('uv', new THREE.Float32BufferAttribute([0, 1, size, 1, 0, 0, size, 0], 2));
-    place([[panel, materials.fence]], panels, box(0.35, 1.1, size, BREAK.fence));
+    place([[panel, materials('fence')]], panels, box(0.35, 1.1, size, BREAK.fence));
 
     const board = new THREE.BoxGeometry(0.06, 2.1, 2.36).translate(0, 1.05, 0);
     const hoarding = new THREE.InstancedMesh(board, new THREE.MeshStandardMaterial({ color: 0x9aa39c, roughness: 0.7 }), map.hoardings.length);
     map.hoardings.forEach(([x, z, heading], i) => {
-      hoarding.setMatrixAt(i, new THREE.Matrix4().makeRotationY(heading).setPosition(x, 0, z));
+      hoarding.setMatrixAt(i, new THREE.Matrix4().makeRotationY(heading).setPosition(x, ground.hump(x, z), z));
     });
     hoarding.castShadow = hoarding.receiveShadow = true;
     hoarding.frustumCulled = false;
@@ -671,8 +823,14 @@ export class City implements World {
     );
     const colors = [0xe9e9e6, 0x2a2c2f, 0x8c9196, 0x55595e, 0x27364f, 0x7a1f1f, 0xb9bcbe, 0x1c1d1f];
     this.map.cars.forEach(([x, z, heading], index) => {
-      const y = 0.72 + this.ground.hump(x, z);
-      const obstacle = new Obstacle({ kind: 'box', half: new THREE.Vector3(0.88, 0.72, 2.0) }, new THREE.Vector3(x, y, z), { heading, mass: 1150 });
+      const { terrain } = this.ground;
+      const up = new THREE.Vector3(0, 1, 0);
+      if (terrain) {
+        const [gx, gz] = terrain.gradient(x, z);
+        up.set(-gx, 1, -gz).normalize();
+      }
+      const y = this.ground.hump(x, z);
+      const obstacle = new Obstacle({ kind: 'box', half: new THREE.Vector3(0.88, 0.72, 2.0) }, new THREE.Vector3(x, y, z).addScaledVector(up, 0.72), { heading, mass: 1150, up });
       this.obstacles.items.push(obstacle);
       this.cars.push({ obstacle, index });
       this.carMeshes[0].setColorAt(index, new THREE.Color(colors[(index * 5) % colors.length]));
@@ -701,10 +859,16 @@ export class City implements World {
     }
   }
 
-  update(_carPos: THREE.Vector3, _carRot: THREE.Quaternion, _carVel: THREE.Vector3, dt: number) {
-    const drift = this.water.normalMap!.offset;
-    drift.x = (drift.x + dt * 0.012) % 1;
-    drift.y = (drift.y + dt * 0.02) % 1;
+  update(carPos: THREE.Vector3, _carRot: THREE.Quaternion, _carVel: THREE.Vector3, dt: number) {
+    if (this.water) {
+      const drift = this.water.normalMap!.offset;
+      drift.x = (drift.x + dt * 0.012) % 1;
+      drift.y = (drift.y + dt * 0.02) % 1;
+    }
+    for (const g of this.groves) {
+      g.near.visible = Math.hypot(g.x - carPos.x, g.z - carPos.z) < 150;
+      g.far.visible = !g.near.visible;
+    }
     for (const { obstacle, index } of this.cars) if (obstacle.awake) this.placeCar(obstacle, index);
     for (const f of this.fragile) if (f.obstacle.broken && f.angle === 0) this.falling.add(f);
     for (const f of this.falling) {
@@ -722,6 +886,10 @@ export class City implements World {
       this.setFragile(f, m.setPosition(at));
       if (left < 0.021) this.falling.delete(f);
     }
+  }
+
+  lost(at: THREE.Vector3) {
+    return at.y < (this.ground.terrain ? this.ground.hump(at.x, at.z) : 0) - 4;
   }
 
   reset() {

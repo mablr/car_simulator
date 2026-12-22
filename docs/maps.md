@@ -19,8 +19,8 @@ Only `start` and `surfaces` are required.
 | `name` | Name in the menu; the file name if left out |
 | `credit` | Source of the data, shown on screen. Needed for OpenStreetMap: `© OpenStreetMap contributors` |
 | `start` | `{ "x", "z", "heading" }`, on a surface |
-| `surfaces` | `{ "k": kind, "p": shape }`. Level with the street: `asphalt`, `sett`. Raised: `kerb`, `walk`, `plaza`, `park`, `grass` |
-| `buildings` | `{ "p": shape, "y1": height, "s": style }`. Styles: `haussmann`, `old`, `civic`, `gothic` |
+| `surfaces` | `{ "k": kind, "p": shape }`. Level with the street: `asphalt`, `sett`, `fan` (setts in fans), `stream`. Raised: `kerb`, `walk`, `plaza`, `park`, `grass` |
+| `buildings` | `{ "p": shape, "y1": height, "s": style }`. City styles: `haussmann`, `old`, `civic`, `gothic`. Village styles: `village`, `shop`, `rubble`, `villa`, `shed`, `church`, `hall`, `wall` |
 | `streets` | `{ "n": name, "p": outline }`, the name shown while driving |
 | `labels` | `{ "x", "z", "text" }` on the minimap |
 | `trees` | `[x, 0, z, height]` |
@@ -32,3 +32,19 @@ Only `start` and `surfaces` are required.
 | `fence`, `hedge` | Outlines, left open |
 
 Anything not covered by a surface is water: driving in puts the car back at the start.
+
+## Hills
+
+Add `relief` and the town follows the land; what no surface covers is then open country instead of water.
+
+| Field of `relief` | Content |
+|---|---|
+| `x0`, `z0` | First corner of the grid |
+| `step`, `columns` | Distance between points, and points per row along X |
+| `heights` | Metres, row by row. Best between -300 and 300 |
+| `tints`, `palette` | Optional ground colours: for each point, a position in the list of colours |
+
+- `horizon` is a second, coarser grid of the same form for the land around the map. Its points must fall on the border of `relief`.
+- Slopes steeper than about 50° are drawn as stone walls.
+- `y0` and `y1` of buildings are heights in the same scale as `heights`, not above the street.
+- Village styles also take `c` (colour of the walls), `rm` (roof: `canal`, `slate`, `metal`, `gravel`) and `rc` (its colour).

@@ -54,6 +54,7 @@ const FIXED_DT = 1 / 1000;
 const DISC_RADIUS = 0.15;
 /** Slope that counts as an edge, as the upward part of its normal */
 const EDGE = 0.99;
+const STEEP = Math.sqrt(1 / EDGE ** 2 - 1); // the same as a slope
 /** Share of the sidewall that can be pressed flat before an edge pinches it against the rim */
 const PINCH = 0.62;
 /** Speed straight at a kerb below which a tyre survives it, m/s */
@@ -144,8 +145,10 @@ export class Vehicle {
   }
 
   reset(x = 0, z = 0, heading = 0) {
-    this.position.set(x, this.ground.sample(x, z).height + this.spec.cgHeight, z);
-    this.orientation.setFromAxisAngle(new Vector3(0, 1, 0), heading);
+    const up = new Vector3(0, 1, 0);
+    const { height, normal } = this.ground.sample(x, z);
+    this.position.set(x, height, z).addScaledVector(normal, this.spec.cgHeight);
+    this.orientation.setFromAxisAngle(up, heading).premultiply(new Quaternion().setFromUnitVectors(up, normal));
     this.velocity.set(0, 0, 0);
     this.angularVelocity.set(0, 0, 0);
     this.acceleration.set(0, 0, 0);
@@ -221,7 +224,7 @@ export class Vehicle {
       const clearance = (hubWorld.y - g.height) * g.normal.y;
       const squash = axle.tire.radius - harm.sag - clearance;
       const sidewall = axle.tire.radius - axle.tire.rimRadius;
-      wheel.sinceEdge = squash > 0 && g.normal.y < EDGE ? 0 : wheel.sinceEdge + dt;
+      wheel.sinceEdge = squash > 0 && (g.kerb ? g.kerb.slope > STEEP : g.normal.y < EDGE) ? 0 : wheel.sinceEdge + dt;
       // Worn through, or cut between a kerb and the rim
       if (tire.wear >= 1 || (!harm.punctured && squash > PINCH * sidewall && wheel.sinceEdge < 0.05 && this.kerbSpeed(hubWorld) > KERB_SPEED)) harm.punctured = true;
       if (harm.punctured) this.deflate(wheel, sidewall, dt);
@@ -374,7 +377,8 @@ export class Vehicle {
     let [x, z] = [0, 0];
     for (let i = 0; i < 12; i++) {
       const [dx, dz] = [Math.cos((i * Math.PI) / 6), Math.sin((i * Math.PI) / 6)];
-      const { height } = this.ground.sample(at.x + 0.6 * dx, at.z + 0.6 * dz);
+      const g = this.ground.sample(at.x + 0.6 * dx, at.z + 0.6 * dz);
+      const height = g.kerb?.height ?? g.height;
       x += height * dx;
       z += height * dz;
     }

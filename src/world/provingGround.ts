@@ -326,6 +326,10 @@ export class ProvingGround implements World {
     this.group.add(crown, trunk);
   }
 
+  lost(at: THREE.Vector3) {
+    return at.y < -4;
+  }
+
   reset() {
     this.obstacles.reset();
     for (const s of this.signs) {

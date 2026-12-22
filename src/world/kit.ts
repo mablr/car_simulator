@@ -33,6 +33,8 @@ export interface World {
   update(carPos: THREE.Vector3, carRot: THREE.Quaternion, carVel: THREE.Vector3, dt: number): void;
   reset(): void;
   readonly chart: Chart;
+  /** Whether the car has fallen out of the world */
+  lost(at: THREE.Vector3): boolean;
   /** Street name at a point, if the map has any */
   streetAt?(x: number, z: number): string;
 }

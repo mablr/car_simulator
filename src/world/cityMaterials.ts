@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { drawn } from '../render/texture';
 import { noiseTexture } from './kit';
+import { ashlar, GLASS, IRON, Painter, pick, sash } from './painter';
+import { villageMaterials } from './villageMaterials';
 
 /** Everything here is drawn at start-up; no image files are used. */
 export const BAY = 2.6;
@@ -9,107 +11,6 @@ export const GROUND_FLOOR = 4.2;
 /** Bays (and floors) drawn on each facade texture, so neighbours differ */
 export const VARIANTS = 4;
 export const LANCET = { width: 4, height: 9 };
-
-const pick = <T>(list: readonly T[]) => list[Math.floor(Math.random() * list.length)];
-
-/** Paints colour, roughness and relief together. Units are metres, y upwards. */
-class Painter {
-  private readonly layers: CanvasRenderingContext2D[];
-  constructor(readonly width: number, readonly height: number, readonly scale = 100) {
-    this.layers = [0, 1, 2].map(() => {
-      const c = document.createElement('canvas');
-      // Powers of two keep the mipmaps clean
-      c.width = THREE.MathUtils.ceilPowerOfTwo(width * scale * 0.75);
-      c.height = THREE.MathUtils.ceilPowerOfTwo(height * scale * 0.75);
-      const ctx = c.getContext('2d')!;
-      ctx.setTransform(c.width / width, 0, 0, -c.height / height, 0, c.height);
-      return ctx;
-    });
-  }
-
-  /** @param rough 0..1, @param relief 0 = deep, 1 = proud */
-  shape(color: string, rough: number, relief: number, path: (ctx: CanvasRenderingContext2D) => void) {
-    const grey = (v: number) => `rgb(${v * 255} ${v * 255} ${v * 255})`;
-    this.layers.forEach((ctx, i) => {
-      ctx.fillStyle = [color, grey(rough), grey(relief)][i];
-      ctx.beginPath();
-      path(ctx);
-      ctx.fill();
-    });
-  }
-
-  rect(x: number, y: number, w: number, h: number, color: string, rough = 0.9, relief = 0.7) {
-    this.shape(color, rough, relief, (c) => c.rect(x, y, w, h));
-  }
-
-  /** Rectangle with a round (rise = w / 2), segmental or pointed top */
-  arch(x: number, y: number, w: number, h: number, rise: number, color: string, rough = 0.9, relief = 0.7, pointed = false) {
-    this.shape(color, rough, relief, (c) => {
-      c.moveTo(x, y);
-      c.lineTo(x + w, y);
-      c.lineTo(x + w, y + h - rise);
-      if (pointed) {
-        c.quadraticCurveTo(x + w, y + h - rise * 0.35, x + w / 2, y + h);
-        c.quadraticCurveTo(x, y + h - rise * 0.35, x, y + h - rise);
-      } else {
-        c.ellipse(x + w / 2, y + h - rise, w / 2, rise, 0, 0, Math.PI);
-      }
-    });
-  }
-
-  grain(amount: number) {
-    const ctx = this.layers[0];
-    const image = ctx.getImageData(0, 0, ctx.canvas.width, ctx.canvas.height);
-    for (let i = 0; i < image.data.length; i += 4) {
-      const n = (Math.random() - 0.5) * amount;
-      for (let c = 0; c < 3; c++) image.data[i + c] += n;
-    }
-    ctx.putImageData(image, 0, 0);
-  }
-
-  material(options: THREE.MeshStandardMaterialParameters = {}, bump = 3) {
-    const [map, roughnessMap, bumpMap] = this.layers.map((ctx, i) => {
-      const t = new THREE.CanvasTexture(ctx.canvas);
-      if (i === 0) t.colorSpace = THREE.SRGBColorSpace;
-      t.wrapS = t.wrapT = THREE.RepeatWrapping;
-      t.anisotropy = 8;
-      return t;
-    });
-    return new THREE.MeshStandardMaterial({ map, roughnessMap, bumpMap, bumpScale: bump, vertexColors: true, ...options });
-  }
-}
-
-const STONE = '#efe7d6';
-const JOINT = '#d3c9b4';
-const GLASS = ['#2c363d', '#36424a', '#252d33', '#414e55'];
-const IRON = '#1d2022';
-
-/** Courses of cut stone */
-function ashlar(p: Painter, course: number, block: number, joint = JOINT) {
-  p.rect(0, 0, p.width, p.height, STONE, 0.92, 0.7);
-  for (let y = 0, k = 0; y < p.height; y += course, k++) {
-    for (let x = (k % 2) * block * 0.5; x < p.width; x += block) {
-      const v = 226 + Math.random() * 16;
-      p.rect(x, y, block, course, `rgb(${v + 6} ${v - 2} ${v - 20})`, 0.92, 0.7);
-      p.rect(x, y, 0.015, course, joint, 0.95, 0.6);
-    }
-    p.rect(0, y, p.width, 0.018, joint, 0.95, 0.58);
-  }
-}
-
-function sash(p: Painter, x: number, y: number, w: number, h: number, panes: number, frame = '#e9e8e3') {
-  p.rect(x, y, w, h, frame, 0.6, 0.35);
-  const gap = 0.05;
-  const leaf = (w - gap * 3) / 2;
-  const glass = pick(GLASS);
-  const curtain = Math.random();
-  for (const side of [0, 1]) {
-    const lx = x + gap + side * (leaf + gap);
-    p.rect(lx, y + gap, leaf, h - gap * 2, glass, 0.08, 0.2);
-    if (curtain < 0.45) p.rect(side ? lx + leaf * 0.35 : lx, y + gap, leaf * 0.65, h - gap * 2, '#a9a99f', 0.3, 0.2);
-    for (let k = 1; k < panes; k++) p.rect(lx, y + (h * k) / panes, leaf, 0.035, frame, 0.6, 0.35);
-  }
-}
 
 function railing(p: Painter, x: number, y: number, w: number, h: number) {
   p.rect(x, y + h - 0.05, w, 0.05, IRON, 0.5, 1);
@@ -475,6 +376,9 @@ function ripples() {
 // Whole numbers of waves per tile, so it repeats without a seam
 const WAVES = [[3, 1, 1], [-2, 5, 0.8], [7, -3, 0.5], [5, 8, 0.4], [-11, 4, 0.25], [13, 9, 0.2], [-8, -15, 0.18]];
 
+/** Road markings, drawn just in front of the road */
+export const PAINT = { color: 0xdcdbd4, roughness: 0.75, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -8 };
+
 export function cityMaterials() {
   const ground = (base: [number, number, number], spread: number, blotch: number, size: number) =>
     new THREE.MeshStandardMaterial({ map: noiseTexture(base, spread, blotch, 1 / size), roughness: 0.95 });
@@ -486,34 +390,41 @@ export function cityMaterials() {
     m.color.set(color);
     return m;
   };
-  const cobbles = tinted(scaled(setts(), 2.4), 0xb8b4ae);
-  return {
-    'haussmann-upper': upper('haussmann'),
-    'old-upper': upper('old'),
-    'civic-upper': upper('civic'),
-    shops: street('shops'),
-    'old-ground': street('old'),
-    'civic-ground': street('civic'),
-    gothic: gothic(),
-    'west-front': westFront(),
-    stone: scaled(stone(), 4),
-    slate: scaled(slate(), 2),
-    zinc: scaled(zinc(), 4),
-    tiles: scaled(tiles(), 2),
-    rail: rail(false),
-    fence: rail(true),
-    asphalt: ground([74, 73, 73], 20, 0.8, 5),
+  const cobbles = () => tinted(scaled(setts(), 2.4), 0xb8b4ae);
+  const make = {
+    'haussmann-upper': () => upper('haussmann'),
+    'old-upper': () => upper('old'),
+    'civic-upper': () => upper('civic'),
+    shops: () => street('shops'),
+    'old-ground': () => street('old'),
+    'civic-ground': () => street('civic'),
+    gothic: () => gothic(),
+    'west-front': () => westFront(),
+    stone: () => scaled(stone(), 4),
+    slate: () => scaled(slate(), 2),
+    zinc: () => scaled(zinc(), 4),
+    tiles: () => scaled(tiles(), 2),
+    rail: () => rail(false),
+    fence: () => rail(true),
+    asphalt: () => ground([74, 73, 73], 20, 0.8, 5),
     sett: cobbles,
-    kerb: ground([150, 146, 138], 26, 1, 3),
-    walk: ground([106, 103, 98], 18, 0.5, 6),
-    plaza: scaled(slabs(1.1, 0.7, 150, 8), 4.4, 2.8),
-    park: ground([196, 180, 146], 26, 2.5, 9),
-    grass: ground([88, 112, 54], 40, 3, 12),
+    kerb: () => ground([150, 146, 138], 26, 1, 3),
+    walk: () => ground([106, 103, 98], 18, 0.5, 6),
+    plaza: () => scaled(slabs(1.1, 0.7, 150, 8), 4.4, 2.8),
+    park: () => ground([196, 180, 146], 26, 2.5, 9),
+    grass: () => ground([88, 112, 54], 40, 3, 12),
     lower: cobbles,
-    backdrop: ground([120, 118, 113], 20, 1, 9),
-    base: new THREE.MeshStandardMaterial({ color: 0x6b6862, roughness: 1 }),
-    leaves: leaves(),
-    water: new THREE.MeshStandardMaterial({ color: 0x3f4a37, roughness: 0.12, metalness: 0, normalMap: ripples(), normalScale: new THREE.Vector2(0.35, 0.35), envMapIntensity: 1.6 }),
+    backdrop: () => ground([120, 118, 113], 20, 1, 9),
+    base: () => new THREE.MeshStandardMaterial({ color: 0x6b6862, roughness: 1 }),
+    leaves: () => leaves(),
+    water: () => new THREE.MeshStandardMaterial({ color: 0x3f4a37, roughness: 0.12, metalness: 0, normalMap: ripples(), normalScale: new THREE.Vector2(0.35, 0.35), envMapIntensity: 1.6 }),
+    paint: () => new THREE.MeshStandardMaterial(PAINT),
+    hedge: () => ground([70, 92, 48], 60, 2, 3),
+    ...villageMaterials(),
   };
+  const made: { [K in keyof typeof make]?: THREE.MeshStandardMaterial } = {};
+  /** Drawn when first asked for: no map needs them all */
+  return (name: keyof typeof make) => (made[name] ??= make[name]());
 }
-export type CityMaterial = keyof ReturnType<typeof cityMaterials>;
+export type Materials = ReturnType<typeof cityMaterials>;
+export type CityMaterial = Parameters<Materials>[0];

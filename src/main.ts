@@ -175,7 +175,7 @@ function tick(dt: number) {
   steam.update(car, dt);
   world.update(car.position, car.orientation, car.velocity, dt);
   skids.update(car);
-  if (car.position.y < -4) {
+  if (world.lost(car.position)) {
     restart();
     hud.toast('Into the water! Back to the start');
   }
