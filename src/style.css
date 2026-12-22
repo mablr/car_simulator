@@ -28,7 +28,7 @@ h2 { font-size: 12px; font-weight: 600; margin: 0 0 8px; }
 footer { position: absolute; left: var(--edge); right: var(--edge); bottom: 8px; display: grid; justify-items: center; gap: 5px; }
 #bar { position: relative; display: flex; align-items: center; gap: 22px; width: min(860px, 100%); height: 64px; padding: 4px 10px 0 20px; overflow: hidden; }
 #revs { position: absolute; inset: 0 0 auto; height: 4px; background: linear-gradient(90deg, var(--line) var(--red), rgb(239 83 80 / 0.55) var(--red)); }
-#revs i { position: absolute; inset: 0; background: var(--ink); transform-origin: left; transform: scaleX(var(--revs, 0)); }
+#revs i { position: absolute; inset: 0; background: var(--ink); transform-origin: left; transform: scaleX(0); will-change: transform; }
 #revs.red i { background: var(--bad); }
 .gear, .speed { display: flex; align-items: baseline; gap: 6px; white-space: nowrap; }
 .gear b { font-size: 26px; line-height: 1; min-width: 17px; color: var(--accent); }
@@ -134,8 +134,8 @@ kbd { display: inline-block; min-width: 20px; padding: 1px 5px; border-radius: 4
 #map-list a[aria-current] { background: var(--ink); color: #14171a; font-weight: 600; }
 #map-list button { width: 32px; border-radius: 6px; font-size: 17px; color: var(--ink-2); }
 
-#toast { position: absolute; left: 50%; top: 16px; transform: translateX(-50%); width: max-content; max-width: calc(100% - 32px); padding: 9px 16px; font-size: 14px; opacity: 0; transition: opacity 0.2s; }
-#toast.show { opacity: 1; }
+#toast { position: absolute; left: 50%; top: 16px; transform: translateX(-50%); width: max-content; max-width: calc(100% - 32px); padding: 9px 16px; font-size: 14px; opacity: 0; visibility: hidden; transition: opacity 0.2s, visibility 0s linear 0.2s; }
+#toast.show { opacity: 1; visibility: visible; transition: opacity 0.2s, visibility 0s; }
 #recentre { position: absolute; left: 50%; bottom: var(--above-bar); transform: translateX(-50%); padding: 8px 16px; font-weight: 600; }
 #recentre:hover { background: rgb(16 19 23 / 0.85); }
 

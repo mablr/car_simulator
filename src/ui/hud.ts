@@ -1,3 +1,4 @@
+import { Quaternion, Vector3 } from 'three';
 import type { Driver } from '../input';
 import { type CameraRig, type View, VIEWS } from '../render/cameras';
 import type { World } from '../world/kit';
@@ -67,6 +68,35 @@ const ICONS = {
 const key = (...codes: string[]) => codes.map((c) => `<kbd data-code="${c}">${c.replace(/^Key/, '')}</kbd>`).join(' ');
 
 const STORE = 'car-simulator-ui';
+const LEVEL_COLORS = ['var(--good)', 'var(--warn)', 'var(--bad)'] as const;
+const TRAIL_MAX = 14;
+
+interface WheelCache {
+  state: HTMLElement;
+  load: HTMLElement;
+  loadBar: HTMLElement;
+  travel: HTMLElement;
+  travelBar: HTMLElement;
+  slip: HTMLElement;
+  heat: HTMLElement;
+  wear: HTMLElement;
+  lastState: string;
+  lastColor: string;
+  lastLoad: string;
+  lastLoadBar: number;
+  lastTravel: string;
+  lastTravelBar: number;
+  lastSlip: string;
+  lastHeat: string;
+  lastHeatColor: string;
+  lastWear: string;
+}
+
+interface LampNode {
+  el: HTMLElement;
+  lastClass: string;
+  lastText: string;
+}
 
 export class Hud {
   private readonly root = document.getElementById('hud')!;
@@ -77,10 +107,69 @@ export class Hud {
   private readonly options: Option[];
   private readonly minimap: Minimap;
   private readonly gforce: CanvasRenderingContext2D;
+  private readonly gforceBg: HTMLCanvasElement;
   private readonly dyno: CanvasRenderingContext2D;
-  private readonly trail: [number, number][] = [];
-  private readonly wheelNodes: { state: HTMLElement; load: HTMLElement; loadBar: HTMLElement; travel: HTMLElement; travelBar: HTMLElement; slip: HTMLElement; heat: HTMLElement; wear: HTMLElement }[];
+  private readonly dynoBg: HTMLCanvasElement;
+  private readonly trailX = new Float32Array(TRAIL_MAX);
+  private readonly trailY = new Float32Array(TRAIL_MAX);
+  private trailHead = 0;
+  private trailCount = 0;
+  private readonly wheelNodes: WheelCache[];
   private readonly damageNodes: HTMLElement[];
+  private readonly damageLastText = ['', '', '', '', ''];
+  private readonly damageLastLevel = [-1, -1, -1, -1, -1];
+  private readonly elToast: HTMLElement;
+  private readonly elRecentre: HTMLElement;
+  private readonly elMap: HTMLElement;
+  private readonly elMapSize: HTMLElement;
+  private readonly elMapToggle: HTMLElement;
+  private readonly elGo: HTMLElement;
+  private readonly elRevs: HTMLElement;
+  private readonly elRevsBar: HTMLElement;
+  private readonly elStreet: HTMLElement;
+  private readonly elSpeed: HTMLElement;
+  private readonly elGear: HTMLElement;
+  private readonly elMode: HTMLElement;
+  private readonly elImpact: HTMLElement;
+  private readonly elRepair: HTMLButtonElement;
+  private readonly elMenuRepair: HTMLButtonElement;
+  private readonly elDamageTab: HTMLElement;
+  private readonly elSteeringHint: HTMLElement;
+  private readonly elGx: HTMLElement;
+  private readonly elGy: HTMLElement;
+  private readonly elRoll: HTMLElement;
+  private readonly elPitch: HTMLElement;
+  private readonly elDrift: HTMLElement;
+  private readonly lamps: { tc: LampNode; esc: LampNode; abs: LampNode; hb: LampNode };
+  private readonly paneEls: Record<Pane, HTMLElement>;
+  private readonly paneTabs: Record<Pane, HTMLElement>;
+  private readonly menuSteerBtns: HTMLElement[];
+  private readonly menuOptBtns: HTMLElement[];
+  private readonly menuViewBtns: HTMLElement[];
+  private readonly localVel = new Vector3();
+  private readonly invQuat = new Quaternion();
+
+  private lastRevs = -1;
+  private lastRed = false;
+  private lastStreet = '';
+  private lastStreetX = NaN;
+  private lastStreetZ = NaN;
+  private lastSpeed = '';
+  private lastGear = '';
+  private lastManual: boolean | null = null;
+  private lastRecentreHidden: boolean | null = null;
+  private lastSteeringHint = '';
+  private lastGx = '';
+  private lastGy = '';
+  private lastRoll = '';
+  private lastPitch = '';
+  private lastDrift = '';
+  private lastImpact = '';
+  private lastIntact: boolean | null = null;
+  private lastWorstDamage = -1;
+  private lastBodyVersion = -1;
+  private cachedCrush = 0;
+
   private pane: Pane | null = null;
   private mapShown = true;
   private adding = false;
@@ -222,13 +311,60 @@ export class Hud {
       if (world.credit.includes('OpenStreetMap')) credit.href = 'https://www.openstreetmap.org/copyright';
       credit.hidden = false;
     }
+    this.elToast = this.el<HTMLElement>('toast');
+    this.elRecentre = this.el<HTMLElement>('recentre');
+    this.elMap = this.el<HTMLElement>('map');
+    this.elMapSize = this.el<HTMLElement>('map-size');
+    this.elMapToggle = this.el<HTMLElement>('map-toggle');
+    this.elGo = this.el<HTMLElement>('go');
+    this.elRevs = this.el<HTMLElement>('revs');
+    this.elRevsBar = this.elRevs.querySelector<HTMLElement>('i')!;
+    this.elStreet = this.el<HTMLElement>('street');
+    this.elSpeed = this.el<HTMLElement>('speed');
+    this.elGear = this.el<HTMLElement>('gear');
+    this.elMode = this.el<HTMLElement>('mode');
+    this.elImpact = this.el<HTMLElement>('impact');
+    this.elRepair = this.el<HTMLButtonElement>('repair');
+    this.elMenuRepair = this.el<HTMLButtonElement>('menu-repair');
+    this.elDamageTab = this.root.querySelector<HTMLElement>('[data-pane="damage"]')!;
+    this.elSteeringHint = this.el<HTMLElement>('steering-hint');
+    this.elGx = this.el<HTMLElement>('gx');
+    this.elGy = this.el<HTMLElement>('gy');
+    this.elRoll = this.el<HTMLElement>('roll');
+    this.elPitch = this.el<HTMLElement>('pitch');
+    this.elDrift = this.el<HTMLElement>('drift');
+    const makeLamp = (id: string): LampNode => ({ el: this.el<HTMLElement>(id), lastClass: '\0', lastText: '' });
+    this.lamps = { tc: makeLamp('l-tc'), esc: makeLamp('l-esc'), abs: makeLamp('l-abs'), hb: makeLamp('l-hb') };
+    this.paneEls = {
+      telemetry: this.el<HTMLElement>('telemetry'),
+      damage: this.el<HTMLElement>('damage'),
+      maps: this.el<HTMLElement>('maps'),
+      menu: this.el<HTMLElement>('menu'),
+    };
+    this.paneTabs = {
+      telemetry: this.root.querySelector<HTMLElement>('[data-pane="telemetry"]')!,
+      damage: this.elDamageTab,
+      maps: this.root.querySelector<HTMLElement>('[data-pane="maps"]')!,
+      menu: this.root.querySelector<HTMLElement>('[data-pane="menu"]')!,
+    };
+    this.menuSteerBtns = [...this.root.querySelectorAll<HTMLElement>('[data-steering]')];
+    this.menuOptBtns = [...this.root.querySelectorAll<HTMLElement>('[data-option]')];
+    this.menuViewBtns = [...this.root.querySelectorAll<HTMLElement>('[data-view]')];
+
     this.minimap = new Minimap(this.el('map-canvas'), world.chart, car);
     this.gforce = context(this.el('gforce'), 96, 96);
     this.dyno = context(this.el('dyno'), 288, 168);
+    this.gforceBg = document.createElement('canvas');
+    this.dynoBg = document.createElement('canvas');
     this.wheelNodes = [...this.root.querySelectorAll('.wheel')].map((n) => {
       const bars = n.querySelectorAll<HTMLElement>('.track i');
       const values = n.querySelectorAll<HTMLElement>('.row span:last-child');
-      return { state: n.querySelector<HTMLElement>('.state')!, loadBar: bars[0], travelBar: bars[1], load: values[0], travel: values[1], slip: values[2], heat: values[3], wear: values[4] };
+      return {
+        state: n.querySelector<HTMLElement>('.state')!, loadBar: bars[0], travelBar: bars[1],
+        load: values[0], travel: values[1], slip: values[2], heat: values[3], wear: values[4],
+        lastState: '', lastColor: '', lastLoad: '', lastLoadBar: -1, lastTravel: '', lastTravelBar: -2,
+        lastSlip: '', lastHeat: '', lastHeatColor: '\0', lastWear: '',
+      };
     });
     this.damageNodes = [...this.root.querySelectorAll<HTMLElement>('#damage .state')];
 
@@ -305,7 +441,61 @@ export class Hud {
       const t = e.fullThrottleTorque(r);
       this.power.push([r, t, (t * r) / RPM / 1000]);
     }
+    this.renderStaticPlots();
     this.hint();
+  }
+
+  /** Pre-render static axes, grid rings, and full-throttle curves once into offscreen canvases. */
+  private renderStaticPlots() {
+    const gCtx = context(this.gforceBg, 96, 96);
+    const s = 36;
+    gCtx.strokeStyle = 'rgba(255,255,255,0.18)';
+    gCtx.lineWidth = 1;
+    for (const g of [0.5, 1]) {
+      gCtx.beginPath();
+      gCtx.arc(48, 48, g * s, 0, Math.PI * 2);
+      gCtx.stroke();
+    }
+    gCtx.fillStyle = '#b4b9c0';
+    gCtx.font = '10px "Helvetica Neue", Arial, sans-serif';
+    gCtx.fillText('1 g', 78, 14);
+
+    const dCtx = context(this.dynoBg, 288, 168);
+    dCtx.font = '11px "Helvetica Neue", Arial, sans-serif';
+    dCtx.textBaseline = 'alphabetic';
+    const x = (rpm: number) => 4 + (clamp(rpm, 0, 8200) / 8200) * 280;
+    const specs: [string, number][] = [['Nm', 400], ['kW', 280]];
+    for (let k = 0; k < 2; k++) {
+      const [unit, max] = specs[k];
+      const top = k * 80 + 18;
+      const h = 50;
+      const y = (v: number) => top + h - (v / max) * h;
+      let peak = this.power[0];
+      for (let i = 1; i < this.power.length; i++) if (this.power[i][k + 1] > peak[k + 1]) peak = this.power[i];
+      dCtx.fillStyle = '#b4b9c0';
+      dCtx.textAlign = 'right';
+      dCtx.fillText(`peak ${peak[k + 1].toFixed(0)} ${unit} at ${peak[0]} rpm`, 284, top - 6);
+      dCtx.strokeStyle = 'rgba(255,255,255,0.18)';
+      dCtx.lineWidth = 1;
+      dCtx.beginPath();
+      dCtx.moveTo(4, top + h + 0.5);
+      dCtx.lineTo(284, top + h + 0.5);
+      dCtx.stroke();
+      dCtx.strokeStyle = '#3987e5';
+      dCtx.lineWidth = 2;
+      dCtx.beginPath();
+      for (let i = 0; i < this.power.length; i++) {
+        const p = this.power[i];
+        if (i) dCtx.lineTo(x(p[0]), y(p[k + 1]));
+        else dCtx.moveTo(x(p[0]), y(p[k + 1]));
+      }
+      dCtx.stroke();
+    }
+    dCtx.fillStyle = '#b4b9c0';
+    for (const r of [2000, 4000, 6000, 8000]) {
+      dCtx.textAlign = r === 8000 ? 'right' : 'center';
+      dCtx.fillText(r === 8000 ? '8000 rpm' : String(r), r === 8000 ? 284 : x(r), 162);
+    }
   }
 
   /** Show the letters of the player's own keyboard, e.g. A instead of Q on a French one */
@@ -416,13 +606,14 @@ export class Hud {
     if (!this.minimap.large) return;
     const { x, z } = this.minimap.worldAt(px, py);
     this.target = this.minimap.pin = landing(this.world, x, z);
+    this.minimap.invalidate();
     if (!this.target) this.toast('No room for the car there');
     this.placeGo();
   }
 
   /** Beside the marker, inside the map */
   private placeGo() {
-    const n = this.el<HTMLElement>('go');
+    const n = this.elGo;
     n.hidden = !this.target;
     if (!this.target) return;
     const { x, y, w, h } = this.minimap.screenAt(this.target.x, this.target.z);
@@ -438,33 +629,47 @@ export class Hud {
     document.body.classList.toggle('covered', covers(this.pane) || large);
     if (covers(this.pane) || large) this.touch.release();
     for (const id of PANES) {
-      this.el<HTMLElement>(id).hidden = this.pane !== id;
-      this.root.querySelector(`[data-pane="${id}"]`)!.setAttribute('aria-expanded', String(this.pane === id));
+      this.paneEls[id].hidden = this.pane !== id;
+      this.paneTabs[id].setAttribute('aria-expanded', String(this.pane === id));
     }
-    this.el<HTMLElement>('map').hidden = !this.mapShown && !large;
-    this.el<HTMLElement>('map-toggle').setAttribute('aria-pressed', String(this.mapShown || large));
+    this.elMap.hidden = !this.mapShown && !large;
+    this.elMapToggle.setAttribute('aria-pressed', String(this.mapShown || large));
     this.sizeMap();
+    if (this.pane === 'damage' || this.pane === 'menu') this.slowTimer = 0;
     try {
       localStorage.setItem(STORE, JSON.stringify({ map: this.mapShown, pane: this.pane }));
     } catch { /* private window */ }
   }
 
   private sizeMap() {
-    const n = this.el<HTMLElement>('map');
+    const n = this.elMap;
     const { large } = this.minimap;
     n.classList.toggle('large', large);
     const [w, h] = large ? this.minimap.fit(innerWidth - 48, innerHeight - (this.touch.shown ? 110 : 220)) : [0, 0];
     n.style.width = large ? `${w}px` : '';
     n.style.height = large ? `${h}px` : '';
-    this.el<HTMLElement>('map-size').setAttribute('aria-label', large ? 'Close the map' : 'Enlarge the map');
+    this.elMapSize.setAttribute('aria-label', large ? 'Close the map' : 'Enlarge the map');
+    this.minimap.resize();
     this.placeGo();
   }
 
   toast(text: string, seconds = 1.4) {
-    const n = this.el<HTMLElement>('toast');
-    n.textContent = text;
-    n.classList.add('show');
+    this.elToast.textContent = text;
+    this.elToast.classList.add('show');
     this.toastTimer = seconds;
+  }
+
+  private updateLamp(node: LampNode, text: string, enabled: boolean, active: boolean) {
+    const cls = active ? 'active' : enabled ? '' : 'off';
+    if (cls !== node.lastClass) {
+      node.lastClass = cls;
+      node.el.className = cls;
+    }
+    const label = enabled ? text : `${text} off`;
+    if (label !== node.lastText) {
+      node.lastText = label;
+      node.el.textContent = label;
+    }
   }
 
   update(dt: number) {
@@ -474,76 +679,133 @@ export class Hud {
       this.driven = true;
       if (this.toastTimer === Infinity) this.toastTimer = 0.5;
     }
-    if (this.toastTimer > 0 && (this.toastTimer -= dt) <= 0) this.el<HTMLElement>('toast').classList.remove('show');
-    const set = (id: string, v: string) => {
-      const n = this.el<HTMLElement>(id);
-      if (n.textContent !== v) n.textContent = v;
-    };
+    if (this.toastTimer > 0 && (this.toastTimer -= dt) <= 0) this.elToast.classList.remove('show');
+
     const { engine } = car.drivetrain;
-    const revs = this.el<HTMLElement>('revs');
-    revs.style.setProperty('--revs', String(clamp(engine.rpm / 9000, 0, 1)));
-    revs.classList.toggle('red', engine.rpm > engine.spec.redlineRpm);
-    this.minimap.draw(dt);
+    const revsVal = Math.round(clamp(engine.rpm / 9000, 0, 1) * 1000) / 1000;
+    if (revsVal !== this.lastRevs) {
+      this.lastRevs = revsVal;
+      this.elRevsBar.style.transform = `scaleX(${revsVal})`;
+    }
+    const isRed = engine.rpm > engine.spec.redlineRpm;
+    if (isRed !== this.lastRed) {
+      this.lastRed = isRed;
+      this.elRevs.classList.toggle('red', isRed);
+    }
+    if (this.mapShown || this.minimap.large) this.minimap.draw(dt);
 
     // Digits at 15 Hz are readable; at 60 Hz they are noise.
     this.slowTimer -= dt;
     if (this.slowTimer > 0) return;
     this.slowTimer = 1 / 15;
 
-    set('street', this.world.streetAt?.(car.position.x, car.position.z) || this.world.name);
-    set('speed', String(Math.round(Math.abs(car.forwardSpeed) * 3.6)));
+    const px = car.position.x;
+    const pz = car.position.z;
+    const sdx = px - this.lastStreetX;
+    const sdz = pz - this.lastStreetZ;
+    if (!(sdx * sdx + sdz * sdz < 2.25)) {
+      this.lastStreetX = px;
+      this.lastStreetZ = pz;
+      const street = this.world.streetAt?.(px, pz) || this.world.name;
+      if (street !== this.lastStreet) {
+        this.lastStreet = street;
+        this.elStreet.textContent = street;
+      }
+    }
+
+    const speedStr = String(Math.round(Math.abs(car.forwardSpeed) * 3.6));
+    if (speedStr !== this.lastSpeed) {
+      this.lastSpeed = speedStr;
+      this.elSpeed.textContent = speedStr;
+    }
     const gear = car.drivetrain.shifting ? car.drivetrain.targetGear : car.drivetrain.gear;
-    set('gear', gear < 0 ? 'R' : gear === 0 ? 'N' : String(gear));
-    document.body.classList.toggle('manual', !driver.automatic);
-    set('mode', driver.automatic ? 'Auto' : 'Manual');
+    const gearStr = gear < 0 ? 'R' : gear === 0 ? 'N' : String(gear);
+    if (gearStr !== this.lastGear) {
+      this.lastGear = gearStr;
+      this.elGear.textContent = gearStr;
+    }
+    const manual = !driver.automatic;
+    if (manual !== this.lastManual) {
+      this.lastManual = manual;
+      document.body.classList.toggle('manual', manual);
+      this.elMode.textContent = manual ? 'Manual' : 'Auto';
+    }
     // Lamps only appear when there is something to say
-    const lamp = (id: string, text: string, enabled: boolean, active: boolean) => {
-      const n = this.el<HTMLElement>(id);
-      n.className = active ? 'active' : enabled ? '' : 'off';
-      set(id, enabled ? text : `${text} off`);
-    };
-    lamp('l-tc', 'Traction', car.tcEnabled, car.tc.active);
-    lamp('l-esc', 'Stability', car.tcEnabled, car.esc.active);
-    lamp('l-abs', 'ABS', car.absEnabled, car.abs.active);
-    lamp('l-hb', 'Handbrake', true, c.handbrake > 0.1);
-    this.el<HTMLElement>('recentre').hidden = !this.rig.away || this.minimap.large;
+    this.updateLamp(this.lamps.tc, 'Traction', car.tcEnabled, car.tc.active);
+    this.updateLamp(this.lamps.esc, 'Stability', car.tcEnabled, car.esc.active);
+    this.updateLamp(this.lamps.abs, 'ABS', car.absEnabled, car.abs.active);
+    this.updateLamp(this.lamps.hb, 'Handbrake', true, c.handbrake > 0.1);
+
+    const recentreHidden = !this.rig.away || this.minimap.large;
+    if (recentreHidden !== this.lastRecentreHidden) {
+      this.lastRecentreHidden = recentreHidden;
+      this.elRecentre.hidden = recentreHidden;
+    }
 
     if (this.pane === 'menu') {
-      set('steering-hint', HINTS[this.touch.steering]);
-      for (const b of this.root.querySelectorAll<HTMLElement>('[data-steering]')) b.setAttribute('aria-pressed', String(b.dataset.steering === this.touch.steering));
-      for (const b of this.root.querySelectorAll<HTMLElement>('[data-option]')) b.setAttribute('aria-checked', String(this.options[Number(b.dataset.option)].get()));
-      for (const b of this.root.querySelectorAll<HTMLElement>('[data-view]')) b.setAttribute('aria-pressed', String(b.dataset.view === this.rig.view));
+      const hint = HINTS[this.touch.steering];
+      if (hint !== this.lastSteeringHint) {
+        this.lastSteeringHint = hint;
+        this.elSteeringHint.textContent = hint;
+      }
+      for (let i = 0; i < this.menuSteerBtns.length; i++) {
+        const b = this.menuSteerBtns[i];
+        const v = b.dataset.steering === this.touch.steering ? 'true' : 'false';
+        if (b.getAttribute('aria-pressed') !== v) b.setAttribute('aria-pressed', v);
+      }
+      for (let i = 0; i < this.menuOptBtns.length; i++) {
+        const b = this.menuOptBtns[i];
+        const v = this.options[i].get() ? 'true' : 'false';
+        if (b.getAttribute('aria-checked') !== v) b.setAttribute('aria-checked', v);
+      }
+      for (let i = 0; i < this.menuViewBtns.length; i++) {
+        const b = this.menuViewBtns[i];
+        const v = b.dataset.view === this.rig.view ? 'true' : 'false';
+        if (b.getAttribute('aria-pressed') !== v) b.setAttribute('aria-pressed', v);
+      }
     }
 
     this.showDamage();
 
     if (this.pane !== 'telemetry') return;
-    car.wheels.forEach((w, i) => {
+    const wheels = car.wheels;
+    for (let i = 0; i < wheels.length; i++) {
+      const w = wheels[i];
       const n = this.wheelNodes[i];
-      const [text, color] = car.damage.wheels[i].lost
-        ? ['Torn off', 'var(--bad)']
-        : car.damage.wheels[i].punctured
-        ? ['Burst', 'var(--bad)']
-        : !w.onGround
-        ? ['In the air', 'var(--bad)']
-        : w.tire.rho > 1.25 && w.tire.slideSpeed > 0.5
-          ? ['Sliding', 'var(--bad)']
-          : w.tire.rho > 0.7 && w.tire.slideSpeed > 0.2
-            ? ['At limit', 'var(--warn)']
-            : ['Grip', 'var(--good)'];
-      n.state.textContent = text;
-      n.state.style.setProperty('--c', color);
-      n.load.textContent = `${(w.load / 1000).toFixed(1)} kN`;
-      n.loadBar.style.transform = `scaleX(${clamp(w.load / 9000, 0, 1)})`;
+      const dw = car.damage.wheels[i];
+      let text: string;
+      let color: string;
+      if (dw.lost) { text = 'Torn off'; color = 'var(--bad)'; }
+      else if (dw.punctured) { text = 'Burst'; color = 'var(--bad)'; }
+      else if (!w.onGround) { text = 'In the air'; color = 'var(--bad)'; }
+      else if (w.tire.rho > 1.25 && w.tire.slideSpeed > 0.5) { text = 'Sliding'; color = 'var(--bad)'; }
+      else if (w.tire.rho > 0.7 && w.tire.slideSpeed > 0.2) { text = 'At limit'; color = 'var(--warn)'; }
+      else { text = 'Grip'; color = 'var(--good)'; }
+      if (text !== n.lastState) { n.lastState = text; n.state.textContent = text; }
+      if (color !== n.lastColor) { n.lastColor = color; n.state.style.setProperty('--c', color); }
+
+      const loadStr = `${(w.load / 1000).toFixed(1)} kN`;
+      if (loadStr !== n.lastLoad) { n.lastLoad = loadStr; n.load.textContent = loadStr; }
+      const loadBar = Math.round(clamp(w.load / 9000, 0, 1) * 1000) / 1000;
+      if (loadBar !== n.lastLoadBar) { n.lastLoadBar = loadBar; n.loadBar.style.transform = `scaleX(${loadBar})`; }
+
       const travel = w.travel / (w.travel > 0 ? w.axle.suspension.bumpTravel : w.axle.suspension.droopTravel);
-      n.travel.textContent = `${signed(w.travel * 1000, 0)} mm`;
-      n.travelBar.style.transform = `scaleX(${clamp(travel, -1, 1)})`;
+      const travelStr = `${signed(w.travel * 1000, 0)} mm`;
+      if (travelStr !== n.lastTravel) { n.lastTravel = travelStr; n.travel.textContent = travelStr; }
+      const travelBar = Math.round(clamp(travel, -1, 1) * 1000) / 1000;
+      if (travelBar !== n.lastTravelBar) { n.lastTravelBar = travelBar; n.travelBar.style.transform = `scaleX(${travelBar})`; }
+
       const angle = (Math.asin(clamp(w.tire.slipY, -1, 1)) * 180) / Math.PI;
-      n.heat.textContent = `${Math.round(w.tire.surface)} / ${Math.round(w.tire.core)} °C`;
-      n.heat.style.color = w.tire.surface > 130 ? 'var(--bad)' : w.tire.surface > 60 ? 'var(--good)' : '';
-      n.wear.textContent = `${Math.round(w.tire.wear * 100)}%`;
-      n.slip.textContent = `${Math.abs(w.tire.slipX * 100).toFixed(0)}% / ${Math.abs(angle).toFixed(1)}°`;
-    });
+      const heatStr = `${Math.round(w.tire.surface)} / ${Math.round(w.tire.core)} °C`;
+      if (heatStr !== n.lastHeat) { n.lastHeat = heatStr; n.heat.textContent = heatStr; }
+      const heatColor = w.tire.surface > 130 ? 'var(--bad)' : w.tire.surface > 60 ? 'var(--good)' : '';
+      if (heatColor !== n.lastHeatColor) { n.lastHeatColor = heatColor; n.heat.style.color = heatColor; }
+
+      const wearStr = `${Math.round(w.tire.wear * 100)}%`;
+      if (wearStr !== n.lastWear) { n.lastWear = wearStr; n.wear.textContent = wearStr; }
+      const slipStr = `${Math.abs(w.tire.slipX * 100).toFixed(0)}% / ${Math.abs(angle).toFixed(1)}°`;
+      if (slipStr !== n.lastSlip) { n.lastSlip = slipStr; n.slip.textContent = slipStr; }
+    }
 
     const deg = 180 / Math.PI;
     const q = car.orientation;
@@ -551,71 +813,129 @@ export class Hud {
     const pitch = -Math.asin(clamp(2 * (q.x * q.w - q.y * q.z), -1, 1)) * deg;
     const ax = car.acceleration.z / G;
     const ay = car.acceleration.x / G;
-    const local = car.velocity.clone().applyQuaternion(q.clone().invert());
+    const local = this.localVel.copy(car.velocity).applyQuaternion(this.invQuat.copy(q).invert());
     const drift = car.speed > 2 ? Math.abs(Math.atan2(local.x, Math.abs(local.z))) * deg : 0;
-    set('gx', `${signed(ax, 2)} g`);
-    set('gy', `${Math.abs(ay).toFixed(2)} g`);
-    set('roll', `${Math.abs(roll).toFixed(1)}°`);
-    set('pitch', `${signed(pitch, 1)}°`);
-    set('drift', `${drift.toFixed(1)}°`);
+
+    const gxStr = `${signed(ax, 2)} g`;
+    if (gxStr !== this.lastGx) { this.lastGx = gxStr; this.elGx.textContent = gxStr; }
+    const gyStr = `${Math.abs(ay).toFixed(2)} g`;
+    if (gyStr !== this.lastGy) { this.lastGy = gyStr; this.elGy.textContent = gyStr; }
+    const rollStr = `${Math.abs(roll).toFixed(1)}°`;
+    if (rollStr !== this.lastRoll) { this.lastRoll = rollStr; this.elRoll.textContent = rollStr; }
+    const pitchStr = `${signed(pitch, 1)}°`;
+    if (pitchStr !== this.lastPitch) { this.lastPitch = pitchStr; this.elPitch.textContent = pitchStr; }
+    const driftStr = `${drift.toFixed(1)}°`;
+    if (driftStr !== this.lastDrift) { this.lastDrift = driftStr; this.elDrift.textContent = driftStr; }
     this.drawG(ax, ay);
     this.drawDyno();
   }
 
-  private showDamage() {
-    const { damage, bodywork, crash } = this.car;
-    const crush = bodywork.maxCrush();
-    const bent = Math.max(...damage.wheels.map((w) => Math.abs(w.toe) + Math.abs(w.camber) + w.rub / 4000));
-    const flat = damage.wheels.filter((w) => w.punctured && !w.lost).length;
-    const lost = damage.wheels.filter((w) => w.lost).length;
-    const panels = this.car.parts.loose.length - lost;
-    const row = (i: number, text: string, level: 0 | 1 | 2) => {
+  private setDamageRow(i: number, text: string, level: 0 | 1 | 2) {
+    if (text !== this.damageLastText[i]) {
+      this.damageLastText[i] = text;
       this.damageNodes[i].textContent = text;
-      this.damageNodes[i].dataset.level = String(level);
-      this.damageNodes[i].style.setProperty('--c', ['var(--good)', 'var(--warn)', 'var(--bad)'][level]);
-    };
-    row(0, crush < 0.005 ? 'Intact' : `Crushed ${Math.round(crush * 100) || '<1'} cm${panels ? `, ${panels} off` : ''}`, crush < 0.005 ? 0 : crush < 0.2 ? 1 : 2);
+    }
+    if (level !== this.damageLastLevel[i]) {
+      this.damageLastLevel[i] = level;
+      const n = this.damageNodes[i];
+      n.dataset.level = String(level);
+      n.style.setProperty('--c', LEVEL_COLORS[level]);
+    }
+  }
+
+  private showDamage() {
+    const { damage, bodywork, crash, wheels } = this.car;
+    if (bodywork.version !== this.lastBodyVersion) {
+      this.lastBodyVersion = bodywork.version;
+      this.cachedCrush = bodywork.maxCrush();
+    }
+    const crush = this.cachedCrush;
+    let bent = 0;
+    let flat = 0;
+    let lost = 0;
+    let wear = 0;
+    const dw = damage.wheels;
+    for (let i = 0; i < dw.length; i++) {
+      const d = dw[i];
+      const b = Math.abs(d.toe) + Math.abs(d.camber) + d.rub / 4000;
+      if (b > bent) bent = b;
+      if (d.lost) lost++;
+      else {
+        if (d.punctured) flat++;
+        const tw = wheels[i].tire.wear;
+        if (tw > wear) wear = tw;
+      }
+    }
     const power = Math.round(damage.power * 100);
-    row(1, power === 0 ? 'Dead' : power > 99 ? 'Full power' : `${power}% power`, power > 99 ? 0 : power > 50 ? 1 : 2);
+    const l0: 0 | 1 | 2 = crush < 0.005 ? 0 : crush < 0.2 ? 1 : 2;
+    const l1: 0 | 1 | 2 = power > 99 ? 0 : power > 50 ? 1 : 2;
+    const l2: 0 | 1 | 2 = damage.temperature > 112 ? 2 : damage.leak > 0.02 ? 1 : 0;
+    const l3: 0 | 1 | 2 = lost ? 2 : bent < 0.004 ? 0 : bent < 0.06 ? 1 : 2;
+    const l4: 0 | 1 | 2 = flat ? 2 : wear < 0.3 ? 0 : wear < 0.75 ? 1 : 2;
+
+    // The worst of the five shows as a dot on the bar
+    let worst = l0;
+    if (l1 > worst) worst = l1;
+    if (l2 > worst) worst = l2;
+    if (l3 > worst) worst = l3;
+    if (l4 > worst) worst = l4;
+    if (worst !== this.lastWorstDamage) {
+      this.lastWorstDamage = worst;
+      this.elDamageTab.dataset.level = String(worst);
+    }
+
+    const showPane = this.pane === 'damage';
+    const showMenu = this.pane === 'menu';
+    if (!showPane && !showMenu) return;
+
+    const intact = crush === 0 && !crash.peakG && !flat && wear < 0.01;
+    if (intact !== this.lastIntact) {
+      this.lastIntact = intact;
+      this.elRepair.disabled = intact;
+      this.elMenuRepair.disabled = intact;
+    }
+    if (!showPane) return;
+
+    const panels = this.car.parts.loose.length - lost;
+    this.setDamageRow(0, crush < 0.005 ? 'Intact' : `Crushed ${Math.round(crush * 100) || '<1'} cm${panels ? `, ${panels} off` : ''}`, l0);
+    this.setDamageRow(1, power === 0 ? 'Dead' : power > 99 ? 'Full power' : `${power}% power`, l1);
     const temperature = `${Math.round(damage.temperature)} °C`;
-    row(2, damage.leak > 0.02 ? `Leaking, ${temperature}` : temperature, damage.temperature > 112 ? 2 : damage.leak > 0.02 ? 1 : 0);
-    row(3, lost ? `${lost} wheel${lost > 1 ? 's' : ''} off` : bent < 0.004 ? 'Straight' : bent < 0.06 ? 'Bent' : 'Badly bent', lost ? 2 : bent < 0.004 ? 0 : bent < 0.06 ? 1 : 2);
-    const wear = Math.max(...this.car.wheels.filter((_, i) => !damage.wheels[i].lost).map((w) => w.tire.wear), 0);
-    row(4, flat ? `${flat} burst` : wear < 0.05 ? 'Good' : `${Math.round(wear * 100)}% worn`, flat ? 2 : wear < 0.3 ? 0 : wear < 0.75 ? 1 : 2);
-    this.el<HTMLElement>('impact').textContent = crash.peakG
+    this.setDamageRow(2, damage.leak > 0.02 ? `Leaking, ${temperature}` : temperature, l2);
+    this.setDamageRow(3, lost ? `${lost} wheel${lost > 1 ? 's' : ''} off` : bent < 0.004 ? 'Straight' : bent < 0.06 ? 'Bent' : 'Badly bent', l3);
+    this.setDamageRow(4, flat ? `${flat} burst` : wear < 0.05 ? 'Good' : `${Math.round(wear * 100)}% worn`, l4);
+    const impactStr = crash.peakG
       ? `Last impact: ${Math.round(crash.speed * 3.6)} km/h, ${crash.peakG.toFixed(crash.peakG < 10 ? 1 : 0)} g`
       : 'No impact yet';
-    const intact = crush === 0 && !crash.peakG && !flat && wear < 0.01;
-    for (const id of ['repair', 'menu-repair']) this.el<HTMLButtonElement>(id).disabled = intact;
-    // The worst of the five shows as a dot on the bar
-    const worst = Math.max(...this.damageNodes.map((n) => Number(n.dataset.level)));
-    this.root.querySelector<HTMLElement>('[data-pane="damage"]')!.dataset.level = String(worst);
+    if (impactStr !== this.lastImpact) {
+      this.lastImpact = impactStr;
+      this.elImpact.textContent = impactStr;
+    }
   }
 
   private drawG(ax: number, ay: number) {
     const ctx = this.gforce;
     const s = 36; // px per g
     ctx.clearRect(0, 0, 96, 96);
-    ctx.strokeStyle = 'rgba(255,255,255,0.18)';
-    ctx.lineWidth = 1;
-    for (const g of [0.5, 1]) {
-      ctx.beginPath();
-      ctx.arc(48, 48, g * s, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-    ctx.fillStyle = '#b4b9c0';
-    ctx.font = '10px "Helvetica Neue", Arial, sans-serif';
-    ctx.fillText('1 g', 78, 14);
+    ctx.drawImage(this.gforceBg, 0, 0, 96, 96);
     // The dot moves the way your body is thrown.
-    this.trail.push([48 + clamp(ay, -1.3, 1.3) * s, 48 + clamp(ax, -1.3, 1.3) * s]);
-    if (this.trail.length > 14) this.trail.shift();
-    this.trail.forEach(([x, y], i) => {
-      const last = i === this.trail.length - 1;
+    this.trailX[this.trailHead] = 48 + clamp(ay, -1.3, 1.3) * s;
+    this.trailY[this.trailHead] = 48 + clamp(ax, -1.3, 1.3) * s;
+    const newest = this.trailHead;
+    this.trailHead = (this.trailHead + 1) % TRAIL_MAX;
+    if (this.trailCount < TRAIL_MAX) this.trailCount++;
+
+    ctx.fillStyle = 'rgba(57,135,229,0.45)';
+    const start = this.trailCount < TRAIL_MAX ? 0 : this.trailHead;
+    for (let i = 0; i < this.trailCount - 1; i++) {
+      const idx = (start + i) % TRAIL_MAX;
       ctx.beginPath();
-      ctx.arc(x, y, last ? 4.5 : 1.5, 0, Math.PI * 2);
-      ctx.fillStyle = last ? '#3987e5' : 'rgba(57,135,229,0.45)';
+      ctx.arc(this.trailX[idx], this.trailY[idx], 1.5, 0, Math.PI * 2);
       ctx.fill();
-    });
+    }
+    ctx.fillStyle = '#3987e5';
+    ctx.beginPath();
+    ctx.arc(this.trailX[newest], this.trailY[newest], 4.5, 0, Math.PI * 2);
+    ctx.fill();
   }
 
   /** Torque and power have different units, so they get a plot each on a shared rpm axis. */
@@ -623,41 +943,25 @@ export class Hud {
     const ctx = this.dyno;
     const e = this.car.drivetrain.engine;
     ctx.clearRect(0, 0, 288, 168);
+    ctx.drawImage(this.dynoBg, 0, 0, 288, 168);
     ctx.font = '11px "Helvetica Neue", Arial, sans-serif';
     ctx.textBaseline = 'alphabetic';
-    const x = (rpm: number) => 4 + (clamp(rpm, 0, 8200) / 8200) * 280;
-    const now = [Math.max(e.torque, 0), (Math.max(e.torque, 0) * e.omega) / 1000];
-    [['Torque', 'Nm', 400], ['Power', 'kW', 280]].forEach(([name, unit, max], k) => {
-      const top = k * 80 + 18;
-      const h = 50;
-      const y = (v: number) => top + h - (v / (max as number)) * h;
-      const peak = this.power.reduce((a, b) => (b[k + 1] > a[k + 1] ? b : a));
-      ctx.fillStyle = '#f4f5f6';
-      ctx.textAlign = 'left';
-      ctx.fillText(`${name}  ${now[k].toFixed(0)} ${unit}`, 4, top - 6);
-      ctx.fillStyle = '#b4b9c0';
-      ctx.textAlign = 'right';
-      ctx.fillText(`peak ${peak[k + 1].toFixed(0)} ${unit} at ${peak[0]} rpm`, 284, top - 6);
-      ctx.strokeStyle = 'rgba(255,255,255,0.18)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(4, top + h + 0.5);
-      ctx.lineTo(284, top + h + 0.5);
-      ctx.stroke();
-      ctx.strokeStyle = '#3987e5';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      this.power.forEach((p, i) => (i ? ctx.lineTo(x(p[0]), y(p[k + 1])) : ctx.moveTo(x(p[0]), y(p[k + 1]))));
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(x(e.rpm), y(now[k]), 4, 0, Math.PI * 2);
-      ctx.fillStyle = '#f4f5f6';
-      ctx.fill();
-    });
-    ctx.fillStyle = '#b4b9c0';
-    for (const r of [2000, 4000, 6000, 8000]) {
-      ctx.textAlign = r === 8000 ? 'right' : 'center';
-      ctx.fillText(r === 8000 ? '8000 rpm' : String(r), r === 8000 ? 284 : x(r), 162);
-    }
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#f4f5f6';
+    const xPos = 4 + (clamp(e.rpm, 0, 8200) / 8200) * 280;
+    const torque = Math.max(e.torque, 0);
+    const powerKw = (torque * e.omega) / 1000;
+
+    // Torque
+    ctx.fillText(`Torque  ${torque.toFixed(0)} Nm`, 4, 12);
+    ctx.beginPath();
+    ctx.arc(xPos, 68 - (torque / 400) * 50, 4, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Power
+    ctx.fillText(`Power  ${powerKw.toFixed(0)} kW`, 4, 92);
+    ctx.beginPath();
+    ctx.arc(xPos, 148 - (powerKw / 280) * 50, 4, 0, Math.PI * 2);
+    ctx.fill();
   }
 }

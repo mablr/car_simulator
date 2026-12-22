@@ -1,8 +1,11 @@
 import * as THREE from 'three';
+import { createGroundSample } from '../physics/ground';
+import type { Obstacle } from '../physics/obstacles';
 import type { Vehicle } from '../physics/vehicle';
 
 export const VIEWS = { chase: 'Behind', hood: 'Bonnet', wheel: 'Front wheel' } as const;
 export type View = keyof typeof VIEWS;
+const VIEW_LIST = Object.keys(VIEWS) as View[];
 
 const wrap = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
 /** Seconds of driving after letting go before the view swings back */
@@ -13,7 +16,7 @@ const RETURN_DELAY = 1.2;
  * which fades out again when you drive on.
  */
 export class CameraRig {
-  readonly camera = new THREE.PerspectiveCamera(58, 1, 0.1, 6000);
+  readonly camera = new THREE.PerspectiveCamera(58, 1, 0.1, 10000);
   view: View = 'chase';
   /** Mouse look, radians away from the normal view */
   readonly look = { yaw: 0, pitch: 0 };
@@ -29,6 +32,18 @@ export class CameraRig {
   private lag = 0;
   private distance = 5.5;
 
+  // Reusable scratch objects (zero per-frame allocations)
+  private readonly fwd = new THREE.Vector3();
+  private readonly focus = new THREE.Vector3();
+  private readonly awayVec = new THREE.Vector3();
+  private readonly probePt = new THREE.Vector3();
+  private readonly probeNormal = new THREE.Vector3();
+  private readonly tmpPos = new THREE.Vector3();
+  private readonly tmpLook = new THREE.Vector3();
+  private readonly groundSample = createGroundSample();
+  private readonly nearBuf: Obstacle[] = [];
+  private readonly wallsBuf: Obstacle[] = [];
+
   constructor(canvas: Pick<HTMLElement, 'addEventListener' | 'setPointerCapture'>) {
     canvas.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
@@ -40,8 +55,10 @@ export class CameraRig {
       const from = this.pointers.get(e.pointerId);
       if (!from || !this.held) return;
       const before = this.spread();
-      const [dx, dy] = [e.clientX - from[0], e.clientY - from[1]];
-      this.pointers.set(e.pointerId, [e.clientX, e.clientY]);
+      const dx = e.clientX - from[0];
+      const dy = e.clientY - from[1];
+      from[0] = e.clientX;
+      from[1] = e.clientY;
       if (before) this.scale(before / (this.spread() || before)); // two fingers pinch
       else this.drag(dx, dy);
     });
@@ -59,8 +76,11 @@ export class CameraRig {
 
   /** Distance between two fingers, 0 with any other number */
   private spread() {
-    const [a, b] = this.pointers.values();
-    return this.pointers.size === 2 ? Math.hypot(a[0] - b[0], a[1] - b[1]) : 0;
+    if (this.pointers.size !== 2) return 0;
+    const it = this.pointers.values();
+    const a = it.next().value!;
+    const b = it.next().value!;
+    return Math.hypot(a[0] - b[0], a[1] - b[1]);
   }
 
   private scale(by: number) {
@@ -90,8 +110,7 @@ export class CameraRig {
   }
 
   next() {
-    const views = Object.keys(VIEWS) as View[];
-    this.show(views[(views.indexOf(this.view) + 1) % views.length]);
+    this.show(VIEW_LIST[(VIEW_LIST.indexOf(this.view) + 1) % VIEW_LIST.length]);
   }
 
   show(view: View) {
@@ -101,7 +120,7 @@ export class CameraRig {
 
   /** Jump straight to the normal view */
   snap(car: Vehicle) {
-    const f = new THREE.Vector3(0, 0, 1).applyQuaternion(car.orientation);
+    const f = this.fwd.set(0, 0, 1).applyQuaternion(car.orientation);
     this.heading = Math.atan2(f.x, f.z);
     this.turnRate = this.lag = 0;
     this.height = car.position.y;
@@ -125,7 +144,7 @@ export class CameraRig {
 
   /** Swing round behind the car like a damped spring: prompt, but never abrupt */
   private follow(car: Vehicle, dt: number) {
-    const f = new THREE.Vector3(0, 0, 1).applyQuaternion(car.orientation);
+    const f = this.fwd.set(0, 0, 1).applyQuaternion(car.orientation);
     let target = this.heading;
     if (Math.hypot(f.x, f.z) > 0.3) {
       target = Math.atan2(f.x, f.z);
@@ -147,20 +166,32 @@ export class CameraRig {
 
   /** How far the camera can back away before it meets a wall */
   private clearance(car: Vehicle, from: THREE.Vector3, away: THREE.Vector3, wanted: number) {
-    const p = new THREE.Vector3();
-    const normal = new THREE.Vector3();
-    const walls = car.obstacles.near(from, wanted + 0.5).filter((o) => !o.movable && o.shape.kind === 'box');
+    const near = car.obstacles.nearInto(from.x, from.z, wanted + 0.5, this.nearBuf);
+    const walls = this.wallsBuf;
+    let wallCount = 0;
+    for (let i = 0; i < near.length; i++) {
+      const o = near[i];
+      if (!o.movable && o.shape.kind === 'box') walls[wallCount++] = o;
+    }
+    if (wallCount === 0) return wanted;
+    const p = this.probePt;
+    const normal = this.probeNormal;
     for (let d = 1.5; d < wanted + 0.3; d += 0.25) {
       p.copy(from).addScaledVector(away, d);
-      if (walls.some((o) => o.probe(p, normal) > 0)) return Math.max(1.5, d - 0.4);
+      for (let i = 0; i < wallCount; i++) {
+        if (walls[i].probe(p, normal) > 0) return Math.max(1.5, d - 0.4);
+      }
     }
     return wanted;
+  }
+
+  private toWorld(car: Vehicle, x: number, y: number, z: number, out: THREE.Vector3) {
+    return out.set(x, y, z).applyQuaternion(car.orientation).add(car.position);
   }
 
   update(car: Vehicle, dt: number) {
     const cam = this.camera;
     const { look } = this;
-    const local = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z).applyQuaternion(car.orientation).add(car.position);
     const speed = car.speed;
     let fov = 58;
     cam.up.set(0, 1, 0);
@@ -168,29 +199,31 @@ export class CameraRig {
     this.follow(car, dt);
 
     if (this.view === 'hood') {
-      cam.position.copy(local(0, 0.66, 0.9));
+      cam.position.copy(this.toWorld(car, 0, 0.66, 0.9, this.tmpPos));
       cam.up.applyQuaternion(car.orientation);
       const tilt = -0.02 - look.pitch * 0.6;
-      cam.lookAt(local(Math.sin(look.yaw) * 12, 0.66 + Math.tan(tilt) * 12, 0.9 + Math.cos(look.yaw) * 12));
+      cam.lookAt(this.toWorld(car, Math.sin(look.yaw) * 12, 0.66 + Math.tan(tilt) * 12, 0.9 + Math.cos(look.yaw) * 12, this.tmpLook));
       fov = 66;
     } else if (this.view === 'wheel') {
       // Suspension watching: fixed to the body beside the front wheel
-      cam.position.copy(local(2.5, 0.05, 2.9));
+      cam.position.copy(this.toWorld(car, 2.5, 0.05, 2.9, this.tmpPos));
       cam.up.applyQuaternion(car.orientation);
-      cam.lookAt(local(0.5, -0.12, 0.7));
+      cam.lookAt(this.toWorld(car, 0.5, -0.12, 0.7, this.tmpLook));
       fov = 50;
     } else {
       this.lag += (THREE.MathUtils.clamp(car.acceleration.z * 0.045, -0.5, 0.5) - this.lag) * (1 - Math.exp(-4 * dt));
       const angle = this.heading + look.yaw;
       const lift = THREE.MathUtils.clamp(0.24 + look.pitch, 0.02, 1.4);
-      const focus = new THREE.Vector3(car.position.x, this.height + 0.1, car.position.z);
-      const away = new THREE.Vector3(-Math.sin(angle) * Math.cos(lift), Math.sin(lift), -Math.cos(angle) * Math.cos(lift));
+      const cosLift = Math.cos(lift);
+      const focus = this.focus.set(car.position.x, this.height + 0.1, car.position.z);
+      const away = this.awayVec.set(-Math.sin(angle) * cosLift, Math.sin(lift), -Math.cos(angle) * cosLift);
       const wanted = (5.5 + this.lag + speed * 0.008) * this.zoom;
       const clear = this.clearance(car, focus, away, wanted);
       // Come in at once when a wall is in the way, ease back out
       this.distance = clear < wanted && clear < this.distance ? clear : this.distance + (clear - this.distance) * (1 - Math.exp(-5 * dt));
       cam.position.copy(focus).addScaledVector(away, this.distance);
-      cam.position.y = Math.max(cam.position.y, car.ground.sample(cam.position.x, cam.position.z).height + 0.3);
+      const groundH = car.ground.sample(cam.position.x, cam.position.z, this.groundSample).height;
+      if (cam.position.y < groundH + 0.3) cam.position.y = groundH + 0.3;
       // Look past the nose from behind, but at the car itself from the side or above
       const ahead = 3 * Math.max(0, Math.cos(look.yaw)) * (1 - THREE.MathUtils.smoothstep(lift, 0.4, 1));
       cam.lookAt(focus.x + Math.sin(this.heading) * ahead, focus.y + 0.35, focus.z + Math.cos(this.heading) * ahead);

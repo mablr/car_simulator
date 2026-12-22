@@ -5,6 +5,7 @@ import type { TireSpec } from '../physics/carSpec';
 import type { Vehicle } from '../physics/vehicle';
 import { smoothstep } from '../physics/util';
 import { Deformer } from './deform';
+import { enhanceCarGlass, enhanceCarPaint } from './shaders';
 import { curve, loft, type Point, Projector, range, type View } from './surface';
 import { drawn, lettering } from './texture';
 
@@ -103,12 +104,21 @@ export class CarModel {
   /** Windscreen, rear window, side windows, each with the point that decides when it shatters */
   private readonly windows: { material: THREE.MeshPhysicalMaterial; at: THREE.Vector3 }[];
   private readonly reverseLights: THREE.MeshStandardMaterial;
+  private readonly brakeBroken = [false, false];
+  private readonly lampPt = new THREE.Vector3();
+  private readonly lampOff = new THREE.Vector3();
+  private readonly wheelMaterials: {
+    rubber: THREE.MeshStandardMaterial;
+    alloy: THREE.MeshStandardMaterial;
+    steel: THREE.MeshStandardMaterial;
+    caliper: THREE.MeshStandardMaterial;
+  };
 
   constructor(private readonly car: Vehicle) {
     const { spec } = car;
-    const paint = new THREE.MeshPhysicalMaterial({ color: 0x0667b2, metalness: 0.35, roughness: 0.34, clearcoat: 1, clearcoatRoughness: 0.05, side: THREE.DoubleSide });
+    const paint = enhanceCarPaint(new THREE.MeshPhysicalMaterial({ color: 0x0667b2, metalness: 0.35, roughness: 0.34, clearcoat: 1, clearcoatRoughness: 0.05, side: THREE.DoubleSide }));
     this.windows = [[0, 0.75], [0, -1.05], [0.7, 0.1], [-0.7, 0.1]].map(([x, z]) => ({
-      material: new THREE.MeshPhysicalMaterial({ color: 0x0b0e12, metalness: 0.2, roughness: 0.06, clearcoat: 1 }),
+      material: enhanceCarGlass(new THREE.MeshPhysicalMaterial({ color: 0x0b0e12, metalness: 0.2, roughness: 0.06, clearcoat: 1 })),
       at: new THREE.Vector3(x, 1.03 - spec.cgHeight, z),
     }));
     const black = new THREE.MeshStandardMaterial({ color: 0x0c0d0f, roughness: 0.75 });
@@ -231,7 +241,11 @@ export class CarModel {
     const gap = new THREE.MeshStandardMaterial({ color: 0x050a14, roughness: 0.8 });
     const gloss = new THREE.MeshPhysicalMaterial({ color: 0x0a0c10, roughness: 0.12, clearcoat: 1 });
     const white = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.5 });
+    const flagBlue = new THREE.MeshStandardMaterial({ color: 0x1f3f9e, roughness: 0.5 });
+    const flagRed = new THREE.MeshStandardMaterial({ color: 0xd8232a, roughness: 0.5 });
     const print = (map: THREE.Texture, metal = 0) => new THREE.MeshStandardMaterial({ map, transparent: true, metalness: metal, roughness: 0.35 });
+    const alpineBadge = print(badge('ALPINE', '#e9edf2', 34), 0.5);
+    const a110Badge = print(badge('A110', '#f2f2f2', 4, '#0d0f12'));
     const mirrorX = (pts: Point[], s: number) => pts.map(([a, b]): Point => [a * s, b]);
     const flat = (geo: THREE.BufferGeometry, mat: THREE.Material) => {
       const m = add(geo, mat);
@@ -256,14 +270,14 @@ export class CarModel {
     for (const y of [0.295, 0.255, 0.218]) {
       flat(on('front').ribbon([[-0.66 + (0.295 - y) * 0.2, y + 0.022], [-0.35, y], [0, y - 0.006], [0.35, y], [0.66 - (0.295 - y) * 0.2, y + 0.022]], 0.007, 0.012, true), gloss);
     }
-    flat(on('front').label(0, 0.425, 0.5, 0.075), print(badge('ALPINE', '#e9edf2', 34), 0.5));
-    flat(on('front').label(0, 0.262, 0.42, 0.09, 0.018), print(badge('A110', '#f2f2f2', 4, '#0d0f12')));
+    flat(on('front').label(0, 0.425, 0.5, 0.075), alpineBadge);
+    flat(on('front').label(0, 0.262, 0.42, 0.09, 0.018), a110Badge);
 
     // --- Tail
     flat(on('rear').patch([[-0.6, 0.4], [-0.45, 0.415], [0.45, 0.415], [0.6, 0.4], [0.57, 0.31], [0.46, 0.262], [-0.46, 0.262], [-0.57, 0.31]], 0.004, { round: false }), black);
     flat(on('rear').patch([[-0.27, 0.46], [0.27, 0.46], [0.27, 0.59], [-0.27, 0.59]], 0.003, { round: false }), gloss);
-    flat(on('rear').label(0, 0.525, 0.5, 0.1, 0.008), print(badge('A110', '#f2f2f2', 4, '#0d0f12')));
-    flat(on('rear').label(0, 0.715, 0.5, 0.075), print(badge('ALPINE', '#e9edf2', 34), 0.5));
+    flat(on('rear').label(0, 0.525, 0.5, 0.1, 0.008), a110Badge);
+    flat(on('rear').label(0, 0.715, 0.5, 0.075), alpineBadge);
     add(new THREE.CylinderGeometry(0.056, 0.056, 0.14, 28, 1, true).rotateX(Math.PI / 2), chrome, 0, 0.335, back + 0.005);
     add(new THREE.CylinderGeometry(0.05, 0.05, 0.02, 28).rotateX(Math.PI / 2), black, 0, 0.335, back + 0.0);
     for (const x of [-0.42, -0.28, 0.28, 0.42]) add(new THREE.BoxGeometry(0.012, 0.08, 0.16), gloss, x, 0.3, back + 0.085).userData.panel = PANEL['rear bumper'];
@@ -294,10 +308,11 @@ export class CarModel {
       flat(flank.ribbon([[0.86, 0.83], [0.89, 0.6], [0.87, 0.23], [0.3, 0.2], [-0.24, 0.23], [-0.42, 0.5], [-0.42, 0.88]], 0.005, 0.0015, true), gap);
       flat(flank.patch([[-0.13, 0.675], [-0.33, 0.68], [-0.33, 0.71], [-0.13, 0.705]], 0.012, { rings: 2 }), paint);
       flat(flank.ribbon([[-0.12, 0.665], [-0.34, 0.67]], 0.006, 0.006), gap);
-      [0x1f3f9e, 0xffffff, 0xd8232a].forEach((c, i) => {
+      const flagMats = [flagBlue, white, flagRed];
+      for (let i = 0; i < 3; i++) {
         const z = -0.7 - i * 0.03;
-        flat(flank.patch([[z, 0.925], [z - 0.03, 0.927], [z - 0.03, 0.943], [z, 0.941]], 0.004, { round: false, rings: 1, steps: 12 }), c === 0xffffff ? white : new THREE.MeshStandardMaterial({ color: c, roughness: 0.5 }));
-      });
+        flat(flank.patch([[z, 0.925], [z - 0.03, 0.927], [z - 0.03, 0.943], [z, 0.941]], 0.004, { round: false, rings: 1, steps: 12 }), flagMats[i]);
+      }
       flat(flank.ribbon([[0.9, 0.205], [0, 0.2], [-0.62, 0.205]], 0.05, 0.004), black);
 
       // Mirrors
@@ -336,19 +351,38 @@ export class CarModel {
 
     this.deformer = new Deformer(car.bodywork, spec.cgHeight);
     for (const part of merged(shell.children as THREE.Mesh[])) {
+      part.matrixAutoUpdate = false;
+      part.updateMatrix();
       shell.add(part);
       this.deformer.bind(part, part.userData.owners);
     }
+    shell.matrixAutoUpdate = false;
+    shell.updateMatrix();
+    this.body.matrixAutoUpdate = false;
+    this.body.updateMatrix();
 
     this.root.add(this.body);
 
     // --- Wheels hang off the body but follow their own suspension travel
+    this.wheelMaterials = {
+      rubber: new THREE.MeshStandardMaterial({ color: 0x17181a, roughness: 0.92, side: THREE.DoubleSide }),
+      alloy: new THREE.MeshStandardMaterial({ color: 0xb9bdc4, metalness: 0.85, roughness: 0.32, side: THREE.DoubleSide }),
+      steel: new THREE.MeshStandardMaterial({ color: 0x85888c, metalness: 0.9, roughness: 0.4 }),
+      caliper: new THREE.MeshStandardMaterial({ color: 0x1a63c4, roughness: 0.4 }),
+    };
     for (const w of car.wheels) {
       const hub = new THREE.Group();
       const spin = new THREE.Group();
       hub.add(spin);
       const rubber = this.buildWheel(spin, hub, w.axle.tire, w.side, 0.148);
-      for (const part of [hub, spin]) part.add(...merged(part.children.filter((c) => c !== spin) as THREE.Mesh[]));
+      for (const part of [hub, spin]) {
+        const meshes = merged(part.children.filter((c) => c !== spin) as THREE.Mesh[]);
+        for (const m of meshes) {
+          m.matrixAutoUpdate = false;
+          m.updateMatrix();
+        }
+        part.add(...meshes);
+      }
       this.body.add(hub);
       const tyre = spin.children.find((c) => (c as THREE.Mesh).material === rubber) as THREE.Mesh;
       this.wheels.push({ hub, spin, tyre, whole: tyre.geometry });
@@ -356,9 +390,7 @@ export class CarModel {
   }
 
   private buildWheel(spin: THREE.Group, hub: THREE.Group, { radius: r, rimRadius: rim, width }: TireSpec, side: number, discR: number) {
-    const rubber = new THREE.MeshStandardMaterial({ color: 0x17181a, roughness: 0.92, side: THREE.DoubleSide });
-    const alloy = new THREE.MeshStandardMaterial({ color: 0xb9bdc4, metalness: 0.85, roughness: 0.32, side: THREE.DoubleSide });
-    const steel = new THREE.MeshStandardMaterial({ color: 0x85888c, metalness: 0.9, roughness: 0.4 });
+    const { rubber, alloy, steel, caliper: caliperMat } = this.wheelMaterials;
     const h = width / 2;
     // Lathe runs around Y; rotate so the axle is X.
     const lathe = (pts: Point[]) => new THREE.LatheGeometry(pts.map(([x, y]) => new THREE.Vector2(x, y)), 56).rotateZ(-Math.PI / 2);
@@ -387,39 +419,44 @@ export class CarModel {
     const cap = mesh(new THREE.CylinderGeometry(0.052, 0.06, 0.04, 20).rotateZ(-side * Math.PI / 2), alloy, spin);
     cap.position.x = side * h * 0.76;
     mesh(new THREE.CylinderGeometry(discR, discR, 0.026, 40).rotateZ(Math.PI / 2), steel, spin);
-    const caliper = mesh(new THREE.BoxGeometry(0.07, 0.15, 0.08), new THREE.MeshStandardMaterial({ color: 0x1a63c4, roughness: 0.4 }), hub);
+    const caliper = mesh(new THREE.BoxGeometry(0.07, 0.15, 0.08), caliperMat, hub);
     caliper.position.set(side * 0.01, 0.02, -discR * 0.86);
     return rubber;
   }
 
   update(brake: number) {
-    const { car } = this;
+    const { car, wheels } = this;
     this.root.position.copy(car.position);
     this.root.quaternion.copy(car.orientation);
-    car.wheels.forEach((w, i) => {
-      const wheel = this.wheels[i];
+    const carWheels = car.wheels;
+    const dmgWheels = car.damage.wheels;
+    for (let i = 0; i < carWheels.length; i++) {
+      const w = carWheels[i];
+      const wheel = wheels[i];
       const { hub, spin, tyre } = wheel;
-      const { punctured, carcass } = car.damage.wheels[i];
-      tyre.geometry = punctured ? (wheel.torn ??= tattered(wheel.whole, w.axle.tire.rimRadius)) : wheel.whole;
-      if (punctured) {
+      const dw = dmgWheels[i];
+      const nextGeo = dw.punctured ? (wheel.torn ??= tattered(wheel.whole, w.axle.tire.rimRadius)) : wheel.whole;
+      if (tyre.geometry !== nextGeo) tyre.geometry = nextGeo;
+      if (dw.punctured) {
         const all = tyre.geometry.index!.count;
-        tyre.geometry.setDrawRange(0, Math.ceil(carcass * 14) * (all / 14));
+        tyre.geometry.setDrawRange(0, Math.ceil(dw.carcass * 14) * (all / 14));
       }
-      hub.position.copy(car.hubPosition(w));
+      car.hubPosition(w, hub.position);
       hub.rotation.set(0, w.steerAngle, -w.side * w.camber, 'YXZ');
-      if (!car.damage.wheels[i].lost) spin.rotation.set(w.spinAngle, 0, 0);
-    });
+      if (!dw.lost) spin.rotation.set(w.spinAngle, 0, 0);
+    }
     if (this.deformer.update()) this.breakParts();
     this.showLoose();
-    this.brakeLights.forEach((m, i) => {
-      m.emissiveIntensity = this.lampBroken(i, -1.85) ? 0 : 0.15 + 2.6 * smoothstep(0, 0.1, brake);
-    });
+    const brakeIntensity = 0.15 + 2.6 * smoothstep(0, 0.1, brake);
+    this.brakeLights[0].emissiveIntensity = this.brakeBroken[0] ? 0 : brakeIntensity;
+    this.brakeLights[1].emissiveIntensity = this.brakeBroken[1] ? 0 : brakeIntensity;
     this.reverseLights.emissiveIntensity = car.drivetrain.gear < 0 ? 1.5 : 0;
   }
 
   /** Move torn-off parts from the car into the world, and back after a repair. */
   private showLoose() {
     const { loose } = this.car.parts;
+    if (loose.length === 0 && this.shown.size === 0) return;
     if (loose.length < this.shown.size) {
       this.shown.forEach((object, part) => {
         if (part.kind === 'wheel') {
@@ -434,7 +471,8 @@ export class CarModel {
       this.loose.clear();
       this.deformer.mend();
     }
-    for (const part of loose) {
+    for (let i = 0; i < loose.length; i++) {
+      const part = loose[i];
       let object = this.shown.get(part);
       if (!object) {
         if (part.kind === 'wheel') {
@@ -452,26 +490,37 @@ export class CarModel {
   }
 
   private lampBroken(side: number, z: number) {
-    const at = new THREE.Vector3(side ? 0.6 : -0.6, 0.2, z);
-    return this.car.bodywork.offsetNear(at, 0.35).length() > 0.09;
+    this.lampPt.set(side ? 0.6 : -0.6, 0.2, z);
+    return this.car.bodywork.offsetNear(this.lampPt, 0.35, this.lampOff).lengthSq() > 0.0081;
   }
 
   private breakParts() {
-    this.headlights.forEach((m, i) => {
+    this.brakeBroken[0] = this.lampBroken(0, -1.85);
+    this.brakeBroken[1] = this.lampBroken(1, -1.85);
+    for (let i = 0; i < this.headlights.length; i++) {
+      const m = this.headlights[i];
       const broken = this.lampBroken(i, 2);
       m.emissiveIntensity = broken ? 0 : 0.55;
-      m.color.set(broken ? 0x3a3d40 : 0xdfe8f2);
-    });
+      m.color.setHex(broken ? 0x3a3d40 : 0xdfe8f2);
+    }
     // The two side windows share a material, so either one breaking marks both.
-    const strain = this.windows.map((w) => this.car.bodywork.offsetNear(w.at, 0.6).length());
-    strain[2] = Math.max(strain[2], strain[3]);
-    this.windows.forEach(({ material }, i) => {
-      const broken = strain[i] > 0.035;
-      material.color.set(broken ? 0x87929a : 0x0b0e12);
+    const s0 = this.car.bodywork.offsetNear(this.windows[0].at, 0.6, this.lampOff).lengthSq();
+    const s1 = this.car.bodywork.offsetNear(this.windows[1].at, 0.6, this.lampOff).lengthSq();
+    const s2 = Math.max(
+      this.car.bodywork.offsetNear(this.windows[2].at, 0.6, this.lampOff).lengthSq(),
+      this.car.bodywork.offsetNear(this.windows[3].at, 0.6, this.lampOff).lengthSq(),
+    );
+    const threshSq = 0.035 * 0.035;
+    for (let i = 0; i < 4; i++) {
+      const { material } = this.windows[i];
+      const strainSq = i === 0 ? s0 : i === 1 ? s1 : s2;
+      const broken = strainSq > threshSq;
+      if (material.flatShading === broken) continue;
+      material.color.setHex(broken ? 0x87929a : 0x0b0e12);
       material.roughness = broken ? 0.7 : 0.06;
       material.clearcoat = broken ? 0 : 1;
       material.flatShading = broken;
       material.needsUpdate = true;
-    });
+    }
   }
 }

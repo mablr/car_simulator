@@ -132,27 +132,56 @@ export class Projector {
 
   /** The outermost skin at a point of the view, or undefined beside the car */
   at(a: number, b: number) {
+    const bin = this.bins.get(key(a, b));
+    if (!bin) return undefined;
     const { seen, corners } = this;
-    let best: number[] | undefined;
+    let bestQ = -1;
+    let bestR = 0;
+    let bestS = 0;
+    let bestU = 0;
+    let bestV = 0;
+    let bestW = 0;
     let height = -Infinity;
-    for (const id of this.bins.get(key(a, b)) ?? []) {
-      const [q, r, s] = [corners[id], corners[id + 1], corners[id + 2]];
-      const [qa, qb, ra, rb, sa, sb] = [seen[q], seen[q + 1], seen[r], seen[r + 1], seen[s], seen[s + 1]];
+    for (let i = 0; i < bin.length; i++) {
+      const id = bin[i];
+      const q = corners[id];
+      const r = corners[id + 1];
+      const s = corners[id + 2];
+      const qa = seen[q];
+      const qb = seen[q + 1];
+      const ra = seen[r];
+      const rb = seen[r + 1];
+      const sa = seen[s];
+      const sb = seen[s + 1];
       const area = (ra - qa) * (sb - qb) - (sa - qa) * (rb - qb);
       if (Math.abs(area) < 1e-12) continue;
-      const v = ((a - qa) * (sb - qb) - (sa - qa) * (b - qb)) / area;
-      const w = ((ra - qa) * (b - qb) - (a - qa) * (rb - qb)) / area;
+      const invArea = 1 / area;
+      const v = ((a - qa) * (sb - qb) - (sa - qa) * (b - qb)) * invArea;
+      const w = ((ra - qa) * (b - qb) - (a - qa) * (rb - qb)) * invArea;
       const u = 1 - v - w;
       if (u < -1e-6 || v < -1e-6 || w < -1e-6) continue;
       const h = u * seen[q + 2] + v * seen[r + 2] + w * seen[s + 2];
       if (h <= height) continue;
       height = h;
-      best = [q, r, s, u, v, w];
+      bestQ = q;
+      bestR = r;
+      bestS = s;
+      bestU = u;
+      bestV = v;
+      bestW = w;
     }
-    if (!best) return undefined;
-    const [q, r, s, u, v, w] = best;
-    const mix = (k: number) => new THREE.Vector3(...([k, k + 1, k + 2].map((i) => u * seen[q + i] + v * seen[r + i] + w * seen[s + i]) as [number, number, number]));
-    return { p: mix(3), n: mix(6).normalize() };
+    if (bestQ < 0) return undefined;
+    const p = new THREE.Vector3(
+      bestU * seen[bestQ + 3] + bestV * seen[bestR + 3] + bestW * seen[bestS + 3],
+      bestU * seen[bestQ + 4] + bestV * seen[bestR + 4] + bestW * seen[bestS + 4],
+      bestU * seen[bestQ + 5] + bestV * seen[bestR + 5] + bestW * seen[bestS + 5],
+    );
+    const n = new THREE.Vector3(
+      bestU * seen[bestQ + 6] + bestV * seen[bestR + 6] + bestW * seen[bestS + 6],
+      bestU * seen[bestQ + 7] + bestV * seen[bestR + 7] + bestW * seen[bestS + 7],
+      bestU * seen[bestQ + 8] + bestV * seen[bestR + 8] + bestW * seen[bestS + 8],
+    ).normalize();
+    return { p, n };
   }
 
   /** Rows of view points become a sheet lying `lift` metres above the skin. */

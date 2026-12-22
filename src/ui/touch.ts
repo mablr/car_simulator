@@ -62,6 +62,17 @@ export class Touch {
   private listening = false;
   private sensed = false;
   private check?: ReturnType<typeof setTimeout>;
+  private steerMidX = 0;
+  private gasMidX = 0;
+  private brakeMidX = 0;
+  private rectsDirty = true;
+  private lastGasOn = false;
+  private lastBrakeOn = false;
+  private lastHbOn = false;
+  private lastWay = '';
+  private lastThumb = false;
+  private lastMiddle = NaN;
+  private lastTurn = NaN;
 
   constructor() {
     const arrow = (d: string) => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`;
@@ -97,6 +108,7 @@ export class Touch {
       });
     }
     addEventListener('blur', () => this.release());
+    addEventListener('resize', () => { this.rectsDirty = true; });
     this.root.addEventListener('contextmenu', (e) => e.preventDefault());
 
     addEventListener('pointerdown', (e) => e.pointerType === 'touch' && this.show(true), { capture: true });
@@ -119,6 +131,7 @@ export class Touch {
   show(on: boolean) {
     if (on === this.shown) return;
     this.shown = on;
+    this.rectsDirty = true;
     document.body.classList.toggle('touch', on);
     if (!on) this.release();
     else if (this.steering === 'tilt') void this.sense(true);
@@ -136,6 +149,7 @@ export class Touch {
 
   private apply() {
     this.root.dataset.steering = this.steering;
+    this.rectsDirty = true;
     this.release();
     this.onChange();
   }
@@ -180,38 +194,60 @@ export class Touch {
     this.read();
   }
 
+  private measureControls() {
+    const steer = this.nodes.steer.getBoundingClientRect();
+    const gas = this.nodes.gas.getBoundingClientRect();
+    const brake = this.nodes.brake.getBoundingClientRect();
+    this.steerMidX = steer.left + steer.width * 0.5;
+    this.gasMidX = gas.left + gas.width * 0.5;
+    this.brakeMidX = brake.left + brake.width * 0.5;
+    this.rectsDirty = false;
+  }
+
   private read() {
     const { state, nodes } = this;
-    Object.assign(state, { gas: 0, brake: 0, handbrake: 0, steer: 0, analog: false });
+    state.gas = 0;
+    state.brake = 0;
+    state.handbrake = 0;
+    state.steer = 0;
+    state.analog = false;
     let thumb = false;
+    if (this.fingers.size > 0 && this.rectsDirty) this.measureControls();
     for (const f of this.fingers.values()) {
       if (f.on === 'handbrake') state.handbrake = 1;
       else if (f.on === 'steer') {
         thumb = true;
         if (this.steering === 'buttons') {
-          const box = nodes.steer.getBoundingClientRect();
-          state.steer = f.x < box.left + box.width / 2 ? 1 : -1;
+          state.steer = f.x < this.steerMidX ? 1 : -1;
         } else {
           const { centre, steer } = slideSteer(f.x, this.middle);
           this.middle = centre;
-          Object.assign(state, { steer, analog: true });
+          state.steer = steer;
+          state.analog = true;
           nodes.steer.style.setProperty('--y', `${f.y}px`);
         }
       } else {
         // The thumb may roll from one button to the other without lifting
-        const [gas, brake] = [nodes.gas, nodes.brake].map((n) => n.getBoundingClientRect());
-        if (Math.abs(f.x - gas.left - gas.width / 2) < Math.abs(f.x - brake.left - brake.width / 2)) state.gas = 1;
+        if (Math.abs(f.x - this.gasMidX) < Math.abs(f.x - this.brakeMidX)) state.gas = 1;
         else state.brake = 1;
       }
     }
-    if (this.steering === 'tilt' && this.shown) Object.assign(state, { steer: this.tilted, analog: true });
+    if (this.steering === 'tilt' && this.shown) {
+      state.steer = this.tilted;
+      state.analog = true;
+    }
 
-    nodes.gas.classList.toggle('on', state.gas > 0);
-    nodes.brake.classList.toggle('on', state.brake > 0);
-    nodes.handbrake.classList.toggle('on', state.handbrake > 0);
-    nodes.steer.dataset.way = state.steer > 0 ? 'left' : state.steer < 0 ? 'right' : '';
-    nodes.steer.classList.toggle('held', thumb);
-    nodes.steer.style.setProperty('--x', `${this.middle}px`);
-    nodes.steer.style.setProperty('--turn', String(-Math.sign(state.steer) * Math.abs(state.steer) ** (1 / 1.4)));
+    const gasOn = state.gas > 0;
+    if (gasOn !== this.lastGasOn) { this.lastGasOn = gasOn; nodes.gas.classList.toggle('on', gasOn); }
+    const brakeOn = state.brake > 0;
+    if (brakeOn !== this.lastBrakeOn) { this.lastBrakeOn = brakeOn; nodes.brake.classList.toggle('on', brakeOn); }
+    const hbOn = state.handbrake > 0;
+    if (hbOn !== this.lastHbOn) { this.lastHbOn = hbOn; nodes.handbrake.classList.toggle('on', hbOn); }
+    const way = state.steer > 0 ? 'left' : state.steer < 0 ? 'right' : '';
+    if (way !== this.lastWay) { this.lastWay = way; nodes.steer.dataset.way = way; }
+    if (thumb !== this.lastThumb) { this.lastThumb = thumb; nodes.steer.classList.toggle('held', thumb); }
+    if (this.middle !== this.lastMiddle) { this.lastMiddle = this.middle; nodes.steer.style.setProperty('--x', `${this.middle}px`); }
+    const turn = Math.round(-Math.sign(state.steer) * Math.abs(state.steer) ** (1 / 1.4) * 1000) / 1000;
+    if (turn !== this.lastTurn) { this.lastTurn = turn; nodes.steer.style.setProperty('--turn', String(turn)); }
   }
 }

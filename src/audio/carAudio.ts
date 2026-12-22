@@ -1,6 +1,6 @@
 import type { Vehicle } from '../physics/vehicle';
 import { clamp } from '../physics/util';
-import { burst, crash } from './voice';
+import { burst, crash, type SoundState } from './voice';
 import workletUrl from './worklet?worker&url';
 
 const VOLUME = 0.8;
@@ -15,6 +15,7 @@ export class CarAudio {
   private lastImpact = 0;
   private shifts = 0;
   private shifting = false;
+  private readonly msg: SoundState = { rpm: 0, load: 0, boost: 0, shifts: 0, speed: 0, skid: 0, slide: 0, rough: 0 };
   muted = false;
 
   start() {
@@ -95,23 +96,33 @@ export class CarAudio {
   }
 
   update(car: Vehicle) {
-    if (!this.car) return;
     const { drivetrain } = car;
-    const { engine } = drivetrain;
     if (drivetrain.shifting && !this.shifting && drivetrain.targetGear > drivetrain.gear) this.shifts++;
     this.shifting = drivetrain.shifting;
-    let [skid, slide, rough] = [0, 0, 0];
-    for (const w of car.wheels) {
+    if (!this.car || this.muted) return;
+    const { engine } = drivetrain;
+    let skid = 0;
+    let slide = 0;
+    let rough = 0;
+    const wheels = car.wheels;
+    for (let i = 0; i < wheels.length; i++) {
+      const w = wheels[i];
       if (!w.onGround) continue;
       if (w.surface !== 'asphalt') rough += 0.25;
       rough += 0.6 * w.tire.flat; // thumping along on the rim
       if (w.surface === 'grass') continue;
       skid += clamp((w.tire.rho - 0.85) * 0.6, 0, 1) * clamp(w.tire.slideSpeed / 3, 0, 1) * clamp(w.load / 4000, 0, 1.5);
-      slide = Math.max(slide, w.tire.slideSpeed);
+      if (w.tire.slideSpeed > slide) slide = w.tire.slideSpeed;
     }
-    this.car.port.postMessage({
-      rpm: engine.rpm, load: engine.limiting ? 0 : engine.charge * engine.health, boost: engine.boost, shifts: this.shifts,
-      speed: car.speed, skid: clamp(skid * 0.5, 0, 1), slide, rough,
-    });
+    const m = this.msg;
+    m.rpm = engine.rpm;
+    m.load = engine.limiting ? 0 : engine.charge * engine.health;
+    m.boost = engine.boost;
+    m.shifts = this.shifts;
+    m.speed = car.speed;
+    m.skid = clamp(skid * 0.5, 0, 1);
+    m.slide = slide;
+    m.rough = rough;
+    this.car.port.postMessage(m);
   }
 }

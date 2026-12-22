@@ -1,25 +1,33 @@
 import * as THREE from 'three';
-import { Sky } from 'three/addons/objects/Sky.js';
 import { CarAudio } from './audio/carAudio';
 import { Driver } from './input';
 import { ALPINE_A110 } from './physics/carSpec';
+import { createGroundSample } from './physics/ground';
 import { Vehicle } from './physics/vehicle';
 import { CameraRig } from './render/cameras';
 import { CarModel } from './render/carModel';
 import { Debris, ForceArrows, Shreds, SkidMarks, Steam } from './render/effects';
+import { setupLighting } from './render/lighting';
 import { Hud, NAMES, type Option } from './ui/hud';
 import { Touch } from './ui/touch';
 import type { Pose } from './world/landing';
 import { chosenMap, openMap } from './world/maps';
 
 const canvas = document.getElementById('view') as HTMLCanvasElement;
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+const renderer = new THREE.WebGLRenderer({
+  canvas,
+  antialias: true,
+  powerPreference: 'high-performance',
+  stencil: false,
+});
 // Phones and tablets have dense screens but less power to fill them
 const handheld = matchMedia('(pointer: coarse)').matches;
-renderer.setPixelRatio(Math.min(devicePixelRatio, handheld ? 1.5 : 2));
+const maxDpr = Math.min(devicePixelRatio || 1, handheld ? 1.5 : 2);
+const minDpr = handheld ? 0.85 : 1;
+let currentDpr = maxDpr;
+renderer.setPixelRatio(currentDpr);
 renderer.shadowMap.enabled = true;
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 0.62;
+renderer.shadowMap.autoUpdate = false;
 
 const scene = new THREE.Scene();
 
@@ -45,36 +53,14 @@ const world = await openMap(mapId, (name) => {
   throw e;
 });
 await say('Starting the engine');
-scene.fog = new THREE.Fog(0xb9c9d6, ...world.haze);
 
-// --- Sky, sun and reflections
-const sunDirection = new THREE.Vector3().setFromSphericalCoords(1, THREE.MathUtils.degToRad(52), THREE.MathUtils.degToRad(125));
-const sky = new Sky();
-sky.scale.setScalar(5000);
-Object.assign(sky.material.uniforms.rayleigh, { value: 1.1 });
-Object.assign(sky.material.uniforms.mieCoefficient, { value: 0.004 });
-sky.material.uniforms.sunPosition.value.copy(sunDirection);
-const environment = new THREE.Scene();
-const envGround = new THREE.Mesh(new THREE.CircleGeometry(4000, 32).rotateX(-Math.PI / 2).translate(0, -8, 0), new THREE.MeshBasicMaterial({ color: 0x4a4d48 }));
-environment.add(sky, envGround);
-// The sun's disc is too bright for the format reflections are stored in. iPhones turn it into infinity,
-// and everything facing the sun black, so the sun lamp below provides that light instead.
-Object.assign(sky.material.uniforms.showSunDisc, { value: 0 });
-scene.environment = new THREE.PMREMGenerator(renderer).fromScene(environment, 0, 0.1, 6000).texture;
-Object.assign(sky.material.uniforms.showSunDisc, { value: 1 });
-scene.environmentIntensity = 0.4;
-scene.add(sky);
-
-const sun = new THREE.DirectionalLight(new THREE.Color(1, 0.945, 0.871), 10.6);
-sun.shadow.intensity = 0.38; // the open sky keeps shadows light
-sun.castShadow = true;
-const reach = world.shadowReach;
-const wide = reach > 50;
-sun.shadow.mapSize.setScalar(wide && !handheld ? 4096 : 2048);
-Object.assign(sun.shadow.camera, { left: -reach, right: reach, top: reach, bottom: -reach, near: 1, far: wide ? 420 : 90 });
-sun.shadow.bias = -0.0004;
-sun.shadow.normalBias = wide ? 0.06 : 0.02;
-scene.add(sun, sun.target);
+// --- Sky, sun, aerial perspective and reflections
+const lighting = setupLighting(renderer, scene, {
+  shadowReach: world.shadowReach,
+  haze: world.haze,
+  handheld,
+});
+let shadowHold = 0;
 
 // --- World and car
 const car = new Vehicle(ALPINE_A110, world.ground, world.obstacles);
@@ -83,7 +69,8 @@ toStart();
 const model = new CarModel(car);
 const skids = new SkidMarks();
 const arrows = new ForceArrows();
-const heightAt = (x: number, z: number) => world.ground.sample(x, z).height;
+const groundScratch = createGroundSample();
+const heightAt = (x: number, z: number) => world.ground.sample(x, z, groundScratch).height;
 const debris = new Debris(heightAt);
 const shreds = new Shreds(heightAt);
 const steam = new Steam();
@@ -148,6 +135,7 @@ function restart() {
   debris.clear();
   shreds.clear();
   steam.clear();
+  lighting.markShadowDirty();
 }
 
 /** To a spot picked on the map, in the state the car is in unless it could not drive on */
@@ -159,6 +147,7 @@ function go(to: Pose) {
   debris.clear();
   shreds.clear();
   steam.clear();
+  lighting.markShadowDirty();
 }
 
 function repair() {
@@ -166,10 +155,12 @@ function repair() {
   debris.clear();
   shreds.clear();
   steam.clear();
+  lighting.markShadowDirty();
   hud.toast('Car repaired');
 }
 
 function resize() {
+  renderer.setPixelRatio(currentDpr);
   renderer.setSize(innerWidth, innerHeight, false);
   rig.camera.aspect = innerWidth / innerHeight;
   rig.camera.updateProjectionMatrix();
@@ -185,18 +176,21 @@ function tick(dt: number) {
     const strength = Math.min(car.crash.frameG / 35, 1);
     audio.impact(strength);
     if (strength > 0.15) debris.burst(car.crash.point, car.velocity, strength);
+    shadowHold = 2.5;
   }
   car.crash.frameG = 0;
   debris.sparks(car, dt);
   debris.update(dt);
   const burst = shreds.shed(car);
   shreds.update(dt);
-  for (const i of burst) steam.puff(car.wheels[i].contact, car.velocity);
+  for (let i = 0; i < burst.length; i++) steam.puff(car.wheels[burst[i]].contact, car.velocity);
   if (burst.length) {
     audio.tyreBurst();
     hud.toast(burst.length > 1 ? `${burst.length} tyres burst` : `${NAMES[burst[0]]} tyre burst`);
   }
-  const lost = car.damage.wheels.filter((w) => w.lost).length;
+  let lost = 0;
+  const dmgWheels = car.damage.wheels;
+  for (let i = 0; i < dmgWheels.length; i++) if (dmgWheels[i].lost) lost++;
   if (lost > wheelsLost) hud.toast(`${lost > 1 ? `${lost} wheels` : 'Wheel'} torn off. Repair to drive on`);
   wheelsLost = lost;
   steam.update(car, dt);
@@ -208,32 +202,74 @@ function tick(dt: number) {
   }
 }
 
+function updateLighting(dt = 0) {
+  if (shadowHold > 0) shadowHold = Math.max(0, shadowHold - dt);
+  lighting.update(
+    dt,
+    car.position,
+    rig.camera,
+    car.orientation,
+    shadowHold > 0 || car.parts.loose.length > 0 || shreds.mesh.visible,
+  );
+}
+
+// Pre-compile all shader programs behind the loading screen (including initially hidden effects & LOD chunks)
+// so driving, skidding, crashing, or approaching distant groves never triggers mid-drive shader stalls.
+model.update(0);
+rig.update(car, 0);
+updateLighting(0);
+const hiddenDuringCompile: THREE.Object3D[] = [];
+scene.traverse((obj) => {
+  if (!obj.visible) {
+    hiddenDuringCompile.push(obj);
+    obj.visible = true;
+  }
+});
+renderer.compile(scene, rig.camera);
+for (let i = 0; i < hiddenDuringCompile.length; i++) hiddenDuringCompile[i].visible = false;
+
+// Adaptive DPR controller: stays at full crisp maxDpr when hitting target FPS, steps down smoothly on sustained slow GPUs
+let frameEmaMs = 16.67;
+let dprCooldown = 2.0;
+
 let last = performance.now();
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) last = performance.now();
+});
+
 function frame(now: number) {
-  const dt = Math.min((now - last) / 1000, 0.1);
+  const rawMs = now - last;
   last = now;
+  // Cap simulation step at 50 ms (50 substeps max) to prevent spiral-of-death lag spikes after hiccups
+  const dt = rawMs > 0 ? Math.min(rawMs * 0.001, 0.05) : 0;
+  if (maxDpr > minDpr && rawMs > 0 && rawMs < 250) {
+    frameEmaMs += (rawMs - frameEmaMs) * 0.1;
+    dprCooldown -= dt;
+    if (dprCooldown <= 0) {
+      let nextDpr = currentDpr;
+      if (frameEmaMs > 24 && currentDpr > minDpr) nextDpr = Math.max(minDpr, Math.round((currentDpr - 0.25) * 20) / 20);
+      else if (frameEmaMs < 12 && currentDpr < maxDpr) nextDpr = Math.min(maxDpr, Math.round((currentDpr + 0.25) * 20) / 20);
+      if (nextDpr !== currentDpr) {
+        currentDpr = nextDpr;
+        renderer.setPixelRatio(currentDpr);
+        renderer.setSize(innerWidth, innerHeight, false);
+        dprCooldown = 2.0;
+      }
+    }
+  }
+
   tick(dt);
   model.update(driver.controls.brake);
   arrows.update(car);
   audio.update(car);
   rig.update(car, dt);
-  // A wide shadow area sits mostly ahead of the camera. It moves in whole steps so edges do not shimmer.
-  const middle = sun.target.position.copy(car.position);
-  if (wide) {
-    const ahead = rig.camera.getWorldDirection(new THREE.Vector3()).setY(0).normalize();
-    middle.addScaledVector(ahead, reach * 0.55);
-    const turn = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().lookAt(sunDirection, new THREE.Vector3(), new THREE.Vector3(0, 1, 0)));
-    const texel = (2 * reach) / sun.shadow.mapSize.x;
-    middle.applyQuaternion(turn.clone().invert());
-    middle.set(Math.round(middle.x / texel) * texel, Math.round(middle.y / texel) * texel, middle.z).applyQuaternion(turn);
-  }
-  sun.position.copy(middle).addScaledVector(sunDirection, wide ? 210 : 45);
-  sky.position.copy(rig.camera.position);
+  updateLighting(dt);
   hud.update(dt);
   renderer.render(scene, rig.camera);
   requestAnimationFrame(frame);
 }
 requestAnimationFrame((now) => {
+  last = now;
   frame(now);
   // The first picture takes longest. Once it is there, the loading screen fades.
   loading.classList.add('done');

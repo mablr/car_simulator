@@ -1,3 +1,4 @@
+import { Quaternion, Vector3 } from 'three';
 import { AutoShifter } from './physics/automatic';
 import type { Controls, Vehicle } from './physics/vehicle';
 import { clamp } from './physics/util';
@@ -11,8 +12,11 @@ export class Driver {
   automatic = true;
   private readonly keys = new Set<string>();
   private readonly auto = new AutoShifter();
-  private padButtons: boolean[] = [];
+  private padShiftUp = false;
+  private padShiftDown = false;
   private stopped = 0;
+  private readonly localVel = new Vector3();
+  private readonly invQuat = new Quaternion();
 
   constructor(private readonly car: Vehicle, private readonly touch: Touch, onKey: (code: string) => void) {
     touch.onShift = (step) => this.shift(step);
@@ -37,36 +41,51 @@ export class Driver {
   }
 
   update(dt: number) {
-    const { car, controls: c } = this;
-    const down = (code: string) => this.keys.has(code);
-    const pad = [...(navigator.getGamepads?.() ?? [])].find((p) => p?.connected && p.mapping === 'standard');
+    const { car, controls: c, keys } = this;
+    let pad: Gamepad | null = null;
+    const pads = navigator.getGamepads?.();
+    if (pads) {
+      for (let i = 0; i < pads.length; i++) {
+        const p = pads[i];
+        if (p && p.connected && p.mapping === 'standard') {
+          pad = p;
+          break;
+        }
+      }
+    }
 
-    let gas = down('ArrowUp') ? 1 : 0;
-    let brake = down('ArrowDown') ? 1 : 0;
-    let handbrake = down('Space') ? 1 : 0;
-    const keySteer = (down('ArrowLeft') ? 1 : 0) - (down('ArrowRight') ? 1 : 0);
+    let gas = keys.has('ArrowUp') ? 1 : 0;
+    let brake = keys.has('ArrowDown') ? 1 : 0;
+    let handbrake = keys.has('Space') ? 1 : 0;
+    const keySteer = (keys.has('ArrowLeft') ? 1 : 0) - (keys.has('ArrowRight') ? 1 : 0);
     let steer = keySteer;
     let analog = false;
     if (pad) {
       const axis = Math.abs(pad.axes[0]) > 0.08 ? pad.axes[0] : 0;
-      gas = Math.max(gas, pad.buttons[7].value);
-      brake = Math.max(brake, pad.buttons[6].value);
-      handbrake = Math.max(handbrake, pad.buttons[0].value);
+      const buttons = pad.buttons;
+      gas = Math.max(gas, buttons[7].value);
+      brake = Math.max(brake, buttons[6].value);
+      handbrake = Math.max(handbrake, buttons[0].value);
       if (axis && !keySteer) {
         steer = -Math.sign(axis) * Math.abs(axis) ** 1.6;
         analog = true;
       }
-      const pressed = pad.buttons.map((b) => b.pressed);
-      if (pressed[5] && !this.padButtons[5]) this.shift(1);
-      if (pressed[4] && !this.padButtons[4]) this.shift(-1);
-      this.padButtons = pressed;
+      const up = buttons[5].pressed;
+      const down = buttons[4].pressed;
+      if (up && !this.padShiftUp) this.shift(1);
+      if (down && !this.padShiftDown) this.shift(-1);
+      this.padShiftUp = up;
+      this.padShiftDown = down;
     }
 
     const { state: finger } = this.touch;
     gas = Math.max(gas, finger.gas);
     brake = Math.max(brake, finger.brake);
     handbrake = Math.max(handbrake, finger.handbrake);
-    if (!steer) ({ steer, analog } = finger);
+    if (!steer) {
+      steer = finger.steer;
+      analog = finger.analog;
+    }
 
     // In automatic, holding brake at a standstill selects reverse and swaps the pedals.
     if (this.automatic) {
@@ -77,7 +96,11 @@ export class Driver {
         d.shiftTo(d.targetGear < 0 ? 1 : -1);
         this.stopped = 0;
       }
-      if (d.targetGear < 0) [gas, brake] = [brake, gas];
+      if (d.targetGear < 0) {
+        const tmp = gas;
+        gas = brake;
+        brake = tmp;
+      }
     }
 
     // A foot takes a moment to travel; releasing is quicker.
@@ -96,7 +119,7 @@ export class Driver {
   private steer(input: number, analog: boolean, dt: number) {
     const { car, controls } = this;
     const { front, rear, steering } = car.spec;
-    const local = car.velocity.clone().applyQuaternion(car.orientation.clone().invert());
+    const local = this.localVel.copy(car.velocity).applyQuaternion(this.invQuat.copy(car.orientation).invert());
     const v = Math.max(local.z, 0);
     const wheelbase = front.z - rear.z;
     const limit = Math.min(steering.maxAngle, Math.atan((wheelbase * 9.5) / Math.max(v * v, 1)) + front.tire.peakSlipY * 1.05);
