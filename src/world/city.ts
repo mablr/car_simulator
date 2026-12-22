@@ -247,18 +247,34 @@ export class Mesher {
       const m = piece.length;
       const mx = (piece[0][0] + piece[1][0] + piece[2][0]) / 3;
       const mz = (piece[0][1] + piece[1][1] + piece[2][1]) / 3;
-      const steep = !onRoad && 1 / Math.hypot(terrain.gradientX(mx, mz), 1, terrain.gradientZ(mx, mz)) < WALL;
+      let steep = false;
+      let tx = 0, tz = 0;
+      if (!onRoad) {
+        const gmx = terrain.gradientX(mx, mz);
+        const gmz = terrain.gradientZ(mx, mz);
+        if (1 / Math.hypot(gmx, 1, gmz) < WALL) {
+          steep = true;
+          const invS = 1 / (Math.hypot(gmx, gmz) || 1);
+          tx = -gmz * invS;
+          tz = gmx * invS;
+        }
+      }
       const part = this.part(steep ? 'rubble' : material, piece[0][0], piece[0][1]);
-      const col = steep ? ROCK : tint;
       let turn = 0;
-      const first = this.lay(part, piece[0][0], piece[0][1], terrain, height, col, steep);
-      let prev = this.lay(part, piece[1][0], piece[1][1], terrain, height, col, steep);
       for (let i = 0; i < m; i++) {
         const a = piece[i], b = piece[i + 1 < m ? i + 1 : 0];
         turn += a[0] * b[1] - b[0] * a[1];
       }
+      const first = steep
+        ? this.layWall(part, piece[0][0], piece[0][1], terrain, height, ROCK, tx, tz)
+        : this.lay(part, piece[0][0], piece[0][1], terrain, height, tint);
+      let prev = steep
+        ? this.layWall(part, piece[1][0], piece[1][1], terrain, height, ROCK, tx, tz)
+        : this.lay(part, piece[1][0], piece[1][1], terrain, height, tint);
       for (let i = 2; i < m; i++) {
-        const curr = this.lay(part, piece[i][0], piece[i][1], terrain, height, col, steep);
+        const curr = steep
+          ? this.layWall(part, piece[i][0], piece[i][1], terrain, height, ROCK, tx, tz)
+          : this.lay(part, piece[i][0], piece[i][1], terrain, height, tint);
         if (turn > 0) part.tri(first, curr, prev);
         else part.tri(first, prev, curr);
         prev = curr;
@@ -289,24 +305,45 @@ export class Mesher {
         const m = piece.length;
         const mx = (piece[0][0] + piece[1][0] + piece[2][0]) / 3;
         const mz = (piece[0][1] + piece[1][1] + piece[2][1]) / 3;
-        const steep = !onRoad && 1 / Math.hypot(terrain.gradientX(mx, mz), 1, terrain.gradientZ(mx, mz)) < WALL;
+        let steep = false;
+        let tx = 0, tz = 0;
+        if (!onRoad) {
+          const gmx = terrain.gradientX(mx, mz);
+          const gmz = terrain.gradientZ(mx, mz);
+          if (1 / Math.hypot(gmx, 1, gmz) < WALL) {
+            steep = true;
+            const invS = 1 / (Math.hypot(gmx, gmz) || 1);
+            tx = -gmz * invS;
+            tz = gmx * invS;
+          }
+        }
         const part = this.part(steep ? 'rubble' : material, piece[0][0], piece[0][1]);
-        let known = corners.get(part);
-        if (!known) corners.set(part, (known = new Map()));
         atBuf.length = m;
         let turn = 0;
-        const col = steep ? ROCK : tint;
-        for (let k = 0; k < m; k++) {
-          const p0 = piece[k];
-          const p1 = piece[k + 1 < m ? k + 1 : 0];
-          turn += p0[0] * p1[1] - p1[0] * p0[1];
-          const key = (Math.round(p0[0] * 200) + 2097152) * 4194304 + (Math.round(p0[1] * 200) + 2097152);
-          let idx = known.get(key);
-          if (idx === undefined) {
-            idx = this.lay(part, p0[0], p0[1], terrain, height, col, steep);
-            known.set(key, idx);
+        if (steep) {
+          // Steep rubble uses a constant per-piece horizontal tangent (tx, tz) and unshared vertices
+          // so UVs stay exact 1:1 metre scale even far from the map origin on curved embankments.
+          for (let k = 0; k < m; k++) {
+            const p0 = piece[k];
+            const p1 = piece[k + 1 < m ? k + 1 : 0];
+            turn += p0[0] * p1[1] - p1[0] * p0[1];
+            atBuf[k] = this.layWall(part, p0[0], p0[1], terrain, height, ROCK, tx, tz);
           }
-          atBuf[k] = idx;
+        } else {
+          let known = corners.get(part);
+          if (!known) corners.set(part, (known = new Map()));
+          for (let k = 0; k < m; k++) {
+            const p0 = piece[k];
+            const p1 = piece[k + 1 < m ? k + 1 : 0];
+            turn += p0[0] * p1[1] - p1[0] * p0[1];
+            const key = (Math.round(p0[0] * 200) + 2097152) * 4194304 + (Math.round(p0[1] * 200) + 2097152);
+            let idx = known.get(key);
+            if (idx === undefined) {
+              idx = this.lay(part, p0[0], p0[1], terrain, height, tint);
+              known.set(key, idx);
+            }
+            atBuf[k] = idx;
+          }
         }
         const a0 = atBuf[0];
         for (let i = 2; i < m; i++) {
@@ -319,14 +356,21 @@ export class Mesher {
     }
   }
 
-  private lay(part: Part, x: number, z: number, terrain: Terrain, height: number, tint: THREE.Color, wall = false) {
+  private lay(part: Part, x: number, z: number, terrain: Terrain, height: number, tint: THREE.Color) {
     const gx = terrain.gradientX(x, z);
     const gz = terrain.gradientZ(x, z);
     const invL = 1 / Math.hypot(gx, 1, gz);
     const y = terrain.at(x, z) + height;
-    // Stones on a wall lie level: along it, and up
-    const s = Math.hypot(gx, gz) || 1;
-    return part.corner(x, y, z, -gx * invL, invL, -gz * invL, wall ? (z * gx - x * gz) / s : x, wall ? y : -z, tint);
+    return part.corner(x, y, z, -gx * invL, invL, -gz * invL, x, -z, tint);
+  }
+
+  private layWall(part: Part, x: number, z: number, terrain: Terrain, height: number, tint: THREE.Color, tx: number, tz: number) {
+    const gx = terrain.gradientX(x, z);
+    const gz = terrain.gradientZ(x, z);
+    const invL = 1 / Math.hypot(gx, 1, gz);
+    const y = terrain.at(x, z) + height;
+    // Stones on a retaining wall lie level: constant horizontal tangent (tx, tz) per piece, v = y
+    return part.corner(x, y, z, -gx * invL, invL, -gz * invL, x * tx + z * tz, y, tint);
   }
 
   /** Fast grid-vertex lay using direct array height & central differences (avoids 5x terrain.at per vertex) */

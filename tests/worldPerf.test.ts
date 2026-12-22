@@ -1,11 +1,15 @@
+import * as THREE from 'three';
 import { Vector3 } from 'three';
 import { describe, expect, it } from 'vitest';
 import { createGroundSample } from '../src/physics/ground';
 import { ObstacleSet } from '../src/physics/obstacles';
 import { build, type Carmap, problems } from '../src/world/carmap';
+import { Mesher } from '../src/world/city';
 import { cityFrom, encode, readCity } from '../src/world/cityFile';
-import { CityGround, cityWalls } from '../src/world/cityGround';
+import { CityGround, cityWalls, KERB } from '../src/world/cityGround';
+import type { Materials } from '../src/world/cityMaterials';
 import { landing } from '../src/world/landing';
+import { Terrain } from '../src/world/relief';
 
 // @ts-expect-error node types are not installed; tests run in node
 const { readFileSync } = await import('node:fs');
@@ -150,5 +154,64 @@ describe('world optimizations & backdrop/horizon support', () => {
     const pose = landing(new ProtoWorld(), citeMap.start.x, citeMap.start.z);
     expect(pose).not.toBeNull();
     expect(Math.hypot(pose!.x - citeMap.start.x, pose!.z - citeMap.start.z)).toBeLessThan(15);
+  });
+
+  it('Mesher.drape & drapeConvex keep steep rubble UVs 1:1 metre scale far from origin without stretching', () => {
+    // Steep curved embankment located ~900 m from origin (like Ladeira dos Tabajaras)
+    const x0 = 840, z0 = -420, step = 2.5, cols = 25, rows = 25;
+    const heights = new Array<number>(cols * rows);
+    for (let j = 0; j < rows; j++) {
+      const z = z0 + j * step;
+      for (let i = 0; i < cols; i++) {
+        const x = x0 + i * step;
+        const dx = x - (x0 + 30), dz = z - (z0 + 30);
+        // Steep curved dome/bank: slope ~2.0 (steep > WALL) with rotating gradient around ~900 m radius
+        heights[j * cols + i] = Math.max(0, 45 - Math.hypot(dx, dz) * 1.9);
+      }
+    }
+    const terrain = new Terrain({ x0, z0, step, columns: cols, heights, tints: heights.map(() => 0), palette: ['#5a7440'] });
+    const mesher = new Mesher();
+    const quad: [number, number][] = [[x0 + 10, z0 + 10], [x0 + 50, z0 + 10], [x0 + 50, z0 + 50], [x0 + 10, z0 + 50]];
+    mesher.drape('walk', [quad], terrain, KERB, new THREE.Color(1, 1, 1));
+    mesher.drapeConvex('walk', [[x0 + 18, z0 + 18], [x0 + 42, z0 + 18], [x0 + 42, z0 + 42], [x0 + 18, z0 + 42]], terrain, KERB, new THREE.Color(1, 1, 1));
+
+    const rubbleMat = new THREE.MeshStandardMaterial({ vertexColors: true });
+    const otherMat = new THREE.MeshStandardMaterial({ vertexColors: false });
+    const fakeMaterials = ((name: string) => (name === 'rubble' ? rubbleMat : otherMat)) as unknown as Materials;
+    const group = new THREE.Group();
+    mesher.build(fakeMaterials, group);
+
+    let steepTris = 0;
+    let maxRatioU = 0;
+    let maxRatioV = 0;
+    group.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.isMesh || mesh.material !== rubbleMat) return;
+      const g = mesh.geometry;
+      const pos = g.getAttribute('position');
+      const uv = g.getAttribute('uv');
+      const idx = g.getIndex()!;
+      for (let t = 0; t < idx.count; t += 3) {
+        steepTris++;
+        const verts = [idx.getX(t), idx.getX(t + 1), idx.getX(t + 2)];
+        for (let e = 0; e < 3; e++) {
+          const a = verts[e], b = verts[(e + 1) % 3];
+          const dpos = Math.hypot(pos.getX(b) - pos.getX(a), pos.getY(b) - pos.getY(a), pos.getZ(b) - pos.getZ(a));
+          if (dpos < 1e-4) continue;
+          const du = Math.abs(uv.getX(b) - uv.getX(a));
+          const dv = Math.abs(uv.getY(b) - uv.getY(a));
+          if (du / dpos > maxRatioU) maxRatioU = du / dpos;
+          if (dv / dpos > maxRatioV) maxRatioV = dv / dpos;
+          expect(du).toBeLessThanOrEqual(dpos * 1.5);
+          expect(dv).toBeLessThanOrEqual(dpos * 1.5);
+        }
+      }
+      g.dispose();
+    });
+    rubbleMat.dispose();
+    otherMat.dispose();
+    expect(steepTris).toBeGreaterThan(200);
+    expect(maxRatioU).toBeLessThanOrEqual(1.01);
+    expect(maxRatioV).toBeLessThanOrEqual(1.01);
   });
 });
