@@ -18,6 +18,8 @@ export class CameraRig {
   /** Mouse look, radians away from the normal view */
   readonly look = { yaw: 0, pitch: 0 };
   private held = false;
+  /** Mouse or fingers on the picture, and where they were last */
+  private readonly pointers = new Map<number, [x: number, y: number]>();
   private released = 0;
   private returning = false;
   private zoom = 1;
@@ -31,14 +33,38 @@ export class CameraRig {
     canvas.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
       canvas.setPointerCapture(e.pointerId);
+      this.pointers.set(e.pointerId, [e.clientX, e.clientY]);
       this.hold(true);
     });
-    canvas.addEventListener('pointermove', (e) => this.held && this.drag(e.movementX, e.movementY));
-    for (const type of ['pointerup', 'pointercancel'] as const) canvas.addEventListener(type, () => this.hold(false));
+    canvas.addEventListener('pointermove', (e) => {
+      const from = this.pointers.get(e.pointerId);
+      if (!from || !this.held) return;
+      const before = this.spread();
+      const [dx, dy] = [e.clientX - from[0], e.clientY - from[1]];
+      this.pointers.set(e.pointerId, [e.clientX, e.clientY]);
+      if (before) this.scale(before / (this.spread() || before)); // two fingers pinch
+      else this.drag(dx, dy);
+    });
+    for (const type of ['pointerup', 'pointercancel'] as const) {
+      canvas.addEventListener(type, (e) => {
+        this.pointers.delete(e.pointerId);
+        this.hold(this.pointers.size > 0);
+      });
+    }
     canvas.addEventListener('dblclick', () => this.recentre());
     canvas.addEventListener('wheel', (e) => {
-      this.zoom = THREE.MathUtils.clamp(this.zoom * (1 + e.deltaY * 0.001), 0.65, 5);
+      this.scale(1 + e.deltaY * 0.001);
     }, { passive: true });
+  }
+
+  /** Distance between two fingers, 0 with any other number */
+  private spread() {
+    const [a, b] = this.pointers.values();
+    return this.pointers.size === 2 ? Math.hypot(a[0] - b[0], a[1] - b[1]) : 0;
+  }
+
+  private scale(by: number) {
+    this.zoom = THREE.MathUtils.clamp(this.zoom * by, 0.65, 5);
   }
 
   /** True while the view is turned away from its normal place */
@@ -170,6 +196,8 @@ export class CameraRig {
       cam.lookAt(focus.x + Math.sin(this.heading) * ahead, focus.y + 0.35, focus.z + Math.cos(this.heading) * ahead);
       fov = 58 + Math.min(speed * 0.2, 14);
     }
+    // On an upright phone, see enough of the road to either side
+    if (cam.aspect < 1) fov = Math.max(fov, (2 * Math.atan(0.4 / cam.aspect) * 180) / Math.PI);
     if (Math.abs(cam.fov - fov) > 0.01) {
       cam.fov = fov;
       cam.updateProjectionMatrix();

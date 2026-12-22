@@ -1,10 +1,11 @@
 import { AutoShifter } from './physics/automatic';
 import type { Controls, Vehicle } from './physics/vehicle';
 import { clamp } from './physics/util';
+import type { Touch } from './ui/touch';
 
 const approach = (v: number, target: number, step: number) => v + clamp(target - v, -step, step);
 
-/** Turns keyboard or gamepad into pedals, steering and gear requests. */
+/** Turns keyboard, gamepad or touch into pedals, steering and gear requests. */
 export class Driver {
   readonly controls: Controls = { throttle: 0, brake: 0, steer: 0, handbrake: 0 };
   automatic = true;
@@ -13,7 +14,8 @@ export class Driver {
   private padButtons: boolean[] = [];
   private stopped = 0;
 
-  constructor(private readonly car: Vehicle, onKey: (code: string) => void) {
+  constructor(private readonly car: Vehicle, private readonly touch: Touch, onKey: (code: string) => void) {
+    touch.onShift = (step) => this.shift(step);
     addEventListener('keydown', (e) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       // Leave Space to a button that was reached with Tab
@@ -58,6 +60,12 @@ export class Driver {
       if (pressed[4] && !this.padButtons[4]) this.shift(-1);
       this.padButtons = pressed;
     }
+
+    const { state: finger } = this.touch;
+    gas = Math.max(gas, finger.gas);
+    brake = Math.max(brake, finger.brake);
+    handbrake = Math.max(handbrake, finger.handbrake);
+    if (!steer) ({ steer, analog } = finger);
 
     // In automatic, holding brake at a standstill selects reverse and swaps the pedals.
     if (this.automatic) {

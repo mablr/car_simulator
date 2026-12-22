@@ -28,6 +28,8 @@ Drive an Alpine A110 around the Île de la Cité, Paris, in your browser.
 | <kbd>R</kbd> | Back to start |
 | <kbd>H</kbd> | Menu, with all shortcuts and options |
 
+On a phone or tablet, on-screen pedals appear and you steer by **sliding** a thumb, with **buttons** or by **tilting**: pick one in the menu. Gamepads work too.
+
 ## Development
 
 ```bash

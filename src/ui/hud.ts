@@ -2,6 +2,7 @@ import type { Driver } from '../input';
 import { type CameraRig, type View, VIEWS } from '../render/cameras';
 import type { World } from '../world/kit';
 import { Minimap } from './minimap';
+import { HINTS, STEERING, type Steering, type Touch } from './touch';
 import type { Vehicle } from '../physics/vehicle';
 import { clamp, G, RPM } from '../physics/util';
 
@@ -25,7 +26,7 @@ function context(canvas: HTMLCanvasElement, w: number, h: number) {
 /** A setting: a switch in the menu, and a key */
 export interface Option {
   label: string;
-  key: string;
+  key?: string;
   get(): boolean;
   set(on: boolean): void;
 }
@@ -33,6 +34,7 @@ export interface Option {
 export interface HudSetup {
   car: Vehicle;
   driver: Driver;
+  touch: Touch;
   rig: CameraRig;
   world: World;
   map: 'cite' | 'test';
@@ -61,6 +63,7 @@ export class Hud {
   private readonly root = document.getElementById('hud')!;
   private readonly car: Vehicle;
   private readonly driver: Driver;
+  private readonly touch: Touch;
   private readonly rig: CameraRig;
   private readonly options: Option[];
   private readonly minimap: Minimap;
@@ -78,9 +81,10 @@ export class Hud {
   private readonly streetAt?: (x: number, z: number) => string;
 
   constructor(setup: HudSetup) {
-    const { car, driver, rig, world, map, options } = setup;
+    const { car, driver, touch, rig, world, map, options } = setup;
     this.car = car;
     this.driver = driver;
+    this.touch = touch;
     this.rig = rig;
     this.options = options;
     if (world.streetAt) this.streetAt = (x, z) => world.streetAt!(x, z);
@@ -122,6 +126,11 @@ export class Hud {
 
       <div class="pane glass" id="menu" hidden>
         <section>
+          <div class="for-touch">
+            <h2>Steering</h2>
+            <div class="choice">${Object.entries(STEERING).map(([s, label]) => `<button type="button" data-steering="${s}">${label}</button>`).join('')}</div>
+            <p id="steering-hint"></p>
+          </div>
           <h2>Map</h2>
           <nav class="choice" aria-label="Map">
             <a href="?map=cite" ${map === 'cite' ? 'aria-current="page"' : ''}>Île de la Cité</a>
@@ -130,19 +139,25 @@ export class Hud {
           <h2>Camera ${key('KeyC')}</h2>
           <div class="choice" id="views">${Object.entries(VIEWS).map(([v, label]) => `<button type="button" data-view="${v}">${label}</button>`).join('')}</div>
           <h2>Options</h2>
-          ${options.map((o, i) => `<button type="button" role="switch" class="option" data-option="${i}"><span>${o.label}</span>${key(o.key)}<i></i></button>`).join('')}
+          ${options.map((o, i) => `<button type="button" role="switch" class="option" data-option="${i}"><span>${o.label}</span>${o.key ? key(o.key) : ''}<i></i></button>`).join('')}
         </section>
         <section>
           <h2>Driving</h2>
-          <dl class="keys">
+          <dl class="keys for-touch">
+            <dt>Gentle pedal</dt><dd>Press it lower down</dd>
+            <dt>Reverse</dt><dd>Hold brake when stopped</dd>
+            <dt>Look around</dt><dd>Drag the view</dd>
+            <dt>Zoom</dt><dd>Pinch the view</dd>
+          </dl>
+          <dl class="keys for-keys">
             <dt>Accelerate, brake</dt><dd>${key('KeyW', 'KeyS')} or <kbd>↑</kbd> <kbd>↓</kbd></dd>
             <dt>Steer</dt><dd>${key('KeyA', 'KeyD')} or <kbd>←</kbd> <kbd>→</kbd></dd>
             <dt>Handbrake</dt><dd><kbd>Space</kbd></dd>
             <dt>Shift down, up</dt><dd>${key('KeyQ', 'KeyE')}</dd>
             <dt>Reverse</dt><dd>Hold brake when stopped</dd>
           </dl>
-          <h2>View</h2>
-          <dl class="keys">
+          <h2 class="for-keys">View</h2>
+          <dl class="keys for-keys">
             <dt>Look around, zoom</dt><dd>Drag, scroll</dd>
             <dt>Large map</dt><dd>${key('KeyV')}</dd>
             <dt>Telemetry</dt><dd>${key('KeyG')}</dd>
@@ -196,6 +211,20 @@ export class Hud {
       const o = options[Number(b.dataset.option)];
       b.addEventListener('click', () => o.set(!o.get()));
     }
+    for (const b of this.root.querySelectorAll<HTMLElement>('[data-steering]')) b.addEventListener('click', () => touch.choose(b.dataset.steering as Steering));
+    touch.onProblem = (text) => this.toast(text, 4);
+    touch.onChange = () => this.driven || this.hint();
+    // Browsers make a click only of the first finger down, but one is usually on the gas
+    let tapped = 0;
+    this.root.addEventListener('pointerup', (e) => {
+      const button = (e.target as Element).closest('button');
+      if (e.pointerType !== 'touch' || e.isPrimary || !button) return;
+      button.click();
+      tapped = e.timeStamp;
+    });
+    this.root.addEventListener('click', (e) => {
+      if (e.isTrusted && tapped && e.timeStamp - tapped < 400) e.stopImmediatePropagation();
+    }, { capture: true });
     // After a mouse click, Space must be the handbrake again, not press the button once more
     this.root.addEventListener('click', (e) => {
       if (e.detail) (document.activeElement as HTMLElement | null)?.blur();
@@ -232,7 +261,7 @@ export class Hud {
   private hint() {
     const name = (code: string) => this.root.querySelector(`kbd[data-code="${code}"]`)?.textContent ?? '';
     const n = this.el<HTMLElement>('toast');
-    n.textContent = `Drive with the arrow keys or ${['KeyW', 'KeyA', 'KeyS', 'KeyD'].map(name).join('')}. Drag to look around. ${name('KeyH')} for the menu.`;
+    n.textContent = this.touch.shown ? this.touch.hint : `Drive with the arrow keys or ${['KeyW', 'KeyA', 'KeyS', 'KeyD'].map(name).join('')}. Drag to look around. ${name('KeyH')} for the menu.`;
     n.classList.add('show');
     this.toastTimer = Infinity;
   }
@@ -275,6 +304,9 @@ export class Hud {
 
   private show() {
     const { large } = this.minimap;
+    // Nothing to press by accident behind the menu
+    document.body.classList.toggle('covered', this.pane === 'menu' || large);
+    if (this.pane === 'menu' || large) this.touch.release();
     for (const id of ['telemetry', 'damage', 'menu'] as const) {
       this.el<HTMLElement>(id).hidden = this.pane !== id;
       this.root.querySelector(`[data-pane="${id}"]`)!.setAttribute('aria-expanded', String(this.pane === id));
@@ -291,17 +323,17 @@ export class Hud {
     const n = this.el<HTMLElement>('map');
     const { large } = this.minimap;
     n.classList.toggle('large', large);
-    const [w, h] = large ? this.minimap.fit(innerWidth - 48, innerHeight - 220) : [0, 0];
+    const [w, h] = large ? this.minimap.fit(innerWidth - 48, innerHeight - (this.touch.shown ? 110 : 220)) : [0, 0];
     n.style.width = large ? `${w}px` : '';
     n.style.height = large ? `${h}px` : '';
     this.el<HTMLElement>('map-size').setAttribute('aria-label', large ? 'Shrink the map' : 'Enlarge the map');
   }
 
-  toast(text: string) {
+  toast(text: string, seconds = 1.4) {
     const n = this.el<HTMLElement>('toast');
     n.textContent = text;
     n.classList.add('show');
-    this.toastTimer = 1.4;
+    this.toastTimer = seconds;
   }
 
   update(dt: number) {
@@ -331,6 +363,7 @@ export class Hud {
     set('speed', String(Math.round(Math.abs(car.forwardSpeed) * 3.6)));
     const gear = car.drivetrain.shifting ? car.drivetrain.targetGear : car.drivetrain.gear;
     set('gear', gear < 0 ? 'R' : gear === 0 ? 'N' : String(gear));
+    document.body.classList.toggle('manual', !driver.automatic);
     set('mode', driver.automatic ? 'Auto' : 'Manual');
     // Lamps only appear when there is something to say
     const lamp = (id: string, text: string, enabled: boolean, active: boolean) => {
@@ -345,6 +378,8 @@ export class Hud {
     this.el<HTMLElement>('recentre').hidden = !this.rig.away || this.minimap.large;
 
     if (this.pane === 'menu') {
+      set('steering-hint', HINTS[this.touch.steering]);
+      for (const b of this.root.querySelectorAll<HTMLElement>('[data-steering]')) b.setAttribute('aria-pressed', String(b.dataset.steering === this.touch.steering));
       for (const b of this.root.querySelectorAll<HTMLElement>('[data-option]')) b.setAttribute('aria-checked', String(this.options[Number(b.dataset.option)].get()));
       for (const b of this.root.querySelectorAll<HTMLElement>('[data-view]')) b.setAttribute('aria-pressed', String(b.dataset.view === this.rig.view));
     }

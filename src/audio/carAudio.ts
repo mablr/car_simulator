@@ -17,7 +17,10 @@ export class CarAudio {
   muted = false;
 
   start() {
-    if (this.ctx) return;
+    if (this.ctx) {
+      if (this.ctx.state !== 'running') void this.ctx.resume();
+      return;
+    }
     const ctx = (this.ctx = new AudioContext());
     this.master = ctx.createGain();
     this.master.gain.value = this.muted ? 0 : VOLUME;

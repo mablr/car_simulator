@@ -8,6 +8,7 @@ import { CameraRig } from './render/cameras';
 import { CarModel } from './render/carModel';
 import { Debris, ForceArrows, SkidMarks, Steam } from './render/effects';
 import { Hud, type Option } from './ui/hud';
+import { Touch } from './ui/touch';
 import { City } from './world/city';
 import type { World } from './world/kit';
 import { ProvingGround } from './world/provingGround';
@@ -21,7 +22,9 @@ declare global {
 
 const canvas = document.getElementById('view') as HTMLCanvasElement;
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
-renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+// Phones and tablets have dense screens but less power to fill them
+const handheld = matchMedia('(pointer: coarse)').matches;
+renderer.setPixelRatio(Math.min(devicePixelRatio, handheld ? 1.5 : 2));
 renderer.shadowMap.enabled = true;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 0.62;
@@ -59,7 +62,7 @@ const sun = new THREE.DirectionalLight(0xfff1dc, 4.2);
 sun.castShadow = true;
 const reach = world.shadowReach;
 const wide = reach > 50;
-sun.shadow.mapSize.setScalar(wide ? 4096 : 2048);
+sun.shadow.mapSize.setScalar(wide && !handheld ? 4096 : 2048);
 Object.assign(sun.shadow.camera, { left: -reach, right: reach, top: reach, bottom: -reach, near: 1, far: wide ? 420 : 90 });
 sun.shadow.bias = -0.0004;
 sun.shadow.normalBias = wide ? 0.06 : 0.02;
@@ -78,6 +81,9 @@ scene.add(world.group, model.root, skids.mesh, arrows.group, debris.mesh, steam.
 
 const rig = new CameraRig(canvas);
 const audio = new CarAudio();
+const touch = new Touch();
+// Phones allow sound only once a tap has ended
+for (const type of ['pointerup', 'touchend', 'click']) addEventListener(type, () => audio.start());
 
 const options: Option[] = [
   { label: 'Automatic gearbox', key: 'KeyX', get: () => driver.automatic, set: (on) => { driver.automatic = on; } },
@@ -87,7 +93,22 @@ const options: Option[] = [
   { label: 'Tyre force arrows', key: 'KeyF', get: () => arrows.group.visible, set: (on) => { arrows.group.visible = on; } },
 ];
 
-const driver = new Driver(car, (code) => {
+if (document.fullscreenEnabled && matchMedia('(any-pointer: coarse)').matches) {
+  options.push({
+    label: 'Full screen',
+    get: () => !!document.fullscreenElement,
+    set: (on) => void (on ? fillScreen() : document.exitFullscreen()),
+  });
+}
+async function fillScreen() {
+  try {
+    await document.documentElement.requestFullscreen({ navigationUI: 'hide' });
+    // Keeps the picture still while tilting; not every device can
+    await (screen.orientation as ScreenOrientation & { lock(way: string): Promise<void> }).lock('landscape');
+  } catch { /* still playable without */ }
+}
+
+const driver = new Driver(car, touch, (code) => {
   audio.start();
   const option = options.find((o) => o.key === code);
   if (option) {
@@ -104,7 +125,7 @@ const driver = new Driver(car, (code) => {
     case 'Escape': hud.escape(); break;
   }
 });
-const hud = new Hud({ car, driver, rig, world, map: mapName, options, onRepair: repair, onRestart: restart });
+const hud = new Hud({ car, driver, touch, rig, world, map: mapName, options, onRepair: repair, onRestart: restart });
 rig.snap(car);
 
 function restart() {
