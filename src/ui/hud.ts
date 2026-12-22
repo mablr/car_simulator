@@ -1,0 +1,487 @@
+import type { Driver } from '../input';
+import { type CameraRig, type View, VIEWS } from '../render/cameras';
+import type { World } from '../world/kit';
+import { Minimap } from './minimap';
+import type { Vehicle } from '../physics/vehicle';
+import { clamp, G, RPM } from '../physics/util';
+
+const NAMES = ['Front left', 'Front right', 'Rear left', 'Rear right'];
+
+/** Fixed decimals with an explicit sign, and no sign on zero */
+function signed(v: number, digits: number) {
+  const text = Math.abs(v).toFixed(digits);
+  return Number(text) === 0 ? text : (v > 0 ? '+' : '−') + text;
+}
+
+function context(canvas: HTMLCanvasElement, w: number, h: number) {
+  const scale = Math.min(devicePixelRatio || 1, 2);
+  canvas.width = w * scale;
+  canvas.height = h * scale;
+  const ctx = canvas.getContext('2d')!;
+  ctx.scale(scale, scale);
+  return ctx;
+}
+
+/** A setting: a switch in the menu, and a key */
+export interface Option {
+  label: string;
+  key: string;
+  get(): boolean;
+  set(on: boolean): void;
+}
+
+export interface HudSetup {
+  car: Vehicle;
+  driver: Driver;
+  rig: CameraRig;
+  world: World;
+  map: 'cite' | 'test';
+  options: Option[];
+  onRepair(): void;
+  onRestart(): void;
+}
+
+type Pane = 'telemetry' | 'damage' | 'menu';
+
+const icon = (path: string) => `<svg viewBox="0 0 24 24" aria-hidden="true">${path}</svg>`;
+const ICONS = {
+  map: icon('<path d="m9 4-6 2.5v13L9 17l6 3 6-2.5v-13L15 7z"/><path d="M9 4v13M15 7v13"/>'),
+  telemetry: icon('<path d="M3 12h4l3-8 4 16 3-8h4"/>'),
+  damage: icon('<path d="M4 16v-4l2.2-5.2A2 2 0 0 1 8 5.5h8a2 2 0 0 1 1.8 1.3L20 12v4zM4 12h16"/><path d="M6 16v2.5M18 16v2.5"/>'),
+  camera: icon('<path d="M4 8h3l1.5-2.5h7L17 8h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="3.5"/>'),
+  menu: icon('<path d="M4 7h16M4 12h16M4 17h16"/>'),
+};
+
+/** Keys by position, named as printed on a US keyboard until the real layout is known */
+const key = (...codes: string[]) => codes.map((c) => `<kbd data-code="${c}">${c.replace(/^Key/, '')}</kbd>`).join(' ');
+
+const STORE = 'car-simulator-ui';
+
+export class Hud {
+  private readonly root = document.getElementById('hud')!;
+  private readonly car: Vehicle;
+  private readonly driver: Driver;
+  private readonly rig: CameraRig;
+  private readonly options: Option[];
+  private readonly minimap: Minimap;
+  private readonly gforce: CanvasRenderingContext2D;
+  private readonly dyno: CanvasRenderingContext2D;
+  private readonly trail: [number, number][] = [];
+  private readonly wheelNodes: { state: HTMLElement; load: HTMLElement; loadBar: HTMLElement; travel: HTMLElement; travelBar: HTMLElement; slip: HTMLElement }[];
+  private readonly damageNodes: HTMLElement[];
+  private pane: Pane | null = null;
+  private mapShown = true;
+  private driven = false;
+  private toastTimer = 0;
+  private slowTimer = 0;
+  private readonly power: number[][];
+  private readonly streetAt?: (x: number, z: number) => string;
+
+  constructor(setup: HudSetup) {
+    const { car, driver, rig, world, map, options } = setup;
+    this.car = car;
+    this.driver = driver;
+    this.rig = rig;
+    this.options = options;
+    if (world.streetAt) this.streetAt = (x, z) => world.streetAt!(x, z);
+    const { redlineRpm } = car.drivetrain.engine.spec;
+    const tab = (id: Pane, label: string) => `<button type="button" data-pane="${id}" aria-expanded="false" aria-controls="${id}">${ICONS[id]}<span>${label}</span></button>`;
+
+    this.root.innerHTML = `
+      <div id="toast" class="glass" role="status"></div>
+      <button type="button" id="recentre" class="glass" hidden>Back behind the car</button>
+
+      <figure id="map" class="glass">
+        <canvas id="map-canvas" aria-label="Map"></canvas>
+        <button type="button" id="map-size" aria-label="Enlarge the map"></button>
+      </figure>
+
+      <div class="pane glass" id="telemetry" hidden>
+        <section><h2>Tyres and suspension</h2><div class="wheels">
+          ${NAMES.map((n) => `<div class="wheel"><b>${n}</b><span class="state"></span>
+            <div class="track"><i></i></div>
+            <div class="row"><span>Load</span><span></span></div>
+            <div class="track travel"><i></i></div>
+            <div class="row"><span>Travel</span><span></span></div>
+            <div class="row"><span>Slip</span><span></span></div></div>`).join('')}
+        </div></section>
+        <section class="pair"><dl>
+          <dt>Forward</dt><dd id="gx"></dd><dt>Lateral</dt><dd id="gy"></dd>
+          <dt>Body roll</dt><dd id="roll"></dd><dt>Pitch</dt><dd id="pitch"></dd>
+          <dt>Drift angle</dt><dd id="drift"></dd></dl>
+          <canvas id="gforce" class="plot" style="height:96px" aria-label="G-force"></canvas></section>
+        <section><canvas id="dyno" class="plot" style="height:168px" aria-label="Engine torque and power curves with the current operating point"></canvas></section>
+      </div>
+
+      <div class="pane glass" id="damage" hidden>
+        <h2>Damage</h2>
+        <ul>${['Bodywork', 'Engine', 'Cooling', 'Suspension', 'Tyres'].map((n) => `<li><span>${n}</span><span class="state"></span></li>`).join('')}</ul>
+        <p id="impact"></p>
+        <button id="repair" type="button" class="solid">Repair car</button>
+      </div>
+
+      <div class="pane glass" id="menu" hidden>
+        <section>
+          <h2>Map</h2>
+          <nav class="choice" aria-label="Map">
+            <a href="?map=cite" ${map === 'cite' ? 'aria-current="page"' : ''}>Île de la Cité</a>
+            <a href="?map=test" ${map === 'test' ? 'aria-current="page"' : ''}>Test track</a>
+          </nav>
+          <h2>Camera ${key('KeyC')}</h2>
+          <div class="choice" id="views">${Object.entries(VIEWS).map(([v, label]) => `<button type="button" data-view="${v}">${label}</button>`).join('')}</div>
+          <h2>Options</h2>
+          ${options.map((o, i) => `<button type="button" role="switch" class="option" data-option="${i}"><span>${o.label}</span>${key(o.key)}<i></i></button>`).join('')}
+        </section>
+        <section>
+          <h2>Driving</h2>
+          <dl class="keys">
+            <dt>Accelerate, brake</dt><dd>${key('KeyW', 'KeyS')} or <kbd>↑</kbd> <kbd>↓</kbd></dd>
+            <dt>Steer</dt><dd>${key('KeyA', 'KeyD')} or <kbd>←</kbd> <kbd>→</kbd></dd>
+            <dt>Handbrake</dt><dd><kbd>Space</kbd></dd>
+            <dt>Shift down, up</dt><dd>${key('KeyQ', 'KeyE')}</dd>
+            <dt>Reverse</dt><dd>Hold brake when stopped</dd>
+          </dl>
+          <h2>View</h2>
+          <dl class="keys">
+            <dt>Look around, zoom</dt><dd>Drag, scroll</dd>
+            <dt>Large map</dt><dd>${key('KeyV')}</dd>
+            <dt>Telemetry</dt><dd>${key('KeyG')}</dd>
+            <dt>Menu</dt><dd>${key('KeyH')} or <kbd>Esc</kbd></dd>
+          </dl>
+          <div class="actions">
+            <button type="button" id="restart" class="solid">Back to start ${key('KeyR')}</button>
+            <button type="button" id="menu-repair" class="solid">Repair car ${key('KeyP')}</button>
+          </div>
+        </section>
+      </div>
+
+      <footer>
+        <div id="bar" class="glass">
+          <div id="revs" style="--red:${(redlineRpm / 9000) * 100}%" aria-hidden="true"><i></i></div>
+          <div class="gear"><b id="gear"></b><small id="mode"></small></div>
+          <div class="speed"><b id="speed">0</b><small>km/h</small></div>
+          <div id="where"><b id="street"></b><div class="lamps"><span id="l-tc">Traction</span><span id="l-esc">Stability</span><span id="l-abs">ABS</span><span id="l-hb">Handbrake</span></div></div>
+          <div class="tabs">
+            <button type="button" id="map-toggle" aria-pressed="true">${ICONS.map}<span>Map</span></button>
+            ${tab('telemetry', 'Telemetry')}
+            ${tab('damage', 'Damage')}
+            <button type="button" id="camera">${ICONS.camera}<span>Camera</span></button>
+            ${tab('menu', 'Menu')}
+          </div>
+        </div>
+        ${map === 'cite' ? '<a id="credit" href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap contributors</a>' : ''}
+      </footer>`;
+
+    this.minimap = new Minimap(this.el('map-canvas'), world.chart, car);
+    this.gforce = context(this.el('gforce'), 96, 96);
+    this.dyno = context(this.el('dyno'), 288, 168);
+    this.wheelNodes = [...this.root.querySelectorAll('.wheel')].map((n) => {
+      const bars = n.querySelectorAll<HTMLElement>('.track i');
+      const values = n.querySelectorAll<HTMLElement>('.row span:last-child');
+      return { state: n.querySelector<HTMLElement>('.state')!, loadBar: bars[0], travelBar: bars[1], load: values[0], travel: values[1], slip: values[2] };
+    });
+    this.damageNodes = [...this.root.querySelectorAll<HTMLElement>('#damage .state')];
+
+    const click = (id: string, action: () => void) => this.el<HTMLElement>(id).addEventListener('click', action);
+    click('repair', setup.onRepair);
+    click('menu-repair', setup.onRepair);
+    click('restart', setup.onRestart);
+    click('recentre', () => rig.recentre());
+    click('camera', () => this.nextCamera());
+    click('map-toggle', () => this.toggleMap());
+    click('map-size', () => this.enlargeMap());
+    for (const b of this.root.querySelectorAll<HTMLElement>('[data-pane]')) b.addEventListener('click', () => this.toggle(b.dataset.pane as Pane));
+    for (const b of this.root.querySelectorAll<HTMLElement>('[data-view]')) b.addEventListener('click', () => rig.show(b.dataset.view as View));
+    for (const b of this.root.querySelectorAll<HTMLElement>('[data-option]')) {
+      const o = options[Number(b.dataset.option)];
+      b.addEventListener('click', () => o.set(!o.get()));
+    }
+    // After a mouse click, Space must be the handbrake again, not press the button once more
+    this.root.addEventListener('click', (e) => {
+      if (e.detail) (document.activeElement as HTMLElement | null)?.blur();
+    });
+    addEventListener('resize', () => this.sizeMap());
+    this.nameKeys();
+
+    try {
+      const saved = JSON.parse(localStorage.getItem(STORE) ?? '{}');
+      this.mapShown = saved.map ?? true;
+      if (saved.pane === 'telemetry' || saved.pane === 'damage') this.pane = saved.pane;
+    } catch { /* nothing saved, or not allowed to */ }
+    this.show();
+
+    const e = car.drivetrain.engine;
+    this.power = [];
+    for (let r = 800; r <= e.spec.limiterRpm; r += 50) {
+      const t = e.fullThrottleTorque(r);
+      this.power.push([r, t, (t * r) / RPM / 1000]);
+    }
+    this.hint();
+  }
+
+  /** Show the letters of the player's own keyboard, e.g. Z instead of W on a French one */
+  private async nameKeys() {
+    try {
+      const layout = await (navigator as { keyboard?: { getLayoutMap(): Promise<Map<string, string>> } }).keyboard?.getLayoutMap();
+      if (!layout) return;
+      for (const k of this.root.querySelectorAll<HTMLElement>('kbd[data-code]')) k.textContent = layout.get(k.dataset.code!)?.toUpperCase() ?? k.textContent;
+    } catch { /* not available everywhere */ }
+    if (!this.driven) this.hint();
+  }
+
+  private hint() {
+    const name = (code: string) => this.root.querySelector(`kbd[data-code="${code}"]`)?.textContent ?? '';
+    const n = this.el<HTMLElement>('toast');
+    n.textContent = `Drive with the arrow keys or ${['KeyW', 'KeyA', 'KeyS', 'KeyD'].map(name).join('')}. Drag to look around. ${name('KeyH')} for the menu.`;
+    n.classList.add('show');
+    this.toastTimer = Infinity;
+  }
+
+  private el<T extends HTMLElement = HTMLCanvasElement>(id: string) {
+    return document.getElementById(id) as unknown as T;
+  }
+
+  /** One pane at a time keeps the road in view */
+  toggle(pane: Pane) {
+    this.pane = this.pane === pane ? null : pane;
+    if (this.pane) this.minimap.large = false;
+    this.show();
+  }
+
+  /** Esc: close whatever is open, or open the menu */
+  escape() {
+    if (this.minimap.large) this.enlargeMap();
+    else this.toggle(this.pane ?? 'menu');
+  }
+
+  toggleMap() {
+    if (this.minimap.large) this.enlargeMap();
+    else {
+      this.mapShown = !this.mapShown;
+      this.show();
+    }
+  }
+
+  enlargeMap() {
+    this.minimap.large = !this.minimap.large;
+    if (this.minimap.large) this.pane = null;
+    this.show();
+  }
+
+  nextCamera() {
+    this.rig.next();
+    this.toast(`Camera: ${VIEWS[this.rig.view].toLowerCase()}`);
+  }
+
+  private show() {
+    const { large } = this.minimap;
+    for (const id of ['telemetry', 'damage', 'menu'] as const) {
+      this.el<HTMLElement>(id).hidden = this.pane !== id;
+      this.root.querySelector(`[data-pane="${id}"]`)!.setAttribute('aria-expanded', String(this.pane === id));
+    }
+    this.el<HTMLElement>('map').hidden = !this.mapShown && !large;
+    this.el<HTMLElement>('map-toggle').setAttribute('aria-pressed', String(this.mapShown || large));
+    this.sizeMap();
+    try {
+      localStorage.setItem(STORE, JSON.stringify({ map: this.mapShown, pane: this.pane }));
+    } catch { /* private window */ }
+  }
+
+  private sizeMap() {
+    const n = this.el<HTMLElement>('map');
+    const { large } = this.minimap;
+    n.classList.toggle('large', large);
+    const [w, h] = large ? this.minimap.fit(innerWidth - 48, innerHeight - 220) : [0, 0];
+    n.style.width = large ? `${w}px` : '';
+    n.style.height = large ? `${h}px` : '';
+    this.el<HTMLElement>('map-size').setAttribute('aria-label', large ? 'Shrink the map' : 'Enlarge the map');
+  }
+
+  toast(text: string) {
+    const n = this.el<HTMLElement>('toast');
+    n.textContent = text;
+    n.classList.add('show');
+    this.toastTimer = 1.4;
+  }
+
+  update(dt: number) {
+    const { car, driver } = this;
+    const c = driver.controls;
+    if (!this.driven && car.speed > 3) {
+      this.driven = true;
+      if (this.toastTimer === Infinity) this.toastTimer = 0.5;
+    }
+    if (this.toastTimer > 0 && (this.toastTimer -= dt) <= 0) this.el<HTMLElement>('toast').classList.remove('show');
+    const set = (id: string, v: string) => {
+      const n = this.el<HTMLElement>(id);
+      if (n.textContent !== v) n.textContent = v;
+    };
+    const { engine } = car.drivetrain;
+    const revs = this.el<HTMLElement>('revs');
+    revs.style.setProperty('--revs', String(clamp(engine.rpm / 9000, 0, 1)));
+    revs.classList.toggle('red', engine.rpm > engine.spec.redlineRpm);
+    this.minimap.draw(dt);
+
+    // Digits at 15 Hz are readable; at 60 Hz they are noise.
+    this.slowTimer -= dt;
+    if (this.slowTimer > 0) return;
+    this.slowTimer = 1 / 15;
+
+    set('street', this.streetAt ? this.streetAt(car.position.x, car.position.z) || 'Île de la Cité' : 'Test track');
+    set('speed', String(Math.round(Math.abs(car.forwardSpeed) * 3.6)));
+    const gear = car.drivetrain.shifting ? car.drivetrain.targetGear : car.drivetrain.gear;
+    set('gear', gear < 0 ? 'R' : gear === 0 ? 'N' : String(gear));
+    set('mode', driver.automatic ? 'Auto' : 'Manual');
+    // Lamps only appear when there is something to say
+    const lamp = (id: string, text: string, enabled: boolean, active: boolean) => {
+      const n = this.el<HTMLElement>(id);
+      n.className = active ? 'active' : enabled ? '' : 'off';
+      set(id, enabled ? text : `${text} off`);
+    };
+    lamp('l-tc', 'Traction', car.tcEnabled, car.tc.active);
+    lamp('l-esc', 'Stability', car.tcEnabled, car.esc.active);
+    lamp('l-abs', 'ABS', car.absEnabled, car.abs.active);
+    lamp('l-hb', 'Handbrake', true, c.handbrake > 0.1);
+    this.el<HTMLElement>('recentre').hidden = !this.rig.away || this.minimap.large;
+
+    if (this.pane === 'menu') {
+      for (const b of this.root.querySelectorAll<HTMLElement>('[data-option]')) b.setAttribute('aria-checked', String(this.options[Number(b.dataset.option)].get()));
+      for (const b of this.root.querySelectorAll<HTMLElement>('[data-view]')) b.setAttribute('aria-pressed', String(b.dataset.view === this.rig.view));
+    }
+
+    this.showDamage();
+
+    if (this.pane !== 'telemetry') return;
+    car.wheels.forEach((w, i) => {
+      const n = this.wheelNodes[i];
+      const [text, color] = !w.onGround
+        ? ['In the air', 'var(--bad)']
+        : w.tire.rho > 1.25 && w.tire.slideSpeed > 0.5
+          ? ['Sliding', 'var(--bad)']
+          : w.tire.rho > 0.7 && w.tire.slideSpeed > 0.2
+            ? ['At limit', 'var(--warn)']
+            : ['Grip', 'var(--good)'];
+      n.state.textContent = text;
+      n.state.style.setProperty('--c', color);
+      n.load.textContent = `${(w.load / 1000).toFixed(1)} kN`;
+      n.loadBar.style.transform = `scaleX(${clamp(w.load / 9000, 0, 1)})`;
+      const travel = w.travel / (w.travel > 0 ? w.axle.suspension.bumpTravel : w.axle.suspension.droopTravel);
+      n.travel.textContent = `${signed(w.travel * 1000, 0)} mm`;
+      n.travelBar.style.transform = `scaleX(${clamp(travel, -1, 1)})`;
+      const angle = (Math.asin(clamp(w.tire.slipY, -1, 1)) * 180) / Math.PI;
+      n.slip.textContent = `${Math.abs(w.tire.slipX * 100).toFixed(0)}% / ${Math.abs(angle).toFixed(1)}°`;
+    });
+
+    const deg = 180 / Math.PI;
+    const q = car.orientation;
+    const roll = Math.asin(clamp(2 * (q.x * q.y + q.z * q.w), -1, 1)) * deg;
+    const pitch = -Math.asin(clamp(2 * (q.x * q.w - q.y * q.z), -1, 1)) * deg;
+    const ax = car.acceleration.z / G;
+    const ay = car.acceleration.x / G;
+    const local = car.velocity.clone().applyQuaternion(q.clone().invert());
+    const drift = car.speed > 2 ? Math.abs(Math.atan2(local.x, Math.abs(local.z))) * deg : 0;
+    set('gx', `${signed(ax, 2)} g`);
+    set('gy', `${Math.abs(ay).toFixed(2)} g`);
+    set('roll', `${Math.abs(roll).toFixed(1)}°`);
+    set('pitch', `${signed(pitch, 1)}°`);
+    set('drift', `${drift.toFixed(1)}°`);
+    this.drawG(ax, ay);
+    this.drawDyno();
+  }
+
+  private showDamage() {
+    const { damage, bodywork, crash } = this.car;
+    const crush = bodywork.maxCrush();
+    const bent = Math.max(...damage.wheels.map((w) => Math.abs(w.toe) + Math.abs(w.camber) + w.rub / 4000));
+    const flat = damage.wheels.filter((w) => w.punctured).length;
+    const row = (i: number, text: string, level: 0 | 1 | 2) => {
+      this.damageNodes[i].textContent = text;
+      this.damageNodes[i].dataset.level = String(level);
+      this.damageNodes[i].style.setProperty('--c', ['var(--good)', 'var(--warn)', 'var(--bad)'][level]);
+    };
+    row(0, crush < 0.005 ? 'Intact' : `Crushed ${Math.round(crush * 100) || '<1'} cm`, crush < 0.005 ? 0 : crush < 0.2 ? 1 : 2);
+    const power = Math.round(damage.power * 100);
+    row(1, power === 0 ? 'Dead' : power > 99 ? 'Full power' : `${power}% power`, power > 99 ? 0 : power > 50 ? 1 : 2);
+    const temperature = `${Math.round(damage.temperature)} °C`;
+    row(2, damage.leak > 0.02 ? `Leaking, ${temperature}` : temperature, damage.temperature > 112 ? 2 : damage.leak > 0.02 ? 1 : 0);
+    row(3, bent < 0.004 ? 'Straight' : bent < 0.06 ? 'Bent' : 'Badly bent', bent < 0.004 ? 0 : bent < 0.06 ? 1 : 2);
+    row(4, flat ? `${flat} flat` : 'Good', flat ? 2 : 0);
+    this.el<HTMLElement>('impact').textContent = crash.peakG
+      ? `Last impact: ${Math.round(crash.speed * 3.6)} km/h, ${crash.peakG.toFixed(crash.peakG < 10 ? 1 : 0)} g`
+      : 'No impact yet';
+    const intact = crush === 0 && !crash.peakG;
+    for (const id of ['repair', 'menu-repair']) this.el<HTMLButtonElement>(id).disabled = intact;
+    // The worst of the five shows as a dot on the bar
+    const worst = Math.max(...this.damageNodes.map((n) => Number(n.dataset.level)));
+    this.root.querySelector<HTMLElement>('[data-pane="damage"]')!.dataset.level = String(worst);
+  }
+
+  private drawG(ax: number, ay: number) {
+    const ctx = this.gforce;
+    const s = 36; // px per g
+    ctx.clearRect(0, 0, 96, 96);
+    ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+    ctx.lineWidth = 1;
+    for (const g of [0.5, 1]) {
+      ctx.beginPath();
+      ctx.arc(48, 48, g * s, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#b4b9c0';
+    ctx.font = '10px "Helvetica Neue", Arial, sans-serif';
+    ctx.fillText('1 g', 78, 14);
+    // The dot moves the way your body is thrown.
+    this.trail.push([48 + clamp(ay, -1.3, 1.3) * s, 48 + clamp(ax, -1.3, 1.3) * s]);
+    if (this.trail.length > 14) this.trail.shift();
+    this.trail.forEach(([x, y], i) => {
+      const last = i === this.trail.length - 1;
+      ctx.beginPath();
+      ctx.arc(x, y, last ? 4.5 : 1.5, 0, Math.PI * 2);
+      ctx.fillStyle = last ? '#3987e5' : 'rgba(57,135,229,0.45)';
+      ctx.fill();
+    });
+  }
+
+  /** Torque and power have different units, so they get a plot each on a shared rpm axis. */
+  private drawDyno() {
+    const ctx = this.dyno;
+    const e = this.car.drivetrain.engine;
+    ctx.clearRect(0, 0, 288, 168);
+    ctx.font = '11px "Helvetica Neue", Arial, sans-serif';
+    ctx.textBaseline = 'alphabetic';
+    const x = (rpm: number) => 4 + (clamp(rpm, 0, 8200) / 8200) * 280;
+    const now = [Math.max(e.torque, 0), (Math.max(e.torque, 0) * e.omega) / 1000];
+    [['Torque', 'Nm', 400], ['Power', 'kW', 280]].forEach(([name, unit, max], k) => {
+      const top = k * 80 + 18;
+      const h = 50;
+      const y = (v: number) => top + h - (v / (max as number)) * h;
+      const peak = this.power.reduce((a, b) => (b[k + 1] > a[k + 1] ? b : a));
+      ctx.fillStyle = '#f4f5f6';
+      ctx.textAlign = 'left';
+      ctx.fillText(`${name}  ${now[k].toFixed(0)} ${unit}`, 4, top - 6);
+      ctx.fillStyle = '#b4b9c0';
+      ctx.textAlign = 'right';
+      ctx.fillText(`peak ${peak[k + 1].toFixed(0)} ${unit} at ${peak[0]} rpm`, 284, top - 6);
+      ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(4, top + h + 0.5);
+      ctx.lineTo(284, top + h + 0.5);
+      ctx.stroke();
+      ctx.strokeStyle = '#3987e5';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      this.power.forEach((p, i) => (i ? ctx.lineTo(x(p[0]), y(p[k + 1])) : ctx.moveTo(x(p[0]), y(p[k + 1]))));
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(x(e.rpm), y(now[k]), 4, 0, Math.PI * 2);
+      ctx.fillStyle = '#f4f5f6';
+      ctx.fill();
+    });
+    ctx.fillStyle = '#b4b9c0';
+    for (const r of [2000, 4000, 6000, 8000]) {
+      ctx.textAlign = r === 8000 ? 'right' : 'center';
+      ctx.fillText(r === 8000 ? '8000 rpm' : String(r), r === 8000 ? 284 : x(r), 162);
+    }
+  }
+}

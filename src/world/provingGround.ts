@@ -1,0 +1,381 @@
+import * as THREE from 'three';
+import type { Ground, GroundSample } from '../physics/ground';
+import { Obstacle, ObstacleSet } from '../physics/obstacles';
+import { clamp, smoothstep } from '../physics/util';
+import { drawn, lettering } from '../render/texture';
+import { CHART, type Chart, type Loose, noiseTexture, tumble, type World, worldUv } from './kit';
+
+/**
+ * Test map: a flat proving ground with a long straight, a skidpad,
+ * a washboard, speed humps, a crest and a crash test area.
+ */
+const STRAIGHT = { x0: -60, x1: 60, z0: -200, z1: 1400 };
+const PAD = { x: 170, z: 40, r: 120 };
+const WASHBOARD = { x0: 24, x1: 34, z0: 120, z1: 200 };
+const HUMPS = { x0: 24, x1: 34, z0: 230, z1: 300 };
+const CREST = { x0: -50, x1: -22, z0: 150, z1: 290 };
+
+type Zone = { x0: number; x1: number; z0: number; z1: number };
+const edgeFade = (v: number, a: number, b: number, w: number) => smoothstep(a, a + w, v) * (1 - smoothstep(b - w, b, v));
+
+function height(x: number, z: number) {
+  let h = 0;
+  if (x > WASHBOARD.x0 && x < WASHBOARD.x1 && z > WASHBOARD.z0 && z < WASHBOARD.z1) {
+    // Left and right sides out of phase: works the anti-roll bars.
+    const phase = x < (WASHBOARD.x0 + WASHBOARD.x1) / 2 ? 0 : Math.PI;
+    const blend = smoothstep(0, 0.6, Math.abs(x - (WASHBOARD.x0 + WASHBOARD.x1) / 2));
+    const wave = 0.5 - 0.5 * Math.cos(((z - WASHBOARD.z0) * 2 * Math.PI) / 5 + phase);
+    h += 0.07 * (0.5 + (wave - 0.5) * blend) * edgeFade(z, WASHBOARD.z0, WASHBOARD.z1, 4) * edgeFade(x, WASHBOARD.x0, WASHBOARD.x1, 0.8);
+  }
+  if (x > HUMPS.x0 && x < HUMPS.x1 && z > HUMPS.z0 && z < HUMPS.z1) {
+    const local = (z - HUMPS.z0) % 23;
+    if (local > 8 && local < 12) h += 0.1 * Math.sin(((local - 8) / 4) * Math.PI) ** 2 * edgeFade(x, HUMPS.x0, HUMPS.x1, 0.8);
+  }
+  if (x > CREST.x0 && x < CREST.x1 && z > CREST.z0 && z < CREST.z1) {
+    h += 3.2 * Math.sin(((z - CREST.z0) / (CREST.z1 - CREST.z0)) * Math.PI) ** 2 * edgeFade(x, CREST.x0, CREST.x1, 9);
+  }
+  return h;
+}
+
+/** Distance outside the tarmac, m (0 when on it) */
+function offRoad(x: number, z: number) {
+  const dx = Math.max(STRAIGHT.x0 - x, x - STRAIGHT.x1, 0);
+  const dz = Math.max(STRAIGHT.z0 - z, z - STRAIGHT.z1, 0);
+  return Math.min(Math.hypot(dx, dz), Math.max(0, Math.hypot(x - PAD.x, z - PAD.z) - PAD.r));
+}
+
+function groundHeight(x: number, z: number) {
+  const off = offRoad(x, z);
+  if (off === 0) return height(x, z);
+  const rough = Math.sin(x * 1.7 + z * 0.4) * Math.sin(z * 1.3 - x * 0.6) + 0.6 * Math.sin(x * 0.31) * Math.sin(z * 0.37);
+  return 0.018 * rough * clamp(off / 3, 0, 1);
+}
+
+export const provingGround: Ground = {
+  sample(x, z): GroundSample {
+    const e = 0.05;
+    const h = groundHeight(x, z);
+    const nx = (groundHeight(x - e, z) - groundHeight(x + e, z)) / (2 * e);
+    const nz = (groundHeight(x, z - e) - groundHeight(x, z + e)) / (2 * e);
+    const grass = offRoad(x, z) > 0;
+    return {
+      height: h,
+      normal: new THREE.Vector3(nx, 1, nz).normalize(),
+      grip: grass ? 0.5 : 1,
+      drag: grass ? 5 : 1,
+      kind: grass ? 'grass' : 'asphalt',
+    };
+  },
+};
+
+function flat(w: number, l: number, x: number, z: number, sx = 1, sz = 1) {
+  return new THREE.PlaneGeometry(w, l, sx, sz).rotateX(-Math.PI / 2).translate(x, 0, z);
+}
+
+function label(text: string, w: number, h: number, background: string) {
+  const height = Math.round((512 * h) / w);
+  return drawn(512, height, (ctx) => lettering(ctx, text, `700 ${height * 0.72}px`, '#f2f2ee', 256, height * 0.54, background, 512 * 0.94));
+}
+
+/** Box whose first `plain` sides take material 0 and the rest material 1, in two draw calls rather than six */
+function twoSided(box: THREE.BoxGeometry, plain: number) {
+  box.clearGroups();
+  box.addGroup(0, plain * 6, 0);
+  box.addGroup(plain * 6, 36 - plain * 6, 1);
+  return box;
+}
+
+/** Concrete with a band of warning stripes */
+function stripes(w: number, h: number) {
+  const [width, height] = [Math.round(64 * w), Math.round(64 * h)];
+  return drawn(width, height, (ctx) => {
+    ctx.fillStyle = '#a9aaa6';
+    ctx.fillRect(0, 0, width, height);
+    const band = Math.min(height * 0.3, 24);
+    const top = height * 0.2;
+    ctx.beginPath();
+    ctx.rect(0, top, width, band);
+    ctx.clip();
+    for (let x = -40; x < width + 40; x += 20) {
+      ctx.fillStyle = x % 40 ? '#1b1c1e' : '#d9a514';
+      ctx.beginPath();
+      ctx.moveTo(x, top + band);
+      ctx.lineTo(x + 20, top + band);
+      ctx.lineTo(x + 20 + band, top);
+      ctx.lineTo(x + band, top);
+      ctx.fill();
+    }
+  });
+}
+
+export class ProvingGround implements World {
+  readonly group = new THREE.Group();
+  readonly ground = provingGround;
+  readonly start = { x: 0, z: 0, heading: 0 };
+  readonly shadowReach = 14;
+  readonly chart: Chart = {
+    bounds: [-140, -260, 320, 1440],
+    background: CHART.green,
+    north: false,
+    labels: [
+      { x: PAD.x, z: PAD.z, text: 'Skidpad' },
+      { x: 29, z: 160, text: 'Washboard' },
+      { x: 29, z: 265, text: 'Humps' },
+      { x: -36, z: 220, text: 'Crest' },
+      { x: 35, z: 75, text: 'Crash test' },
+      { x: -34, z: 55, text: 'Movable' },
+    ],
+    paint: (ctx) => {
+      const zone = (z: Zone) => ctx.fillRect(z.x0, z.z0, z.x1 - z.x0, z.z1 - z.z0);
+      ctx.fillStyle = '#5b636c';
+      zone(STRAIGHT);
+      ctx.beginPath();
+      ctx.arc(PAD.x, PAD.z, PAD.r, 0, 7);
+      ctx.fill();
+      ctx.fillStyle = CHART.road;
+      for (const z of [WASHBOARD, HUMPS, CREST]) zone(z);
+      ctx.strokeStyle = CHART.road;
+      for (const r of [30, 50, 80]) {
+        ctx.beginPath();
+        ctx.arc(PAD.x, PAD.z, r, 0, 7);
+        ctx.stroke();
+      }
+      ctx.fillStyle = '#c9ced4';
+      for (const o of this.obstacles.items) {
+        if (o.shape.kind !== 'box') continue;
+        const { x, z } = o.shape.half;
+        ctx.fillRect(o.position.x - Math.max(x, 0.6), o.position.z - Math.max(z, 0.6), Math.max(x, 0.6) * 2, Math.max(z, 0.6) * 2);
+      }
+    },
+  };
+  readonly cones: Loose[] = [];
+  /** Everything solid, for the physics */
+  readonly obstacles = new ObstacleSet();
+  private readonly movable: { obstacle: Obstacle; mesh: THREE.Mesh }[] = [];
+  private readonly signs: { obstacle: Obstacle; group: THREE.Group; loose: Loose | null }[] = [];
+  private readonly coneMesh: THREE.InstancedMesh;
+  private readonly coneHome: THREE.Vector3[] = [];
+
+  constructor() {
+    const asphalt = new THREE.MeshStandardMaterial({ map: noiseTexture([82, 80, 77], 34, 0.8, 1 / 7), roughness: 0.93 });
+    const grass = new THREE.MeshStandardMaterial({ map: noiseTexture([92, 112, 58], 40, 3, 1 / 16), roughness: 1 });
+    const layer = (order: number) => ({ polygonOffset: true, polygonOffsetFactor: -order, polygonOffsetUnits: -order * 4 });
+    const add = (geo: THREE.BufferGeometry, mat: THREE.Material) => {
+      const m = new THREE.Mesh(geo, mat);
+      m.receiveShadow = true;
+      this.group.add(m);
+      return m;
+    };
+
+    add(worldUv(flat(9000, 9000, 0, 600)).translate(0, -0.03, 0), grass);
+    add(worldUv(flat(120, 1600, 0, 600)), asphalt);
+    add(worldUv(new THREE.CircleGeometry(PAD.r, 128).rotateX(-Math.PI / 2).translate(PAD.x, -0.004, PAD.z)), asphalt);
+
+    // Relief patches, tinted so they can be read from a distance
+    const patch = (zone: Zone, step: number, tint: number) => {
+      const w = zone.x1 - zone.x0;
+      const l = zone.z1 - zone.z0;
+      const geo = flat(w, l, (zone.x0 + zone.x1) / 2, (zone.z0 + zone.z1) / 2, Math.round(w / step), Math.round(l / step));
+      const p = geo.attributes.position;
+      for (let i = 0; i < p.count; i++) p.setY(i, height(p.getX(i), p.getZ(i)));
+      geo.computeVertexNormals();
+      const mat = asphalt.clone();
+      mat.color.set(tint);
+      Object.assign(mat, layer(1));
+      add(worldUv(geo), mat).castShadow = true;
+    };
+    patch(WASHBOARD, 0.25, 0xd9c79a);
+    patch(HUMPS, 0.25, 0xd9b48f);
+    patch(CREST, 1, 0xc4cbd6);
+
+    // Painted markings
+    const paint = new THREE.MeshStandardMaterial({ color: 0xe9e8e2, roughness: 0.7, ...layer(2) });
+    for (const x of [-59.4, 59.4, -5.5, 5.5]) add(flat(0.2, 1596, x, 600), paint);
+    const dash = new THREE.InstancedMesh(flat(0.15, 3, 0, 0), paint, 178);
+    for (let i = 0; i < 178; i++) dash.setMatrixAt(i, new THREE.Matrix4().makeTranslation(0, 0, -196 + i * 9));
+    dash.receiveShadow = true;
+    dash.frustumCulled = false;
+    this.group.add(dash);
+    add(flat(11, 0.6, 0, 3), paint);
+    for (const r of [30, 50, 80]) {
+      add(new THREE.RingGeometry(r - 0.1, r + 0.1, 160).rotateX(-Math.PI / 2).translate(PAD.x, 0, PAD.z), paint);
+    }
+
+    // Distance boards
+    const post = new THREE.MeshStandardMaterial({ color: 0x4a4d52, roughness: 0.6 });
+    for (let d = 100; d <= 1300; d += 100) {
+      for (const x of [-9, 9]) this.sign(`${d} m`, x, d + 3, 2, 0.9, '#1c4f8f', post);
+    }
+    this.sign('WASHBOARD', 21.5, WASHBOARD.z0 - 4, 3.4, 0.8, '#8a5a12', post);
+    this.sign('HUMPS', 21.5, HUMPS.z0 - 4, 2.6, 0.8, '#8a5a12', post);
+    this.sign('CREST', -20, CREST.z0 - 4, 2.6, 0.8, '#8a5a12', post);
+    this.sign('SKIDPAD', 58, 10, 3, 0.8, '#1f6b45', post);
+
+    this.crashArea(post);
+    this.trees();
+
+    // Slalom
+    for (let i = 0; i < 12; i++) this.coneHome.push(new THREE.Vector3(-14, 0, 40 + i * 18));
+    for (let i = 0; i < 36; i++) {
+      const a = (i / 36) * Math.PI * 2;
+      this.coneHome.push(new THREE.Vector3(PAD.x + Math.cos(a) * 25, 0, PAD.z + Math.sin(a) * 25));
+    }
+    const profile = [[0.19, 0], [0.19, 0.03], [0.13, 0.03], [0.025, 0.5], [0, 0.5]].map(([x, y]) => new THREE.Vector2(x, y));
+    this.coneMesh = new THREE.InstancedMesh(
+      new THREE.LatheGeometry(profile, 16),
+      new THREE.MeshStandardMaterial({ color: 0xf2540f, roughness: 0.6 }),
+      this.coneHome.length,
+    );
+    this.coneMesh.castShadow = true;
+    this.coneMesh.frustumCulled = false;
+    this.group.add(this.coneMesh);
+    this.reset();
+  }
+
+  private sign(text: string, x: number, z: number, w: number, h: number, color: string, post: THREE.Material) {
+    const face = new THREE.MeshStandardMaterial({ map: label(text, w, h, color), roughness: 0.6 });
+    const board = new THREE.Mesh(twoSided(new THREE.BoxGeometry(w, h, 0.05), 5), [post, face]);
+    board.position.set(0, 1.6, 0);
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 1.3), post);
+    pole.position.set(0, 0.65, 0);
+    board.castShadow = pole.castShadow = true;
+    const group = new THREE.Group();
+    group.add(board, pole);
+    group.position.set(x, 0, z);
+    this.group.add(group);
+    // Thin sheet-metal post: wider than it looks so it cannot slip between crush nodes.
+    const obstacle = new Obstacle({ kind: 'cylinder', radius: 0.12, half: 1 }, new THREE.Vector3(x, 1, z), { breakForce: 9000 });
+    this.obstacles.items.push(obstacle);
+    this.signs.push({ obstacle, group, loose: null });
+  }
+
+  /** Targets from gentle to brutal, all reachable from the start line. */
+  private crashArea(post: THREE.Material) {
+    const solid = (o: Obstacle, geo: THREE.BufferGeometry, mat: THREE.Material | THREE.Material[]) => {
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.copy(o.position);
+      mesh.quaternion.copy(o.rotation);
+      mesh.castShadow = mesh.receiveShadow = true;
+      this.group.add(mesh);
+      this.obstacles.items.push(o);
+      if (o.movable) this.movable.push({ obstacle: o, mesh });
+    };
+    const block = (x: number, z: number, w: number, h: number, d: number, heading = 0) => {
+      const o = new Obstacle({ kind: 'box', half: new THREE.Vector3(w / 2, h / 2, d / 2) }, new THREE.Vector3(x, h / 2, z), { heading });
+      const face = new THREE.MeshStandardMaterial({ map: stripes(w, h), roughness: 0.9 });
+      const side = new THREE.MeshStandardMaterial({ color: 0xa9aaa6, roughness: 0.95 });
+      solid(o, twoSided(new THREE.BoxGeometry(w, h, d), 4), [side, face]);
+    };
+    block(20, 75, 8, 1.5, 0.8); // full-width wall
+    block(31, 75, 1.6, 1.5, 1.2); // narrow block for offset hits
+    block(50, 70, 0.6, 1.0, 26, 0.35); // angled barrier for glancing blows
+    const steel = new THREE.MeshStandardMaterial({ color: 0xc8ccd0, metalness: 0.6, roughness: 0.4 });
+    solid(new Obstacle({ kind: 'cylinder', radius: 0.18, half: 3 }, new THREE.Vector3(39, 3, 75)), new THREE.CylinderGeometry(0.18, 0.18, 6, 24), steel);
+
+    const light = (x: number, z: number, w: number, h: number, d: number, mass: number, geo: THREE.BufferGeometry, mat: THREE.Material) =>
+      solid(new Obstacle({ kind: 'box', half: new THREE.Vector3(w / 2, h / 2, d / 2) }, new THREE.Vector3(x, h / 2, z), { mass }), geo, mat);
+    const barrel = new THREE.MeshStandardMaterial({ color: 0x2f6f9f, roughness: 0.5, metalness: 0.3 });
+    const wood = new THREE.MeshStandardMaterial({ color: 0xb08850, roughness: 0.9 });
+    const plastic = new THREE.MeshStandardMaterial({ color: 0xd8402a, roughness: 0.55 });
+    const white = new THREE.MeshStandardMaterial({ color: 0xe6e6e2, roughness: 0.55 });
+    for (let i = 0; i < 6; i++) {
+      light(-26 + (i % 3) * 0.85, 55 + Math.floor(i / 3) * 1.1, 0.58, 0.88, 0.58, 28, new THREE.CylinderGeometry(0.29, 0.29, 0.88, 24), barrel);
+      light(-34 + (i % 3) * 1.15, 55 + Math.floor(i / 3) * 1.3, 0.9, 0.9, 0.9, 70, new THREE.BoxGeometry(0.9, 0.9, 0.9), wood);
+    }
+    for (let i = 0; i < 4; i++) {
+      light(-45 + i * 1.65, 56, 1.55, 0.85, 0.5, 260, new THREE.BoxGeometry(1.55, 0.85, 0.5), i % 2 ? white : plastic);
+    }
+    this.sign('CRASH TEST', 13, 50, 3.4, 0.8, '#9c2b20', post);
+    this.sign('MOVABLE', -21, 40, 2.8, 0.8, '#9c2b20', post);
+  }
+
+  private trees() {
+    const count = 1100;
+    const crown = new THREE.InstancedMesh(
+      new THREE.IcosahedronGeometry(1, 1),
+      new THREE.MeshStandardMaterial({ roughness: 1, flatShading: true }),
+      count * 2,
+    );
+    const trunk = new THREE.InstancedMesh(
+      new THREE.CylinderGeometry(0.16, 0.24, 1, 6).translate(0, 0.5, 0),
+      new THREE.MeshStandardMaterial({ color: 0x5a4532, roughness: 1 }),
+      count,
+    );
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const color = new THREE.Color();
+    let n = 0;
+    while (n < count) {
+      const x = -420 + Math.random() * 1000;
+      const z = -480 + Math.random() * 2200;
+      if (offRoad(x, z) < 35) continue;
+      const s = 0.8 + Math.random() * 0.8;
+      this.obstacles.items.push(new Obstacle({ kind: 'cylinder', radius: 0.22 * s, half: 2 }, new THREE.Vector3(x, 2, z)));
+      trunk.setMatrixAt(n, m.compose(new THREE.Vector3(x, -0.1, z), q, new THREE.Vector3(s, 3.2 * s, s)));
+      for (const [k, y, r] of [[0, 4.4, 2.3], [1, 6.4, 1.6]]) {
+        q.setFromEuler(new THREE.Euler(Math.random() * 3, Math.random() * 3, 0));
+        crown.setMatrixAt(n * 2 + k, m.compose(new THREE.Vector3(x + k * 0.4, y * s, z), q, new THREE.Vector3(r * s, r * s * 1.15, r * s)));
+        crown.setColorAt(n * 2 + k, color.setHSL(0.24 + Math.random() * 0.06, 0.33, 0.2 + Math.random() * 0.09));
+      }
+      q.identity();
+      n++;
+    }
+    crown.frustumCulled = trunk.frustumCulled = false;
+    this.group.add(crown, trunk);
+  }
+
+  reset() {
+    this.obstacles.reset();
+    for (const s of this.signs) {
+      s.loose = null;
+      s.group.position.set(s.obstacle.position.x, 0, s.obstacle.position.z);
+      s.group.rotation.set(0, 0, 0);
+    }
+    this.cones.length = 0;
+    for (const p of this.coneHome) {
+      this.cones.push({
+        position: p.clone(), velocity: new THREE.Vector3(), rotation: new THREE.Euler(), spin: new THREE.Vector3(), hit: false,
+      });
+    }
+    this.update(new THREE.Vector3(0, 100, 0), new THREE.Quaternion(), new THREE.Vector3(), 0);
+  }
+
+  /** Cones weigh nothing next to a car: they get thrown, the car does not notice. */
+  update(carPos: THREE.Vector3, carRot: THREE.Quaternion, carVel: THREE.Vector3, dt: number) {
+    for (const { obstacle, mesh } of this.movable) {
+      mesh.position.copy(obstacle.position);
+      mesh.quaternion.copy(obstacle.rotation);
+    }
+    for (const s of this.signs) {
+      const hit = s.obstacle.broken;
+      if (!hit) continue;
+      s.loose ??= {
+        position: s.group.position.clone(),
+        velocity: hit.clone().multiplyScalar(0.7).setY(1.5 + hit.length() * 0.08),
+        rotation: new THREE.Euler(),
+        spin: new THREE.Vector3(-hit.z, 2, hit.x).multiplyScalar(0.35),
+        hit: true,
+      };
+      tumble(s.loose, groundHeight, dt);
+      s.group.position.copy(s.loose.position);
+      s.group.rotation.copy(s.loose.rotation);
+    }
+    const inverse = carRot.clone().invert();
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const one = new THREE.Vector3(1, 1, 1);
+    this.cones.forEach((c, i) => {
+      const local = c.position.clone().sub(carPos).applyQuaternion(inverse);
+      if (Math.abs(local.x) < 1 && Math.abs(local.z) < 2.3 && Math.abs(local.y) < 0.8 && carVel.length() > 0.3) {
+        c.hit = true;
+        const side = new THREE.Vector3(Math.sign(local.x) * 2, 0, 0).applyQuaternion(carRot);
+        c.velocity.copy(carVel).multiplyScalar(1.1).add(side);
+        c.velocity.y = 1 + carVel.length() * 0.12;
+        c.spin.set(carVel.z, Math.random() * 6 - 3, -carVel.x).multiplyScalar(0.6);
+      }
+      if (c.hit) tumble(c, groundHeight, dt);
+      this.coneMesh.setMatrixAt(i, m.compose(c.position, q.setFromEuler(c.rotation), one));
+    });
+    this.coneMesh.instanceMatrix.needsUpdate = true;
+  }
+}

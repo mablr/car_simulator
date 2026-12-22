@@ -1,0 +1,241 @@
+/**
+ * All the numbers that define a car. SI units (m, kg, N, Nm, rad) unless the name says otherwise.
+ * Car axes: +X left, +Y up, +Z forward.
+ */
+export interface SuspensionSpec {
+  /** Wheel rate (spring rate seen at the wheel), N/m */
+  springRate: number;
+  /** Damper coefficients at the wheel, Ns/m. Digressive: `slow` below the knee, `fast` above. */
+  bumpSlow: number;
+  bumpFast: number;
+  reboundSlow: number;
+  reboundFast: number;
+  kneeVelocity: number;
+  /** Anti-roll bar rate at the wheel, N per m of left/right travel difference */
+  antiRollRate: number;
+  /** Travel available from static ride height before the stops, m */
+  bumpTravel: number;
+  droopTravel: number;
+  /** Roll centre height above ground, m */
+  rollCentreHeight: number;
+  /** Longitudinal link angle (tan). Front > 0 = anti-dive, rear < 0 = anti-squat / anti-lift */
+  antiPitch: number;
+  /** Static camber (negative = top leaning in), rad, and change per metre of bump, rad/m */
+  camber: number;
+  camberGain: number;
+}
+
+export interface TireSpec {
+  radius: number;
+  width: number;
+  verticalStiffness: number;
+  verticalDamping: number;
+  /** Peak friction at `nominalLoad`, longitudinal and lateral */
+  muX: number;
+  muY: number;
+  nominalLoad: number;
+  /** Fractional grip lost per 100% load above nominal */
+  loadSensitivity: number;
+  /** Slip ratio / tan(slip angle) at which grip peaks */
+  peakSlipX: number;
+  peakSlipY: number;
+  /** Magic Formula shape factor: how sharply grip falls off past the peak */
+  shape: number;
+  /** Distance rolled before a slip change turns into force, m */
+  relaxationX: number;
+  relaxationY: number;
+  rollingResistance: number;
+  pneumaticTrail: number;
+}
+
+export interface AxleSpec {
+  /** Distance from the centre of gravity along Z (front positive) */
+  z: number;
+  halfTrack: number;
+  /** Mass of one wheel, tyre, brake and hub */
+  unsprungMass: number;
+  /** Spin inertia of one wheel */
+  wheelInertia: number;
+  suspension: SuspensionSpec;
+  tire: TireSpec;
+  /** Maximum brake torque per wheel at full pedal */
+  brakeTorque: number;
+  handbrakeTorque: number;
+}
+
+export interface CarSpec {
+  /** Kerb mass plus driver */
+  mass: number;
+  cgHeight: number;
+  /** Sprung-body inertia about pitch (x), yaw (y), roll (z) */
+  inertia: { x: number; y: number; z: number };
+  front: AxleSpec;
+  rear: AxleSpec;
+  steering: { maxAngle: number };
+  /** Electronically limited top speed, m/s */
+  topSpeed?: number;
+  aero: {
+    dragArea: number;
+    /** Lift areas (positive = lift) at each axle */
+    liftAreaFront: number;
+    liftAreaRear: number;
+    height: number;
+  };
+  engine: {
+    /** Full-throttle crank torque: [rpm, Nm] */
+    torqueCurve: [number, number][];
+    idleRpm: number;
+    redlineRpm: number;
+    limiterRpm: number;
+    inertia: number;
+    /** Friction + pumping torque with closed throttle: a + b * rpm */
+    frictionBase: number;
+    frictionPerRpm: number;
+    /** Intake response time constant, s */
+    response: number;
+    /** Share of full charge available without boost, and how long the turbo takes to add the rest, s */
+    turbo?: { offBoost: number; lag: number };
+    /** Crank lies across the car instead of along it */
+    transverse?: boolean;
+  };
+  drivetrain: {
+    gears: number[];
+    reverse: number;
+    finalDrive: number;
+    efficiency: number;
+    clutchCapacity: number;
+    shiftTime: number;
+    /** The next gear is already engaged on a second clutch, so upshifts keep pulling */
+    dualClutch?: boolean;
+    /** Limited-slip differential: preload (Nm) and lock per Nm of axle torque */
+    lsdPreload: number;
+    lsdRampPower: number;
+    lsdRampCoast: number;
+  };
+}
+
+const deg = Math.PI / 180;
+
+/**
+ * Alpine A110 (2017), 252 hp, with driver.
+ *
+ * Published: size, wheelbase, tracks, 1103 kg kerb weight, 18-inch tyres, Cd 0.32, 320 Nm at
+ * 2000-5000 rpm, 185 kW at 6000 rpm, 7-speed dual clutch, 0-100 km/h in 4.5 s, 250 km/h limit.
+ * Estimated: weight split, centre of gravity, springs and dampers, gear ratios, redline, inertias.
+ */
+export const ALPINE_A110: CarSpec = {
+  mass: 1178,
+  cgHeight: 0.45,
+  inertia: { x: 1250, y: 1400, z: 360 },
+  front: {
+    z: 1.355,
+    halfTrack: 0.778,
+    unsprungMass: 33,
+    wheelInertia: 0.95,
+    suspension: {
+      springRate: 23500,
+      bumpSlow: 1600,
+      bumpFast: 800,
+      reboundSlow: 2700,
+      reboundFast: 1350,
+      kneeVelocity: 0.12,
+      antiRollRate: 13500,
+      bumpTravel: 0.075,
+      droopTravel: 0.09,
+      rollCentreHeight: 0.06,
+      antiPitch: 0.07,
+      camber: -1.0 * deg,
+      camberGain: -0.5,
+    },
+    tire: {
+      radius: 0.311,
+      width: 0.205,
+      verticalStiffness: 215000,
+      verticalDamping: 450,
+      muX: 1.25,
+      muY: 1.02,
+      nominalLoad: 2540,
+      loadSensitivity: 0.09,
+      peakSlipX: 0.1,
+      peakSlipY: 0.14,
+      shape: 1.45,
+      relaxationX: 0.2,
+      relaxationY: 0.4,
+      rollingResistance: 0.012,
+      pneumaticTrail: 0.032,
+    },
+    brakeTorque: 1800,
+    handbrakeTorque: 0,
+  },
+  rear: {
+    z: -1.064,
+    halfTrack: 0.7765,
+    unsprungMass: 35,
+    wheelInertia: 1.15,
+    suspension: {
+      springRate: 28000,
+      bumpSlow: 2000,
+      bumpFast: 1000,
+      reboundSlow: 3300,
+      reboundFast: 1650,
+      kneeVelocity: 0.12,
+      antiRollRate: 6500,
+      bumpTravel: 0.085,
+      droopTravel: 0.095,
+      rollCentreHeight: 0.09,
+      antiPitch: -0.07,
+      camber: -1.6 * deg,
+      camberGain: -0.45,
+    },
+    tire: {
+      radius: 0.323,
+      width: 0.235,
+      verticalStiffness: 240000,
+      verticalDamping: 450,
+      muX: 1.28,
+      muY: 1.08,
+      nominalLoad: 3240,
+      loadSensitivity: 0.08,
+      peakSlipX: 0.1,
+      peakSlipY: 0.13,
+      shape: 1.45,
+      relaxationX: 0.2,
+      relaxationY: 0.42,
+      rollingResistance: 0.012,
+      pneumaticTrail: 0.034,
+    },
+    brakeTorque: 1300,
+    handbrakeTorque: 1900,
+  },
+  steering: { maxAngle: 34 * deg },
+  topSpeed: 250 / 3.6,
+  aero: { dragArea: 0.62, liftAreaFront: 0.05, liftAreaRear: 0.02, height: 0.5 },
+  engine: {
+    torqueCurve: [
+      [0, 80], [1000, 165], [1500, 250], [2000, 320], [5000, 320],
+      [5500, 309], [6000, 294.5], [6500, 265], [7000, 215], [7600, 110],
+    ],
+    idleRpm: 850,
+    redlineRpm: 6600,
+    limiterRpm: 6800,
+    inertia: 0.14,
+    frictionBase: 18,
+    frictionPerRpm: 0.006,
+    response: 0.05,
+    turbo: { offBoost: 0.5, lag: 0.28 },
+    transverse: true,
+  },
+  drivetrain: {
+    gears: [3.75, 2.27, 1.55, 1.17, 0.95, 0.79, 0.64],
+    reverse: -3.5,
+    finalDrive: 3.95,
+    efficiency: 0.91,
+    clutchCapacity: 520,
+    shiftTime: 0.1,
+    dualClutch: true,
+    // An open differential: only its own friction. Stability control brakes a spinning wheel.
+    lsdPreload: 20,
+    lsdRampPower: 0.06,
+    lsdRampCoast: 0.06,
+  },
+};

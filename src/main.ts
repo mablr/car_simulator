@@ -1,0 +1,182 @@
+import * as THREE from 'three';
+import { Sky } from 'three/addons/objects/Sky.js';
+import { CarAudio } from './audio';
+import { Driver } from './input';
+import { ALPINE_A110 } from './physics/carSpec';
+import { Vehicle } from './physics/vehicle';
+import { CameraRig } from './render/cameras';
+import { CarModel } from './render/carModel';
+import { Debris, ForceArrows, SkidMarks, Steam } from './render/effects';
+import { Hud, type Option } from './ui/hud';
+import { City } from './world/city';
+import type { World } from './world/kit';
+import { ProvingGround } from './world/provingGround';
+
+declare global {
+  interface Window {
+    /** Download started by index.html */
+    cityFile?: Promise<Response>;
+  }
+}
+
+const canvas = document.getElementById('view') as HTMLCanvasElement;
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 0.62;
+
+const scene = new THREE.Scene();
+
+// --- Which map: ?map=test is the proving ground, anything else the city
+const mapName = new URLSearchParams(location.search).get('map') === 'test' ? 'test' : 'cite';
+const status = document.getElementById('loading')!;
+async function loadWorld(): Promise<World> {
+  if (mapName === 'test') return new ProvingGround();
+  return City.open(await window.cityFile!);
+}
+const world = await loadWorld().catch((e: unknown) => {
+  status.textContent = `The map could not be loaded. ${e instanceof Error ? e.message : ''}`;
+  throw e;
+});
+scene.fog = mapName === 'test' ? new THREE.Fog(0xb9c9d6, 350, 2600) : new THREE.Fog(0xb9c9d6, 180, 1250);
+
+// --- Sky, sun and reflections
+const sunDirection = new THREE.Vector3().setFromSphericalCoords(1, THREE.MathUtils.degToRad(52), THREE.MathUtils.degToRad(125));
+const sky = new Sky();
+sky.scale.setScalar(5000);
+Object.assign(sky.material.uniforms.rayleigh, { value: 1.1 });
+Object.assign(sky.material.uniforms.mieCoefficient, { value: 0.004 });
+sky.material.uniforms.sunPosition.value.copy(sunDirection);
+const environment = new THREE.Scene();
+const envGround = new THREE.Mesh(new THREE.CircleGeometry(4000, 32).rotateX(-Math.PI / 2).translate(0, -8, 0), new THREE.MeshBasicMaterial({ color: 0x4a4d48 }));
+environment.add(sky, envGround);
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(environment, 0, 0.1, 6000).texture;
+scene.environmentIntensity = 0.4;
+scene.add(sky);
+
+const sun = new THREE.DirectionalLight(0xfff1dc, 4.2);
+sun.castShadow = true;
+const reach = world.shadowReach;
+const wide = reach > 50;
+sun.shadow.mapSize.setScalar(wide ? 4096 : 2048);
+Object.assign(sun.shadow.camera, { left: -reach, right: reach, top: reach, bottom: -reach, near: 1, far: wide ? 420 : 90 });
+sun.shadow.bias = -0.0004;
+sun.shadow.normalBias = wide ? 0.06 : 0.02;
+scene.add(sun, sun.target);
+
+// --- World and car
+const car = new Vehicle(ALPINE_A110, world.ground, world.obstacles);
+const toStart = () => car.reset(world.start.x, world.start.z, world.start.heading);
+toStart();
+const model = new CarModel(car);
+const skids = new SkidMarks();
+const arrows = new ForceArrows();
+const debris = new Debris((x, z) => world.ground.sample(x, z).height);
+const steam = new Steam();
+scene.add(world.group, model.root, skids.mesh, arrows.group, debris.mesh, steam.group);
+
+const rig = new CameraRig(canvas);
+const audio = new CarAudio();
+
+const options: Option[] = [
+  { label: 'Automatic gearbox', key: 'KeyX', get: () => driver.automatic, set: (on) => { driver.automatic = on; } },
+  { label: 'Traction and stability', key: 'KeyT', get: () => car.tcEnabled, set: (on) => { car.tcEnabled = on; } },
+  { label: 'ABS', key: 'KeyB', get: () => car.absEnabled, set: (on) => { car.absEnabled = on; } },
+  { label: 'Sound', key: 'KeyN', get: () => !audio.muted, set: (on) => { if (on === audio.muted) audio.toggle(); } },
+  { label: 'Tyre force arrows', key: 'KeyF', get: () => arrows.group.visible, set: (on) => { arrows.group.visible = on; } },
+];
+
+const driver = new Driver(car, (code) => {
+  audio.start();
+  const option = options.find((o) => o.key === code);
+  if (option) {
+    option.set(!option.get());
+    hud.toast(`${option.label} ${option.get() ? 'on' : 'off'}`);
+  }
+  switch (code) {
+    case 'KeyC': hud.nextCamera(); break;
+    case 'KeyR': restart(); break;
+    case 'KeyP': repair(); break;
+    case 'KeyV': hud.enlargeMap(); break;
+    case 'KeyG': hud.toggle('telemetry'); break;
+    case 'KeyH': hud.toggle('menu'); break;
+    case 'Escape': hud.escape(); break;
+  }
+});
+const hud = new Hud({ car, driver, rig, world, map: mapName, options, onRepair: repair, onRestart: restart });
+rig.snap(car);
+
+function restart() {
+  toStart();
+  rig.snap(car);
+  skids.clear();
+  world.reset();
+  debris.clear();
+  steam.clear();
+}
+
+function repair() {
+  car.repair();
+  debris.clear();
+  steam.clear();
+  hud.toast('Car repaired');
+}
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight, false);
+  rig.camera.aspect = innerWidth / innerHeight;
+  rig.camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+resize();
+
+function tick(dt: number) {
+  driver.update(dt);
+  car.update(driver.controls, dt);
+  if (car.crash.frameG > 2) {
+    const strength = Math.min(car.crash.frameG / 35, 1);
+    audio.impact(strength);
+    if (strength > 0.15) debris.burst(car.crash.point, car.velocity, strength);
+  }
+  car.crash.frameG = 0;
+  debris.update(dt);
+  steam.update(car, dt);
+  world.update(car.position, car.orientation, car.velocity, dt);
+  skids.update(car);
+  if (car.position.y < -4) {
+    restart();
+    hud.toast('Into the Seine! Back to the start');
+  }
+}
+
+let last = performance.now();
+function frame(now: number) {
+  const dt = Math.min((now - last) / 1000, 0.1);
+  last = now;
+  tick(dt);
+  model.update(driver.controls.brake);
+  arrows.update(car);
+  audio.update(car);
+  rig.update(car, dt);
+  // A wide shadow area sits mostly ahead of the camera. It moves in whole steps so edges do not shimmer.
+  const middle = sun.target.position.copy(car.position);
+  if (wide) {
+    const ahead = rig.camera.getWorldDirection(new THREE.Vector3()).setY(0).normalize();
+    middle.addScaledVector(ahead, reach * 0.55);
+    const turn = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().lookAt(sunDirection, new THREE.Vector3(), new THREE.Vector3(0, 1, 0)));
+    const texel = (2 * reach) / sun.shadow.mapSize.x;
+    middle.applyQuaternion(turn.clone().invert());
+    middle.set(Math.round(middle.x / texel) * texel, Math.round(middle.y / texel) * texel, middle.z).applyQuaternion(turn);
+  }
+  sun.position.copy(middle).addScaledVector(sunDirection, wide ? 210 : 45);
+  sky.position.copy(rig.camera.position);
+  hud.update(dt);
+  renderer.render(scene, rig.camera);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+status.remove();
+
+// Handle for poking at the simulation from the console during development
+if (import.meta.env.DEV) Object.assign(window, { game: { hud, car, driver, rig, tick, world, renderer, scene, restart } });

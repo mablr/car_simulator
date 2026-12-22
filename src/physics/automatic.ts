@@ -1,0 +1,30 @@
+import type { Vehicle } from './vehicle';
+import { lerp, RPM } from './util';
+
+/** Automatic gear selection from road speed and throttle. */
+export class AutoShifter {
+  private cooldown = 0;
+
+  update(car: Vehicle, throttle: number, brake: number, dt: number) {
+    this.cooldown -= dt;
+    const d = car.drivetrain;
+    if (d.gear < 1 || d.shifting || this.cooldown > 0) return;
+
+    // Use road speed rather than wheel speed so wheelspin does not trigger a shift.
+    const rpmIn = (gear: number) => (car.forwardSpeed / car.spec.rear.tire.radius) * d.ratio(gear) * RPM;
+    const { redlineRpm } = car.spec.engine;
+    const demand = Math.max(throttle, brake * 0.5);
+    const up = lerp(2500, redlineRpm - 100, demand);
+    const down = lerp(1300, redlineRpm * 0.55, demand);
+    const rpm = rpmIn(d.gear);
+
+    const limiting = d.engine.limiting && rpm > redlineRpm * 0.8;
+    if ((rpm > up || limiting) && d.gear < d.spec.gears.length && brake < 0.1) {
+      d.shiftTo(d.gear + 1);
+      this.cooldown = 0.6;
+    } else if (rpm < down && d.gear > 1 && rpmIn(d.gear - 1) < up * 0.92) {
+      d.shiftTo(d.gear - 1);
+      this.cooldown = 0.35;
+    }
+  }
+}
