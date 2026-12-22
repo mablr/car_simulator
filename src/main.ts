@@ -54,11 +54,16 @@ sky.material.uniforms.sunPosition.value.copy(sunDirection);
 const environment = new THREE.Scene();
 const envGround = new THREE.Mesh(new THREE.CircleGeometry(4000, 32).rotateX(-Math.PI / 2).translate(0, -8, 0), new THREE.MeshBasicMaterial({ color: 0x4a4d48 }));
 environment.add(sky, envGround);
+// The sun's disc is too bright for the format reflections are stored in. iPhones turn it into infinity,
+// and everything facing the sun black, so the sun lamp below provides that light instead.
+Object.assign(sky.material.uniforms.showSunDisc, { value: 0 });
 scene.environment = new THREE.PMREMGenerator(renderer).fromScene(environment, 0, 0.1, 6000).texture;
+Object.assign(sky.material.uniforms.showSunDisc, { value: 1 });
 scene.environmentIntensity = 0.4;
 scene.add(sky);
 
-const sun = new THREE.DirectionalLight(0xfff1dc, 4.2);
+const sun = new THREE.DirectionalLight(new THREE.Color(1, 0.945, 0.871), 10.6);
+sun.shadow.intensity = 0.38; // the open sky keeps shadows light
 sun.castShadow = true;
 const reach = world.shadowReach;
 const wide = reach > 50;

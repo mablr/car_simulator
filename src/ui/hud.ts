@@ -144,7 +144,6 @@ export class Hud {
         <section>
           <h2>Driving</h2>
           <dl class="keys for-touch">
-            <dt>Gentle pedal</dt><dd>Press it lower down</dd>
             <dt>Reverse</dt><dd>Hold brake when stopped</dd>
             <dt>Look around</dt><dd>Drag the view</dd>
             <dt>Zoom</dt><dd>Pinch the view</dd>

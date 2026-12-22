@@ -1,12 +1,12 @@
 import { clamp } from '../physics/util';
 
-export const STEERING = { slide: 'Slide', buttons: 'Buttons', tilt: 'Tilt' } as const;
+export const STEERING = { buttons: 'Buttons', slide: 'Slide', tilt: 'Tilt' } as const;
 export type Steering = keyof typeof STEERING;
 
 export const HINTS: Record<Steering, string> = {
-  slide: 'Slide your left thumb to steer. Pedals are on the right.',
-  buttons: 'Steer with the arrows on the left. Pedals are on the right.',
-  tilt: 'Turn the device like a steering wheel. Brake left, accelerate right.',
+  buttons: 'Steer with the arrows on the left, go and brake on the right.',
+  slide: 'Slide your left thumb to steer, go and brake on the right.',
+  tilt: 'Turn the device like a steering wheel. Go on the right, brake on the left.',
 };
 
 const STORE = 'car-simulator-steering';
@@ -49,7 +49,7 @@ interface Finger {
 /** On-screen controls. They appear with the first touch and make way for a keyboard. */
 export class Touch {
   readonly state = { gas: 0, brake: 0, handbrake: 0, steer: 0, analog: false };
-  steering: Steering = 'slide';
+  steering: Steering = 'buttons';
   shown = false;
   onShift = (_step: number) => {};
   onChange = () => {};
@@ -70,8 +70,8 @@ export class Touch {
       <div id="t-steer" data-on="steer"><div class="slide"><i></i></div><b class="left">${arrow('m15 5-7 7 7 7')}</b><b class="right">${arrow('m9 5 7 7-7 7')}</b></div>
       <div id="t-gears"><b data-shift="-1">−</b><b data-shift="1">+</b></div>
       <b id="t-handbrake" data-on="handbrake">Hand&shy;brake</b>
-      <b id="t-brake" data-on="pedals"><span>Brake</span></b>
-      <b id="t-gas" data-on="pedals"><span>Gas</span></b>`;
+      <b id="t-brake" data-on="pedals" aria-label="Brake and reverse">${arrow('m5 9 7 7 7-7')}</b>
+      <b id="t-gas" data-on="pedals" aria-label="Accelerate">${arrow('m5 15 7-7 7 7')}</b>`;
     document.getElementById('hud')!.before(this.root);
     for (const n of this.root.querySelectorAll<HTMLElement>('[id]')) this.nodes[n.id.slice(2)] = n;
 
@@ -151,7 +151,7 @@ export class Touch {
       this.onChange();
     } catch {
       this.listening = false;
-      return this.giveUp('Tilt needs access to motion. Steering by sliding instead');
+      return this.giveUp('Tilt needs access to motion. Steering by buttons instead');
     }
     addEventListener('deviceorientation', (e) => {
       if (e.beta === null || e.gamma === null) return;
@@ -165,13 +165,13 @@ export class Touch {
   private checkSensor() {
     clearTimeout(this.check);
     this.check = setTimeout(() => {
-      if (!this.sensed) this.giveUp('This device does not report tilt. Steering by sliding instead');
+      if (!this.sensed) this.giveUp('This device does not report tilt. Steering by buttons instead');
     }, 1500);
   }
 
   private giveUp(text: string) {
     if (this.steering !== 'tilt') return;
-    this.choose('slide');
+    this.choose('buttons');
     this.onProblem(text);
   }
 
@@ -198,19 +198,16 @@ export class Touch {
           nodes.steer.style.setProperty('--y', `${f.y}px`);
         }
       } else {
-        // The thumb may roll from one pedal to the other. Low on a pedal is a light foot.
+        // The thumb may roll from one button to the other without lifting
         const [gas, brake] = [nodes.gas, nodes.brake].map((n) => n.getBoundingClientRect());
-        const onGas = Math.abs(f.x - gas.left - gas.width / 2) < Math.abs(f.x - brake.left - brake.width / 2);
-        const box = onGas ? gas : brake;
-        const press = clamp(0.3 + (1.4 * (box.bottom - f.y)) / box.height, 0.3, 1);
-        if (onGas) state.gas = Math.max(state.gas, press);
-        else state.brake = Math.max(state.brake, press);
+        if (Math.abs(f.x - gas.left - gas.width / 2) < Math.abs(f.x - brake.left - brake.width / 2)) state.gas = 1;
+        else state.brake = 1;
       }
     }
     if (this.steering === 'tilt' && this.shown) Object.assign(state, { steer: this.tilted, analog: true });
 
-    nodes.gas.style.setProperty('--press', String(state.gas));
-    nodes.brake.style.setProperty('--press', String(state.brake));
+    nodes.gas.classList.toggle('on', state.gas > 0);
+    nodes.brake.classList.toggle('on', state.brake > 0);
     nodes.handbrake.classList.toggle('on', state.handbrake > 0);
     nodes.steer.dataset.way = state.steer > 0 ? 'left' : state.steer < 0 ? 'right' : '';
     nodes.steer.classList.toggle('held', thumb);
