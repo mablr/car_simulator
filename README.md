@@ -42,7 +42,9 @@ Every push to `master` is tested, built and published to GitHub Pages by `.githu
 | `src/render/cameras.ts` | Chase camera with mouse look, bonnet and wheel views |
 | `src/ui/hud.ts`, `minimap.ts` | Low bar, panes and menu; minimap, drawn from each map's `chart` |
 | `src/main.ts` | Start-up, main loop, and the list of options with their keys |
-| `src/render/`, `src/audio.ts`, `src/input.ts` | Other visuals, sound, controls |
+| `src/audio/voice.ts` | All sound, computed sample by sample: cylinder pulses through exhaust and intake, turbo, tyres, wind, crashes. No recordings |
+| `src/audio/worklet.ts`, `carAudio.ts` | Run that in the browser's audio thread and feed it the car's state |
+| `src/render/`, `src/input.ts` | Other visuals, controls |
 
 Car axes: +X left, +Y up, +Z forward. SI units throughout. On the city map +X is west and +Z is north.
 

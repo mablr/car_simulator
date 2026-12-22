@@ -8,7 +8,7 @@ export class Engine {
   /** Air charge actually in the cylinders after intake lag, 0..1 */
   charge = 0;
   /** Charge the turbo can supply at once, 0..1 */
-  private boost = 0;
+  boost = 0;
   /** Net crank torque produced this step, Nm */
   torque = 0;
   limiting = false;

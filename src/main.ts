@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { Sky } from 'three/addons/objects/Sky.js';
-import { CarAudio } from './audio';
+import { CarAudio } from './audio/carAudio';
 import { Driver } from './input';
 import { ALPINE_A110 } from './physics/carSpec';
 import { Vehicle } from './physics/vehicle';
