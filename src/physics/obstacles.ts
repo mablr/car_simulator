@@ -18,6 +18,11 @@ export class Obstacle {
   broken: Vector3 | null = null;
   awake = false;
   private quiet = 0;
+  protected readonly maxSpin: number = 40;
+  /** Steady loss of spin, rad/s² */
+  protected readonly rollingLoss: number = 0;
+  /** Air drag per metre travelled: 0.5 x density x area / mass */
+  airDrag = 0;
   private readonly home: { position: Vector3; rotation: Quaternion };
   private readonly inertia: number;
 
@@ -128,19 +133,23 @@ export class Obstacle {
     this.spin.addScaledVector(point.clone().sub(this.position).cross(force), dt / this.inertia);
   }
 
+  /** Points that touch the ground and other things, world */
+  protected corners() {
+    const h = this.extent;
+    return Array.from({ length: 8 }, (_, i) =>
+      new Vector3(i & 1 ? h.x : -h.x, i & 2 ? h.y : -h.y, i & 4 ? h.z : -h.z).applyQuaternion(this.rotation).add(this.position),
+    );
+  }
+
   /** Tumble under gravity, resting on its corners and bumping into `others`. */
   step(ground: Ground, others: Obstacle[], dt: number) {
     if (!this.awake) return;
     this.velocity.y -= G * dt;
-    const h = this.extent;
     const k = this.mass * 1500;
     const c = this.mass * 14;
     const normal = new Vector3();
     const quiet = this.quiet;
-    for (let i = 0; i < 8; i++) {
-      const p = new Vector3(i & 1 ? h.x : -h.x, i & 2 ? h.y : -h.y, i & 4 ? h.z : -h.z)
-        .applyQuaternion(this.rotation)
-        .add(this.position);
+    for (const p of this.corners()) {
       // Slightly inside the corner, so faces that line up exactly still meet
       const inner = p.clone().lerp(this.position, 0.04);
       for (const o of others) {
@@ -165,7 +174,9 @@ export class Obstacle {
       this.velocity.addScaledVector(f, dt / this.mass);
       this.spin.addScaledVector(p.sub(this.position).cross(f), dt / this.inertia);
     }
-    this.spin.multiplyScalar(1 - 0.4 * dt).clampLength(0, 40);
+    this.spin.multiplyScalar(1 - 0.4 * dt).clampLength(0, this.maxSpin);
+    if (this.rollingLoss) this.spin.setLength(Math.max(0, this.spin.length() - this.rollingLoss * dt));
+    this.velocity.divideScalar(1 + this.airDrag * this.velocity.length() * dt);
     this.position.addScaledVector(this.velocity, dt);
     const w = this.spin;
     const q = this.rotation;

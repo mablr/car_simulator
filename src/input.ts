@@ -37,13 +37,13 @@ export class Driver {
 
   update(dt: number) {
     const { car, controls: c } = this;
-    const down = (...codes: string[]) => codes.some((k) => this.keys.has(k));
+    const down = (code: string) => this.keys.has(code);
     const pad = [...(navigator.getGamepads?.() ?? [])].find((p) => p?.connected && p.mapping === 'standard');
 
-    let gas = down('ArrowUp', 'KeyW') ? 1 : 0;
-    let brake = down('ArrowDown', 'KeyS') ? 1 : 0;
+    let gas = down('ArrowUp') ? 1 : 0;
+    let brake = down('ArrowDown') ? 1 : 0;
     let handbrake = down('Space') ? 1 : 0;
-    const keySteer = (down('ArrowLeft', 'KeyA') ? 1 : 0) - (down('ArrowRight', 'KeyD') ? 1 : 0);
+    const keySteer = (down('ArrowLeft') ? 1 : 0) - (down('ArrowRight') ? 1 : 0);
     let steer = keySteer;
     let analog = false;
     if (pad) {

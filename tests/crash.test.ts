@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { ALPINE_A110 } from '../src/physics/carSpec';
 import { FLAT } from '../src/physics/ground';
 import { Obstacle, ObstacleSet } from '../src/physics/obstacles';
+import { PANELS } from '../src/physics/parts';
 import { Vehicle, type Controls } from '../src/physics/vehicle';
 
 const idle: Controls = { throttle: 0, brake: 0, steer: 0, handbrake: 0 };
@@ -177,5 +178,74 @@ describe('repair', () => {
       car.step({ ...idle, throttle: 1 }, 0.001);
     }
     expect(car.speed * 3.6).toBeGreaterThan(95);
+  });
+});
+
+describe('parts tearing off', () => {
+  const names = (car: Vehicle) => car.parts.loose.map((p) => (p.kind === 'wheel' ? `wheel ${p.index}` : PANELS[p.index].name));
+
+  it('takes harder hits to lose bigger parts', () => {
+    expect(names(crash(30, wall()).car)).toEqual([]);
+    expect(names(crash(56, wall()).car)).toEqual(['front bumper']);
+    const fast = names(crash(100, wall()).car);
+    expect(fast).toContain('bonnet');
+    expect(fast.some((n) => n.startsWith('wheel'))).toBe(false);
+    const wreck = names(crash(150, wall()).car);
+    expect(wreck).toEqual(expect.arrayContaining(['wheel 0', 'wheel 1', 'left wing']));
+    expect(wreck).not.toContain('wheel 2');
+  });
+
+  it('an offset hit tears off the wheel on that side only', () => {
+    expect(crash(110, wall(1.6, 1.4)).car.damage.wheels.map((w) => w.lost)).toEqual([true, false, false, false]);
+  });
+
+  it('leaves the car on its brake discs, and every part ends up asleep on the road', () => {
+    const { car } = crash(180, wall());
+    for (let i = 0; i < 40000 && car.parts.loose.some((p) => p.body.awake); i++) car.step(idle, 0.001);
+    for (const { body } of car.parts.loose) {
+      expect(body.awake).toBe(false);
+      expect(body.position.y).toBeGreaterThan(0);
+      expect(body.position.y).toBeLessThan(0.5);
+      expect(body.position.distanceTo(car.position)).toBeLessThan(150);
+    }
+    expect(car.speed).toBeLessThan(0.1);
+    expect(car.position.y).toBeGreaterThan(0.2);
+    expect(car.position.y).toBeLessThan(0.45);
+  });
+
+  it('a wall lifts the tail, more so at speed, without somersaults', () => {
+    const lift = (kmh: number) => {
+      const car = new Vehicle(ALPINE_A110, FLAT, new ObstacleSet([wall()]));
+      coast(car, kmh);
+      let top = 0;
+      let lean = 1;
+      for (let i = 0; i < 3000; i++) {
+        car.step(idle, 0.001);
+        top = Math.max(top, car.hubPosition(car.wheels[2]).applyQuaternion(car.orientation).add(car.position).y - 0.323);
+        lean = Math.min(lean, new Vector3(0, 1, 0).applyQuaternion(car.orientation).y);
+      }
+      expect(lean).toBeGreaterThan(0.7);
+      return top;
+    };
+    const [town, road, motorway] = [30, 100, 180].map(lift);
+    expect(town).toBeLessThan(0.05);
+    expect(road).toBeGreaterThan(0.05);
+    expect(motorway).toBeGreaterThan(road);
+    expect(motorway).toBeLessThan(0.7);
+  });
+
+  it('repair puts everything back, standing on the road', () => {
+    const { car } = crash(180, wall());
+    car.repair();
+    expect(car.parts.loose).toEqual([]);
+    expect(car.damage.wheels.some((w) => w.lost)).toBe(false);
+    let top = 0;
+    for (let i = 0; i < 2000; i++) {
+      car.step({ ...idle, brake: 1 }, 0.001);
+      top = Math.max(top, car.position.y);
+    }
+    expect(top).toBeLessThan(0.6);
+    expect(car.wheels.every((w) => w.onGround)).toBe(true);
+    expect(car.speed).toBeLessThan(0.1);
   });
 });

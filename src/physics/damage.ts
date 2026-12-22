@@ -9,8 +9,14 @@ export interface WheelDamage {
   toe: number;
   camber: number;
   punctured: boolean;
+  /** How much of a flat tyre still hangs on the rim, 1 = all, 0 = bare rim */
+  carcass: number;
+  /** How much lower a flat tyre runs, m */
+  sag: number;
   /** Drag from the wheel rubbing on crushed bodywork, Nm */
   rub: number;
+  /** Torn off the car */
+  lost: boolean;
 }
 
 /** Works out what the crushed bodywork has done to the parts behind it. */
@@ -25,7 +31,7 @@ export class Damage {
   private seen = 0;
 
   constructor(private readonly body: Bodywork, private readonly hubs: Vector3[]) {
-    this.wheels = hubs.map(() => ({ offset: new Vector3(), toe: 0, camber: 0, punctured: false, rub: 0 }));
+    this.wheels = hubs.map(() => ({ offset: new Vector3(), toe: 0, camber: 0, punctured: false, carcass: 1, sag: 0, rub: 0, lost: false }));
   }
 
   /** Share of full power the engine can still make */
@@ -73,8 +79,9 @@ export class Damage {
     this.temperature = 90;
     for (const w of this.wheels) {
       w.offset.set(0, 0, 0);
-      w.toe = w.camber = w.rub = 0;
-      w.punctured = false;
+      w.toe = w.camber = w.rub = w.sag = 0;
+      w.carcass = 1;
+      w.punctured = w.lost = false;
     }
   }
 }

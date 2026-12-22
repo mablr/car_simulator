@@ -6,8 +6,8 @@ import { ALPINE_A110 } from './physics/carSpec';
 import { Vehicle } from './physics/vehicle';
 import { CameraRig } from './render/cameras';
 import { CarModel } from './render/carModel';
-import { Debris, ForceArrows, SkidMarks, Steam } from './render/effects';
-import { Hud, type Option } from './ui/hud';
+import { Debris, ForceArrows, Shreds, SkidMarks, Steam } from './render/effects';
+import { Hud, NAMES, type Option } from './ui/hud';
 import { Touch } from './ui/touch';
 import { City } from './world/city';
 import type { World } from './world/kit';
@@ -80,9 +80,11 @@ toStart();
 const model = new CarModel(car);
 const skids = new SkidMarks();
 const arrows = new ForceArrows();
-const debris = new Debris((x, z) => world.ground.sample(x, z).height);
+const heightAt = (x: number, z: number) => world.ground.sample(x, z).height;
+const debris = new Debris(heightAt);
+const shreds = new Shreds(heightAt);
 const steam = new Steam();
-scene.add(world.group, model.root, skids.mesh, arrows.group, debris.mesh, steam.group);
+scene.add(world.group, model.root, model.loose, skids.mesh, arrows.group, debris.mesh, shreds.mesh, steam.group);
 
 const rig = new CameraRig(canvas);
 const audio = new CarAudio();
@@ -134,17 +136,20 @@ const hud = new Hud({ car, driver, touch, rig, world, map: mapName, options, onR
 rig.snap(car);
 
 function restart() {
+  if (car.damage.wheels.some((w) => w.lost)) car.repair(); // it could not drive away
   toStart();
   rig.snap(car);
   skids.clear();
   world.reset();
   debris.clear();
+  shreds.clear();
   steam.clear();
 }
 
 function repair() {
   car.repair();
   debris.clear();
+  shreds.clear();
   steam.clear();
   hud.toast('Car repaired');
 }
@@ -157,6 +162,7 @@ function resize() {
 addEventListener('resize', resize);
 resize();
 
+let wheelsLost = 0;
 function tick(dt: number) {
   driver.update(dt);
   car.update(driver.controls, dt);
@@ -166,7 +172,18 @@ function tick(dt: number) {
     if (strength > 0.15) debris.burst(car.crash.point, car.velocity, strength);
   }
   car.crash.frameG = 0;
+  debris.sparks(car, dt);
   debris.update(dt);
+  const burst = shreds.shed(car);
+  shreds.update(dt);
+  for (const i of burst) steam.puff(car.wheels[i].contact, car.velocity);
+  if (burst.length) {
+    audio.tyreBurst();
+    hud.toast(burst.length > 1 ? `${burst.length} tyres burst` : `${NAMES[burst[0]]} tyre burst`);
+  }
+  const lost = car.damage.wheels.filter((w) => w.lost).length;
+  if (lost > wheelsLost) hud.toast(`${lost > 1 ? `${lost} wheels` : 'Wheel'} torn off. Repair to drive on`);
+  wheelsLost = lost;
   steam.update(car, dt);
   world.update(car.position, car.orientation, car.velocity, dt);
   skids.update(car);

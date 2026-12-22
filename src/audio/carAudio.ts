@@ -1,6 +1,6 @@
 import type { Vehicle } from '../physics/vehicle';
 import { clamp } from '../physics/util';
-import { crash } from './voice';
+import { burst, crash } from './voice';
 import workletUrl from './worklet?worker&url';
 
 const VOLUME = 0.8;
@@ -11,6 +11,7 @@ export class CarAudio {
   private master!: GainNode;
   private car?: AudioWorkletNode;
   private crashes: AudioBuffer[] = [];
+  private pop?: AudioBuffer;
   private lastImpact = 0;
   private shifts = 0;
   private shifting = false;
@@ -42,11 +43,13 @@ export class CarAudio {
     wet.gain.value = 0.22;
     this.master.connect(echo).connect(wet).connect(limiter);
 
-    this.crashes = [0, 1, 2].map(() => {
-      const buffer = ctx.createBuffer(1, ctx.sampleRate * 1.2, ctx.sampleRate);
-      buffer.copyToChannel(crash(ctx.sampleRate), 0);
+    const record = (sound: Float32Array<ArrayBuffer>) => {
+      const buffer = ctx.createBuffer(1, sound.length, ctx.sampleRate);
+      buffer.copyToChannel(sound, 0);
       return buffer;
-    });
+    };
+    this.crashes = [0, 1, 2].map(() => record(crash(ctx.sampleRate)));
+    this.pop = record(burst(ctx.sampleRate));
     document.addEventListener('visibilitychange', () => (document.hidden ? ctx.suspend() : ctx.resume()));
     void this.load(ctx);
   }
@@ -77,6 +80,15 @@ export class CarAudio {
     source.start();
   }
 
+  tyreBurst() {
+    if (!this.ctx || !this.pop) return;
+    const source = this.ctx.createBufferSource();
+    source.buffer = this.pop;
+    source.playbackRate.value = 0.92 + Math.random() * 0.16;
+    source.connect(this.master);
+    source.start();
+  }
+
   toggle() {
     this.muted = !this.muted;
     if (this.ctx) this.master.gain.setTargetAtTime(this.muted ? 0 : VOLUME, this.ctx.currentTime, 0.02);
@@ -92,6 +104,7 @@ export class CarAudio {
     for (const w of car.wheels) {
       if (!w.onGround) continue;
       if (w.surface !== 'asphalt') rough += 0.25;
+      rough += 0.6 * w.tire.flat; // thumping along on the rim
       if (w.surface === 'grass') continue;
       skid += clamp((w.tire.rho - 0.85) * 0.6, 0, 1) * clamp(w.tire.slideSpeed / 3, 0, 1) * clamp(w.load / 4000, 0, 1.5);
       slide = Math.max(slide, w.tire.slideSpeed);

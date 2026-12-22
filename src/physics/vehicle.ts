@@ -6,8 +6,9 @@ import { Damage } from './damage';
 import { Drivetrain } from './drivetrain';
 import type { Ground, GroundSample } from './ground';
 import { ObstacleSet, type Obstacle } from './obstacles';
+import { Parts } from './parts';
 import { Tire } from './tire';
-import { clamp, G } from './util';
+import { clamp, G, smoothstep } from './util';
 
 export interface Controls {
   throttle: number; // 0..1
@@ -28,6 +29,10 @@ export class Wheel {
   camber = 0;
   load = 0;
   onGround = false;
+  /** Seconds since the tyre was on something as steep as a kerb */
+  sinceEdge = 1;
+  /** With the tyre or the whole wheel gone: how fast bare metal scrapes over the road, m/s */
+  scrape = 0;
   surface: GroundSample['kind'] = 'asphalt';
   /** World-space contact point and tyre force, for rendering */
   readonly contact = new Vector3();
@@ -45,6 +50,14 @@ export class Wheel {
 }
 
 const FIXED_DT = 1 / 1000;
+/** Bottom of the brake disc below the hub, which a car without that wheel slides on */
+const DISC_RADIUS = 0.15;
+/** Slope that counts as an edge, as the upward part of its normal */
+const EDGE = 0.99;
+/** Share of the sidewall that can be pressed flat before an edge pinches it against the rim */
+const PINCH = 0.62;
+/** Speed straight at a kerb below which a tyre survives it, m/s */
+const KERB_SPEED = 15.5;
 const AIR_DENSITY = 1.2;
 
 /**
@@ -71,6 +84,7 @@ export class Vehicle {
 
   readonly bodywork: Bodywork;
   readonly damage: Damage;
+  readonly parts = new Parts(this);
   /**
    * The latest impact: speed when it began (m/s) and peak deceleration (g).
    * `frameG` is the peak since a listener last set it to 0; `point` is where, in the world.
@@ -139,6 +153,7 @@ export class Vehicle {
     for (const w of this.wheels) {
       w.travel = w.travelRate = 0;
       w.tire.slipX = w.tire.slipY = 0;
+      w.tire.cool();
     }
     this.accumulator = 0;
     this.sinceSearch = 0;
@@ -180,6 +195,12 @@ export class Vehicle {
       const { axle, tire, side, index } = wheel;
       const harm = this.damage.wheels[index];
       const sus = axle.suspension;
+      wheel.scrape = 0;
+      if (harm.lost) {
+        axles.push(new Vector3());
+        this.slideOnHub(wheel, vBody, apply);
+        continue;
+      }
 
       // --- Wheel position and orientation
       const hub = this.hubPosition(wheel);
@@ -198,8 +219,12 @@ export class Vehicle {
       const g = this.ground.sample(hubWorld.x, hubWorld.z);
       const normal = g.normal.clone().applyQuaternion(toBody);
       const clearance = (hubWorld.y - g.height) * g.normal.y;
-      // A flat tyre runs 4 cm lower, on its sidewalls
-      const squash = axle.tire.radius - (harm.punctured ? 0.04 : 0) - clearance;
+      const squash = axle.tire.radius - harm.sag - clearance;
+      const sidewall = axle.tire.radius - axle.tire.rimRadius;
+      wheel.sinceEdge = squash > 0 && g.normal.y < EDGE ? 0 : wheel.sinceEdge + dt;
+      // Worn through, or cut between a kerb and the rim
+      if (tire.wear >= 1 || (!harm.punctured && squash > PINCH * sidewall && wheel.sinceEdge < 0.05 && this.kerbSpeed(hubWorld) > KERB_SPEED)) harm.punctured = true;
+      if (harm.punctured) this.deflate(wheel, sidewall, dt);
       const load =
         squash > 0
           ? Math.max(0, axle.tire.verticalStiffness * squash - axle.tire.verticalDamping * hubVel.dot(normal))
@@ -222,11 +247,13 @@ export class Vehicle {
 
       // --- Tyre
       const inclination = Math.asin(clamp(axis.dot(normal), -1, 1));
-      tire.update(load, vx, vy, this.wheelSpeeds[index], inclination, g.grip * (harm.punctured ? 0.55 : 1), dt);
+      tire.update(load, vx, vy, this.wheelSpeeds[index], inclination, g.grip * (1 - tire.flat * (0.6 - 0.15 * harm.carcass)), dt);
       const f = normal.clone().multiplyScalar(load).addScaledVector(fwd, tire.fx).addScaledVector(lat, tire.fy);
       const rolling =
-        axle.tire.rollingResistance * g.drag * (harm.punctured ? 6 : 1) * load * axle.tire.radius * Math.tanh(this.wheelSpeeds[index] * 2);
-      roadTorque[index] = -tire.fx * axle.tire.radius - rolling;
+        axle.tire.rollingResistance * g.drag * (1 + tire.flat * (9 - 4 * harm.carcass)) * load * tire.radius * Math.tanh(this.wheelSpeeds[index] * 2);
+      roadTorque[index] = -tire.fx * tire.radius - rolling;
+      const speed = Math.hypot(vx, vy);
+      tire.heat(speed, 0.6 * axle.tire.rollingResistance * load * speed, g.kind === 'grass' ? 0.15 : g.grip, dt);
 
       wheel.contact.copy(contact).applyQuaternion(this.orientation).add(this.position);
       wheel.normal.copy(g.normal);
@@ -234,7 +261,7 @@ export class Vehicle {
 
       // --- Springs, dampers, anti-roll bar, bump stops
       const other = wheels[index ^ 1];
-      const bar = sus.antiRollRate * (wheel.travel - other.travel);
+      const bar = this.damage.wheels[other.index].lost ? 0 : sus.antiRollRate * (wheel.travel - other.travel);
       let spring = Math.max(0, wheel.sprungLoad + sus.springRate * wheel.travel);
       const overBump = wheel.travel - sus.bumpTravel;
       if (overBump > 0) spring += 120000 * overBump + 6e6 * overBump * overBump;
@@ -243,9 +270,9 @@ export class Vehicle {
 
       const rate = wheel.travelRate;
       const [slow, fast] = rate > 0 ? [sus.bumpSlow, sus.bumpFast] : [sus.reboundSlow, sus.reboundFast];
-      const speed = Math.abs(rate);
+      const pace = Math.abs(rate);
       const damping =
-        slow * Math.min(speed, sus.kneeVelocity) + fast * Math.max(0, speed - sus.kneeVelocity);
+        slow * Math.min(pace, sus.kneeVelocity) + fast * Math.max(0, pace - sus.kneeVelocity);
 
       const jacking = sideLink * tire.fy + longLink * tire.fx;
       const suspension = spring + bar + Math.sign(rate) * damping;
@@ -271,7 +298,7 @@ export class Vehicle {
     );
     const brakeTorque = wheels.map(
       (x, i) =>
-        this.damage.wheels[i].rub + this.esc.brakes[i] + controls.brake * x.axle.brakeTorque * this.abs.pressure[i] + controls.handbrake * x.axle.handbrakeTorque,
+        (this.damage.wheels[i].lost ? 40 : this.damage.wheels[i].rub) + this.esc.brakes[i] + controls.brake * x.axle.brakeTorque * this.abs.pressure[i] + controls.handbrake * x.axle.handbrakeTorque,
     );
     const before = this.wheelSpeeds.slice();
     const engineSpeedBefore = this.drivetrain.engine.omega;
@@ -313,6 +340,7 @@ export class Vehicle {
 
     // --- Wheel travel, relative to the accelerating body
     for (const wheel of wheels) {
+      if (this.damage.wheels[wheel.index].lost) continue;
       const hub = this.hubPosition(wheel);
       const bodyAccel =
         accel.y + alpha.clone().cross(hub).y + w.clone().cross(w.clone().cross(hub)).y;
@@ -330,6 +358,7 @@ export class Vehicle {
     this.orientation.multiply(dq).normalize();
 
     this.obstacles.step(this.ground, dt);
+    this.parts.step(this.pulse, this.ground, this.obstacles, dt);
   }
 
   /** Hub centre in car axes, including suspension travel and crash damage */
@@ -337,6 +366,57 @@ export class Vehicle {
     return new Vector3(wheel.side * wheel.axle.halfTrack, wheel.hubY + wheel.travel, wheel.axle.z).add(
       this.damage.wheels[wheel.index].offset,
     );
+  }
+
+  /** How fast the car drives straight at the kerb around a point. Brushing along one is harmless. */
+  private kerbSpeed(at: Vector3) {
+    // Averaged over a ring, as a map may draw a slanting kerb in small steps
+    let [x, z] = [0, 0];
+    for (let i = 0; i < 12; i++) {
+      const [dx, dz] = [Math.cos((i * Math.PI) / 6), Math.sin((i * Math.PI) / 6)];
+      const { height } = this.ground.sample(at.x + 0.6 * dx, at.z + 0.6 * dz);
+      x += height * dx;
+      z += height * dz;
+    }
+    return Math.abs(this.velocity.x * x + this.velocity.z * z) / Math.max(Math.hypot(x, z), 1e-6);
+  }
+
+  /** Let the air out, then throw the tyre off the rim in strips as it rolls. */
+  private deflate(wheel: Wheel, sidewall: number, dt: number) {
+    const { tire, index } = wheel;
+    const harm = this.damage.wheels[index];
+    const rolling = Math.abs(this.wheelSpeeds[index]) * tire.radius;
+    // It stays on at walking pace, and is gone after some 300 m at speed
+    harm.carcass = Math.max(0, harm.carcass - (rolling * smoothstep(3, 14, rolling) * dt) / 300);
+    const target = sidewall * (1 - 0.42 * harm.carcass);
+    harm.sag += (target - harm.sag) * (1 - Math.exp(-dt / 0.05));
+    tire.flat += (1 - tire.flat) * (1 - Math.exp(-dt / 0.05));
+    tire.radius = tire.spec.radius - harm.sag;
+    if (harm.carcass < 0.2 && wheel.onGround) wheel.scrape = this.speed;
+  }
+
+  /** A corner that lost its wheel drops onto the brake disc and scrapes along. */
+  private slideOnHub(wheel: Wheel, vBody: Vector3, apply: (f: Vector3, at: Vector3) => void) {
+    wheel.travel = wheel.travelRate = wheel.load = 0;
+    wheel.onGround = false;
+    wheel.force.set(0, 0, 0);
+    wheel.tire.update(0, 0, 0, 0, 0, 0, 0);
+    const toBody = this.orientation.clone().invert();
+    const at = this.hubPosition(wheel).addScaledVector(new Vector3(0, 1, 0).applyQuaternion(toBody), -DISC_RADIUS);
+    wheel.contact.copy(at).applyQuaternion(this.orientation).add(this.position);
+    const g = this.ground.sample(wheel.contact.x, wheel.contact.z);
+    const depth = (g.height - wheel.contact.y) * g.normal.y;
+    if (depth <= 0) return;
+    const n = g.normal.clone().applyQuaternion(toBody);
+    const v = this.angularVelocity.clone().cross(at).add(vBody);
+    const vn = v.dot(n);
+    const push = clamp(220_000 * depth - 7000 * vn, 0, 60_000);
+    v.addScaledVector(n, -vn);
+    wheel.scrape = v.length();
+    wheel.contact.y += depth;
+    wheel.normal.copy(g.normal);
+    wheel.surface = g.kind;
+    apply(n.multiplyScalar(push).addScaledVector(v, (-0.45 * push) / Math.max(wheel.scrape, 0.1)), at);
   }
 
   /** Ackermann geometry: the inside wheel turns more so both roll around the same centre. */
@@ -358,8 +438,9 @@ export class Vehicle {
       this.nearby = this.obstacles.near(this.position, 4);
     }
     const { bodywork, orientation, position } = this;
-    const upright = new Vector3(0, 1, 0).applyQuaternion(orientation).y > 0.6;
     const toBody = orientation.clone().invert();
+    const worldUp = new Vector3(0, 1, 0).applyQuaternion(toBody);
+    const upright = worldUp.y > 0.6;
     const narrow = clamp(Math.pow(27 / Math.max(this.contacts, 1), 0.35), 1, 1.8);
     const normal = new Vector3();
     const at = new Vector3();
@@ -382,6 +463,8 @@ export class Vehicle {
       const recovery = vn > 0.05 ? 0.4 : 1;
       const push = recovery * clamp(spring - Math.min(2500, mass * 8) * vn, 0, spring * 1.3);
       const slide = v.addScaledVector(n, -vn);
+      // Against a wall, crumpled metal shears up and down easily: the tail can rise.
+      if (obstacle && Math.abs(normal.y) < 0.5) slide.addScaledVector(worldUp, -0.9 * slide.dot(worldUp));
       const f = n.multiplyScalar(push).addScaledVector(slide, (-friction * push) / Math.max(slide.length(), 1));
       apply(f, at);
       contacts++;
@@ -470,6 +553,17 @@ export class Vehicle {
   repair() {
     this.bodywork.repair();
     this.damage.repair();
+    this.parts.repair();
+    for (const { tire } of this.wheels) {
+      tire.renew();
+      tire.radius = tire.spec.radius;
+    }
+    // Put the wheels back on top of the road, not through it
+    const sunk = this.wheels.map((w) => {
+      const hub = this.hubPosition(w).applyQuaternion(this.orientation).add(this.position);
+      return this.ground.sample(hub.x, hub.z).height + w.axle.tire.radius - hub.y;
+    });
+    this.position.y += Math.max(0, ...sunk) > 0.05 ? Math.max(...sunk) : 0;
     this.pulse = 0;
     Object.assign(this.crash, { speed: 0, peakG: 0, frameG: 0 });
     this.sinceContact = 1;

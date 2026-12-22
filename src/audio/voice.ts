@@ -294,3 +294,16 @@ export function crash(rate: number) {
   const peak = out.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
   return out.map((v) => v / peak);
 }
+
+/** A tyre letting go: a sharp crack, a boom from the wheel arch and the rest of the air rushing out */
+export function burst(rate: number) {
+  let low = 0;
+  const out = new Float32Array(Math.round(rate * 0.6)).map((_, i) => {
+    const t = i / rate;
+    const hiss = noise();
+    low += (hiss - low) * 0.25;
+    return hiss * Math.exp(-t / 0.006) + 1.6 * low * Math.exp(-t / 0.045) + 0.7 * Math.sin(2 * Math.PI * 85 * t) * Math.exp(-t / 0.05) + 0.1 * hiss * Math.exp(-t / 0.18);
+  });
+  const peak = out.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+  return out.map((v) => v / peak);
+}

@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { PANELS, type LoosePart } from '../physics/parts';
+import type { TireSpec } from '../physics/carSpec';
 import type { Vehicle } from '../physics/vehicle';
 import { smoothstep } from '../physics/util';
 import { Deformer } from './deform';
@@ -13,8 +15,55 @@ const badge = (text: string, color: string, spacing: number, background?: string
     lettering(ctx, text, '600 66px', color, 256 + spacing / 2, 51, background);
   });
 
-/** 18-inch rim, out to the edge of its lip */
-const RIM = 0.236;
+/**
+ * What a burst tyre looks like: collapsed onto the rim, its tread in ragged pieces of different heights.
+ * The pieces are listed in a mixed order, so drawing only the first few leaves random gaps.
+ */
+function tattered(whole: THREE.BufferGeometry, rim: number) {
+  const chunks = 14;
+  const g = whole.clone();
+  const p = g.attributes.position;
+  const noise = (n: number) => Math.abs((Math.sin(n * 127.1) * 43758.5) % 1);
+  for (let i = 0; i < p.count; i++) {
+    const [x, y, z] = [p.getX(i), p.getY(i), p.getZ(i)];
+    const r = Math.hypot(y, z);
+    const piece = Math.floor(((Math.atan2(z, y) / Math.PI + 1) / 2) * chunks * 1.999);
+    const height = 0.4 + 0.45 * noise(piece) + 0.12 * noise(i);
+    const k = r > rim ? (rim + (r - rim) * height) / r : 1;
+    p.setXYZ(i, x * (1 + (r > rim ? 0.3 * noise(piece + 50) : 0)) + (r > rim * 1.1 ? 0.03 * (noise(piece + 9) - 0.5) : 0), y * k, z * k);
+  }
+  const from = g.index!.array.slice();
+  const size = from.length / chunks;
+  for (let c = 0; c < chunks; c++) g.index!.array.set(from.subarray(((c * 5) % chunks) * size, (((c * 5) % chunks) + 1) * size), c * size);
+  g.computeVertexNormals();
+  return g;
+}
+
+const BONNET = curve([[1.12, 0.72], [1.4, 0.66], [1.72, 0.52], [1.9, 0.3], [1.95, 0]]);
+const PANEL = Object.fromEntries(PANELS.map((p, i) => [p.name, i]));
+
+/** Which removable panel a point of the outer skin belongs to, or -1. y = 0 on the road. */
+function panelAt(x: number, y: number, z: number) {
+  const side = x > 0 ? 'left' : 'right';
+  const wide = Math.abs(x);
+  if (y > 0.6 && z > 1.12 && z < 1.95 && wide < BONNET(z)) return PANEL.bonnet;
+  if (y > 0.78 && z < -1.33 && z > -1.86 && wide < 0.58) return PANEL['engine lid'];
+  if (y < 0.47 && z > 1.72) return PANEL['front bumper'];
+  if (y < 0.6 && z < -1.46) return PANEL['rear bumper'];
+  if (wide > 0.76 && y > 0.19 && y < 0.84 && z > -0.42 && z < 0.87) return PANEL[`${side} door`];
+  if (y > 0.47 && z > 0.95 && z < 1.88) return PANEL[`${side} wing`];
+  return -1;
+}
+
+/** Whole details go with the panel they sit on; the skin itself is divided triangle by triangle. */
+function owners(mesh: THREE.Mesh) {
+  const { index, attributes: { position } } = mesh.geometry;
+  const { panel } = mesh.userData as { panel?: number | 'skin' };
+  const list = new Int8Array(index!.count / 3);
+  if (panel !== 'skin') return list.fill(panel ?? -1);
+  const middle = (t: number, get: (i: number) => number) => (get(index!.getX(t * 3)) + get(index!.getX(t * 3 + 1)) + get(index!.getX(t * 3 + 2))) / 3;
+  return list.map((_, t) => panelAt(middle(t, (i) => position.getX(i)), middle(t, (i) => position.getY(i)), middle(t, (i) => position.getZ(i))));
+}
 
 /** Join meshes that look the same: one draw call for each material instead of one for each detail */
 function merged(meshes: THREE.Mesh[]) {
@@ -34,6 +83,7 @@ function merged(meshes: THREE.Mesh[]) {
     }));
     const mesh = new THREE.Mesh(geometry, material);
     mesh.castShadow = castShadow;
+    mesh.userData.owners = Int8Array.from(group.flatMap((m) => [...owners(m)]));
     return mesh;
   });
 }
@@ -42,7 +92,10 @@ export class CarModel {
   /** Moves with the sprung body */
   readonly body = new THREE.Group();
   readonly root = new THREE.Group();
-  private readonly wheels: { hub: THREE.Group; spin: THREE.Group }[] = [];
+  /** Parts torn off, in world axes */
+  readonly loose = new THREE.Group();
+  private readonly shown = new Map<LoosePart, THREE.Object3D>();
+  private readonly wheels: { hub: THREE.Group; spin: THREE.Group; tyre: THREE.Mesh; whole: THREE.BufferGeometry; torn?: THREE.BufferGeometry }[] = [];
   private readonly deformer: Deformer;
   /** Right, left */
   private readonly brakeLights: THREE.MeshStandardMaterial[];
@@ -166,8 +219,7 @@ export class CarModel {
       const k = Math.min(1, Math.abs(x) / 0.8);
       return -0.3 * k * k * smoothstep(0.15, 1.12, z) + 0.26 * k * k * smoothstep(-0.4, -1.62, z);
     });
-    add(skin, paint);
-    add(glasshouse, paint);
+    for (const geo of [skin, glasshouse]) add(geo, paint).userData.panel = 'skin';
 
     // --- Details laid onto the skins
     const views = new Map<View, Projector>();
@@ -181,7 +233,13 @@ export class CarModel {
     const white = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.5 });
     const print = (map: THREE.Texture, metal = 0) => new THREE.MeshStandardMaterial({ map, transparent: true, metalness: metal, roughness: 0.35 });
     const mirrorX = (pts: Point[], s: number) => pts.map(([a, b]): Point => [a * s, b]);
-    const flat = (geo: THREE.BufferGeometry, mat: THREE.Material) => (add(geo, mat).castShadow = false);
+    const flat = (geo: THREE.BufferGeometry, mat: THREE.Material) => {
+      const m = add(geo, mat);
+      m.castShadow = false;
+      const at = geo.boundingBox ?? (geo.computeBoundingBox(), geo.boundingBox!);
+      const { x, y, z } = at.getCenter(new THREE.Vector3());
+      m.userData.panel = panelAt(x, y, z);
+    };
 
     const [screen, rearGlass, sideGlass] = this.windows.map((w) => w.material);
     flat(cabinSide.get('top')!.patch([[0, 1.115], [0.4, 1.06], [0.66, 0.92], [0.735, 0.815], [0.68, 0.66], [0.575, 0.42], [0.5, 0.365], [0.25, 0.42], [0, 0.435], [-0.25, 0.42], [-0.5, 0.365], [-0.575, 0.42], [-0.68, 0.66], [-0.735, 0.815], [-0.66, 0.92], [-0.4, 1.06]], 0.004, { rings: 9, steps: 80 }), screen);
@@ -208,7 +266,7 @@ export class CarModel {
     flat(on('rear').label(0, 0.715, 0.5, 0.075), print(badge('ALPINE', '#e9edf2', 34), 0.5));
     add(new THREE.CylinderGeometry(0.056, 0.056, 0.14, 28, 1, true).rotateX(Math.PI / 2), chrome, 0, 0.335, back + 0.005);
     add(new THREE.CylinderGeometry(0.05, 0.05, 0.02, 28).rotateX(Math.PI / 2), black, 0, 0.335, back + 0.0);
-    for (const x of [-0.42, -0.28, 0.28, 0.42]) add(new THREE.BoxGeometry(0.012, 0.08, 0.16), gloss, x, 0.3, back + 0.085);
+    for (const x of [-0.42, -0.28, 0.28, 0.42]) add(new THREE.BoxGeometry(0.012, 0.08, 0.16), gloss, x, 0.3, back + 0.085).userData.panel = PANEL['rear bumper'];
 
     for (const s of [-1, 1]) {
       const lamp = this.headlights[s > 0 ? 1 : 0];
@@ -248,7 +306,9 @@ export class CarModel {
       mirror.rotation.y = -s * 0.2;
       const glass = add(new THREE.CircleGeometry(1, 24).rotateY(Math.PI), gloss, s * 0.905, 0.94, 0.532);
       glass.scale.set(0.07, 0.045, 1);
-      add(new THREE.BoxGeometry(0.13, 0.022, 0.05), gloss, s * 0.83, 0.888, 0.62).rotation.z = s * 0.35;
+      const arm = add(new THREE.BoxGeometry(0.13, 0.022, 0.05), gloss, s * 0.83, 0.888, 0.62);
+      arm.rotation.z = s * 0.35;
+      for (const m of [mirror, glass, arm]) m.userData.panel = PANEL[s > 0 ? 'left mirror' : 'right mirror'];
 
       // Dark liners inside the wheel arches
       for (const a of arches) {
@@ -261,10 +321,23 @@ export class CarModel {
     add(new THREE.BoxGeometry(1.06, 0.4, 3.5, 6, 1, 24), black, 0, 0.38, 0.12);
     add(new THREE.BoxGeometry(1.6, 0.4, 1.56, 6, 1, 14), black, 0, 0.37, 0.15);
 
+    // --- What shows once panels are gone: bumper beams, radiator, luggage tub, engine, door frames
+    const metal = new THREE.MeshStandardMaterial({ color: 0x8b9096, metalness: 0.8, roughness: 0.45 });
+    const box = (w: number, h: number, d: number, mat: THREE.Material, x: number, y: number, z: number) => add(new THREE.BoxGeometry(w, h, d, 6, 2, 2), mat, x, y, z);
+    box(1.1, 0.1, 0.05, metal, 0, 0.4, 2.06);
+    box(0.8, 0.26, 0.05, black, 0, 0.33, 1.98);
+    box(1.1, 0.1, 0.05, metal, 0, 0.42, -1.8);
+    box(0.62, 0.12, 0.34, metal, 0, 0.75, -1.5);
+    for (const s of [-1, 1]) {
+      box(0.09, 0.1, 0.62, metal, s * 0.42, 0.4, 1.76);
+      box(0.09, 0.1, 0.5, metal, s * 0.42, 0.42, -1.6);
+      box(0.03, 0.07, 1.2, metal, s * 0.79, 0.45, 0.22);
+    }
+
     this.deformer = new Deformer(car.bodywork, spec.cgHeight);
     for (const part of merged(shell.children as THREE.Mesh[])) {
       shell.add(part);
-      this.deformer.bind(part);
+      this.deformer.bind(part, part.userData.owners);
     }
 
     this.root.add(this.body);
@@ -274,18 +347,18 @@ export class CarModel {
       const hub = new THREE.Group();
       const spin = new THREE.Group();
       hub.add(spin);
-      this.buildWheel(spin, hub, w.axle.tire.radius, w.axle.tire.width, w.side, 0.148);
+      const rubber = this.buildWheel(spin, hub, w.axle.tire, w.side, 0.148);
       for (const part of [hub, spin]) part.add(...merged(part.children.filter((c) => c !== spin) as THREE.Mesh[]));
       this.body.add(hub);
-      this.wheels.push({ hub, spin });
+      const tyre = spin.children.find((c) => (c as THREE.Mesh).material === rubber) as THREE.Mesh;
+      this.wheels.push({ hub, spin, tyre, whole: tyre.geometry });
     }
   }
 
-  private buildWheel(spin: THREE.Group, hub: THREE.Group, r: number, width: number, side: number, discR: number) {
-    const rubber = new THREE.MeshStandardMaterial({ color: 0x17181a, roughness: 0.92 });
+  private buildWheel(spin: THREE.Group, hub: THREE.Group, { radius: r, rimRadius: rim, width }: TireSpec, side: number, discR: number) {
+    const rubber = new THREE.MeshStandardMaterial({ color: 0x17181a, roughness: 0.92, side: THREE.DoubleSide });
     const alloy = new THREE.MeshStandardMaterial({ color: 0xb9bdc4, metalness: 0.85, roughness: 0.32, side: THREE.DoubleSide });
     const steel = new THREE.MeshStandardMaterial({ color: 0x85888c, metalness: 0.9, roughness: 0.4 });
-    const rim = RIM;
     const h = width / 2;
     // Lathe runs around Y; rotate so the axle is X.
     const lathe = (pts: Point[]) => new THREE.LatheGeometry(pts.map(([x, y]) => new THREE.Vector2(x, y)), 56).rotateZ(-Math.PI / 2);
@@ -316,6 +389,7 @@ export class CarModel {
     mesh(new THREE.CylinderGeometry(discR, discR, 0.026, 40).rotateZ(Math.PI / 2), steel, spin);
     const caliper = mesh(new THREE.BoxGeometry(0.07, 0.15, 0.08), new THREE.MeshStandardMaterial({ color: 0x1a63c4, roughness: 0.4 }), hub);
     caliper.position.set(side * 0.01, 0.02, -discR * 0.86);
+    return rubber;
   }
 
   update(brake: number) {
@@ -323,16 +397,58 @@ export class CarModel {
     this.root.position.copy(car.position);
     this.root.quaternion.copy(car.orientation);
     car.wheels.forEach((w, i) => {
-      const { hub, spin } = this.wheels[i];
+      const wheel = this.wheels[i];
+      const { hub, spin, tyre } = wheel;
+      const { punctured, carcass } = car.damage.wheels[i];
+      tyre.geometry = punctured ? (wheel.torn ??= tattered(wheel.whole, w.axle.tire.rimRadius)) : wheel.whole;
+      if (punctured) {
+        const all = tyre.geometry.index!.count;
+        tyre.geometry.setDrawRange(0, Math.ceil(carcass * 14) * (all / 14));
+      }
       hub.position.copy(car.hubPosition(w));
       hub.rotation.set(0, w.steerAngle, -w.side * w.camber, 'YXZ');
-      spin.rotation.x = w.spinAngle;
+      if (!car.damage.wheels[i].lost) spin.rotation.set(w.spinAngle, 0, 0);
     });
     if (this.deformer.update()) this.breakParts();
+    this.showLoose();
     this.brakeLights.forEach((m, i) => {
       m.emissiveIntensity = this.lampBroken(i, -1.85) ? 0 : 0.15 + 2.6 * smoothstep(0, 0.1, brake);
     });
     this.reverseLights.emissiveIntensity = car.drivetrain.gear < 0 ? 1.5 : 0;
+  }
+
+  /** Move torn-off parts from the car into the world, and back after a repair. */
+  private showLoose() {
+    const { loose } = this.car.parts;
+    if (loose.length < this.shown.size) {
+      this.shown.forEach((object, part) => {
+        if (part.kind === 'wheel') {
+          const { hub, spin } = this.wheels[part.index];
+          hub.add(spin);
+          spin.position.set(0, 0, 0);
+        } else {
+          for (const piece of object.children) (piece as THREE.Mesh).geometry.dispose();
+        }
+      });
+      this.shown.clear();
+      this.loose.clear();
+      this.deformer.mend();
+    }
+    for (const part of loose) {
+      let object = this.shown.get(part);
+      if (!object) {
+        if (part.kind === 'wheel') {
+          object = this.wheels[part.index].spin;
+        } else {
+          const { cgHeight } = this.car.spec;
+          object = new THREE.Group().add(...this.deformer.cut(part.index, part.centre.clone().setY(part.centre.y + cgHeight)));
+        }
+        this.loose.add(object);
+        this.shown.set(part, object);
+      }
+      object.position.copy(part.body.position);
+      object.quaternion.copy(part.body.rotation);
+    }
   }
 
   private lampBroken(side: number, z: number) {

@@ -6,7 +6,7 @@ import { HINTS, STEERING, type Steering, type Touch } from './touch';
 import type { Vehicle } from '../physics/vehicle';
 import { clamp, G, RPM } from '../physics/util';
 
-const NAMES = ['Front left', 'Front right', 'Rear left', 'Rear right'];
+export const NAMES = ['Front left', 'Front right', 'Rear left', 'Rear right'];
 
 /** Fixed decimals with an explicit sign, and no sign on zero */
 function signed(v: number, digits: number) {
@@ -70,7 +70,7 @@ export class Hud {
   private readonly gforce: CanvasRenderingContext2D;
   private readonly dyno: CanvasRenderingContext2D;
   private readonly trail: [number, number][] = [];
-  private readonly wheelNodes: { state: HTMLElement; load: HTMLElement; loadBar: HTMLElement; travel: HTMLElement; travelBar: HTMLElement; slip: HTMLElement }[];
+  private readonly wheelNodes: { state: HTMLElement; load: HTMLElement; loadBar: HTMLElement; travel: HTMLElement; travelBar: HTMLElement; slip: HTMLElement; heat: HTMLElement; wear: HTMLElement }[];
   private readonly damageNodes: HTMLElement[];
   private pane: Pane | null = null;
   private mapShown = true;
@@ -107,7 +107,9 @@ export class Hud {
             <div class="row"><span>Load</span><span></span></div>
             <div class="track travel"><i></i></div>
             <div class="row"><span>Travel</span><span></span></div>
-            <div class="row"><span>Slip</span><span></span></div></div>`).join('')}
+            <div class="row"><span>Slip</span><span></span></div>
+            <div class="row"><span>Tread, core</span><span></span></div>
+            <div class="row"><span>Worn</span><span></span></div></div>`).join('')}
         </div></section>
         <section class="pair"><dl>
           <dt>Forward</dt><dd id="gx"></dd><dt>Lateral</dt><dd id="gy"></dd>
@@ -149,8 +151,8 @@ export class Hud {
             <dt>Zoom</dt><dd>Pinch the view</dd>
           </dl>
           <dl class="keys for-keys">
-            <dt>Accelerate, brake</dt><dd>${key('KeyW', 'KeyS')} or <kbd>↑</kbd> <kbd>↓</kbd></dd>
-            <dt>Steer</dt><dd>${key('KeyA', 'KeyD')} or <kbd>←</kbd> <kbd>→</kbd></dd>
+            <dt>Accelerate, brake</dt><dd><kbd>↑</kbd> <kbd>↓</kbd></dd>
+            <dt>Steer</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd>
             <dt>Handbrake</dt><dd><kbd>Space</kbd></dd>
             <dt>Shift down, up</dt><dd>${key('KeyQ', 'KeyE')}</dd>
             <dt>Reverse</dt><dd>Hold brake when stopped</dd>
@@ -192,7 +194,7 @@ export class Hud {
     this.wheelNodes = [...this.root.querySelectorAll('.wheel')].map((n) => {
       const bars = n.querySelectorAll<HTMLElement>('.track i');
       const values = n.querySelectorAll<HTMLElement>('.row span:last-child');
-      return { state: n.querySelector<HTMLElement>('.state')!, loadBar: bars[0], travelBar: bars[1], load: values[0], travel: values[1], slip: values[2] };
+      return { state: n.querySelector<HTMLElement>('.state')!, loadBar: bars[0], travelBar: bars[1], load: values[0], travel: values[1], slip: values[2], heat: values[3], wear: values[4] };
     });
     this.damageNodes = [...this.root.querySelectorAll<HTMLElement>('#damage .state')];
 
@@ -247,7 +249,7 @@ export class Hud {
     this.hint();
   }
 
-  /** Show the letters of the player's own keyboard, e.g. Z instead of W on a French one */
+  /** Show the letters of the player's own keyboard, e.g. A instead of Q on a French one */
   private async nameKeys() {
     try {
       const layout = await (navigator as { keyboard?: { getLayoutMap(): Promise<Map<string, string>> } }).keyboard?.getLayoutMap();
@@ -260,7 +262,7 @@ export class Hud {
   private hint() {
     const name = (code: string) => this.root.querySelector(`kbd[data-code="${code}"]`)?.textContent ?? '';
     const n = this.el<HTMLElement>('toast');
-    n.textContent = this.touch.shown ? this.touch.hint : `Drive with the arrow keys or ${['KeyW', 'KeyA', 'KeyS', 'KeyD'].map(name).join('')}. Drag to look around. ${name('KeyH')} for the menu.`;
+    n.textContent = this.touch.shown ? this.touch.hint : `Drive with the arrow keys. Drag to look around. ${name('KeyH')} for the menu.`;
     n.classList.add('show');
     this.toastTimer = Infinity;
   }
@@ -388,7 +390,11 @@ export class Hud {
     if (this.pane !== 'telemetry') return;
     car.wheels.forEach((w, i) => {
       const n = this.wheelNodes[i];
-      const [text, color] = !w.onGround
+      const [text, color] = car.damage.wheels[i].lost
+        ? ['Torn off', 'var(--bad)']
+        : car.damage.wheels[i].punctured
+        ? ['Burst', 'var(--bad)']
+        : !w.onGround
         ? ['In the air', 'var(--bad)']
         : w.tire.rho > 1.25 && w.tire.slideSpeed > 0.5
           ? ['Sliding', 'var(--bad)']
@@ -403,6 +409,9 @@ export class Hud {
       n.travel.textContent = `${signed(w.travel * 1000, 0)} mm`;
       n.travelBar.style.transform = `scaleX(${clamp(travel, -1, 1)})`;
       const angle = (Math.asin(clamp(w.tire.slipY, -1, 1)) * 180) / Math.PI;
+      n.heat.textContent = `${Math.round(w.tire.surface)} / ${Math.round(w.tire.core)} °C`;
+      n.heat.style.color = w.tire.surface > 130 ? 'var(--bad)' : w.tire.surface > 60 ? 'var(--good)' : '';
+      n.wear.textContent = `${Math.round(w.tire.wear * 100)}%`;
       n.slip.textContent = `${Math.abs(w.tire.slipX * 100).toFixed(0)}% / ${Math.abs(angle).toFixed(1)}°`;
     });
 
@@ -427,23 +436,26 @@ export class Hud {
     const { damage, bodywork, crash } = this.car;
     const crush = bodywork.maxCrush();
     const bent = Math.max(...damage.wheels.map((w) => Math.abs(w.toe) + Math.abs(w.camber) + w.rub / 4000));
-    const flat = damage.wheels.filter((w) => w.punctured).length;
+    const flat = damage.wheels.filter((w) => w.punctured && !w.lost).length;
+    const lost = damage.wheels.filter((w) => w.lost).length;
+    const panels = this.car.parts.loose.length - lost;
     const row = (i: number, text: string, level: 0 | 1 | 2) => {
       this.damageNodes[i].textContent = text;
       this.damageNodes[i].dataset.level = String(level);
       this.damageNodes[i].style.setProperty('--c', ['var(--good)', 'var(--warn)', 'var(--bad)'][level]);
     };
-    row(0, crush < 0.005 ? 'Intact' : `Crushed ${Math.round(crush * 100) || '<1'} cm`, crush < 0.005 ? 0 : crush < 0.2 ? 1 : 2);
+    row(0, crush < 0.005 ? 'Intact' : `Crushed ${Math.round(crush * 100) || '<1'} cm${panels ? `, ${panels} off` : ''}`, crush < 0.005 ? 0 : crush < 0.2 ? 1 : 2);
     const power = Math.round(damage.power * 100);
     row(1, power === 0 ? 'Dead' : power > 99 ? 'Full power' : `${power}% power`, power > 99 ? 0 : power > 50 ? 1 : 2);
     const temperature = `${Math.round(damage.temperature)} °C`;
     row(2, damage.leak > 0.02 ? `Leaking, ${temperature}` : temperature, damage.temperature > 112 ? 2 : damage.leak > 0.02 ? 1 : 0);
-    row(3, bent < 0.004 ? 'Straight' : bent < 0.06 ? 'Bent' : 'Badly bent', bent < 0.004 ? 0 : bent < 0.06 ? 1 : 2);
-    row(4, flat ? `${flat} flat` : 'Good', flat ? 2 : 0);
+    row(3, lost ? `${lost} wheel${lost > 1 ? 's' : ''} off` : bent < 0.004 ? 'Straight' : bent < 0.06 ? 'Bent' : 'Badly bent', lost ? 2 : bent < 0.004 ? 0 : bent < 0.06 ? 1 : 2);
+    const wear = Math.max(...this.car.wheels.filter((_, i) => !damage.wheels[i].lost).map((w) => w.tire.wear), 0);
+    row(4, flat ? `${flat} burst` : wear < 0.05 ? 'Good' : `${Math.round(wear * 100)}% worn`, flat ? 2 : wear < 0.3 ? 0 : wear < 0.75 ? 1 : 2);
     this.el<HTMLElement>('impact').textContent = crash.peakG
       ? `Last impact: ${Math.round(crash.speed * 3.6)} km/h, ${crash.peakG.toFixed(crash.peakG < 10 ? 1 : 0)} g`
       : 'No impact yet';
-    const intact = crush === 0 && !crash.peakG;
+    const intact = crush === 0 && !crash.peakG && !flat && wear < 0.01;
     for (const id of ['repair', 'menu-repair']) this.el<HTMLButtonElement>(id).disabled = intact;
     // The worst of the five shows as a dot on the bar
     const worst = Math.max(...this.damageNodes.map((n) => Number(n.dataset.level)));

@@ -4,6 +4,10 @@ import type { Bodywork } from '../physics/bodywork';
 const NEIGHBOURS = 8;
 
 interface Skin {
+  /** Which removable panel each triangle belongs to, and the full list of triangles */
+  owners: Int8Array;
+  index: ArrayLike<number>;
+  material: THREE.Material;
   geometry: THREE.BufferGeometry;
   rest: Float32Array;
   normals: Float32Array;
@@ -19,7 +23,7 @@ export class Deformer {
   constructor(private readonly body: Bodywork, private readonly cgHeight: number) {}
 
   /** Tie each vertex of a mesh, which must sit untransformed in the shell, to its nearest nodes. */
-  bind(mesh: THREE.Mesh) {
+  bind(mesh: THREE.Mesh, owners: Int8Array) {
     const { geometry } = mesh;
     mesh.frustumCulled = false;
 
@@ -54,7 +58,7 @@ export class Deformer {
         nodes[i * NEIGHBOURS + k] = near[k];
       }
     }
-    this.skins.push({ geometry, rest, normals: (geometry.attributes.normal.array as Float32Array).slice(), nodes, weights });
+    this.skins.push({ geometry, rest, normals: (geometry.attributes.normal.array as Float32Array).slice(), nodes, weights, owners, index: geometry.index!.array.slice(), material: mesh.material as THREE.Material });
   }
 
   /** Returns true when the shape changed. */
@@ -98,5 +102,46 @@ export class Deformer {
       position.needsUpdate = true;
     }
     return true;
+  }
+
+  /** Cut a panel out of the bodywork as it is now. The pieces are placed relative to `centre` (shell axes). */
+  cut(panel: number, centre: THREE.Vector3) {
+    const pieces: THREE.Mesh[] = [];
+    for (const { geometry, owners, material } of this.skins) {
+      if (!owners.includes(panel)) continue;
+      const index = geometry.index!;
+      const moved = new Map<number, number>();
+      const faces: number[] = [];
+      for (let t = 0; t < owners.length; t++) {
+        if (owners[t] !== panel) continue;
+        for (let k = t * 3; k < t * 3 + 3; k++) {
+          const v = index.getX(k);
+          if (!moved.has(v)) moved.set(v, moved.size);
+          faces.push(moved.get(v)!);
+          index.setX(k, 0); // a triangle without area is not drawn
+        }
+      }
+      index.needsUpdate = true;
+      const piece = new THREE.BufferGeometry();
+      for (const [name, from] of Object.entries(geometry.attributes) as [string, THREE.BufferAttribute][]) {
+        const to = new Float32Array(moved.size * from.itemSize);
+        for (const [v, i] of moved) for (let c = 0; c < from.itemSize; c++) to[i * from.itemSize + c] = from.getComponent(v, c);
+        piece.setAttribute(name, new THREE.BufferAttribute(to, from.itemSize));
+      }
+      piece.setIndex(faces);
+      piece.translate(-centre.x, -centre.y, -centre.z);
+      const mesh = new THREE.Mesh(piece, material);
+      mesh.castShadow = true;
+      pieces.push(mesh);
+    }
+    return pieces;
+  }
+
+  /** Put every panel back. */
+  mend() {
+    for (const { geometry, index } of this.skins) {
+      (geometry.index!.array as Uint32Array).set(index);
+      geometry.index!.needsUpdate = true;
+    }
   }
 }

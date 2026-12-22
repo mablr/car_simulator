@@ -42,7 +42,8 @@ export class Bodywork {
     for (let i = -4; i <= 4; i++) {
       const x = i * 0.19;
       const k = Math.abs(i) / 4;
-      for (const y of [0.22, 0.38, 0.54]) add(x, y, 2.235 - 0.25 * k ** 2.6, 2500, 22500, 0.62, y < 0.3 && Math.abs(i) === 4);
+      // The rails and bumper beam that carry a head-on hit sit low; what is above them is mostly sheet
+      for (const [y, share] of [[0.22, 1.7], [0.38, 1], [0.54, 0.3]]) add(x, y, 2.235 - 0.25 * k ** 2.6, 2500, 22500 * share, 0.62, y < 0.3 && Math.abs(i) === 4);
       for (const y of [0.28, 0.53, 0.78]) add(x, y, -1.945 + 0.2 * k ** 2.4, 2400, 24000, 0.6, y < 0.3 && Math.abs(i) === 4);
     }
     for (const s of [1, -1]) {
@@ -65,7 +66,9 @@ export class Bodywork {
       for (const [z, y] of [[-1.7, 0.88], [-1.4, 0.92]]) add(x, y - drop / 2, z, 1900, 31000, 0.3);
     }
     // Core: a ring with cross-members, spaced tighter than the thinnest pole
-    const core = (x: number, z: number) => add(x, 0.5, z, 70000, 1250000, 0.15, false, true);
+    // It sits low, in the floor and its rails: a head-on hit pushes below the centre of gravity,
+    // which dips the nose and lifts the tail.
+    const core = (x: number, z: number) => add(x, 0.34, z, 70000, 1250000, 0.15, false, true);
     for (let x = -0.5; x <= 0.51; x += 0.125) {
       // Front bulkhead, floor cross-members, engine
       for (const z of [1.1, 0.8, 0.5, 0.1, -0.4, -0.7, -1, -1.25]) core(x, z);

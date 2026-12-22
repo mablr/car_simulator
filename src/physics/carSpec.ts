@@ -27,6 +27,8 @@ export interface SuspensionSpec {
 
 export interface TireSpec {
   radius: number;
+  /** Out to the lip of the rim, which is what is left without a tyre */
+  rimRadius: number;
   width: number;
   verticalStiffness: number;
   verticalDamping: number;
@@ -149,6 +151,7 @@ export const ALPINE_A110: CarSpec = {
     },
     tire: {
       radius: 0.311,
+      rimRadius: 0.236,
       width: 0.205,
       verticalStiffness: 215000,
       verticalDamping: 450,
@@ -189,6 +192,7 @@ export const ALPINE_A110: CarSpec = {
     },
     tire: {
       radius: 0.323,
+      rimRadius: 0.236,
       width: 0.235,
       verticalStiffness: 240000,
       verticalDamping: 450,
