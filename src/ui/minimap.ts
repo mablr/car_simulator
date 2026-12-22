@@ -12,6 +12,8 @@ export class Minimap {
   private readonly pxPerM: number;
   private scale = 0.9;
   large = false;
+  /** Point picked on the large map */
+  pin: { x: number; z: number } | null = null;
 
   constructor(private readonly canvas: HTMLCanvasElement, private readonly chart: Chart, private readonly car: Vehicle) {
     this.ctx = canvas.getContext('2d')!;
@@ -32,6 +34,25 @@ export class Minimap {
     const [x0, z0, x1, z1] = this.chart.bounds;
     const s = Math.min(width / (x1 - x0), height / (z1 - z0));
     return [Math.round((x1 - x0) * s), Math.round((z1 - z0) * s)];
+  }
+
+  /** The large map's scale and middle, px */
+  private get view() {
+    const [w, h] = [this.canvas.clientWidth, this.canvas.clientHeight];
+    const [x0, z0, x1, z1] = this.chart.bounds;
+    return { w, h, scale: Math.min(w / (x1 - x0), h / (z1 - z0)), mx: (x0 + x1) / 2, mz: (z0 + z1) / 2 };
+  }
+
+  /** World position of a point on the large map */
+  worldAt(px: number, py: number) {
+    const { w, h, scale, mx, mz } = this.view;
+    return { x: mx - (px - w / 2) / scale, z: mz - (py - h / 2) / scale };
+  }
+
+  /** Where a world position is on the large map */
+  screenAt(x: number, z: number) {
+    const { w, h, scale, mx, mz } = this.view;
+    return { x: w / 2 - (x - mx) * scale, y: h / 2 - (z - mz) * scale, w, h };
   }
 
   draw(dt: number) {
@@ -101,6 +122,17 @@ export class Minimap {
       ctx.fillStyle = '#ff8a5c';
       ctx.font = `700 11px ${FONT}`;
       ctx.fillText('N', nx, ny + 0.5);
+    }
+
+    if (large && this.pin) {
+      const [px, py] = at(this.pin.x, this.pin.z);
+      ctx.beginPath();
+      ctx.arc(px, py, 7, 0, 7);
+      ctx.fillStyle = '#ff6a3d';
+      ctx.fill();
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 3;
+      ctx.stroke();
     }
 
     const [ax, ay] = at(car.position.x, car.position.z);

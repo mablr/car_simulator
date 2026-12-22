@@ -35,6 +35,10 @@ export interface World {
   readonly chart: Chart;
   /** Whether the car has fallen out of the world */
   lost(at: THREE.Vector3): boolean;
+  /** Centre lines, x and z in turn. A map without any is open ground. */
+  readonly streets?: { n: string; p: number[] }[];
+  /** Whether the car may be put down at a point, or with `country` at least drive there; anywhere if missing */
+  open?(x: number, z: number, country?: boolean): boolean;
   /** Street name at a point, if the map has any */
   streetAt?(x: number, z: number): string;
 }

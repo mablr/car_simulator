@@ -9,6 +9,7 @@ import { CarModel } from './render/carModel';
 import { Debris, ForceArrows, Shreds, SkidMarks, Steam } from './render/effects';
 import { Hud, NAMES, type Option } from './ui/hud';
 import { Touch } from './ui/touch';
+import type { Pose } from './world/landing';
 import { chosenMap, openMap } from './world/maps';
 
 const canvas = document.getElementById('view') as HTMLCanvasElement;
@@ -120,7 +121,7 @@ const driver = new Driver(car, touch, (code) => {
     case 'Escape': hud.escape(); break;
   }
 });
-const hud = new Hud({ car, driver, touch, rig, world, map: mapId, options, onRepair: repair, onRestart: restart });
+const hud = new Hud({ car, driver, touch, rig, world, map: mapId, options, onRepair: repair, onRestart: restart, onGo: go });
 rig.snap(car);
 
 function restart() {
@@ -129,6 +130,17 @@ function restart() {
   rig.snap(car);
   skids.clear();
   world.reset();
+  debris.clear();
+  shreds.clear();
+  steam.clear();
+}
+
+/** To a spot picked on the map, in the state the car is in unless it could not drive on */
+function go(to: Pose) {
+  if (car.damage.wheels.some((w) => w.lost)) car.repair();
+  car.reset(to.x, to.z, to.heading);
+  rig.snap(car);
+  skids.clear();
   debris.clear();
   shreds.clear();
   steam.clear();

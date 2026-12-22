@@ -3,6 +3,7 @@ import { type CameraRig, type View, VIEWS } from '../render/cameras';
 import type { World } from '../world/kit';
 import { addMaps, forget, localMaps, pickFiles, pickFolder } from '../world/localMaps';
 import { localId, MAPS } from '../world/maps';
+import { landing, type Pose } from '../world/landing';
 import { Minimap } from './minimap';
 import { HINTS, STEERING, type Steering, type Touch } from './touch';
 import type { Vehicle } from '../physics/vehicle';
@@ -44,6 +45,7 @@ export interface HudSetup {
   options: Option[];
   onRepair(): void;
   onRestart(): void;
+  onGo(to: Pose): void;
 }
 
 const PANES = ['telemetry', 'damage', 'maps', 'menu'] as const;
@@ -81,6 +83,8 @@ export class Hud {
   private readonly damageNodes: HTMLElement[];
   private pane: Pane | null = null;
   private mapShown = true;
+  /** Where the car would go: the point picked on the large map, moved to where it fits */
+  private target: Pose | null = null;
   private driven = false;
   private toastTimer = 0;
   private slowTimer = 0;
@@ -107,6 +111,7 @@ export class Hud {
       <figure id="map" class="glass">
         <canvas id="map-canvas" aria-label="Map"></canvas>
         <button type="button" id="map-size" aria-label="Enlarge the map"></button>
+        <button type="button" id="go" class="solid" hidden>Go here</button>
       </figure>
 
       <div class="pane glass" id="telemetry" hidden>
@@ -163,6 +168,7 @@ export class Hud {
             <dt>Reverse</dt><dd>Hold brake when stopped</dd>
             <dt>Look around</dt><dd>Drag the view</dd>
             <dt>Zoom</dt><dd>Pinch the view</dd>
+            <dt>Go somewhere</dt><dd>Open the map, tap a place</dd>
           </dl>
           <dl class="keys for-keys">
             <dt>Accelerate, brake</dt><dd><kbd>↑</kbd> <kbd>↓</kbd></dd>
@@ -174,7 +180,7 @@ export class Hud {
           <h2 class="for-keys">View</h2>
           <dl class="keys for-keys">
             <dt>Look around, zoom</dt><dd>Drag, scroll</dd>
-            <dt>Large map</dt><dd>${key('KeyV')}</dd>
+            <dt>Large map, click to go there</dt><dd>${key('KeyV')}</dd>
             <dt>Telemetry</dt><dd>${key('KeyG')}</dd>
             <dt>Maps</dt><dd>${key('KeyL')}</dd>
             <dt>Menu</dt><dd>${key('KeyH')} or <kbd>Esc</kbd></dd>
@@ -230,6 +236,12 @@ export class Hud {
     click('maps-files', () => this.load(pickFiles()));
     click('map-toggle', () => this.toggleMap());
     click('map-size', () => this.enlargeMap());
+    click('go', () => {
+      const to = this.target;
+      this.enlargeMap();
+      if (to) setup.onGo(to);
+    });
+    this.el('map-canvas').addEventListener('click', (e) => this.pick(e.offsetX, e.offsetY));
     for (const b of this.root.querySelectorAll<HTMLElement>('[data-pane]')) b.addEventListener('click', () => this.toggle(b.dataset.pane as Pane));
     for (const b of this.root.querySelectorAll<HTMLElement>('[data-view]')) b.addEventListener('click', () => rig.show(b.dataset.view as View));
     for (const b of this.root.querySelectorAll<HTMLElement>('[data-option]')) {
@@ -367,8 +379,29 @@ export class Hud {
     this.toast(`Camera: ${VIEWS[this.rig.view].toLowerCase()}`);
   }
 
+  /** Mark a point on the large map, and offer to go there */
+  private pick(px: number, py: number) {
+    if (!this.minimap.large) return;
+    const { x, z } = this.minimap.worldAt(px, py);
+    this.target = this.minimap.pin = landing(this.world, x, z);
+    if (!this.target) this.toast('No room for the car there');
+    this.placeGo();
+  }
+
+  /** Beside the marker, inside the map */
+  private placeGo() {
+    const n = this.el<HTMLElement>('go');
+    n.hidden = !this.target;
+    if (!this.target) return;
+    const { x, y, w, h } = this.minimap.screenAt(this.target.x, this.target.z);
+    const [bw, bh] = [n.offsetWidth, n.offsetHeight];
+    n.style.left = `${clamp(x - bw / 2, 8, w - bw - 8)}px`;
+    n.style.top = `${y + 16 + bh + 8 < h ? y + 16 : y - 16 - bh}px`;
+  }
+
   private show() {
     const { large } = this.minimap;
+    if (!large) this.target = this.minimap.pin = null;
     // Nothing to press by accident behind the menu
     document.body.classList.toggle('covered', covers(this.pane) || large);
     if (covers(this.pane) || large) this.touch.release();
@@ -391,7 +424,8 @@ export class Hud {
     const [w, h] = large ? this.minimap.fit(innerWidth - 48, innerHeight - (this.touch.shown ? 110 : 220)) : [0, 0];
     n.style.width = large ? `${w}px` : '';
     n.style.height = large ? `${h}px` : '';
-    this.el<HTMLElement>('map-size').setAttribute('aria-label', large ? 'Shrink the map' : 'Enlarge the map');
+    this.el<HTMLElement>('map-size').setAttribute('aria-label', large ? 'Close the map' : 'Enlarge the map');
+    this.placeGo();
   }
 
   toast(text: string, seconds = 1.4) {

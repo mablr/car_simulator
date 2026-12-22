@@ -904,6 +904,14 @@ export class City implements World {
     for (const { obstacle, index } of this.cars) this.placeCar(obstacle, index);
   }
 
+  get streets() {
+    return this.map.streets;
+  }
+
+  open(x: number, z: number, country = false) {
+    return country ? this.ground.kindAt(x, z) > 0 : this.ground.paved(x, z);
+  }
+
   streetAt(x: number, z: number) {
     let best = 13;
     let name = '';

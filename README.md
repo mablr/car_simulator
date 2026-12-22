@@ -26,6 +26,7 @@ Drive an Alpine A110 around the Île de la Cité, Paris, in your browser.
 | <kbd>C</kbd> | Change camera |
 | <kbd>P</kbd> | Repair the car |
 | <kbd>R</kbd> | Back to start |
+| <kbd>V</kbd> | Large map: click a place to go there |
 | <kbd>L</kbd> | Maps |
 | <kbd>H</kbd> | Menu, with all shortcuts and options |
 
