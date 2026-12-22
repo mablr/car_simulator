@@ -1,0 +1,40 @@
+import { City } from './city';
+import type { World } from './kit';
+import { localMap } from './localMaps';
+import { ProvingGround } from './provingGround';
+
+declare global {
+  interface Window {
+    /** Download started by index.html */
+    cityFile?: Promise<Response>;
+  }
+}
+
+/** The maps that come with the game. To add one, add a line here. */
+export const MAPS: { id: string; name: string; open(): World | Promise<World> }[] = [
+  { id: 'cite', name: 'Île de la Cité', open: async () => City.open(await download(window.cityFile ?? fetch(`${import.meta.env.BASE_URL}maps/cite.bin`)), 'Île de la Cité') },
+  { id: 'test', name: 'Test track', open: () => new ProvingGround() },
+];
+
+/** The player's own maps have a number, so their names never show up in an address. */
+export const localId = (key: number) => `local-${key}`;
+
+async function download(request: Promise<Response>) {
+  const file = await request;
+  if (!file.ok) throw new Error(`Map not found (${file.status})`);
+  return file.blob();
+}
+
+/** Which map the address asks for: ?map=test, ?map=local-3, otherwise the first */
+export function chosenMap() {
+  const id = new URLSearchParams(location.search).get('map') ?? '';
+  return /^local-\d+$/.test(id) || MAPS.some((m) => m.id === id) ? id : MAPS[0].id;
+}
+
+export async function openMap(id: string): Promise<World> {
+  const own = MAPS.find((m) => m.id === id);
+  if (own) return own.open();
+  const map = await localMap(Number(id.slice('local-'.length)));
+  if (!map) throw new Error('It is not stored in this browser.');
+  return City.open(new Blob([map.data]), map.name);
+}

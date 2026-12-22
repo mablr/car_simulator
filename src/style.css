@@ -111,11 +111,22 @@ kbd { display: inline-block; min-width: 20px; padding: 1px 5px; border-radius: 4
 .solid kbd { background: rgb(0 0 0 / 0.12); color: inherit; }
 .solid:disabled { background: var(--line); color: var(--ink-2); cursor: default; }
 
+#maps { width: 270px; }
+#maps p { margin: 0 0 10px; font-size: 12px; color: var(--ink-2); }
+#maps #maps-problem { margin: 10px 0 0; color: var(--warn); white-space: pre-line; overflow-wrap: anywhere; }
+#map-list { margin-bottom: 18px; }
+#map-list div { display: flex; gap: 4px; }
+#map-list a { flex: 1; min-width: 0; padding: 7px 10px; border-radius: 6px; color: var(--ink); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#map-list a:hover, #map-list button:hover, .plain:hover { background: var(--hover); }
+#map-list a[aria-current] { background: var(--ink); color: #14171a; font-weight: 600; }
+#map-list button { width: 32px; border-radius: 6px; font-size: 17px; color: var(--ink-2); }
+.plain { width: 100%; margin-top: 6px; padding: 8px; border-radius: 8px; }
+
 #toast { position: absolute; left: 50%; top: 16px; transform: translateX(-50%); width: max-content; max-width: calc(100% - 32px); padding: 9px 16px; font-size: 14px; opacity: 0; transition: opacity 0.2s; }
 #toast.show { opacity: 1; }
 #recentre { position: absolute; left: 50%; bottom: var(--above-bar); transform: translateX(-50%); padding: 8px 16px; font-weight: 600; }
 #recentre:hover { background: rgb(16 19 23 / 0.85); }
-#loading { position: fixed; inset: 0; display: grid; place-items: center; font-size: 18px; color: #14171a; background: #b9c9d6; }
+#loading { position: fixed; inset: 0; display: grid; place-content: center; justify-items: center; gap: 12px; padding: 24px; text-align: center; font-size: 18px; color: #14171a; background: #b9c9d6; }
 [hidden] { display: none !important; }
 
 @media (max-width: 760px) {
@@ -127,7 +138,11 @@ kbd { display: inline-block; min-width: 20px; padding: 1px 5px; border-radius: 4
   #map:not(.large) { width: 140px; height: 140px; }
   #menu { grid-template-columns: 1fr; gap: 18px; }
 }
-@media (max-width: 520px) { #where { display: none; } #bar { justify-content: space-between; } }
+@media (max-width: 520px) {
+  #where { display: none; }
+  .tabs { flex: 1; gap: 0; }
+  .tabs button { flex: 1; min-width: 0; padding: 9px 0; }
+}
 
 /* --- Touch: thumbs own the lower corners, so everything else moves to the top */
 .for-touch, #touch { display: none; }
@@ -195,9 +210,11 @@ body.touch {
 .touch #map:not(.large) { left: var(--left); top: var(--top); bottom: auto; width: var(--map); height: var(--map); }
 .touch #map.large { top: calc(50% + 28px); }
 .touch .pane { right: var(--right); top: calc(var(--top) + 60px); bottom: auto; max-height: calc(100% - var(--top) - 72px - var(--low) - var(--pad) - 60px); touch-action: pan-y; }
-.touch #menu { height: fit-content; max-height: calc(100% - var(--top) - 88px); width: min(640px, 100% - var(--left) - var(--right)); }
-.touch #menu button, .touch #menu a { min-height: 40px; }
-.touch #menu .choice a { display: grid; place-items: center; }
+.touch #menu, .touch #maps { height: fit-content; max-height: calc(100% - var(--top) - 88px); }
+.touch #menu { width: min(640px, 100% - var(--left) - var(--right)); }
+.touch #menu button, .touch #menu a, .touch #maps button, .touch #maps a { min-height: 40px; }
+.touch #map-list a { line-height: 26px; }
+.touch #map-list button { width: 44px; }
 .touch .pane { background: rgb(16 19 23 / 0.86); }
 .touch #hud:has(.pane:not([hidden])) #toast { opacity: 0; }
 .touch #toast { top: calc(var(--top) + 64px); }
@@ -213,5 +230,6 @@ body.touch {
   .touch #map:not(.large) { top: calc(var(--top) + 60px); }
   .touch #toast { top: calc(var(--top) + var(--map) + 70px); width: calc(100% - 32px); text-align: center; }
   .touch #bar { gap: 8px; padding-left: 12px; }
+  .touch .tabs button { min-width: 0; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }

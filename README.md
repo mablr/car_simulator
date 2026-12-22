@@ -26,9 +26,14 @@ Drive an Alpine A110 around the Île de la Cité, Paris, in your browser.
 | <kbd>C</kbd> | Change camera |
 | <kbd>P</kbd> | Repair the car |
 | <kbd>R</kbd> | Back to start |
+| <kbd>L</kbd> | Maps |
 | <kbd>H</kbd> | Menu, with all shortcuts and options |
 
 On a phone or tablet, use the on-screen **buttons**, or steer by **sliding** a thumb or **tilting** the device: pick one in the menu. Gamepads work too.
+
+## Your own maps
+
+Open **Maps** in the bottom bar and pick a folder on your device. The maps stay in your browser and are never uploaded. [How to make one](docs/maps.md).
 
 ## Development
 

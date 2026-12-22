@@ -109,6 +109,8 @@ function stripes(w: number, h: number) {
 }
 
 export class ProvingGround implements World {
+  readonly name = 'Test track';
+  readonly haze: World['haze'] = [350, 2600];
   readonly group = new THREE.Group();
   readonly ground = provingGround;
   readonly start = { x: 0, z: 0, heading: 0 };

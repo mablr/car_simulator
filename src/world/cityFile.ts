@@ -10,6 +10,7 @@ type Table = number[][];
 
 const KINDS: SurfaceKind[] = ['asphalt', 'sett', 'kerb', 'grass', 'park', 'plaza', 'walk', 'lower', 'backdrop', 'base'];
 const STYLES: Building['s'][] = ['haussmann', 'old', 'civic', 'gothic'];
+const LARGEST = 9e6; // m2, for the memory the ground takes
 const cm = (v: number) => Math.round(v * 100);
 
 function steps(values: number[]) {
@@ -117,9 +118,9 @@ function decodeRoofs(f: ReturnType<typeof encodeRoofs>, walls: Rings[], eaves: n
 export const wallThickness = (kind: number) => 1.6 / 1.4 ** (kind - 2);
 
 export function encode(map: CityMap) {
-  const { credit, level, bounds, start, bridges, surfaces, edges, buildings: b, streets } = map;
+  const { name, credit, labels, level, bounds, start, bridges, surfaces, edges, buildings: b, streets } = map;
   return {
-    credit, level, bounds, start, bridges,
+    name, credit, labels, level, bounds, start, bridges,
     surfaces: { kind: surfaces.map((s) => KINDS.indexOf(s.k)), rings: surfaces.map((s) => s.p.length), lines: lines(surfaces.flatMap((s) => s.p)) },
     edges: { bridge: edges.map((e) => e.bridge), lines: lines(edges.map((e) => e.pts)) },
     lowerEdges: lines(map.lowerEdges),
@@ -155,7 +156,7 @@ export function decode(f: ReturnType<typeof encode>): CityMap {
   const edges = unline(f.edges.lines);
   const streets = unline(f.streets.lines);
   return {
-    credit: f.credit, level: f.level, bounds: f.bounds, start: f.start, bridges: f.bridges,
+    name: f.name ?? '', credit: f.credit, labels: f.labels ?? [], level: f.level, bounds: f.bounds, start: f.start, bridges: f.bridges,
     surfaces: surfaces.map((p, i) => ({ k: KINDS[f.surfaces.kind[i]], p })),
     edges: edges.map((pts, i) => ({ bridge: f.edges.bridge[i], pts })),
     lowerEdges: unline(f.lowerEdges),
@@ -170,6 +171,66 @@ export function decode(f: ReturnType<typeof encode>): CityMap {
   };
 }
 
-export async function readCity(file: ReadableStream<Uint8Array<ArrayBuffer>>) {
-  return decode(await new Response(file.pipeThrough(new DecompressionStream('gzip'))).json());
+/** A map written by hand: plain JSON in the shape of CityMap, where only the start and the surfaces are needed. */
+type Sketch = Pick<CityMap, 'start' | 'surfaces'> &
+  Partial<Omit<CityMap, 'buildings'>> & { buildings?: (Pick<Building, 'p'> & Partial<Building>)[] };
+
+/** Outlines run one way and holes the other, which tells the inside of a wall or kerb from the outside. */
+function turned(rings: Rings): Rings {
+  return rings.map((r, k) => {
+    let area = 0;
+    for (let i = 0; i < r.length; i += 2) {
+      const j = (i + 2) % r.length;
+      area += r[i] * r[j + 1] - r[j] * r[i + 1];
+    }
+    if (area > 0 === (k === 0)) return r;
+    return r.map((_, i) => r[r.length - 2 - (i & ~1) + (i & 1)]);
+  });
+}
+
+function complete(s: Sketch): CityMap {
+  const shape = (p: unknown, what: string, i: number) => {
+    const good = Array.isArray(p) && p.length && p.every((r) => Array.isArray(r) && r.length >= 6 && r.length % 2 === 0 && r.every(Number.isFinite));
+    if (!good) throw new Error(`The outline of ${what} ${i + 1} is wrong`);
+    return turned(p as Rings);
+  };
+  const surfaces = s.surfaces.map(({ k, p }, i) => {
+    if (!KINDS.includes(k)) throw new Error(`Surface ${i + 1} has an unknown kind`);
+    return { k, p: shape(p, 'surface', i) };
+  });
+  const buildings = (s.buildings ?? []).map((b, i): Building => {
+    const p = shape(b.p, 'building', i);
+    const y1 = b.y1 ?? 15;
+    if (b.s && !STYLES.includes(b.s)) throw new Error(`Building ${i + 1} has an unknown style`);
+    return {
+      s: b.s ?? 'haussmann', y0: b.y0 ?? 0, y1, p, solid: b.solid ?? 1, c: b.c,
+      r: [p.map((ring) => ring.flatMap((v, k) => (k & 1 ? [y1, v] : [v])))], // flat roof
+      w: p.map((ring, k) => (k ? '0' : '2').repeat(ring.length / 2)),
+    };
+  });
+  const outlines = surfaces.map((q) => q.p[0]);
+  const range = (axis: number) => {
+    let [low, high] = [Infinity, -Infinity];
+    for (const ring of outlines) for (let i = axis; i < ring.length; i += 2) [low, high] = [Math.min(low, ring[i]), Math.max(high, ring[i])];
+    return [low, high];
+  };
+  const [[x0, x1], [z0, z1]] = [range(0), range(1)];
+  return {
+    name: '', credit: '', labels: [], bounds: [x0, z0, x1, z1], edges: [], lowerEdges: [], bridges: [], trees: [], lamps: [], benches: [],
+    bollards: [], fence: [], hedge: [], crossings: [], dashes: [], cars: [], hoardings: [], streets: [],
+    ...s, level: { lowerQuay: -5.5, water: -8, ...s.level }, surfaces, buildings,
+  };
+}
+
+/** Read a map file: the packed form, or plain JSON */
+export async function readCity(file: Blob): Promise<CityMap> {
+  const [a, b] = new Uint8Array(await file.slice(0, 2).arrayBuffer());
+  const text = a === 0x1f && b === 0x8b ? new Response(file.stream().pipeThrough(new DecompressionStream('gzip'))) : file;
+  const data = JSON.parse(await text.text());
+  if (!data?.start || !data.surfaces) throw new Error('This is not a map');
+  const map = Array.isArray(data.surfaces) ? complete(data) : decode(data);
+  const { bounds: [x0, z0, x1, z1], start } = map;
+  if (!(x1 > x0 && z1 > z0) || ![start.x, start.z, start.heading].every(Number.isFinite)) throw new Error('The size or the start is wrong');
+  if ((x1 - x0) * (z1 - z0) > LARGEST) throw new Error('The map is larger than 9 km²');
+  return map;
 }

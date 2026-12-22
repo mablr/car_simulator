@@ -9,16 +9,7 @@ import { CarModel } from './render/carModel';
 import { Debris, ForceArrows, Shreds, SkidMarks, Steam } from './render/effects';
 import { Hud, NAMES, type Option } from './ui/hud';
 import { Touch } from './ui/touch';
-import { City } from './world/city';
-import type { World } from './world/kit';
-import { ProvingGround } from './world/provingGround';
-
-declare global {
-  interface Window {
-    /** Download started by index.html */
-    cityFile?: Promise<Response>;
-  }
-}
+import { chosenMap, openMap } from './world/maps';
 
 const canvas = document.getElementById('view') as HTMLCanvasElement;
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
@@ -31,18 +22,14 @@ renderer.toneMappingExposure = 0.62;
 
 const scene = new THREE.Scene();
 
-// --- Which map: ?map=test is the proving ground, anything else the city
-const mapName = new URLSearchParams(location.search).get('map') === 'test' ? 'test' : 'cite';
+const mapId = chosenMap();
 const status = document.getElementById('loading')!;
-async function loadWorld(): Promise<World> {
-  if (mapName === 'test') return new ProvingGround();
-  return City.open(await window.cityFile!);
-}
-const world = await loadWorld().catch((e: unknown) => {
-  status.textContent = `The map could not be loaded. ${e instanceof Error ? e.message : ''}`;
+const world = await openMap(mapId).catch((e: unknown) => {
+  const back = Object.assign(document.createElement('a'), { href: '?', textContent: 'Open the Île de la Cité' });
+  status.replaceChildren(`The map could not be loaded. ${e instanceof Error ? e.message : ''}`, back);
   throw e;
 });
-scene.fog = mapName === 'test' ? new THREE.Fog(0xb9c9d6, 350, 2600) : new THREE.Fog(0xb9c9d6, 180, 1250);
+scene.fog = new THREE.Fog(0xb9c9d6, ...world.haze);
 
 // --- Sky, sun and reflections
 const sunDirection = new THREE.Vector3().setFromSphericalCoords(1, THREE.MathUtils.degToRad(52), THREE.MathUtils.degToRad(125));
@@ -128,11 +115,12 @@ const driver = new Driver(car, touch, (code) => {
     case 'KeyP': repair(); break;
     case 'KeyV': hud.enlargeMap(); break;
     case 'KeyG': hud.toggle('telemetry'); break;
+    case 'KeyL': hud.toggle('maps'); break;
     case 'KeyH': hud.toggle('menu'); break;
     case 'Escape': hud.escape(); break;
   }
 });
-const hud = new Hud({ car, driver, touch, rig, world, map: mapName, options, onRepair: repair, onRestart: restart });
+const hud = new Hud({ car, driver, touch, rig, world, map: mapId, options, onRepair: repair, onRestart: restart });
 rig.snap(car);
 
 function restart() {
@@ -189,7 +177,7 @@ function tick(dt: number) {
   skids.update(car);
   if (car.position.y < -4) {
     restart();
-    hud.toast('Into the Seine! Back to the start');
+    hud.toast('Into the water! Back to the start');
   }
 }
 

@@ -1,6 +1,8 @@
 import type { Driver } from '../input';
 import { type CameraRig, type View, VIEWS } from '../render/cameras';
 import type { World } from '../world/kit';
+import { addMaps, forget, localMaps, pickFiles, pickFolder } from '../world/localMaps';
+import { localId, MAPS } from '../world/maps';
 import { Minimap } from './minimap';
 import { HINTS, STEERING, type Steering, type Touch } from './touch';
 import type { Vehicle } from '../physics/vehicle';
@@ -37,13 +39,17 @@ export interface HudSetup {
   touch: Touch;
   rig: CameraRig;
   world: World;
-  map: 'cite' | 'test';
+  /** Id of the map being driven on */
+  map: string;
   options: Option[];
   onRepair(): void;
   onRestart(): void;
 }
 
-type Pane = 'telemetry' | 'damage' | 'menu';
+const PANES = ['telemetry', 'damage', 'maps', 'menu'] as const;
+type Pane = (typeof PANES)[number];
+/** Panes to stop and read, rather than to glance at while driving */
+const covers = (pane: Pane | null) => pane === 'menu' || pane === 'maps';
 
 const icon = (path: string) => `<svg viewBox="0 0 24 24" aria-hidden="true">${path}</svg>`;
 const ICONS = {
@@ -51,6 +57,7 @@ const ICONS = {
   telemetry: icon('<path d="M3 12h4l3-8 4 16 3-8h4"/>'),
   damage: icon('<path d="M4 16v-4l2.2-5.2A2 2 0 0 1 8 5.5h8a2 2 0 0 1 1.8 1.3L20 12v4zM4 12h16"/><path d="M6 16v2.5M18 16v2.5"/>'),
   camera: icon('<path d="M4 8h3l1.5-2.5h7L17 8h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="3.5"/>'),
+  maps: icon('<path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11z"/><circle cx="12" cy="10" r="2.4"/>'),
   menu: icon('<path d="M4 7h16M4 12h16M4 17h16"/>'),
 };
 
@@ -78,7 +85,8 @@ export class Hud {
   private toastTimer = 0;
   private slowTimer = 0;
   private readonly power: number[][];
-  private readonly streetAt?: (x: number, z: number) => string;
+  private readonly world: World;
+  private readonly map: string;
 
   constructor(setup: HudSetup) {
     const { car, driver, touch, rig, world, map, options } = setup;
@@ -87,7 +95,8 @@ export class Hud {
     this.touch = touch;
     this.rig = rig;
     this.options = options;
-    if (world.streetAt) this.streetAt = (x, z) => world.streetAt!(x, z);
+    this.world = world;
+    this.map = map;
     const { redlineRpm } = car.drivetrain.engine.spec;
     const tab = (id: Pane, label: string) => `<button type="button" data-pane="${id}" aria-expanded="false" aria-controls="${id}">${ICONS[id]}<span>${label}</span></button>`;
 
@@ -126,6 +135,16 @@ export class Hud {
         <button id="repair" type="button" class="solid">Repair car</button>
       </div>
 
+      <div class="pane glass" id="maps" hidden>
+        <h2>Maps</h2>
+        <nav id="map-list" aria-label="Maps"></nav>
+        <h2>Your own maps</h2>
+        <p>They stay in this browser and are never uploaded.</p>
+        <button type="button" id="maps-folder" class="solid">Load from a folder</button>
+        <button type="button" id="maps-files" class="plain">Choose files</button>
+        <p id="maps-problem" role="status" hidden></p>
+      </div>
+
       <div class="pane glass" id="menu" hidden>
         <section>
           <div class="for-touch">
@@ -133,11 +152,6 @@ export class Hud {
             <div class="choice">${Object.entries(STEERING).map(([s, label]) => `<button type="button" data-steering="${s}">${label}</button>`).join('')}</div>
             <p id="steering-hint"></p>
           </div>
-          <h2>Map</h2>
-          <nav class="choice" aria-label="Map">
-            <a href="?map=cite" ${map === 'cite' ? 'aria-current="page"' : ''}>Île de la Cité</a>
-            <a href="?map=test" ${map === 'test' ? 'aria-current="page"' : ''}>Test track</a>
-          </nav>
           <h2>Camera ${key('KeyC')}</h2>
           <div class="choice" id="views">${Object.entries(VIEWS).map(([v, label]) => `<button type="button" data-view="${v}">${label}</button>`).join('')}</div>
           <h2>Options</h2>
@@ -162,6 +176,7 @@ export class Hud {
             <dt>Look around, zoom</dt><dd>Drag, scroll</dd>
             <dt>Large map</dt><dd>${key('KeyV')}</dd>
             <dt>Telemetry</dt><dd>${key('KeyG')}</dd>
+            <dt>Maps</dt><dd>${key('KeyL')}</dd>
             <dt>Menu</dt><dd>${key('KeyH')} or <kbd>Esc</kbd></dd>
           </dl>
           <div class="actions">
@@ -178,16 +193,23 @@ export class Hud {
           <div class="speed"><b id="speed">0</b><small>km/h</small></div>
           <div id="where"><b id="street"></b><div class="lamps"><span id="l-tc">Traction</span><span id="l-esc">Stability</span><span id="l-abs">ABS</span><span id="l-hb">Handbrake</span></div></div>
           <div class="tabs">
-            <button type="button" id="map-toggle" aria-pressed="true">${ICONS.map}<span>Map</span></button>
+            <button type="button" id="map-toggle" aria-pressed="true">${ICONS.map}<span>Minimap</span></button>
             ${tab('telemetry', 'Telemetry')}
             ${tab('damage', 'Damage')}
             <button type="button" id="camera">${ICONS.camera}<span>Camera</span></button>
+            ${tab('maps', 'Maps')}
             ${tab('menu', 'Menu')}
           </div>
         </div>
-        ${map === 'cite' ? '<a id="credit" href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap contributors</a>' : ''}
+        <a id="credit" target="_blank" rel="noopener" hidden></a>
       </footer>`;
 
+    if (world.credit) {
+      const credit = this.el<HTMLAnchorElement>('credit');
+      credit.textContent = world.credit;
+      if (world.credit.includes('OpenStreetMap')) credit.href = 'https://www.openstreetmap.org/copyright';
+      credit.hidden = false;
+    }
     this.minimap = new Minimap(this.el('map-canvas'), world.chart, car);
     this.gforce = context(this.el('gforce'), 96, 96);
     this.dyno = context(this.el('dyno'), 288, 168);
@@ -204,6 +226,8 @@ export class Hud {
     click('restart', setup.onRestart);
     click('recentre', () => rig.recentre());
     click('camera', () => this.nextCamera());
+    click('maps-folder', () => this.load(pickFolder()));
+    click('maps-files', () => this.load(pickFiles()));
     click('map-toggle', () => this.toggleMap());
     click('map-size', () => this.enlargeMap());
     for (const b of this.root.querySelectorAll<HTMLElement>('[data-pane]')) b.addEventListener('click', () => this.toggle(b.dataset.pane as Pane));
@@ -271,9 +295,49 @@ export class Hud {
     return document.getElementById(id) as unknown as T;
   }
 
+  /** The game's maps, then the player's own. Names come from files, so they are only ever set as text. */
+  private async listMaps() {
+    const own = await localMaps().catch(() => []); // private windows may refuse
+    const rows = [...MAPS.map((m) => ({ id: m.id, name: m.name, key: 0 })), ...own.map((m) => ({ id: localId(m.key), name: m.name, key: m.key }))];
+    this.el<HTMLElement>('map-list').replaceChildren(...rows.map(({ id, name, key }) => {
+      const row = document.createElement('div');
+      const link = Object.assign(document.createElement('a'), { href: `?map=${id}`, textContent: name });
+      if (id === this.map) link.setAttribute('aria-current', 'page');
+      row.append(link);
+      if (key) {
+        const remove = Object.assign(document.createElement('button'), { type: 'button', textContent: '×', title: 'Remove from this browser' });
+        remove.setAttribute('aria-label', `Remove ${name} from this browser`);
+        remove.addEventListener('click', async () => {
+          await forget(key);
+          await this.listMaps();
+        });
+        row.append(remove);
+      }
+      return row;
+    }));
+  }
+
+  private async load(picked: Promise<File[] | null>) {
+    const problem = this.el<HTMLElement>('maps-problem');
+    problem.hidden = true;
+    try {
+      const files = await picked;
+      if (!files) return;
+      if (!files.length) throw new Error('No map files (.json or .bin) found.');
+      const { added, refused } = await addMaps(files);
+      await this.listMaps();
+      if (added.length) this.toast(added.length > 1 ? `${added.length} maps added` : `${added[0]} added`, 3);
+      problem.textContent = refused.length > 3 ? `${refused.slice(0, 3).join('\n')}\nand ${refused.length - 3} more` : refused.join('\n');
+    } catch (e) {
+      problem.textContent = `The maps could not be loaded. ${e instanceof Error ? e.message : ''}`;
+    }
+    problem.hidden = !problem.textContent;
+  }
+
   /** One pane at a time keeps the road in view */
   toggle(pane: Pane) {
     this.pane = this.pane === pane ? null : pane;
+    if (this.pane === 'maps') void this.listMaps();
     if (this.pane) this.minimap.large = false;
     this.show();
   }
@@ -306,9 +370,9 @@ export class Hud {
   private show() {
     const { large } = this.minimap;
     // Nothing to press by accident behind the menu
-    document.body.classList.toggle('covered', this.pane === 'menu' || large);
-    if (this.pane === 'menu' || large) this.touch.release();
-    for (const id of ['telemetry', 'damage', 'menu'] as const) {
+    document.body.classList.toggle('covered', covers(this.pane) || large);
+    if (covers(this.pane) || large) this.touch.release();
+    for (const id of PANES) {
       this.el<HTMLElement>(id).hidden = this.pane !== id;
       this.root.querySelector(`[data-pane="${id}"]`)!.setAttribute('aria-expanded', String(this.pane === id));
     }
@@ -360,7 +424,7 @@ export class Hud {
     if (this.slowTimer > 0) return;
     this.slowTimer = 1 / 15;
 
-    set('street', this.streetAt ? this.streetAt(car.position.x, car.position.z) || 'Île de la Cité' : 'Test track');
+    set('street', this.world.streetAt?.(car.position.x, car.position.z) || this.world.name);
     set('speed', String(Math.round(Math.abs(car.forwardSpeed) * 3.6)));
     const gear = car.drivetrain.shifting ? car.drivetrain.targetGear : car.drivetrain.gear;
     set('gear', gear < 0 ? 'R' : gear === 0 ? 'N' : String(gear));

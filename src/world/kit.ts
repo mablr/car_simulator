@@ -19,6 +19,11 @@ export const CHART = { land: '#2a3037', road: '#8b939c', building: '#434b55', gr
 
 /** A map: what the car drives on and hits, and what it looks like. */
 export interface World {
+  readonly name: string;
+  /** Who the map data comes from, always on screen */
+  readonly credit?: string;
+  /** Where haze begins and where it hides everything, m */
+  readonly haze: [near: number, far: number];
   readonly group: THREE.Group;
   readonly ground: Ground;
   readonly obstacles: ObstacleSet;

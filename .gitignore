@@ -2,3 +2,5 @@ node_modules
 dist
 .DS_Store
 .claude
+# Private maps, to load from the game's Maps menu
+/maps

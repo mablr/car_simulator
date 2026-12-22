@@ -2,26 +2,28 @@ import type { Vehicle } from '../physics/vehicle';
 import { clamp, lerp } from '../physics/util';
 import type { Chart } from '../world/kit';
 
-const PX_PER_M = 2;
+const LARGEST = 4096; // px, more than that is too much for phones
 const FONT = '"Helvetica Neue", Helvetica, Arial, sans-serif';
 
 /** Small map that turns with the car; opened up, the whole area with north at the top. */
 export class Minimap {
   private readonly picture = document.createElement('canvas');
   private readonly ctx: CanvasRenderingContext2D;
+  private readonly pxPerM: number;
   private scale = 0.9;
   large = false;
 
   constructor(private readonly canvas: HTMLCanvasElement, private readonly chart: Chart, private readonly car: Vehicle) {
     this.ctx = canvas.getContext('2d')!;
     const [x0, z0, x1, z1] = chart.bounds;
-    this.picture.width = Math.ceil((x1 - x0) * PX_PER_M);
-    this.picture.height = Math.ceil((z1 - z0) * PX_PER_M);
+    const px = (this.pxPerM = Math.min(2, LARGEST / Math.max(x1 - x0, z1 - z0)));
+    this.picture.width = Math.ceil((x1 - x0) * px);
+    this.picture.height = Math.ceil((z1 - z0) * px);
     const p = this.picture.getContext('2d')!;
     p.fillStyle = chart.background;
     p.fillRect(0, 0, this.picture.width, this.picture.height);
     // Seen from above, +X points left and +Z up
-    p.setTransform(-PX_PER_M, 0, 0, -PX_PER_M, x1 * PX_PER_M, z1 * PX_PER_M);
+    p.setTransform(-px, 0, 0, -px, x1 * px, z1 * px);
     chart.paint(p);
   }
 
@@ -33,7 +35,7 @@ export class Minimap {
   }
 
   draw(dt: number) {
-    const { canvas, ctx, car, chart, large } = this;
+    const { canvas, ctx, car, chart, large, pxPerM } = this;
     const [w, h] = [canvas.clientWidth, canvas.clientHeight];
     if (!w || !h) return;
     const dpr = Math.min(devicePixelRatio || 1, 2);
@@ -64,8 +66,8 @@ export class Minimap {
     ctx.save();
     ctx.translate(cx, cy);
     ctx.rotate(turn);
-    ctx.scale(scale / PX_PER_M, scale / PX_PER_M);
-    ctx.drawImage(this.picture, -(x1 - mx) * PX_PER_M, -(z1 - mz) * PX_PER_M);
+    ctx.scale(scale / pxPerM, scale / pxPerM);
+    ctx.drawImage(this.picture, -(x1 - mx) * pxPerM, -(z1 - mz) * pxPerM);
     ctx.restore();
 
     ctx.textAlign = 'center';

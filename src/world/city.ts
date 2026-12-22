@@ -369,22 +369,12 @@ interface Fallen {
   slid: THREE.Vector3;
 }
 
-const LANDMARKS: [x: number, z: number, text: string][] = [
-  [-210, -205, 'Notre-Dame'], [145, 40, 'Sainte-Chapelle'], [100, 135, 'Conciergerie'], [205, 110, 'Palais de Justice'],
-  [-15, -70, 'Préfecture de police'], [-115, -50, 'Hôtel-Dieu'], [345, 192, 'Place Dauphine'], [-50, 55, 'Marché aux fleurs'],
-  [-425, 90, 'Hôtel de Ville'], [470, 275, 'Vert-Galant'], [-100, -160, 'Parvis'], [180, -160, 'Place Saint-Michel'],
-];
-
 function cityChart(map: CityMap): Chart {
-  const bridges = new Map(map.bridges.filter((b) => b.name !== 'Pont des Arts').map((b) => [b.name, b]));
   return {
     bounds: map.bounds,
     background: CHART.water,
     north: true,
-    labels: [
-      ...LANDMARKS.map(([x, z, text]) => ({ x, z, text })),
-      ...[...bridges.values()].map((b) => ({ x: (b.a[0] + b.b[0]) / 2, z: (b.a[1] + b.b[1]) / 2, text: b.name })),
-    ],
+    labels: map.labels,
     paint: (ctx) => {
       const fill = (rings: number[][], color: string) => {
         ctx.fillStyle = color;
@@ -406,13 +396,15 @@ function cityChart(map: CityMap): Chart {
   };
 }
 
-/** Île de la Cité, Paris, from OpenStreetMap. */
+/** A town drawn from a map file: Île de la Cité, or one of the player's own. */
 export class City implements World {
   readonly group = new THREE.Group();
   readonly ground: CityGround;
   readonly obstacles = new ObstacleSet();
   readonly start: World['start'];
   readonly shadowReach = 110;
+  readonly haze: World['haze'] = [180, 1250];
+  readonly credit: string;
   readonly chart: Chart;
   private readonly water: THREE.MeshStandardMaterial;
   private readonly fragile: Fallen[] = [];
@@ -420,12 +412,13 @@ export class City implements World {
   private readonly cars: { obstacle: Obstacle; index: number }[] = [];
   private carMeshes: THREE.InstancedMesh[] = [];
 
-  static async open(file: Response) {
-    if (!file.ok) throw new Error(`Map not found (${file.status})`);
-    return new City(await readCity(file.body!));
+  static async open(file: Blob, name: string) {
+    const map = await readCity(file);
+    return new City(map, map.name || name);
   }
 
-  private constructor(private readonly map: CityMap) {
+  private constructor(private readonly map: CityMap, readonly name: string) {
+    this.credit = map.credit;
     this.ground = new CityGround(map);
     this.start = map.start;
     this.chart = cityChart(map);

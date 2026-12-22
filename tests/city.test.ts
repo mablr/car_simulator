@@ -8,7 +8,7 @@ import { CityGround, cityWalls, KERB, pairs } from '../src/world/cityGround';
 
 // @ts-expect-error node types are not installed; tests run in node
 const { readFileSync } = await import('node:fs');
-const map = await readCity(new Blob([readFileSync(new URL('../public/maps/cite.bin', import.meta.url))]).stream());
+const map = await readCity(new Blob([readFileSync(new URL('../public/maps/cite.bin', import.meta.url))]));
 const ground = new CityGround(map);
 const walls = new ObstacleSet(cityWalls(map, ground));
 const idle = { throttle: 0, brake: 0, steer: 0, handbrake: 0, clutch: 0 };

@@ -629,11 +629,25 @@ for (const r of cite) for (let i = 1; i < r.pts.length; i++) {
 }
 delete start.d;
 
+// Names on the minimap
+const LANDMARKS = [
+  [-210, -205, 'Notre-Dame'], [145, 40, 'Sainte-Chapelle'], [100, 135, 'Conciergerie'], [205, 110, 'Palais de Justice'],
+  [-15, -70, 'Préfecture de police'], [-115, -50, 'Hôtel-Dieu'], [345, 192, 'Place Dauphine'], [-50, 55, 'Marché aux fleurs'],
+  [-425, 90, 'Hôtel de Ville'], [470, 275, 'Vert-Galant'], [-100, -160, 'Parvis'], [180, -160, 'Place Saint-Michel'],
+];
+const crossingRiver = new Map(bridges.filter((b) => b.name !== 'Pont des Arts').map((b) => [b.name, b]));
+const labels = [
+  ...LANDMARKS.map(([x, z, text]) => ({ x, z, text })),
+  ...[...crossingRiver.values()].map((b) => ({ x: r2((b.a[0] + b.b[0]) / 2), z: r2((b.a[1] + b.b[1]) / 2), text: b.name })),
+];
+
 const names = roads.filter((r) => r.name && r.pts.some((p) => insideAny(p, region))).map((r) => ({ n: r.name, p: r.pts.flat().map(r2) }));
 const spots = (list) => list.map((p) => p.map(r2));
 const bounds = Clipper.GetBounds(region);
 const map = {
+  name: 'Île de la Cité',
   credit: '© OpenStreetMap contributors',
+  labels,
   level: LEVEL,
   bounds: [bounds.left, bounds.top, bounds.right, bounds.bottom].map((v) => r2(v / S)),
   surfaces, edges, lowerEdges, buildings,

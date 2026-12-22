@@ -19,7 +19,10 @@ export interface Bridge {
 }
 
 export interface CityMap {
+  name: string;
   credit: string;
+  /** Places named on the minimap */
+  labels: { x: number; z: number; text: string }[];
   level: { lowerQuay: number; water: number };
   /** x0, z0, x1, z1 of the driveable area */
   bounds: [number, number, number, number];

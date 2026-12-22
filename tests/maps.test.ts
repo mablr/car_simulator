@@ -1,0 +1,63 @@
+import { describe, expect, it } from 'vitest';
+import { ALPINE_A110 } from '../src/physics/carSpec';
+import { ObstacleSet } from '../src/physics/obstacles';
+import { Vehicle } from '../src/physics/vehicle';
+import { encode, readCity } from '../src/world/cityFile';
+import { CityGround, cityWalls } from '../src/world/cityGround';
+import { inspect } from '../src/world/localMaps';
+
+// @ts-expect-error node types are not installed; tests run in node
+const { readFileSync } = await import('node:fs');
+const example = readFileSync(new URL('../docs/example-map.json', import.meta.url), 'utf8');
+const file = (content: unknown, name = 'my town.json') => new File([typeof content === 'string' ? content : JSON.stringify(content)], name);
+const street = { k: 'asphalt', p: [[0, 0, 50, 0, 50, 50, 0, 50]] };
+const start = { x: 25, z: 25, heading: 0 };
+
+describe('maps from the player', () => {
+  it('can be driven on, with walls that stop the car', async () => {
+    const map = await readCity(file(example));
+    const ground = new CityGround(map);
+    const car = new Vehicle(ALPINE_A110, ground, new ObstacleSet(cityWalls(map, ground)));
+    car.reset(map.start.x, map.start.z, map.start.heading);
+    const controls = { throttle: 0, brake: 0, steer: 0, handbrake: 0, clutch: 0 };
+    for (let i = 0; i < 60; i++) car.update(controls, 1 / 60);
+    expect(car.wheels.every((w) => w.onGround)).toBe(true);
+    // Into the house front at x = 12, from the street
+    car.reset(0, 0, Math.PI / 2);
+    car.velocity.set(12, 0, 0);
+    for (let i = 0; i < 120; i++) car.update(controls, 1 / 60);
+    expect(car.crash.peakG).toBeGreaterThan(3);
+    expect(car.position.x).toBeLessThan(12);
+  });
+
+  it('need only a start and surfaces, drawn either way round', async () => {
+    const [ring] = street.p;
+    const back = [0, 50, 50, 50, 50, 0, 0, 0];
+    const a = await readCity(file({ start, surfaces: [{ k: 'asphalt', p: [ring] }] }));
+    const b = await readCity(file({ start, surfaces: [{ k: 'asphalt', p: [back] }] }));
+    expect(a.bounds).toEqual([0, 0, 50, 50]);
+    expect(a.surfaces[0].p[0]).toEqual(ring);
+    expect(b.surfaces[0].p[0]).toEqual(ring);
+  });
+
+  it('take their name from the map, or else the file', async () => {
+    expect(await inspect(file({ name: 'Mine', start, surfaces: [street] }))).toBe('Mine');
+    expect(await inspect(file({ start, surfaces: [street] }))).toBe('my town');
+  });
+
+  it('survive packing', async () => {
+    const map = await readCity(file(example));
+    const again = await readCity(file(encode(map)));
+    expect(again).toMatchObject({ name: map.name, labels: map.labels, bounds: map.bounds, surfaces: map.surfaces, streets: map.streets });
+  });
+
+  it.each([
+    ['another JSON file', { name: 'package' }, 'not a map'],
+    ['an unknown surface', { start, surfaces: [{ ...street, k: 'lava' }] }, 'unknown kind'],
+    ['a broken outline', { start, surfaces: [{ k: 'asphalt', p: [[0, 0, 5]] }] }, 'outline'],
+    ['a start off the street', { start: { ...start, x: 80 }, surfaces: [street] }, 'not on a street'],
+    ['a map too large', { start, surfaces: [{ k: 'asphalt', p: [[0, 0, 9000, 0, 9000, 9000, 0, 9000]] }] }, 'larger'],
+  ])('are refused with a reason: %s', async (_, content, reason) => {
+    await expect(inspect(file(content))).rejects.toThrow(reason);
+  });
+});

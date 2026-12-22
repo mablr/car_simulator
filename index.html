@@ -9,8 +9,8 @@
     <title>Car Simulator</title>
     <link rel="icon" href="data:," />
     <script>
-      // Fetch the city while the code is still on its way
-      if (new URLSearchParams(location.search).get('map') !== 'test') window.cityFile = fetch('%BASE_URL%maps/cite.bin');
+      // Fetch the city while the code is still on its way, unless another map is asked for
+      if ((new URLSearchParams(location.search).get('map') ?? 'cite') === 'cite') window.cityFile = fetch('%BASE_URL%maps/cite.bin');
     </script>
     <link rel="stylesheet" href="/src/style.css" />
   </head>
