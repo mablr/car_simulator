@@ -24,12 +24,27 @@ renderer.toneMappingExposure = 0.62;
 const scene = new THREE.Scene();
 
 const mapId = chosenMap();
-const status = document.getElementById('loading')!;
-const world = await openMap(mapId).catch((e: unknown) => {
+const loading = document.getElementById('loading')!;
+const status = loading.querySelector('p')!;
+/** Say what is going on, and give the browser time to show it. No frames come while the page is hidden. */
+const say = (text: string) => {
+  status.textContent = text;
+  return new Promise<void>((shown) => {
+    requestAnimationFrame(() => setTimeout(shown));
+    setTimeout(shown, 100);
+  });
+};
+const world = await openMap(mapId, (name) => {
+  loading.querySelector('h1')!.textContent = name;
+  return say('Building the streets');
+}).catch((e: unknown) => {
   const back = Object.assign(document.createElement('a'), { href: '?', textContent: 'Open the Île de la Cité' });
-  status.replaceChildren(`The map could not be loaded. ${e instanceof Error ? e.message : ''}`, back);
+  loading.classList.add('stopped');
+  status.textContent = `The map could not be loaded. ${e instanceof Error ? e.message : ''}`;
+  loading.append(back);
   throw e;
 });
+await say('Starting the engine');
 scene.fog = new THREE.Fog(0xb9c9d6, ...world.haze);
 
 // --- Sky, sun and reflections
@@ -218,8 +233,12 @@ function frame(now: number) {
   renderer.render(scene, rig.camera);
   requestAnimationFrame(frame);
 }
-requestAnimationFrame(frame);
-status.remove();
+requestAnimationFrame((now) => {
+  frame(now);
+  // The first picture takes longest. Once it is there, the loading screen fades.
+  loading.classList.add('done');
+  setTimeout(() => loading.remove(), 600);
+});
 
 // Handle for poking at the simulation from the console during development
 if (import.meta.env.DEV) Object.assign(window, { game: { hud, car, driver, rig, tick, world, renderer, scene, restart } });

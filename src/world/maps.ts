@@ -31,10 +31,15 @@ export function chosenMap() {
   return /^local-\d+$/.test(id) || MAPS.some((m) => m.id === id) ? id : MAPS[0].id;
 }
 
-export async function openMap(id: string): Promise<World> {
+/** `ready` is told the name just before the work begins, and may take a moment to show it */
+export async function openMap(id: string, ready: (name: string) => Promise<void>): Promise<World> {
   const own = MAPS.find((m) => m.id === id);
-  if (own) return own.open();
+  if (own) {
+    await ready(own.name);
+    return own.open();
+  }
   const map = await localMap(Number(id.slice('local-'.length)));
   if (!map) throw new Error('It is not stored in this browser.');
+  await ready(map.name);
   return City.open(new Blob([map.data]), map.name);
 }

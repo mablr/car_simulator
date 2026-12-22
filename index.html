@@ -17,7 +17,29 @@
   <body>
     <canvas id="view"></canvas>
     <div id="hud"></div>
-    <div id="loading" role="status">Loading the map…</div>
+    <div id="loading">
+      <div class="scene" aria-hidden="true">
+        <i class="lights"></i>
+        <div class="ride">
+          <i class="beam"></i>
+          <svg viewBox="0 0 420 126">
+            <defs>
+              <linearGradient id="paint" x2="0" y2="1"><stop stop-color="#5aa2ff" /><stop offset=".45" stop-color="#1c63d8" /><stop offset="1" stop-color="#0a2352" /></linearGradient>
+            </defs>
+            <path fill="url(#paint)" d="M14 104 6 72Q5 55 28 50C78 42 112 11 186 8c44-2 76 16 106 37 52 3 102 14 118 34q8 14 0 25l-42 2a38 38 0 0 0-76 0H126a38 38 0 0 0-76 0Z" />
+            <path fill="#0b1424" d="M112 42c22-16 46-24 76-25 34-1 60 11 84 28-50 3-110 3-160-3Z" />
+            <path stroke="#1c63d8" stroke-width="5" d="m196 15 6 32" />
+            <path fill="none" stroke="#9cc8ff" stroke-opacity=".7" stroke-width="1.5" d="M28 50C78 42 112 11 186 8c44-2 76 16 106 37M60 66q120-12 300 2" />
+            <path fill="#ff4a3d" d="m6 62 20-4v6l-20 5z" />
+            <path fill="#fff6dc" d="m378 62 22 9-3 7-22-8z" />
+          </svg>
+          <i class="wheel"></i><i class="wheel"></i>
+        </div>
+        <i class="road"></i>
+      </div>
+      <h1></h1>
+      <p role="status">Loading</p>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
