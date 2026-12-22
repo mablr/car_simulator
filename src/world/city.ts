@@ -173,15 +173,22 @@ export class Mesher {
     return part.corner(x, y, z, -gx / l, 1 / l, -gz / l, wall ? (z * gx - x * gz) / s : x, wall ? y : -z, tint);
   }
 
-  /** The hills themselves, except where `skip` says they are hidden */
-  hills(terrain: Terrain, skip: (x: number, z: number) => boolean) {
+  /** The hills themselves, except where `hidden` holds all over a triangle */
+  hills(terrain: Terrain, hidden: (x: number, z: number) => boolean) {
     const { x0, z0, step, columns, tints, palette } = terrain.relief;
     const colors = palette.map((c) => new THREE.Color(c));
     const corners = new Map<Part, Map<number, number>>();
     terrain.cells((cell) => {
       const spots = cell.map(([i, j]): Spot => [x0 + i * step, z0 + j * step]);
       const middle = [0, 1].map((k) => (spots[0][k] + spots[1][k] + spots[2][k]) / 3);
-      if (skip(middle[0], middle[1])) return;
+      // Tried every half step: a large triangle may reach from one side of a street to beyond the other
+      const [[a, b], [c, d], [e, f]] = spots;
+      const n2 = 2 * Math.max(...cell.map(([i, j]) => Math.max(Math.abs(i - cell[0][0]), Math.abs(j - cell[0][1]))));
+      let covered = true;
+      for (let i = 0; covered && i <= n2; i++) {
+        for (let j = 0; covered && i + j <= n2; j++) covered = hidden(a + ((c - a) * i + (e - a) * j) / n2, b + ((d - b) * i + (f - b) * j) / n2);
+      }
+      if (covered) return;
       const h = spots.map(([x, z]) => terrain.at(x, z));
       const [ux, uy, uz] = [spots[1][0] - spots[0][0], h[1] - h[0], spots[1][1] - spots[0][1]];
       const [vx, vy, vz] = [spots[2][0] - spots[0][0], h[2] - h[0], spots[2][1] - spots[0][1]];
@@ -244,13 +251,17 @@ export function randomFrom(seed: number) {
   return () => (s = (s * 48271) % 2147483647) / 2147483647;
 }
 
-function addBuilding(m: Mesher, b: Building & { s: CityStyle }, detailed: boolean) {
+function addBuilding(m: Mesher, b: Building & { s: CityStyle }, detailed: boolean, terrain?: Terrain) {
   const random = randomFrom(b.p[0][0] * 3.1 + b.p[0][1]);
   const tint = new THREE.Color(b.c && /^(#|[a-z]+$)/i.test(b.c) ? b.c : TINTS[b.s][Math.floor(random() * TINTS[b.s].length)]);
   if (b.c) tint.lerp(new THREE.Color(0xfff6e6), 0.5);
   const blank = tint.clone().multiplyScalar(0.82);
   const top = Math.max(b.y1, ...b.r.flatMap((f) => f[0].filter((_, i) => i % 3 === 1)));
   const shops = b.s === 'haussmann' ? random() < 0.85 : random() < 0.5;
+  // On hills the ground floor starts level with the middle of the slope, on a plain stone base
+  const corners = pairs(b.p[0]);
+  const foot = terrain ? corners.reduce((s, q) => s + terrain.at(...q), 0) / corners.length : 0;
+  const base = terrain && b.y0 < foot + 1 ? Math.max(foot, b.y0) : b.y0;
 
   b.p.forEach((flat, k) => {
     const ring = pairs(flat);
@@ -283,9 +294,10 @@ function addBuilding(m: Mesher, b: Building & { s: CityStyle }, detailed: boolea
         const shift = Math.floor(random() * VARIANTS);
         const u = (s: number) => (shift + s * bays) / VARIANTS;
         let y = b.y0;
-        if (b.y0 < 1 && b.y1 > GROUND_FLOOR + 2) {
-          y = GROUND_FLOOR;
-          wall(b.s === 'civic' ? 'civic-ground' : shops && k === 0 ? 'shops' : 'old-ground', b.y0, y, y, (s, v) => [u(s), (v - b.y0) / (GROUND_FLOOR - b.y0)]);
+        if (base < foot + 1 && b.y1 > foot + GROUND_FLOOR + 2) {
+          y = foot + GROUND_FLOOR;
+          if (base > b.y0) wall('stone', b.y0, base, base, metres);
+          wall(b.s === 'civic' ? 'civic-ground' : shops && k === 0 ? 'shops' : 'old-ground', base, y, y, (s, v) => [u(s), (v - base) / (y - base)]);
         }
         const floors = Math.max(1, Math.round((b.y1 - y) / FLOOR));
         const from = Math.floor(random() * VARIANTS);
@@ -523,7 +535,7 @@ export class City implements World {
     for (const b of map.buildings) {
       const [x, z] = b.p[0];
       if (isVillage(b)) addVillageBuilding(m, b, this.ground);
-      else addBuilding(m, b as Building & { s: CityStyle }, x > x0 && x < x1 && z > z0 && z < z1);
+      else addBuilding(m, b as Building & { s: CityStyle }, x > x0 && x < x1 && z > z0 && z < z1, this.ground.terrain);
     }
     this.westFront(m);
     for (const line of map.hedge) this.hedge(m, line);
@@ -550,9 +562,7 @@ export class City implements World {
     const { terrain, horizon } = ground;
     if (terrain) {
       // Leave out what streets hide
-      const { step } = terrain.relief;
-      const paved = (x: number, z: number) => [-step, 0, step].every((dx) => [-step, 0, step].every((dz) => ground.paved(x + dx, z + dz)));
-      m.hills(terrain, paved);
+      m.hills(terrain, (x, z) => ground.paved(x, z));
       if (horizon) m.hills(horizon, (x, z) => terrain.covers(x, z));
     }
     const levels: Partial<Record<CityMap['surfaces'][number]['k'], number>> = { asphalt: 0, sett: 0, base: -0.06, backdrop: 0.05, lower: map.level.lowerQuay };

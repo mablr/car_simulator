@@ -8,7 +8,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { encode } from '../src/world/cityFile.ts';
-import { Clipper, JT, S, area, centre, fromC, grow, inradius, inside, insideAny, inter, markWalls, minus, num, open, orient, polygons, r2, roofFaces, thick, toC, union } from './geometry.mjs';
+import { Clipper, JT, S, area, centre, fromC, grow, inradius, inside, insideAny, inter, markWalls, minus, num, open, orient, polygons, r2, roofFaces, thick, toC, union } from '../src/world/geometry.ts';
 
 const LAT = 48.8549;
 const LON = 2.347;

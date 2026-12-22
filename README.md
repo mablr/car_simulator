@@ -34,7 +34,9 @@ On a phone or tablet, use the on-screen **buttons**, or steer by **sliding** a t
 
 ## Your own maps
 
-Open **Maps** in the bottom bar and pick a folder on your device. The maps stay in your browser and are never uploaded. [How to make one](docs/maps.md).
+Open **Maps** in the bottom bar and press **Add a map**, or drop a `.carmap` file on the game. It stays in your browser and is never uploaded.
+
+To make one of any place, choose **Create a map with AI** there and give the copied [instructions](public/make-a-map.md) to an AI agent.
 
 ## Development
 
@@ -44,6 +46,7 @@ npm run dev     # play locally
 npm test        # check physics, map and sound
 npm run build
 npm run map     # rebuild the city from the OpenStreetMap data
+npm run check-map -- town.carmap   # check a map file and draw it
 ```
 
 The code is in `src/`: `physics`, `world` (maps), `render`, `audio` and `ui`. To tune the car, edit [`carSpec.ts`](src/physics/carSpec.ts). Pushes to `master` deploy automatically.

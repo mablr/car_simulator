@@ -244,11 +244,19 @@ function complete(s: Sketch): CityMap {
   };
 }
 
-/** Read a map file: the packed form, or plain JSON */
-export async function readCity(file: Blob): Promise<CityMap> {
+/** The contents of a map file, zipped or not */
+export async function readJson(file: Blob) {
   const [a, b] = new Uint8Array(await file.slice(0, 2).arrayBuffer());
   const text = a === 0x1f && b === 0x8b ? new Response(file.stream().pipeThrough(new DecompressionStream('gzip'))) : file;
-  const data = JSON.parse(await text.text());
+  try {
+    return JSON.parse(await text.text());
+  } catch (e) {
+    throw new Error(`This is not a map: the file is not valid JSON (${e instanceof Error ? e.message : e})`);
+  }
+}
+
+/** A finished map: the packed form, or the plain JSON that came before .carmap files */
+export function cityFrom(data: any): CityMap {
   if (!data?.start || !data.surfaces) throw new Error('This is not a map');
   const map = Array.isArray(data.surfaces) ? complete(data) : decode(data);
   const { bounds: [x0, z0, x1, z1], start } = map;
@@ -256,3 +264,5 @@ export async function readCity(file: Blob): Promise<CityMap> {
   if ((x1 - x0) * (z1 - z0) > LARGEST) throw new Error('The map is larger than 9 km²');
   return map;
 }
+
+export const readCity = async (file: Blob) => cityFrom(await readJson(file));

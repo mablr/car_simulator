@@ -8,12 +8,12 @@ import { inspect } from '../src/world/localMaps';
 
 // @ts-expect-error node types are not installed; tests run in node
 const { readFileSync } = await import('node:fs');
-const example = readFileSync(new URL('../docs/example-map.json', import.meta.url), 'utf8');
+const example = readFileSync(new URL('./old-map.json', import.meta.url), 'utf8');
 const file = (content: unknown, name = 'my town.json') => new File([typeof content === 'string' ? content : JSON.stringify(content)], name);
 const street = { k: 'asphalt', p: [[0, 0, 50, 0, 50, 50, 0, 50]] };
 const start = { x: 25, z: 25, heading: 0 };
 
-describe('maps from the player', () => {
+describe('maps in the older plain form', () => {
   it('can be driven on, with walls that stop the car', async () => {
     const map = await readCity(file(example));
     const ground = new CityGround(map);
@@ -41,8 +41,8 @@ describe('maps from the player', () => {
   });
 
   it('take their name from the map, or else the file', async () => {
-    expect(await inspect(file({ name: 'Mine', start, surfaces: [street] }))).toBe('Mine');
-    expect(await inspect(file({ start, surfaces: [street] }))).toBe('my town');
+    expect((await inspect(file({ name: 'Mine', start, surfaces: [street] }))).name).toBe('Mine');
+    expect((await inspect(file({ start, surfaces: [street] }))).name).toBe('my town');
   });
 
   it('survive packing', async () => {
@@ -52,6 +52,7 @@ describe('maps from the player', () => {
   });
 
   it.each([
+    ['a file that is not JSON', 'hello', 'not valid JSON'],
     ['another JSON file', { name: 'package' }, 'not a map'],
     ['an unknown surface', { start, surfaces: [{ ...street, k: 'lava' }] }, 'unknown kind'],
     ['a broken outline', { start, surfaces: [{ k: 'asphalt', p: [[0, 0, 5]] }] }, 'outline'],

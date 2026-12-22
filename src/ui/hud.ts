@@ -1,7 +1,7 @@
 import type { Driver } from '../input';
 import { type CameraRig, type View, VIEWS } from '../render/cameras';
 import type { World } from '../world/kit';
-import { addMaps, forget, localMaps, pickFiles, pickFolder } from '../world/localMaps';
+import { addMap, forget, localMaps, pickFile } from '../world/localMaps';
 import { localId, MAPS } from '../world/maps';
 import { landing, type Pose } from '../world/landing';
 import { Minimap } from './minimap';
@@ -83,6 +83,7 @@ export class Hud {
   private readonly damageNodes: HTMLElement[];
   private pane: Pane | null = null;
   private mapShown = true;
+  private adding = false;
   /** Where the car would go: the point picked on the large map, moved to where it fits */
   private target: Pose | null = null;
   private driven = false;
@@ -143,11 +144,16 @@ export class Hud {
       <div class="pane glass" id="maps" hidden>
         <h2>Maps</h2>
         <nav id="map-list" aria-label="Maps"></nav>
-        <h2>Your own maps</h2>
-        <p>They stay in this browser and are never uploaded.</p>
-        <button type="button" id="maps-folder" class="solid">Load from a folder</button>
-        <button type="button" id="maps-files" class="plain">Choose files</button>
-        <p id="maps-problem" role="status" hidden></p>
+        <button type="button" id="maps-add" class="solid">Add a map</button>
+        <p>A <b>.carmap</b> file from your device. It stays in this browser.</p>
+        <div id="maps-problem" role="alert" hidden><p></p><button type="button" id="problem-copy" class="soft">Copy for your AI agent</button></div>
+        <details id="maps-ai">
+          <summary>Create a map with AI</summary>
+          <p>Name a place. Paste the instructions into an AI agent that can browse and run code, then add the file it makes.</p>
+          <label>Place <input id="ai-place" type="text" maxlength="120" placeholder="Town, area or address" autocomplete="off" /></label>
+          <button type="button" id="ai-copy" class="solid">Copy instructions</button>
+          <a href="./make-a-map.md" target="_blank" rel="noopener">Read them first</a>
+        </details>
       </div>
 
       <div class="pane glass" id="menu" hidden>
@@ -232,8 +238,25 @@ export class Hud {
     click('restart', setup.onRestart);
     click('recentre', () => rig.recentre());
     click('camera', () => this.nextCamera());
-    click('maps-folder', () => this.load(pickFolder()));
-    click('maps-files', () => this.load(pickFiles()));
+    click('maps-add', async () => this.load(await pickFile()));
+    click('problem-copy', () => this.copy(`The game could not load the map you made. Please fix the file and give it to me again.\n\n${this.el('maps-problem').querySelector('p')!.textContent}`));
+    click('ai-copy', async () => {
+      // Handed over as a promise: Safari only allows copying at the moment of the click
+      this.copy(fetch('./make-a-map.md').then(async (r) => {
+        if (!r.ok) throw new Error();
+        const place = this.el<HTMLInputElement>('ai-place').value.trim();
+        return (await r.text()).replace('PLACE: ask me which place I want', () => `PLACE: ${place || 'ask me which place I want'}`);
+      }));
+    });
+    // A map dropped anywhere on the window
+    addEventListener('dragover', (e) => e.preventDefault());
+    addEventListener('drop', (e) => {
+      e.preventDefault();
+      const file = e.dataTransfer?.files[0];
+      if (!file) return;
+      if (this.pane !== 'maps') this.toggle('maps');
+      void this.load(file);
+    });
     click('map-toggle', () => this.toggleMap());
     click('map-size', () => this.enlargeMap());
     click('go', () => {
@@ -329,21 +352,30 @@ export class Hud {
     }));
   }
 
-  private async load(picked: Promise<File[] | null>) {
+  /** Add a map and drive off on it */
+  private async load(file: File | null) {
+    if (!file || this.adding) return;
     const problem = this.el<HTMLElement>('maps-problem');
-    problem.hidden = true;
+    const add = this.el<HTMLButtonElement>('maps-add');
+    problem.hidden = this.adding = add.disabled = true;
+    add.textContent = 'Building the map…';
     try {
-      const files = await picked;
-      if (!files) return;
-      if (!files.length) throw new Error('No map files (.json or .bin) found.');
-      const { added, refused } = await addMaps(files);
-      await this.listMaps();
-      if (added.length) this.toast(added.length > 1 ? `${added.length} maps added` : `${added[0]} added`, 3);
-      problem.textContent = refused.length > 3 ? `${refused.slice(0, 3).join('\n')}\nand ${refused.length - 3} more` : refused.join('\n');
+      location.search = `?map=${localId(await addMap(file))}`;
     } catch (e) {
-      problem.textContent = `The maps could not be loaded. ${e instanceof Error ? e.message : ''}`;
+      problem.querySelector('p')!.textContent = e instanceof Error ? e.message : String(e);
+      problem.hidden = this.adding = add.disabled = false;
+      add.textContent = 'Add a map';
     }
-    problem.hidden = !problem.textContent;
+  }
+
+  private async copy(text: string | Promise<string>) {
+    try {
+      const blob = Promise.resolve(text).then((t) => new Blob([t], { type: 'text/plain' }));
+      await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })]);
+      this.toast('Copied. Paste it into your AI agent', 3);
+    } catch {
+      this.toast('Could not copy. Open the instructions and copy them by hand', 4);
+    }
   }
 
   /** One pane at a time keeps the road in view */

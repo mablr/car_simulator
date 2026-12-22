@@ -18,6 +18,7 @@ export class Driver {
     touch.onShift = (step) => this.shift(step);
     addEventListener('keydown', (e) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.target instanceof HTMLInputElement && e.code !== 'Escape') return;
       // Leave Space to a button that was reached with Tab
       if (e.code === 'Space' && e.target instanceof HTMLButtonElement) return;
       if (e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault();

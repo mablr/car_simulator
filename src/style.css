@@ -116,14 +116,23 @@ kbd { display: inline-block; min-width: 20px; padding: 1px 5px; border-radius: 4
 
 #maps { width: 270px; }
 #maps p { margin: 0 0 10px; font-size: 12px; color: var(--ink-2); }
-#maps #maps-problem { margin: 10px 0 0; color: var(--warn); white-space: pre-line; overflow-wrap: anywhere; }
+#maps-add { margin-bottom: 8px; }
+#maps-problem p { max-height: 180px; overflow: auto; color: var(--warn); white-space: pre-line; overflow-wrap: anywhere; user-select: text; }
+#maps-problem { margin-bottom: 14px; }
+.soft { width: 100%; padding: 8px; border-radius: 8px; background: var(--hover); font-weight: 600; }
+.soft:hover { background: rgb(255 255 255 / 0.18); }
+#maps-ai { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+#maps-ai summary { font-weight: 600; cursor: pointer; }
+#maps-ai[open] summary { margin-bottom: 8px; }
+#maps-ai label { display: block; margin-bottom: 8px; font-size: 12px; color: var(--ink-2); }
+#maps-ai input { display: block; width: 100%; margin-top: 4px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: rgb(0 0 0 / 0.3); color: var(--ink); font: inherit; font-size: 16px; user-select: text; -webkit-user-select: text; }
+#maps-ai a { display: block; margin-top: 10px; text-align: center; font-size: 12px; color: var(--ink-2); }
 #map-list { margin-bottom: 18px; }
 #map-list div { display: flex; gap: 4px; }
 #map-list a { flex: 1; min-width: 0; padding: 7px 10px; border-radius: 6px; color: var(--ink); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#map-list a:hover, #map-list button:hover, .plain:hover { background: var(--hover); }
+#map-list a:hover, #map-list button:hover { background: var(--hover); }
 #map-list a[aria-current] { background: var(--ink); color: #14171a; font-weight: 600; }
 #map-list button { width: 32px; border-radius: 6px; font-size: 17px; color: var(--ink-2); }
-.plain { width: 100%; margin-top: 6px; padding: 8px; border-radius: 8px; }
 
 #toast { position: absolute; left: 50%; top: 16px; transform: translateX(-50%); width: max-content; max-width: calc(100% - 32px); padding: 9px 16px; font-size: 14px; opacity: 0; transition: opacity 0.2s; }
 #toast.show { opacity: 1; }

@@ -1,8 +1,8 @@
-import { readCity } from './cityFile';
+import { cityFrom, readJson } from './cityFile';
 import { CityGround } from './cityGround';
 
 /**
- * The player's own maps. They are read from a folder on the device and kept in the browser's
+ * The player's own maps. They are read from a file on the device and kept in the browser's
  * database, so they are still there after a reload. Nothing is sent anywhere.
  */
 export interface LocalMap {
@@ -14,7 +14,6 @@ export interface LocalMap {
 }
 
 const LIMIT = 60e6; // bytes
-const isMap = (name: string) => /\.(bin|json)$/i.test(name) && !name.startsWith('.');
 
 function settled<T>(request: IDBRequest<T>) {
   return new Promise<T>((resolve, reject) => {
@@ -37,61 +36,52 @@ export const localMaps = async (): Promise<LocalMap[]> =>
 export const localMap = async (key: number): Promise<LocalMap | undefined> => settled((await store('readonly')).get(key));
 export const forget = async (key: number) => settled((await store('readwrite')).delete(key));
 
-/** Ask for a folder. Resolves to null if the player changes their mind. */
-export async function pickFolder(): Promise<File[] | null> {
-  const pick = (window as { showDirectoryPicker?: (o: object) => Promise<{ values(): AsyncIterable<FileSystemHandle> }> }).showDirectoryPicker;
-  if (!pick) return pickFiles(true);
-  try {
-    const files: File[] = [];
-    for await (const entry of (await pick.call(window, { id: 'maps' })).values()) {
-      if (entry.kind === 'file' && isMap(entry.name)) files.push(await (entry as FileSystemFileHandle).getFile());
-    }
-    return files;
-  } catch (e) {
-    if ((e as Error).name === 'AbortError') return null;
-    throw e;
-  }
-}
-
-/** Ask for single files, or for a folder in browsers without a folder picker of their own */
-export function pickFiles(folder = false) {
-  return new Promise<File[] | null>((resolve) => {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.multiple = true;
-    input.webkitdirectory = folder;
-    // Files in the folder itself, not in the folders inside it
-    input.onchange = () => resolve([...(input.files ?? [])].filter((f) => isMap(f.name) && f.webkitRelativePath.split('/').length <= 2));
+/** Ask for a map file. Resolves to null if the player changes their mind. */
+export function pickFile() {
+  return new Promise<File | null>((resolve) => {
+    // No list of file types: phones would grey out the ones they do not know
+    const input = Object.assign(document.createElement('input'), { type: 'file' });
+    input.onchange = () => resolve(input.files?.[0] ?? null);
     input.oncancel = () => resolve(null);
     input.click();
   });
 }
 
-/** Check a file and find the map's name */
-export async function inspect(file: Blob & { name: string }) {
-  if (file.size > LIMIT) throw new Error('The file is too large');
-  const map = await readCity(file);
-  if (!new CityGround(map).paved(map.start.x, map.start.z)) throw new Error('The start is not on a street');
-  return map.name || file.name.replace(/\.\w+$/, '');
+/** Work out a .carmap in the background */
+function construct(source: unknown) {
+  return new Promise<{ name: string; packed: string }>((resolve, reject) => {
+    const worker = new Worker(new URL('./build.worker.ts', import.meta.url), { type: 'module' });
+    worker.onmessage = ({ data }) => {
+      worker.terminate();
+      if (data.problem) reject(new Error(data.problem));
+      else resolve(data);
+    };
+    worker.onerror = () => {
+      worker.terminate();
+      reject(new Error('The map could not be built'));
+    };
+    worker.postMessage(source);
+  });
 }
 
-/** Keep the maps among these files. Returns their names, and what is wrong with the others. */
-export async function addMaps(files: File[]) {
-  const known = new Map((await localMaps()).map((m) => [m.file, m.key]));
-  const added: string[] = [];
-  const refused: string[] = [];
-  for (const file of files) {
-    let name: string;
-    try {
-      name = await inspect(file);
-    } catch (e) {
-      refused.push(`${file.name}: ${e instanceof Error ? e.message : e}`);
-      continue;
-    }
-    const key = known.get(file.name);
-    const map = { file: file.name, name, data: await file.arrayBuffer(), ...(key !== undefined && { key }) };
-    await settled((await store('readwrite')).put(map));
-    added.push(name);
+const zip = (text: string) => new Response(new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
+
+/** Check a file, and find the map's name and what to keep of it */
+export async function inspect(file: Blob & { name: string }) {
+  if (file.size > LIMIT) throw new Error('The file is larger than 60 MB');
+  const data = await readJson(file);
+  if (data?.format === 'carmap') {
+    const { name, packed } = await construct(data);
+    return { name, data: await zip(packed) };
   }
-  return { added, refused };
+  const map = cityFrom(data);
+  if (!new CityGround(map).paved(map.start.x, map.start.z)) throw new Error('The start is not on a street');
+  return { name: map.name || file.name.replace(/\.\w+$/, ''), data: await file.arrayBuffer() };
+}
+
+/** Keep a map in this browser. Returns its key. */
+export async function addMap(file: File) {
+  const { name, data } = await inspect(file);
+  const known = (await localMaps()).find((m) => m.file === file.name);
+  return settled((await store('readwrite')).put({ file: file.name, name, data, ...(known && { key: known.key }) })) as Promise<number>;
 }
