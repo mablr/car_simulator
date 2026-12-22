@@ -46,7 +46,7 @@ const world = await openMap(mapId, (name) => {
   loading.querySelector('h1')!.textContent = name;
   return say('Building the streets');
 }).catch((e: unknown) => {
-  const back = Object.assign(document.createElement('a'), { href: '?', textContent: 'Open the Île de la Cité' });
+  const back = Object.assign(document.createElement('a'), { href: '?', textContent: 'Open Copacabana, Rio de Janeiro' });
   loading.classList.add('stopped');
   status.textContent = `The map could not be loaded. ${e instanceof Error ? e.message : ''}`;
   loading.append(back);

@@ -5,6 +5,7 @@ import { Vehicle } from '../src/physics/vehicle';
 import { encode, readCity } from '../src/world/cityFile';
 import { CityGround, cityWalls } from '../src/world/cityGround';
 import { inspect } from '../src/world/localMaps';
+import { MAPS } from '../src/world/maps';
 
 // @ts-expect-error node types are not installed; tests run in node
 const { readFileSync } = await import('node:fs');
@@ -60,5 +61,36 @@ describe('maps in the older plain form', () => {
     ['a map too large', { start, surfaces: [{ k: 'asphalt', p: [[0, 0, 9000, 0, 9000, 9000, 0, 9000]] }] }, 'larger'],
   ])('are refused with a reason: %s', async (_, content, reason) => {
     await expect(inspect(file(content))).rejects.toThrow(reason);
+  });
+});
+
+describe('built-in Copacabana map', () => {
+  it('is the default built-in map and drives cleanly from start', async () => {
+    expect(MAPS.map((m) => m.id)).toEqual(['copacabana', 'cite', 'test']);
+    expect(MAPS[0].name).toBe('Copacabana, Rio de Janeiro');
+
+    const bin = readFileSync(new URL('../public/maps/copacabana.bin', import.meta.url));
+    const map = await readCity(new Blob([bin]));
+    expect(map.name).toBe('Copacabana, Rio de Janeiro');
+    expect(map.buildings.length).toBeGreaterThan(1000);
+    expect(map.relief?.heights.length).toBeGreaterThan(0);
+    expect(map.horizon?.heights.length).toBeGreaterThan(0);
+    expect(map.backdrop?.length).toBeGreaterThan(0);
+
+    const ground = new CityGround(map);
+    expect(ground.paved(map.start.x, map.start.z)).toBe(true);
+
+    const car = new Vehicle(ALPINE_A110, ground, new ObstacleSet(cityWalls(map, ground)));
+    car.reset(map.start.x, map.start.z, map.start.heading);
+    const idle = { throttle: 0, brake: 0, steer: 0, handbrake: 0, clutch: 0 };
+    for (let i = 0; i < 60; i++) car.update(idle, 1 / 60);
+    expect(car.wheels.every((w) => w.onGround)).toBe(true);
+    expect(car.crash.peakG).toBeLessThan(1);
+
+    const drive = { throttle: 0.7, brake: 0, steer: 0, handbrake: 0, clutch: 0 };
+    for (let i = 0; i < 120; i++) car.update(drive, 1 / 60);
+    expect(car.wheels.every((w) => w.onGround)).toBe(true);
+    expect(Math.hypot(car.position.x - map.start.x, car.position.z - map.start.z)).toBeGreaterThan(5);
+    expect(car.crash.peakG).toBeLessThan(2);
   });
 });

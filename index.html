@@ -10,7 +10,7 @@
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2310161f'/%3E%3Cpath fill='%233d8bff' d='M5 43 4 34q0-4 5-5C17 27 21 18 34 18c9 0 14 5 18 9 6 1 8 4 8 9l-1 7z'/%3E%3Cpath fill='%2310161f' d='M20 28c4-4 8-6 14-6 5 0 9 2 12 6z'/%3E%3Cg fill='%23f4f5f6' stroke='%2310161f' stroke-width='3'%3E%3Ccircle cx='17' cy='43' r='7'/%3E%3Ccircle cx='47' cy='43' r='7'/%3E%3C/g%3E%3C/svg%3E" />
     <script>
       // Fetch the city while the code is still on its way, unless another map is asked for
-      if ((new URLSearchParams(location.search).get('map') ?? 'cite') === 'cite') window.cityFile = fetch('%BASE_URL%maps/cite.bin');
+      if ((new URLSearchParams(location.search).get('map') ?? 'copacabana') === 'copacabana') window.cityFile = fetch('%BASE_URL%maps/copacabana.bin');
     </script>
     <link rel="stylesheet" href="/src/style.css" />
   </head>
