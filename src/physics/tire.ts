@@ -16,11 +16,14 @@ const AMBIENT = 30; // °C, air and road on a sunny day
 /** Heat to warm each layer by one degree, J/K, and what flows between them, W/K */
 const SURFACE_HEAT = 2600;
 const CORE_HEAT = 14000;
+const INV_SURFACE_HEAT = 1 / SURFACE_HEAT;
+const INV_CORE_HEAT = 1 / CORE_HEAT;
 const CONDUCTION = 65;
 /** The road takes the other half of the friction heat */
 const HEAT_SHARE = 0.5;
 /** Sliding work a tread survives, J. Real ones last longer; this keeps it within a long session of drifting. */
 const TREAD_LIFE = 6.4e6;
+const INV_TREAD_LIFE = 1 / TREAD_LIFE;
 
 export class Tire {
   /** Tread surface and carcass, °C */
@@ -42,6 +45,9 @@ export class Tire {
   slideSpeed = 0;
 
   private readonly bigB: number;
+  private readonly invNominalLoad: number;
+  private readonly invRelaxX: number;
+  private readonly invRelaxY: number;
 
   /** Rolling radius, less without air */
   radius: number;
@@ -50,6 +56,9 @@ export class Tire {
     this.radius = spec.radius;
     // Choose B so that the curve peaks exactly at rho = 1.
     this.bigB = Math.tan(Math.PI / (2 * spec.shape));
+    this.invNominalLoad = 1 / spec.nominalLoad;
+    this.invRelaxX = 1 / spec.relaxationX;
+    this.invRelaxY = 1 / spec.relaxationY;
   }
 
   /** Fit a new one */
@@ -74,14 +83,19 @@ export class Tire {
    * @param abrasion how rough the ground is on the tread, 1 = asphalt
    */
   heat(speed: number, rolling: number, abrasion: number, dt: number) {
-    const friction = Math.hypot(this.fx, this.fy) * this.slideSpeed;
+    const fx = this.fx;
+    const fy = this.fy;
+    const friction = Math.sqrt(fx * fx + fy * fy) * this.slideSpeed;
     const inward = CONDUCTION * (this.surface - this.core);
     const cooling = (8 + 1.6 * speed) * (this.surface - AMBIENT);
-    this.surface += ((HEAT_SHARE * friction - inward - cooling) * dt) / SURFACE_HEAT;
-    this.core += ((inward + rolling - 6 * (this.core - AMBIENT)) * dt) / CORE_HEAT;
+    this.surface += (HEAT_SHARE * friction - inward - cooling) * dt * INV_SURFACE_HEAT;
+    this.core += (inward + rolling - 6 * (this.core - AMBIENT)) * dt * INV_CORE_HEAT;
     // Within its grip a tyre hardly wears. A slide scrubs it, and hot rubber tears off faster.
-    const scrub = friction * smoothstep(0.9, 1.6, this.rho) * (1 + 1.5 * smoothstep(110, 200, this.surface));
-    this.wear = Math.min(1, this.wear + (scrub * abrasion * dt) / TREAD_LIFE);
+    if (friction > 0 && this.rho > 0.9) {
+      const scrub = friction * smoothstep(0.9, 1.6, this.rho) * (1 + 1.5 * smoothstep(110, 200, this.surface));
+      const nextWear = this.wear + scrub * abrasion * dt * INV_TREAD_LIFE;
+      this.wear = nextWear < 1 ? nextWear : 1;
+    }
   }
 
   /**
@@ -101,7 +115,10 @@ export class Tire {
 
     const rolling = omega * this.radius;
     const slideX = rolling - vx;
-    const vRef = Math.max(Math.hypot(vx, vy), Math.abs(rolling), 0.1);
+    const vHub = Math.sqrt(vx * vx + vy * vy);
+    const absRoll = rolling < 0 ? -rolling : rolling;
+    const vRef = vHub > absRoll ? (vHub > 0.1 ? vHub : 0.1) : (absRoll > 0.1 ? absRoll : 0.1);
+    const invVRef = 1 / vRef;
 
     // Without air the sidewalls fold: it takes twice the slip to build up force
     const soft = 1 + this.flat;
@@ -109,29 +126,36 @@ export class Tire {
     const peakY = s.peakSlipY * soft;
 
     // First-order lag over distance travelled.
-    this.slipX += (slideX / vRef - this.slipX) * (1 - Math.exp((-vRef * dt) / s.relaxationX));
-    this.slipY += (vy / vRef - this.slipY) * (1 - Math.exp((-vRef * dt) / s.relaxationY));
+    const dist = -vRef * dt;
+    let slipX = this.slipX + (slideX * invVRef - this.slipX) * (1 - Math.exp(dist * this.invRelaxX));
+    let slipY = this.slipY + (vy * invVRef - this.slipY) * (1 - Math.exp(dist * this.invRelaxY));
 
     // Near standstill the slip state acts as a carcass spring. It cannot wind up past
     // the point where the contact patch lets go, and it needs some damping.
     const slow = 1 - smoothstep(0.5, 4, vRef);
     if (slow > 0) {
-      const wound = Math.hypot(this.slipX / peakX, this.slipY / peakY);
+      const wx = slipX / peakX;
+      const wy = slipY / peakY;
+      const woundSq = wx * wx + wy * wy;
       const limit = 1 + (1 - slow) * 20;
-      if (wound > limit) {
-        this.slipX *= limit / wound;
-        this.slipY *= limit / wound;
+      if (woundSq > limit * limit) {
+        const scale = limit / Math.sqrt(woundSq);
+        slipX *= scale;
+        slipY *= scale;
       }
     }
-    const damping = 0.025 * slow;
-    const sx = this.slipX + (damping * slideX) / s.relaxationX;
-    const sy = this.slipY + (damping * vy) / s.relaxationY + 0.08 * camber;
+    this.slipX = slipX;
+    this.slipY = slipY;
 
-    const overload = load / s.nominalLoad - 1;
+    const damping = 0.025 * slow;
+    const sx = slipX + damping * slideX * this.invRelaxX;
+    const sy = slipY + damping * vy * this.invRelaxY + 0.08 * camber;
+
+    const overload = load * this.invNominalLoad - 1;
     const peakGrowth = 1 + 0.15 * clamp(overload, -0.8, 2);
     const nx = sx / (peakX * peakGrowth);
     const ny = sy / (peakY * peakGrowth);
-    const rho = Math.hypot(nx, ny);
+    const rho = Math.sqrt(nx * nx + ny * ny);
 
     const sensitivity = clamp(1 - s.loadSensitivity * overload, 0.5, 1.2);
     const camberLoss = 1 - 1.2 * camber * camber;
@@ -143,7 +167,117 @@ export class Tire {
     this.fx = s.muX * budget * nx * inv;
     this.fy = -s.muY * budget * ny * inv;
     // The trail collapses as the patch starts to slide: the steering goes light.
-    this.aligningTorque = -s.pneumaticTrail * Math.max(0, 1 - rho) * this.fy;
-    this.slideSpeed = Math.hypot(slideX, vy);
+    this.aligningTorque = rho < 1 ? -s.pneumaticTrail * (1 - rho) * this.fy : 0;
+    this.slideSpeed = Math.sqrt(slideX * slideX + vy * vy);
+  }
+
+  /**
+   * Combined update + rolling torque + thermal step reading/writing a packed Float64Array
+   * to avoid float64 HeapNumber argument boxing across non-inlined JS call boundaries.
+   * Input slots: [0]=load, [1]=vx, [2]=vy, [3]=omega, [4]=camber, [5]=grip,
+   *              [6]=drag, [7]=carcass, [8]=abrasion, [9]=dt.
+   * Output slot: [10]=roadTorque.
+   */
+  stepPacked(buf: Float64Array) {
+    const load = buf[0];
+    const vx = buf[1];
+    const vy = buf[2];
+    const omega = buf[3];
+    const camber = buf[4];
+    const grip = buf[5];
+    const drag = buf[6];
+    const carcass = buf[7];
+    const abrasion = buf[8];
+    const dt = buf[9];
+
+    const s = this.spec;
+    const flat = this.flat;
+    const rad = this.radius;
+    let fx = 0;
+    let fy = 0;
+    let rho = 0;
+    let slideSpeed = 0;
+    let aligningTorque = 0;
+
+    if (load > 0) {
+      const rolling = omega * rad;
+      const slideX = rolling - vx;
+      const vHub = Math.sqrt(vx * vx + vy * vy);
+      const absRoll = rolling < 0 ? -rolling : rolling;
+      const vRef = vHub > absRoll ? (vHub > 0.1 ? vHub : 0.1) : (absRoll > 0.1 ? absRoll : 0.1);
+      const invVRef = 1 / vRef;
+
+      const soft = 1 + flat;
+      const peakX = s.peakSlipX * soft;
+      const peakY = s.peakSlipY * soft;
+
+      const dist = -vRef * dt;
+      let slipX = this.slipX + (slideX * invVRef - this.slipX) * (1 - Math.exp(dist * this.invRelaxX));
+      let slipY = this.slipY + (vy * invVRef - this.slipY) * (1 - Math.exp(dist * this.invRelaxY));
+
+      const slow = 1 - smoothstep(0.5, 4, vRef);
+      if (slow > 0) {
+        const wx = slipX / peakX;
+        const wy = slipY / peakY;
+        const woundSq = wx * wx + wy * wy;
+        const limit = 1 + (1 - slow) * 20;
+        if (woundSq > limit * limit) {
+          const scale = limit / Math.sqrt(woundSq);
+          slipX *= scale;
+          slipY *= scale;
+        }
+      }
+      this.slipX = slipX;
+      this.slipY = slipY;
+
+      const damping = 0.025 * slow;
+      const sx = slipX + damping * slideX * this.invRelaxX;
+      const sy = slipY + damping * vy * this.invRelaxY + 0.08 * camber;
+
+      const overload = load * this.invNominalLoad - 1;
+      const peakGrowth = 1 + 0.15 * clamp(overload, -0.8, 2);
+      const nx = sx / (peakX * peakGrowth);
+      const ny = sy / (peakY * peakGrowth);
+      rho = Math.sqrt(nx * nx + ny * ny);
+
+      const sensitivity = clamp(1 - s.loadSensitivity * overload, 0.5, 1.2);
+      const camberLoss = 1 - 1.2 * camber * camber;
+      const worn = 1 - 0.12 * smoothstep(0.6, 1, this.wear);
+      const t = 0.75 * this.surface + 0.25 * this.core;
+      const warmth = 1 + 0.1 * smoothstep(AMBIENT, 80, t) - 0.35 * smoothstep(115, 230, t);
+      const budget = grip * warmth * worn * load * sensitivity * camberLoss * Math.sin(s.shape * Math.atan(this.bigB * rho));
+      const inv = rho > 1e-9 ? 1 / rho : 0;
+
+      fx = s.muX * budget * nx * inv;
+      fy = -s.muY * budget * ny * inv;
+      aligningTorque = rho < 1 ? -s.pneumaticTrail * (1 - rho) * fy : 0;
+      slideSpeed = Math.sqrt(slideX * slideX + vy * vy);
+    } else {
+      this.slipX = 0;
+      this.slipY = 0;
+    }
+
+    this.rho = rho;
+    this.fx = fx;
+    this.fy = fy;
+    this.aligningTorque = aligningTorque;
+    this.slideSpeed = slideSpeed;
+
+    const rollingTorque = s.rollingResistance * drag * (1 + flat * (9 - 4 * carcass)) * load * rad * Math.tanh(omega * 2);
+    buf[10] = -fx * rad - rollingTorque;
+
+    // Thermal update
+    const patchSpeed = Math.sqrt(vx * vx + vy * vy);
+    const rollingHeat = 0.6 * s.rollingResistance * load * patchSpeed;
+    const friction = Math.sqrt(fx * fx + fy * fy) * slideSpeed;
+    const inward = CONDUCTION * (this.surface - this.core);
+    const cooling = (8 + 1.6 * patchSpeed) * (this.surface - AMBIENT);
+    this.surface += (HEAT_SHARE * friction - inward - cooling) * dt * INV_SURFACE_HEAT;
+    this.core += (inward + rollingHeat - 6 * (this.core - AMBIENT)) * dt * INV_CORE_HEAT;
+    if (friction > 0 && rho > 0.9) {
+      const scrub = friction * smoothstep(0.9, 1.6, rho) * (1 + 1.5 * smoothstep(110, 200, this.surface));
+      const nextWear = this.wear + scrub * abrasion * dt * INV_TREAD_LIFE;
+      this.wear = nextWear < 1 ? nextWear : 1;
+    }
   }
 }

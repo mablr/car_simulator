@@ -12,11 +12,27 @@ export interface GroundSample {
   kerb?: { height: number; slope: number };
 }
 
+/** Allocate a reusable GroundSample buffer for zero-GC sampling via `ground.sample(x, z, out)`. */
+export function createGroundSample(): GroundSample {
+  return { height: 0, normal: new Vector3(0, 1, 0), grip: 1, drag: 1, kind: 'asphalt', kerb: undefined };
+}
+
 /** The only thing the car knows about the world. Any future map just implements this. */
 export interface Ground {
-  sample(x: number, z: number): GroundSample;
+  sample(x: number, z: number, out?: GroundSample): GroundSample;
 }
 
 export const FLAT: Ground = {
-  sample: () => ({ height: 0, normal: new Vector3(0, 1, 0), grip: 1, drag: 1, kind: 'asphalt' }),
+  sample(_x: number, _z: number, out?: GroundSample): GroundSample {
+    if (out) {
+      out.height = 0;
+      out.normal.set(0, 1, 0);
+      out.grip = 1;
+      out.drag = 1;
+      out.kind = 'asphalt';
+      out.kerb = undefined;
+      return out;
+    }
+    return { height: 0, normal: new Vector3(0, 1, 0), grip: 1, drag: 1, kind: 'asphalt' };
+  },
 };

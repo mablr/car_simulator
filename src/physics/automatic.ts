@@ -11,18 +11,19 @@ export class AutoShifter {
     if (d.gear < 1 || d.shifting || this.cooldown > 0) return;
 
     // Use road speed rather than wheel speed so wheelspin does not trigger a shift.
-    const rpmIn = (gear: number) => (car.forwardSpeed / car.spec.rear.tire.radius) * d.ratio(gear) * RPM;
+    const rpmBase = (car.forwardSpeed / car.spec.rear.tire.radius) * RPM;
     const { redlineRpm } = car.spec.engine;
-    const demand = Math.max(throttle, brake * 0.5);
+    const bHalf = brake * 0.5;
+    const demand = throttle > bHalf ? throttle : bHalf;
     const up = lerp(2500, redlineRpm - 100, demand);
     const down = lerp(1300, redlineRpm * 0.55, demand);
-    const rpm = rpmIn(d.gear);
+    const rpm = rpmBase * d.ratio(d.gear);
 
     const limiting = d.engine.limiting && rpm > redlineRpm * 0.8;
     if ((rpm > up || limiting) && d.gear < d.spec.gears.length && brake < 0.1) {
       d.shiftTo(d.gear + 1);
       this.cooldown = 0.6;
-    } else if (rpm < down && d.gear > 1 && rpmIn(d.gear - 1) < up * 0.92) {
+    } else if (rpm < down && d.gear > 1 && rpmBase * d.ratio(d.gear - 1) < up * 0.92) {
       d.shiftTo(d.gear - 1);
       this.cooldown = 0.35;
     }

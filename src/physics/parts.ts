@@ -1,5 +1,4 @@
 import { Quaternion, Vector3 } from 'three';
-import type { Bodywork } from './bodywork';
 import type { Ground } from './ground';
 import { Obstacle, type ObstacleSet } from './obstacles';
 import { clamp } from './util';
@@ -40,21 +39,56 @@ export const PANELS: readonly PartSpec[] = [
 const WHEEL_CRUSH = 0.42;
 const WHEEL_G = 500;
 
+const _lwAxle = new Vector3();
+const _lwDown = new Vector3();
+const _lwAhead = new Vector3();
+const _strainAt = new Vector3();
+const _strainOffset = new Vector3();
+const _keepP = new Vector3();
+const _keepOut = new Vector3();
+const _keepInvQ = new Quaternion();
+const _axisY = new Vector3(0, 1, 0);
+const _axisX = new Vector3(1, 0, 0);
+const _relOut = new Vector3();
+const _relAxis = new Vector3();
+const _idQuat = new Quaternion();
+
 /** A wheel on the loose: rests on its tread, so it rolls. Its axle is x. */
 class LooseWheel extends Obstacle {
   protected override readonly maxSpin = 160;
   protected override readonly rollingLoss = 5;
 
-  protected override corners() {
-    const { x: h, y: r } = this.extent;
-    const axle = new Vector3(1, 0, 0).applyQuaternion(this.rotation);
-    const down = new Vector3(0, -1, 0).addScaledVector(axle, axle.y);
-    if (down.lengthSq() < 1e-4) down.set(0, 0, 1).applyQuaternion(this.rotation);
-    down.normalize();
-    const ahead = axle.clone().cross(down);
-    return [down, ahead, ahead.clone().negate(), down.clone().negate()].flatMap((d) =>
-      [h, -h].map((side) => this.position.clone().addScaledVector(d, r).addScaledVector(axle, side)),
-    );
+  protected override fillCorners(out: Vector3[]): number {
+    const h = this.hx;
+    const r = this.hy;
+    _lwAxle.set(1, 0, 0).applyQuaternion(this.rotation);
+    _lwDown.set(0, -1, 0).addScaledVector(_lwAxle, _lwAxle.y);
+    if (_lwDown.lengthSq() < 1e-4) _lwDown.set(0, 0, 1).applyQuaternion(this.rotation);
+    _lwDown.normalize();
+    _lwAhead.crossVectors(_lwAxle, _lwDown);
+
+    const px = this.position.x;
+    const py = this.position.y;
+    const pz = this.position.z;
+    const ax = _lwAxle.x * h;
+    const ay = _lwAxle.y * h;
+    const az = _lwAxle.z * h;
+    const dx = _lwDown.x * r;
+    const dy = _lwDown.y * r;
+    const dz = _lwDown.z * r;
+    const fx = _lwAhead.x * r;
+    const fy = _lwAhead.y * r;
+    const fz = _lwAhead.z * r;
+
+    out[0].set(px + dx + ax, py + dy + ay, pz + dz + az);
+    out[1].set(px + dx - ax, py + dy - ay, pz + dz - az);
+    out[2].set(px + fx + ax, py + fy + ay, pz + fz + az);
+    out[3].set(px + fx - ax, py + fy - ay, pz + fz - az);
+    out[4].set(px - fx + ax, py - fy + ay, pz - fz + az);
+    out[5].set(px - fx - ax, py - fy - ay, pz - fz - az);
+    out[6].set(px - dx + ax, py - dy + ay, pz - dz + az);
+    out[7].set(px - dx - ax, py - dy - ay, pz - dz - az);
+    return 8;
   }
 }
 
@@ -81,56 +115,74 @@ export class Parts {
   readonly loose: LoosePart[] = [];
   private tick = 0;
   private sinceSearch = 0;
+  private panelLooseMask = 0;
 
   constructor(private readonly car: Vehicle) {}
 
   isLoose(kind: LoosePart['kind'], index: number) {
-    return this.loose.some((p) => p.kind === kind && p.index === index);
+    if (kind === 'panel') return (this.panelLooseMask & (1 << index)) !== 0;
+    for (let i = 0; i < this.loose.length; i++) {
+      const p = this.loose[i];
+      if (p.kind === kind && p.index === index) return true;
+    }
+    return false;
   }
 
   /** @param pulse current deceleration of the car, g */
   step(pulse: number, ground: Ground, obstacles: ObstacleSet, dt: number) {
     if (++this.tick % EVERY) return;
     if (pulse > 1.5) this.strain(pulse);
-    if (!this.loose.length) return;
+    const len = this.loose.length;
+    if (!len) return;
     const search = this.sinceSearch-- <= 0;
     if (search) this.sinceSearch = 12;
-    for (const part of this.loose) {
+    const subDt = dt * EVERY;
+    for (let i = 0; i < len; i++) {
+      const part = this.loose[i];
       const { body } = part;
       this.keepOutOfCar(body);
       if (!body.awake) continue;
-      if (search) part.others = obstacles.near(body.position, body.reach + 3);
-      body.step(ground, part.others, dt * EVERY);
+      if (search) obstacles.nearInto(body.position.x, body.position.z, body.reach + 3, part.others);
+      body.step(ground, part.others, subDt);
     }
   }
 
   /** Break whatever the crash has overloaded. */
   private strain(pulse: number) {
     const { car } = this;
-    const { bodywork, damage, spec } = car;
-    const load = (at: Vector3, range: number, crush: number, g: number) => bodywork.offsetNear(at, range).length() / crush + pulse / g;
-    car.wheels.forEach((wheel, i) => {
+    const { bodywork, damage, spec, wheels } = car;
+    for (let i = 0; i < wheels.length; i++) {
       const harm = damage.wheels[i];
-      const rest = new Vector3(wheel.side * wheel.axle.halfTrack, wheel.hubY, wheel.axle.z);
-      if (harm.lost || load(rest, 0.5, WHEEL_CRUSH, WHEEL_G) < 1) return;
+      if (harm.lost) continue;
+      const wheel = wheels[i];
+      _strainAt.set(wheel.side * wheel.axle.halfTrack, wheel.hubY, wheel.axle.z);
+      bodywork.offsetNear(_strainAt, 0.5, _strainOffset);
+      if (_strainOffset.length() / WHEEL_CRUSH + pulse / WHEEL_G < 1) continue;
       const { radius, width } = wheel.axle.tire;
-      const turn = new Quaternion().setFromAxisAngle(new Vector3(0, 1, 0), wheel.steerAngle);
-      turn.multiply(new Quaternion().setFromAxisAngle(new Vector3(1, 0, 0), wheel.spinAngle));
+      const turn = new Quaternion().setFromAxisAngle(_axisY, wheel.steerAngle);
+      turn.multiply(new Quaternion().setFromAxisAngle(_axisX, wheel.spinAngle));
       const body = new LooseWheel({ kind: 'box', half: new Vector3(width / 2, radius, radius) }, new Vector3(), { mass: wheel.axle.unsprungMass });
       this.release({ kind: 'wheel', index: i, centre: car.hubPosition(wheel), body, others: [] }, pulse, turn, car.wheelSpeed(i));
       harm.lost = true;
-    });
-    PANELS.forEach((p, index) => {
-      if (this.isLoose('panel', index)) return;
-      const centre = p.at.clone().setY(p.at.y - spec.cgHeight);
-      if (load(centre, 0.55, p.crush, p.g) < 1) return;
+    }
+    for (let index = 0; index < PANELS.length; index++) {
+      if ((this.panelLooseMask & (1 << index)) !== 0) continue;
+      const p = PANELS[index];
+      _strainAt.set(p.at.x, p.at.y - spec.cgHeight, p.at.z);
+      bodywork.offsetNear(_strainAt, 0.55, _strainOffset);
+      if (_strainOffset.length() / p.crush + pulse / p.g < 1) continue;
       const body = new Obstacle({ kind: 'box', half: p.half }, new Vector3(), { mass: p.mass });
       // Tumbling, it shows the wind about half of its largest face
-      const [, b, c] = p.half.toArray().sort((m, n) => m - n);
-      body.airDrag = (0.5 * 1.2 * 2 * b * c) / p.mass;
-      centre.add(bodywork.offsetNear(centre, 0.55));
-      this.release({ kind: 'panel', index, centre, body, others: [] }, pulse, new Quaternion(), 0);
-    });
+      const hx = p.half.x;
+      const hy = p.half.y;
+      const hz = p.half.z;
+      const minH = hx < hy ? (hx < hz ? hx : hz) : (hy < hz ? hy : hz);
+      const area = minH === hx ? hy * hz : minH === hy ? hx * hz : hx * hy;
+      body.airDrag = (0.5 * 1.2 * 2 * area) / p.mass;
+      const centre = new Vector3(_strainAt.x + _strainOffset.x, _strainAt.y + _strainOffset.y, _strainAt.z + _strainOffset.z);
+      this.panelLooseMask |= 1 << index;
+      this.release({ kind: 'panel', index, centre, body, others: [] }, pulse, _idQuat, 0);
+    }
   }
 
   private release(part: LoosePart, pulse: number, turn: Quaternion, rolling: number) {
@@ -138,18 +190,19 @@ export class Parts {
     const { body, centre } = part;
     body.position.copy(centre).applyQuaternion(car.orientation).add(car.position);
     body.rotation.copy(car.orientation).multiply(turn);
+    body.syncTransform();
     // It keeps the speed it had, plus a push outwards from the metal springing back
     const kick = 1 + clamp(pulse / 60, 0, 3);
-    const out = new Vector3(Math.sign(centre.x) * Math.min(1, Math.abs(centre.x) * 1.4), 0.9, centre.z * 0.15);
+    _relOut.set(Math.sign(centre.x) * Math.min(1, Math.abs(centre.x) * 1.4), 0.9, centre.z * 0.15);
     body.velocity
       .copy(car.angularVelocity).cross(centre)
-      .addScaledVector(out, part.kind === 'wheel' ? kick * 0.7 : kick)
+      .addScaledVector(_relOut, part.kind === 'wheel' ? kick * 0.7 : kick)
       .applyQuaternion(car.orientation)
       .add(car.velocity);
     // Every part tumbles its own way, the same each time
     const k = part.index * 2.4 + centre.z;
     body.spin.set(Math.sin(k) * 1.6, Math.cos(k * 1.7), Math.sin(k * 2.3)).multiplyScalar(part.kind === 'wheel' ? kick * 0.5 : kick * 1.5);
-    if (rolling) body.spin.addScaledVector(new Vector3(1, 0, 0).applyQuaternion(body.rotation), rolling);
+    if (rolling) body.spin.addScaledVector(_relAxis.set(1, 0, 0).applyQuaternion(body.rotation), rolling);
     body.awake = true;
     this.sinceSearch = 0;
     this.loose.push(part);
@@ -159,26 +212,35 @@ export class Parts {
   private keepOutOfCar(body: Obstacle) {
     const { car } = this;
     if (body.position.distanceToSquared(car.position) > 7) return;
-    const p = body.position.clone().sub(car.position).applyQuaternion(car.orientation.clone().invert());
-    const long = p.z > 0 ? 2.15 - car.bodywork.maxCrush(NOSE) : 1.9 - car.bodywork.maxCrush(TAIL);
-    const deep = [0.85 - Math.abs(p.x), 0.5 - Math.abs(p.y), long - Math.abs(p.z)];
-    const depth = Math.min(...deep);
+    _keepInvQ.copy(car.orientation).conjugate();
+    _keepP.subVectors(body.position, car.position).applyQuaternion(_keepInvQ);
+    const long = _keepP.z > 0 ? 2.15 - car.bodywork.maxNoseCrush() : 1.9 - car.bodywork.maxTailCrush();
+    const dx = 0.85 - Math.abs(_keepP.x);
+    const dy = 0.5 - Math.abs(_keepP.y);
+    const dz = long - Math.abs(_keepP.z);
+    let depth = dx;
+    let axis = 0;
+    if (dy < depth) {
+      depth = dy;
+      axis = 1;
+    }
+    if (dz < depth) {
+      depth = dz;
+      axis = 2;
+    }
     if (depth <= 0.02) return;
-    const out = new Vector3();
-    const axis = (['x', 'y', 'z'] as const)[deep.indexOf(depth)];
-    out[axis] = axis === 'y' ? 1 : Math.sign(p[axis]) || 1;
-    out.applyQuaternion(car.orientation);
-    const lacking = car.velocity.dot(out) + Math.min(depth * 8, 3) - body.velocity.dot(out);
+    if (axis === 0) _keepOut.set(_keepP.x < 0 ? -1 : 1, 0, 0);
+    else if (axis === 1) _keepOut.set(0, 1, 0);
+    else _keepOut.set(0, 0, _keepP.z < 0 ? -1 : 1);
+    _keepOut.applyQuaternion(car.orientation);
+    const lacking = car.velocity.dot(_keepOut) + (depth * 8 < 3 ? depth * 8 : 3) - body.velocity.dot(_keepOut);
     if (lacking <= 0) return;
-    body.velocity.addScaledVector(out, lacking);
+    body.velocity.addScaledVector(_keepOut, lacking);
     body.awake = true;
   }
 
   repair() {
     this.loose.length = 0;
+    this.panelLooseMask = 0;
   }
 }
-
-type Filter = NonNullable<Parameters<Bodywork['maxCrush']>[0]>;
-const NOSE: Filter = (n) => n.rest.z > 1.9 && Math.abs(n.rest.x) < 0.45;
-const TAIL: Filter = (n) => n.rest.z < -1.6 && Math.abs(n.rest.x) < 0.45;

@@ -30,12 +30,34 @@ const MAX_DEPTH = 0.15;
  */
 export class Bodywork {
   readonly nodes: CrushNode[] = [];
+  /** Pre-filtered subsets for hot paths (no per-step filtering or closures) */
+  readonly shellNodes: CrushNode[] = [];
+  readonly undersideNodes: CrushNode[] = [];
+  readonly noseNodes: CrushNode[] = [];
+  readonly tailNodes: CrushNode[] = [];
   /** Bumped on every permanent change, so listeners know when to refresh */
   version = 0;
 
+  /** Cached local AABB of all nodes (rest + offset), refreshed lazily when `version` changes */
+  minX = 0;
+  maxX = 0;
+  minY = 0;
+  maxY = 0;
+  minZ = 0;
+  maxZ = 0;
+  private boundsVersion = -1;
+
   constructor(cgHeight: number) {
-    const add = (x: number, y: number, z: number, strength: number, hardening: number, solidAt: number, underside = false, core = false) =>
-      this.nodes.push({ rest: new Vector3(x, y - cgHeight, z), offset: new Vector3(), strength, hardening, solidAt, underside, core });
+    const add = (x: number, y: number, z: number, strength: number, hardening: number, solidAt: number, underside = false, core = false) => {
+      const node: CrushNode = { rest: new Vector3(x, y - cgHeight, z), offset: new Vector3(), strength, hardening, solidAt, underside, core };
+      this.nodes.push(node);
+      if (underside) this.undersideNodes.push(node);
+      if (!core) {
+        this.shellNodes.push(node);
+        if (z > 1.9 && Math.abs(x) < 0.45) this.noseNodes.push(node);
+        if (z < -1.6 && Math.abs(x) < 0.45) this.tailNodes.push(node);
+      }
+    };
 
     // Alpine A110. A light aluminium body, so it gives way at lower forces than a steel saloon.
     // Nose and tail, both bowed in plan
@@ -77,6 +99,38 @@ export class Bodywork {
       core(-0.5, z);
       core(0.5, z);
     }
+    this.ensureBounds();
+  }
+
+  /** Recompute local AABB of all nodes if bodywork has deformed since last check. */
+  ensureBounds() {
+    if (this.boundsVersion === this.version) return;
+    this.boundsVersion = this.version;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    const nodes = this.nodes;
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      const x = n.rest.x + n.offset.x;
+      const y = n.rest.y + n.offset.y;
+      const z = n.rest.z + n.offset.z;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+    this.minX = minX;
+    this.maxX = maxX;
+    this.minY = minY;
+    this.maxY = maxY;
+    this.minZ = minZ;
+    this.maxZ = maxZ;
   }
 
   /**
@@ -85,9 +139,12 @@ export class Bodywork {
    * @param narrow extra strength when few nodes share the load, as the sheet around them helps
    */
   press(node: CrushNode, depth: number, stiffness: number, inward: Vector3, narrow: number) {
-    const crush = node.offset.length();
-    const solid = Math.max(0, crush - node.solidAt);
-    const limit = Math.min((node.strength + node.hardening * crush) * narrow + 170_000 * solid, stiffness * MAX_DEPTH);
+    const o = node.offset;
+    const crush = Math.sqrt(o.x * o.x + o.y * o.y + o.z * o.z);
+    const solid = crush > node.solidAt ? crush - node.solidAt : 0;
+    const rawLimit = (node.strength + node.hardening * crush) * narrow + 170_000 * solid;
+    const cap = stiffness * MAX_DEPTH;
+    const limit = rawLimit < cap ? rawLimit : cap;
     const force = stiffness * depth;
     if (force <= limit) return force;
     this.dent(node, inward, (force - limit) / stiffness);
@@ -96,46 +153,125 @@ export class Bodywork {
 
   /** Push a node in permanently and drag its surroundings along. */
   dent(node: CrushNode, dir: Vector3, distance: number) {
-    node.offset.addScaledVector(dir, distance);
+    const dirX = dir.x;
+    const dirY = dir.y;
+    const dirZ = dir.z;
+    const no = node.offset;
+    no.x += dirX * distance;
+    no.y += dirY * distance;
+    no.z += dirZ * distance;
     this.version++;
-    const depth = node.offset.dot(dir);
+    const depth = no.x * dirX + no.y * dirY + no.z * dirZ;
     if (depth < 0.01) return;
     // The dent fades out over more than its own depth, so panels compress without folding through.
-    const reach = Math.max(0.4, depth * 2.3);
-    const d = new Vector3();
-    for (const other of this.nodes) {
-      if (other === node || other.core) continue;
-      d.subVectors(other.rest, node.rest);
-      const along = d.dot(dir);
-      const across = Math.sqrt(Math.max(0, d.lengthSq() - along * along));
-      const target = depth * (1 - (Math.abs(along) + 2 * across) / reach);
-      const lacking = target - other.offset.dot(dir);
-      if (target > 0 && lacking > 0) other.offset.addScaledVector(dir, lacking);
+    const reach = depth * 2.3 > 0.4 ? depth * 2.3 : 0.4;
+    const invReach = 1 / reach;
+    const rx = node.rest.x;
+    const ry = node.rest.y;
+    const rz = node.rest.z;
+    const shell = this.shellNodes;
+    for (let i = 0; i < shell.length; i++) {
+      const other = shell[i];
+      if (other === node) continue;
+      const dx = other.rest.x - rx;
+      const dy = other.rest.y - ry;
+      const dz = other.rest.z - rz;
+      const along = dx * dirX + dy * dirY + dz * dirZ;
+      const absAlong = along < 0 ? -along : along;
+      if (absAlong >= reach) continue;
+      const acrossSq = dx * dx + dy * dy + dz * dz - along * along;
+      const across = acrossSq > 0 ? Math.sqrt(acrossSq) : 0;
+      const target = depth * (1 - (absAlong + 2 * across) * invReach);
+      if (target <= 0) continue;
+      const oo = other.offset;
+      const lacking = target - (oo.x * dirX + oo.y * dirY + oo.z * dirZ);
+      if (lacking > 0) {
+        oo.x += dirX * lacking;
+        oo.y += dirY * lacking;
+        oo.z += dirZ * lacking;
+      }
     }
   }
 
   /** Mean displacement of the nodes within `range` of a point (car axes). */
-  offsetNear(point: Vector3, range: number) {
-    const sum = new Vector3();
+  offsetNear(point: Vector3, range: number, out?: Vector3) {
+    const res = out ? out.set(0, 0, 0) : new Vector3();
+    const px = point.x;
+    const py = point.y;
+    const pz = point.z;
+    const rangeSq = range * range;
+    const invRange = 1 / range;
+    let sx = 0;
+    let sy = 0;
+    let sz = 0;
     let total = 0;
-    for (const n of this.nodes) {
-      if (n.core) continue;
-      const w = 1 - n.rest.distanceTo(point) / range;
-      if (w <= 0) continue;
-      sum.addScaledVector(n.offset, w);
+    const shell = this.shellNodes;
+    for (let i = 0; i < shell.length; i++) {
+      const n = shell[i];
+      const dx = n.rest.x - px;
+      const dy = n.rest.y - py;
+      const dz = n.rest.z - pz;
+      const dSq = dx * dx + dy * dy + dz * dz;
+      if (dSq >= rangeSq) continue;
+      const w = 1 - Math.sqrt(dSq) * invRange;
+      sx += n.offset.x * w;
+      sy += n.offset.y * w;
+      sz += n.offset.z * w;
       total += w;
     }
-    return total ? sum.divideScalar(total) : sum;
+    if (total > 0) {
+      const inv = 1 / total;
+      res.set(sx * inv, sy * inv, sz * inv);
+    }
+    return res;
   }
 
-  maxCrush(filter: (n: CrushNode) => boolean = () => true) {
-    let max = 0;
-    for (const n of this.nodes) if (!n.core && filter(n)) max = Math.max(max, n.offset.length());
-    return max;
+  maxCrush(filter?: (n: CrushNode) => boolean) {
+    let maxSq = 0;
+    const shell = this.shellNodes;
+    if (filter) {
+      for (let i = 0; i < shell.length; i++) {
+        const n = shell[i];
+        if (!filter(n)) continue;
+        const o = n.offset;
+        const sq = o.x * o.x + o.y * o.y + o.z * o.z;
+        if (sq > maxSq) maxSq = sq;
+      }
+    } else {
+      for (let i = 0; i < shell.length; i++) {
+        const o = shell[i].offset;
+        const sq = o.x * o.x + o.y * o.y + o.z * o.z;
+        if (sq > maxSq) maxSq = sq;
+      }
+    }
+    return Math.sqrt(maxSq);
+  }
+
+  maxNoseCrush() {
+    let maxSq = 0;
+    const nodes = this.noseNodes;
+    for (let i = 0; i < nodes.length; i++) {
+      const o = nodes[i].offset;
+      const sq = o.x * o.x + o.y * o.y + o.z * o.z;
+      if (sq > maxSq) maxSq = sq;
+    }
+    return Math.sqrt(maxSq);
+  }
+
+  maxTailCrush() {
+    let maxSq = 0;
+    const nodes = this.tailNodes;
+    for (let i = 0; i < nodes.length; i++) {
+      const o = nodes[i].offset;
+      const sq = o.x * o.x + o.y * o.y + o.z * o.z;
+      if (sq > maxSq) maxSq = sq;
+    }
+    return Math.sqrt(maxSq);
   }
 
   repair() {
-    for (const n of this.nodes) n.offset.set(0, 0, 0);
+    const nodes = this.nodes;
+    for (let i = 0; i < nodes.length; i++) nodes[i].offset.set(0, 0, 0);
     this.version++;
   }
 }

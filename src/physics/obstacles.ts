@@ -1,8 +1,19 @@
 import { Quaternion, Vector3 } from 'three';
-import type { Ground } from './ground';
+import { createGroundSample, type Ground } from './ground';
 import { clamp, G } from './util';
 
 export type Shape = { kind: 'box'; half: Vector3 } | { kind: 'cylinder'; radius: number; half: number };
+
+const UP = new Vector3(0, 1, 0);
+const _tmpQuat = new Quaternion();
+
+// Module-level scratch buffers for Obstacle.step() (never called reentrantly)
+const _stepCorners: Vector3[] = Array.from({ length: 8 }, () => new Vector3());
+const _stepInner = new Vector3();
+const _stepNormal = new Vector3();
+const _stepVel = new Vector3();
+const _stepOtherVel = new Vector3();
+const _stepGround = createGroundSample();
 
 /** Something solid the car can hit. Immovable unless it has a mass. */
 export class Obstacle {
@@ -12,79 +23,276 @@ export class Obstacle {
   /** World axes */
   readonly spin = new Vector3();
   readonly mass: number;
+  readonly movable: boolean;
   /** Force at which it snaps off its mounting, N */
   readonly breakForce: number;
   /** Set once snapped off: the velocity of whatever hit it. It no longer collides. */
   broken: Vector3 | null = null;
-  awake = false;
+  private _awake = false;
   private quiet = 0;
   protected readonly maxSpin: number = 40;
   /** Steady loss of spin, rad/s² */
   protected readonly rollingLoss: number = 0;
   /** Air drag per metre travelled: 0.5 x density x area / mass */
   airDrag = 0;
-  private readonly home: { position: Vector3; rotation: Quaternion };
+  readonly extent: Vector3;
+  readonly reach: number;
+  readonly isBox: boolean;
+  readonly hx: number;
+  readonly hy: number;
+  readonly hz: number;
+  readonly radiusSq: number;
+  /** @internal Home pose for reset() */
+  readonly _homePos: Vector3;
+  private readonly _homeRot: Quaternion;
   private readonly inertia: number;
+
+  /** @internal Cached world rotation matrix columns & world AABB half-extents */
+  _aabbHX = 0;
+  _aabbHY = 0;
+  _aabbHZ = 0;
+  private _qx = NaN;
+  private _qy = 0;
+  private _qz = 0;
+  private _qw = 0;
+  private _ux = 1;
+  private _uy = 0;
+  private _uz = 0;
+  private _vx = 0;
+  private _vy = 1;
+  private _vz = 0;
+  private _wx = 0;
+  private _wy = 0;
+  private _wz = 1;
+  private _yawOnly = true;
+
+  /** @internal Bookkeeping for ObstacleSet active-movable tracking */
+  _owner: ObstacleSet | null = null;
+  _moved = false;
+  _inAwakeList = false;
+  _neighbours: Obstacle[] | null = null;
+  _neighbourEpoch = 0;
 
   constructor(readonly shape: Shape, position: Vector3, options: { heading?: number; mass?: number; breakForce?: number; up?: Vector3 } = {}) {
     this.position = position.clone();
-    this.rotation = new Quaternion().setFromAxisAngle(new Vector3(0, 1, 0), options.heading ?? 0);
-    if (options.up) this.rotation.premultiply(new Quaternion().setFromUnitVectors(new Vector3(0, 1, 0), options.up));
+    const heading = options.heading ?? 0;
+    const h2 = heading * 0.5;
+    this.rotation = new Quaternion(0, Math.sin(h2), 0, Math.cos(h2));
+    if (options.up) this.rotation.premultiply(_tmpQuat.setFromUnitVectors(UP, options.up));
     this.mass = options.mass ?? Infinity;
+    this.movable = Number.isFinite(this.mass);
     this.breakForce = options.breakForce ?? Infinity;
-    this.home = { position: this.position.clone(), rotation: this.rotation.clone() };
-    const h = this.extent;
-    this.inertia = (this.mass * (h.x * h.x + h.y * h.y + h.z * h.z) * 2) / 9;
+    this._homePos = this.movable ? this.position.clone() : this.position;
+    this._homeRot = this.movable ? this.rotation.clone() : this.rotation;
+
+    if (shape.kind === 'box') {
+      this.isBox = true;
+      this.extent = shape.half;
+      this.hx = shape.half.x;
+      this.hy = shape.half.y;
+      this.hz = shape.half.z;
+      this.radiusSq = 0;
+    } else {
+      this.isBox = false;
+      this.extent = new Vector3(shape.radius, shape.half, shape.radius);
+      this.hx = shape.radius;
+      this.hy = shape.half;
+      this.hz = shape.radius;
+      this.radiusSq = shape.radius * shape.radius;
+    }
+    const hx = this.hx;
+    const hy = this.hy;
+    const hz = this.hz;
+    this.reach = Math.sqrt(hx * hx + hy * hy + hz * hz);
+    this.inertia = (this.mass * (hx * hx + hy * hy + hz * hz) * 2) / 9;
+    this.syncTransform();
   }
 
-  get extent() {
-    const s = this.shape;
-    return s.kind === 'box' ? s.half : new Vector3(s.radius, s.half, s.radius);
+  get awake() {
+    return this._awake;
   }
 
-  get movable() {
-    return Number.isFinite(this.mass);
+  set awake(v: boolean) {
+    if (this._awake === v) return;
+    this._awake = v;
+    if (this._owner) this._owner._onAwakeChange(this, v);
   }
 
-  /** Radius of a sphere around the whole thing */
-  get reach() {
-    return this.extent.length();
+  /** Keep cached orthonormal basis and world AABB half-extents synced with `this.rotation`. */
+  syncTransform() {
+    const q = this.rotation;
+    const qx = q.x;
+    const qy = q.y;
+    const qz = q.z;
+    const qw = q.w;
+    if (qx === this._qx && qy === this._qy && qz === this._qz && qw === this._qw) return;
+    this._qx = qx;
+    this._qy = qy;
+    this._qz = qz;
+    this._qw = qw;
+    const yawOnly = qx === 0 && qz === 0;
+    this._yawOnly = yawOnly;
+
+    if (yawOnly) {
+      const yy = 2 * qy * qy;
+      const wy = 2 * qw * qy;
+      const c = 1 - yy;
+      this._ux = c;
+      this._uy = 0;
+      this._uz = -wy;
+      this._vx = 0;
+      this._vy = 1;
+      this._vz = 0;
+      this._wx = wy;
+      this._wy = 0;
+      this._wz = c;
+      if (this.isBox) {
+        const ac = c < 0 ? -c : c;
+        const as = wy < 0 ? -wy : wy;
+        this._aabbHX = ac * this.hx + as * this.hz;
+        this._aabbHY = this.hy;
+        this._aabbHZ = as * this.hx + ac * this.hz;
+      } else {
+        this._aabbHX = this.hx;
+        this._aabbHY = this.hy;
+        this._aabbHZ = this.hx;
+      }
+      return;
+    }
+
+    const x2 = qx + qx;
+    const y2 = qy + qy;
+    const z2 = qz + qz;
+    const xx = qx * x2;
+    const xy = qx * y2;
+    const xz = qx * z2;
+    const yy = qy * y2;
+    const yz = qy * z2;
+    const zz = qz * z2;
+    const wx = qw * x2;
+    const wy = qw * y2;
+    const wz = qw * z2;
+
+    const ux = 1 - (yy + zz);
+    const uy = xy + wz;
+    const uz = xz - wy;
+    const vx = xy - wz;
+    const vy = 1 - (xx + zz);
+    const vz = yz + wx;
+    const wX = xz + wy;
+    const wY = yz - wx;
+    const wZ = 1 - (xx + yy);
+
+    this._ux = ux;
+    this._uy = uy;
+    this._uz = uz;
+    this._vx = vx;
+    this._vy = vy;
+    this._vz = vz;
+    this._wx = wX;
+    this._wy = wY;
+    this._wz = wZ;
+
+    if (this.isBox) {
+      const hx = this.hx;
+      const hy = this.hy;
+      const hz = this.hz;
+      this._aabbHX = Math.abs(ux) * hx + Math.abs(vx) * hy + Math.abs(wX) * hz;
+      this._aabbHY = Math.abs(uy) * hx + Math.abs(vy) * hy + Math.abs(wY) * hz;
+      this._aabbHZ = Math.abs(uz) * hx + Math.abs(vz) * hy + Math.abs(wZ) * hz;
+    } else {
+      const r = this.hx;
+      const h = this.hy;
+      const rx = Math.abs(vx) * h + r * Math.sqrt(Math.max(0, 1 - vx * vx));
+      const ry = Math.abs(vy) * h + r * Math.sqrt(Math.max(0, 1 - vy * vy));
+      const rz = Math.abs(vz) * h + r * Math.sqrt(Math.max(0, 1 - vz * vz));
+      this._aabbHX = rx > r ? rx : r;
+      this._aabbHY = ry > h ? ry : h;
+      this._aabbHZ = rz > r ? rz : r;
+    }
   }
 
   reset() {
-    this.position.copy(this.home.position);
-    this.rotation.copy(this.home.rotation);
+    if (this.movable) {
+      this.position.copy(this._homePos);
+      this.rotation.copy(this._homeRot);
+      this.syncTransform();
+    }
     this.velocity.set(0, 0, 0);
     this.spin.set(0, 0, 0);
     this.broken = null;
+    this.quiet = 0;
     this.awake = false;
   }
 
   /** Penetration depth of a world point (0 = outside); writes the outward surface normal. */
-  probe(point: Vector3, normal: Vector3) {
-    const p = point.clone().sub(this.position).applyQuaternion(this.rotation.clone().invert());
-    const s = this.shape;
-    let depth: number;
-    if (s.kind === 'box') {
-      const dx = s.half.x - Math.abs(p.x);
-      const dy = s.half.y - Math.abs(p.y);
-      const dz = s.half.z - Math.abs(p.z);
-      depth = Math.min(dx, dy, dz);
-      if (depth <= 0) return 0;
-      if (depth === dx) normal.set(Math.sign(p.x) || 1, 0, 0);
-      else if (depth === dz) normal.set(0, 0, Math.sign(p.z) || 1);
-      else normal.set(0, Math.sign(p.y) || 1, 0);
-    } else {
-      const r = Math.hypot(p.x, p.z);
-      const radial = s.radius - r;
-      const axial = s.half - Math.abs(p.y);
-      depth = Math.min(radial, axial);
-      if (depth <= 0) return 0;
-      if (radial <= axial) normal.set(r > 1e-6 ? p.x / r : 1, 0, r > 1e-6 ? p.z / r : 0);
-      else normal.set(0, Math.sign(p.y) || 1, 0);
+  probe(point: Vector3, normal: Vector3): number {
+    if (this.movable) this.syncTransform();
+    const dx = point.x - this.position.x;
+    const dy = point.y - this.position.y;
+    const dz = point.z - this.position.z;
+    if (
+      Math.abs(dx) > this._aabbHX + 1e-9 ||
+      Math.abs(dy) > this._aabbHY + 1e-9 ||
+      Math.abs(dz) > this._aabbHZ + 1e-9
+    ) {
+      return 0;
     }
-    normal.applyQuaternion(this.rotation);
-    return depth;
+
+    let px: number;
+    let py: number;
+    let pz: number;
+    if (this._yawOnly) {
+      px = this._ux * dx + this._uz * dz;
+      py = dy;
+      pz = this._wx * dx + this._wz * dz;
+    } else {
+      px = this._ux * dx + this._uy * dy + this._uz * dz;
+      py = this._vx * dx + this._vy * dy + this._vz * dz;
+      pz = this._wx * dx + this._wy * dy + this._wz * dz;
+    }
+
+    if (this.isBox) {
+      const ox = this.hx - Math.abs(px);
+      if (ox <= 0) return 0;
+      const oy = this.hy - Math.abs(py);
+      if (oy <= 0) return 0;
+      const oz = this.hz - Math.abs(pz);
+      if (oz <= 0) return 0;
+      if (ox <= oy && ox <= oz) {
+        const s = px < 0 ? -1 : 1;
+        normal.set(s * this._ux, s * this._uy, s * this._uz);
+        return ox;
+      }
+      if (oz <= oy) {
+        const s = pz < 0 ? -1 : 1;
+        normal.set(s * this._wx, s * this._wy, s * this._wz);
+        return oz;
+      }
+      const s = py < 0 ? -1 : 1;
+      normal.set(s * this._vx, s * this._vy, s * this._vz);
+      return oy;
+    }
+
+    const rSq = px * px + pz * pz;
+    if (rSq >= this.radiusSq) return 0;
+    const axial = this.hy - Math.abs(py);
+    if (axial <= 0) return 0;
+    const r = Math.sqrt(rSq);
+    const radial = this.hx - r;
+    if (radial <= axial) {
+      const lx = r > 1e-6 ? px / r : 1;
+      const lz = r > 1e-6 ? pz / r : 0;
+      normal.set(
+        this._ux * lx + this._wx * lz,
+        this._uy * lx + this._wy * lz,
+        this._uz * lx + this._wz * lz,
+      );
+      return radial;
+    }
+    const s = py < 0 ? -1 : 1;
+    normal.set(s * this._vx, s * this._vy, s * this._vz);
+    return axial;
   }
 
   /**
@@ -92,96 +300,254 @@ export class Obstacle {
    * straight out from its own axis, which would part the metal and let the pole through.
    * @param centre nearest point on the car's centre line, world
    */
-  probeCar(point: Vector3, centre: Vector3, normal: Vector3) {
-    const s = this.shape;
-    if (s.kind === 'box') return this.probe(point, normal);
-    if (Math.abs(point.y - this.position.y) >= s.half) return 0;
+  probeCar(point: Vector3, centre: Vector3, normal: Vector3): number {
+    if (this.isBox) return this.probe(point, normal);
+    const dy = point.y - this.position.y;
+    if (Math.abs(dy) >= this.hy) return 0;
     const px = point.x - this.position.x;
     const pz = point.z - this.position.z;
-    if (px * px + pz * pz >= s.radius * s.radius) return 0;
-    normal.set(centre.x - this.position.x, 0, centre.z - this.position.z);
-    if (normal.lengthSq() < 0.01) return this.probe(point, normal);
-    normal.normalize();
-    const along = px * normal.x + pz * normal.z;
-    const across = px * normal.z - pz * normal.x;
-    return Math.sqrt(s.radius * s.radius - across * across) - along;
+    if (px * px + pz * pz >= this.radiusSq) return 0;
+    const nx = centre.x - this.position.x;
+    const nz = centre.z - this.position.z;
+    const lenSq = nx * nx + nz * nz;
+    if (lenSq < 0.01) return this.probe(point, normal);
+    const invLen = 1 / Math.sqrt(lenSq);
+    const ux = nx * invLen;
+    const uz = nz * invLen;
+    normal.set(ux, 0, uz);
+    const along = px * ux + pz * uz;
+    const across = px * uz - pz * ux;
+    return Math.sqrt(this.radiusSq - across * across) - along;
   }
 
   /** Like `probe`, but always pushes out through the face that `centre` is on. */
-  probeFrom(point: Vector3, centre: Vector3, normal: Vector3) {
-    const s = this.shape;
-    if (s.kind !== 'box' || this.probe(point, normal) === 0) return this.probe(point, normal);
-    const inverse = this.rotation.clone().invert();
-    const c = centre.clone().sub(this.position).applyQuaternion(inverse);
-    const p = point.clone().sub(this.position).applyQuaternion(inverse);
-    const axis = (['x', 'y', 'z'] as const).reduce((a, b) => (Math.abs(c[b]) - s.half[b] > Math.abs(c[a]) - s.half[a] ? b : a));
-    const sign = Math.sign(c[axis]) || 1;
-    normal.set(0, 0, 0);
-    normal[axis] = sign;
-    normal.applyQuaternion(this.rotation);
-    return s.half[axis] - sign * p[axis];
+  probeFrom(point: Vector3, centre: Vector3, normal: Vector3): number {
+    if (!this.isBox) return this.probe(point, normal);
+    if (this.movable) this.syncTransform();
+    const dx = point.x - this.position.x;
+    const dy = point.y - this.position.y;
+    const dz = point.z - this.position.z;
+    if (
+      Math.abs(dx) > this._aabbHX + 1e-9 ||
+      Math.abs(dy) > this._aabbHY + 1e-9 ||
+      Math.abs(dz) > this._aabbHZ + 1e-9
+    ) {
+      return 0;
+    }
+
+    let px: number;
+    let py: number;
+    let pz: number;
+    let cx: number;
+    let cy: number;
+    let cz: number;
+    const cdx = centre.x - this.position.x;
+    const cdy = centre.y - this.position.y;
+    const cdz = centre.z - this.position.z;
+    if (this._yawOnly) {
+      px = this._ux * dx + this._uz * dz;
+      py = dy;
+      pz = this._wx * dx + this._wz * dz;
+      if (Math.abs(px) >= this.hx || Math.abs(py) >= this.hy || Math.abs(pz) >= this.hz) return 0;
+      cx = this._ux * cdx + this._uz * cdz;
+      cy = cdy;
+      cz = this._wx * cdx + this._wz * cdz;
+    } else {
+      px = this._ux * dx + this._uy * dy + this._uz * dz;
+      py = this._vx * dx + this._vy * dy + this._vz * dz;
+      pz = this._wx * dx + this._wy * dy + this._wz * dz;
+      if (Math.abs(px) >= this.hx || Math.abs(py) >= this.hy || Math.abs(pz) >= this.hz) return 0;
+      cx = this._ux * cdx + this._uy * cdy + this._uz * cdz;
+      cy = this._vx * cdx + this._vy * cdy + this._vz * cdz;
+      cz = this._wx * cdx + this._wy * cdy + this._wz * cdz;
+    }
+
+    const mx = Math.abs(cx) - this.hx;
+    const my = Math.abs(cy) - this.hy;
+    const mz = Math.abs(cz) - this.hz;
+    if (my > mx && my >= mz) {
+      const s = cy < 0 ? -1 : 1;
+      normal.set(s * this._vx, s * this._vy, s * this._vz);
+      return this.hy - s * py;
+    }
+    if (mz > mx && mz > my) {
+      const s = cz < 0 ? -1 : 1;
+      normal.set(s * this._wx, s * this._wy, s * this._wz);
+      return this.hz - s * pz;
+    }
+    const s = cx < 0 ? -1 : 1;
+    normal.set(s * this._ux, s * this._uy, s * this._uz);
+    return this.hx - s * px;
   }
 
-  velocityAt(point: Vector3) {
-    return this.spin.clone().cross(point.clone().sub(this.position)).add(this.velocity);
+  velocityAt(point: Vector3, out?: Vector3) {
+    const res = out ?? new Vector3();
+    const rx = point.x - this.position.x;
+    const ry = point.y - this.position.y;
+    const rz = point.z - this.position.z;
+    const sx = this.spin.x;
+    const sy = this.spin.y;
+    const sz = this.spin.z;
+    return res.set(
+      sy * rz - sz * ry + this.velocity.x,
+      sz * rx - sx * rz + this.velocity.y,
+      sx * ry - sy * rx + this.velocity.z,
+    );
   }
 
   push(force: Vector3, point: Vector3, dt: number) {
+    this.pushScalar(force.x, force.y, force.z, point.x, point.y, point.z, dt);
+  }
+
+  pushScalar(fx: number, fy: number, fz: number, px: number, py: number, pz: number, dt: number) {
     if (!this.movable) return;
     this.awake = true;
     this.quiet = 0;
-    this.velocity.addScaledVector(force, dt / this.mass);
-    this.spin.addScaledVector(point.clone().sub(this.position).cross(force), dt / this.inertia);
+    const invM = dt / this.mass;
+    this.velocity.x += fx * invM;
+    this.velocity.y += fy * invM;
+    this.velocity.z += fz * invM;
+    const rx = px - this.position.x;
+    const ry = py - this.position.y;
+    const rz = pz - this.position.z;
+    const invI = dt / this.inertia;
+    this.spin.x += (ry * fz - rz * fy) * invI;
+    this.spin.y += (rz * fx - rx * fz) * invI;
+    this.spin.z += (rx * fy - ry * fx) * invI;
+  }
+
+  /** Write the 8 contact corners into `out` without allocating; returns count. */
+  protected fillCorners(out: Vector3[]): number {
+    this.syncTransform();
+    const ux = this._ux * this.hx;
+    const uy = this._uy * this.hx;
+    const uz = this._uz * this.hx;
+    const vx = this._vx * this.hy;
+    const vy = this._vy * this.hy;
+    const vz = this._vz * this.hy;
+    const wx = this._wx * this.hz;
+    const wy = this._wy * this.hz;
+    const wz = this._wz * this.hz;
+    const px = this.position.x;
+    const py = this.position.y;
+    const pz = this.position.z;
+    for (let i = 0; i < 8; i++) {
+      const sx = i & 1 ? 1 : -1;
+      const sy = i & 2 ? 1 : -1;
+      const sz = i & 4 ? 1 : -1;
+      out[i].set(
+        px + sx * ux + sy * vx + sz * wx,
+        py + sx * uy + sy * vy + sz * wy,
+        pz + sx * uz + sy * vz + sz * wz,
+      );
+    }
+    return 8;
   }
 
   /** Points that touch the ground and other things, world */
-  protected corners() {
-    const h = this.extent;
-    return Array.from({ length: 8 }, (_, i) =>
-      new Vector3(i & 1 ? h.x : -h.x, i & 2 ? h.y : -h.y, i & 4 ? h.z : -h.z).applyQuaternion(this.rotation).add(this.position),
-    );
+  protected corners(): Vector3[] {
+    const out = Array.from({ length: 8 }, () => new Vector3());
+    this.fillCorners(out);
+    return out;
   }
 
   /** Tumble under gravity, resting on its corners and bumping into `others`. */
   step(ground: Ground, others: Obstacle[], dt: number) {
-    if (!this.awake) return;
+    if (!this._awake) return;
     this.velocity.y -= G * dt;
-    const k = this.mass * 1500;
-    const c = this.mass * 14;
-    const normal = new Vector3();
+    const mass = this.mass;
+    const k = mass * 1500;
+    const c = mass * 14;
+    const maxPush = mass * 400;
+    const invM = dt / mass;
+    const invI = dt / this.inertia;
     const quiet = this.quiet;
-    for (const p of this.corners()) {
+    const count = this.fillCorners(_stepCorners);
+    const pos = this.position;
+    const otherLen = others.length;
+
+    for (let ci = 0; ci < count; ci++) {
+      const p = _stepCorners[ci];
       // Slightly inside the corner, so faces that line up exactly still meet
-      const inner = p.clone().lerp(this.position, 0.04);
-      for (const o of others) {
+      _stepInner.set(
+        p.x + (pos.x - p.x) * 0.04,
+        p.y + (pos.y - p.y) * 0.04,
+        p.z + (pos.z - p.z) * 0.04,
+      );
+      for (let oi = 0; oi < otherLen; oi++) {
+        const o = others[oi];
         if (o.broken) continue;
-        const depth = o.probeFrom(inner, this.position, normal);
+        const depth = o.probeFrom(_stepInner, pos, _stepNormal);
         if (depth <= 0) continue;
-        const light = Math.min(this.mass, o.mass);
-        const vn = this.velocityAt(p).sub(o.velocityAt(p)).dot(normal);
-        const f = normal.clone().multiplyScalar(clamp(light * (1500 * depth - 14 * vn), 0, light * 400));
-        this.push(f, p, dt);
+        const light = mass < o.mass ? mass : o.mass;
+        this.velocityAt(p, _stepVel);
+        o.velocityAt(p, _stepOtherVel);
+        const vn =
+          (_stepVel.x - _stepOtherVel.x) * _stepNormal.x +
+          (_stepVel.y - _stepOtherVel.y) * _stepNormal.y +
+          (_stepVel.z - _stepOtherVel.z) * _stepNormal.z;
+        const mag = clamp(light * (1500 * depth - 14 * vn), 0, light * 400);
+        const fx = _stepNormal.x * mag;
+        const fy = _stepNormal.y * mag;
+        const fz = _stepNormal.z * mag;
+        this.pushScalar(fx, fy, fz, p.x, p.y, p.z, dt);
         // Do not let two objects at rest against each other keep waking up
-        if (o.awake || vn < -0.2) o.push(f.negate(), p, dt);
+        if (o._awake || vn < -0.2) o.pushScalar(-fx, -fy, -fz, p.x, p.y, p.z, dt);
       }
-      const g = ground.sample(p.x, p.z);
+
+      const g = ground.sample(p.x, p.z, _stepGround);
       const depth = g.height - p.y;
       if (depth <= 0) continue;
-      const v = this.velocityAt(p);
-      const push = clamp(k * depth - c * v.y, 0, this.mass * 400);
-      const slide = Math.max(Math.hypot(v.x, v.z), 0.3);
+      this.velocityAt(p, _stepVel);
+      const push = clamp(k * depth - c * _stepVel.y, 0, maxPush);
+      const hSpeed = Math.sqrt(_stepVel.x * _stepVel.x + _stepVel.z * _stepVel.z);
+      const slide = hSpeed > 0.3 ? hSpeed : 0.3;
       const drag = (-0.55 * push) / slide;
-      const f = new Vector3(v.x * drag, push, v.z * drag);
-      this.velocity.addScaledVector(f, dt / this.mass);
-      this.spin.addScaledVector(p.sub(this.position).cross(f), dt / this.inertia);
+      const fx = _stepVel.x * drag;
+      const fz = _stepVel.z * drag;
+      this.velocity.x += fx * invM;
+      this.velocity.y += push * invM;
+      this.velocity.z += fz * invM;
+      const rx = p.x - pos.x;
+      const ry = p.y - pos.y;
+      const rz = p.z - pos.z;
+      this.spin.x += (ry * fz - rz * push) * invI;
+      this.spin.y += (rz * fx - rx * fz) * invI;
+      this.spin.z += (rx * push - ry * fx) * invI;
     }
-    this.spin.multiplyScalar(1 - 0.4 * dt).clampLength(0, this.maxSpin);
-    if (this.rollingLoss) this.spin.setLength(Math.max(0, this.spin.length() - this.rollingLoss * dt));
-    this.velocity.divideScalar(1 + this.airDrag * this.velocity.length() * dt);
-    this.position.addScaledVector(this.velocity, dt);
+
     const w = this.spin;
+    w.multiplyScalar(1 - 0.4 * dt).clampLength(0, this.maxSpin);
+    if (this.rollingLoss) {
+      const len = w.length();
+      if (len > 0) {
+        const nextLen = len - this.rollingLoss * dt;
+        w.multiplyScalar(nextLen > 0 ? nextLen / len : 0);
+      }
+    }
+    if (this.airDrag) {
+      this.velocity.divideScalar(1 + this.airDrag * this.velocity.length() * dt);
+    }
+    pos.x += this.velocity.x * dt;
+    pos.y += this.velocity.y * dt;
+    pos.z += this.velocity.z * dt;
+
     const q = this.rotation;
-    q.premultiply(new Quaternion(w.x * dt * 0.5, w.y * dt * 0.5, w.z * dt * 0.5, 1)).normalize();
+    const ax = w.x * dt * 0.5;
+    const ay = w.y * dt * 0.5;
+    const az = w.z * dt * 0.5;
+    const qx = q.x;
+    const qy = q.y;
+    const qz = q.z;
+    const qw = q.w;
+    const nqx = ax * qw + qx + ay * qz - az * qy;
+    const nqy = ay * qw + qy + az * qx - ax * qz;
+    const nqz = az * qw + qz + ax * qy - ay * qx;
+    const nqw = qw - ax * qx - ay * qy - az * qz;
+    const qLen = Math.sqrt(nqx * nqx + nqy * nqy + nqz * nqz + nqw * nqw);
+    const invQ = qLen > 0 ? 1 / qLen : 1;
+    q.set(nqx * invQ, nqy * invQ, nqz * invQ, nqw * invQ);
+    this.syncTransform();
 
     this.quiet = this.velocity.length() + w.length() * 0.5 < 0.12 ? quiet + dt : 0;
     if (this.quiet > 0.6) {
@@ -192,68 +558,388 @@ export class Obstacle {
   }
 }
 
+const CELL_SIZE = 16;
+const INV_CELL = 1 / CELL_SIZE;
+const MAX_DENSE_CELLS = 262_144;
+const SPARSE_BIAS = 0x2000000;
+const SPARSE_STRIDE = 0x4000000;
+
 /** All obstacles of a map. Like `Ground`, this is what the car sees of the world. */
 export class ObstacleSet {
-  private readonly neighbours = new Map<Obstacle, Obstacle[]>();
   private sinceSearch = 0;
+  private searchEpoch = 1;
+  private indexedCount = 0;
 
-  /** Immovable obstacles by map square; a city has thousands. */
-  private readonly grid = new Map<string, Obstacle[]>();
-  private readonly movable: Obstacle[] = [];
-  private sorted = 0;
+  // Compact flat CSR 2D uniform grid (dense mode for maps up to ~8km x 8km)
+  private dense = true;
+  private minCx = 0;
+  private maxCx = -1;
+  private minCz = 0;
+  private maxCz = -1;
+  private cols = 0;
+  private cellOffsets = new Int32Array(0);
+  private cellIdx = new Int32Array(0);
+
+  // Sparse integer-keyed fallback if obstacles span extreme coordinates
+  private sparseGrid: Map<number, number[]> | null = null;
+
+  // Stamped dedup array (zero Set allocations)
+  private stamp = new Uint32Array(0);
+  private queryStamp = 0;
+
+  // Active/moved movable tracking: sleeping parked cars live in the CSR grid for O(1) lookup!
+  private readonly movedMovables: Obstacle[] = [];
+  private readonly awakeMovables: Obstacle[] = [];
+  private readonly untrackedMovables: Obstacle[] = [];
 
   constructor(readonly items: Obstacle[] = []) {}
 
-  /** File anything added since the last call. */
-  private sort() {
-    for (; this.sorted < this.items.length; this.sorted++) {
-      const o = this.items[this.sorted];
-      if (o.movable) {
-        this.movable.push(o);
-        continue;
+  /** @internal Called when an owned Obstacle changes `awake`. */
+  _onAwakeChange(o: Obstacle, awake: boolean) {
+    if (!o.movable) return;
+    if (awake) {
+      if (!o._moved) {
+        o._moved = true;
+        this.movedMovables.push(o);
       }
-      this.squares(o.position, o.reach, (key) => {
-        const square = this.grid.get(key);
-        if (square) square.push(o);
-        else this.grid.set(key, [o]);
-      });
+      if (!o._inAwakeList) {
+        o._inAwakeList = true;
+        this.awakeMovables.push(o);
+      }
     }
   }
 
-  private squares(p: Vector3, range: number, visit: (key: string) => void) {
-    const size = 24;
-    for (let i = Math.floor((p.x - range) / size); i <= Math.floor((p.x + range) / size); i++) {
-      for (let j = Math.floor((p.z - range) / size); j <= Math.floor((p.z + range) / size); j++) visit(`${i},${j}`);
+  /** Build flat CSR spatial index for all items. Runs once on first query (or if items changed). */
+  private rebuild() {
+    const items = this.items;
+    const n = items.length;
+    this.indexedCount = n;
+    this.untrackedMovables.length = 0;
+
+    if (n === 0) {
+      this.dense = true;
+      this.maxCx = -1;
+      this.maxCz = -1;
+      this.cols = 0;
+      this.cellOffsets = new Int32Array(0);
+      this.cellIdx = new Int32Array(0);
+      this.sparseGrid = null;
+      return;
+    }
+
+    if (this.stamp.length < n) {
+      this.stamp = new Uint32Array(n);
+      this.queryStamp = 0;
+    }
+
+    let minCx = 2147483647;
+    let maxCx = -2147483648;
+    let minCz = 2147483647;
+    let maxCz = -2147483648;
+    let gridCount = 0;
+
+    for (let i = 0; i < n; i++) {
+      const o = items[i];
+      if (o.movable) {
+        if (o._owner === null) {
+          o._owner = this;
+          const shifted =
+            o.awake ||
+            o.position.x !== o._homePos.x ||
+            o.position.z !== o._homePos.z;
+          if (shifted && !o._moved) {
+            o._moved = true;
+            this.movedMovables.push(o);
+          }
+          if (o.awake && !o._inAwakeList) {
+            o._inAwakeList = true;
+            this.awakeMovables.push(o);
+          }
+        } else if (o._owner !== this) {
+          this.untrackedMovables.push(o);
+          continue;
+        }
+      }
+      const p = o.movable ? o._homePos : o.position;
+      const r = o.reach;
+      const x0 = Math.floor((p.x - r) * INV_CELL);
+      const x1 = Math.floor((p.x + r) * INV_CELL);
+      const z0 = Math.floor((p.z - r) * INV_CELL);
+      const z1 = Math.floor((p.z + r) * INV_CELL);
+      if (x0 < minCx) minCx = x0;
+      if (x1 > maxCx) maxCx = x1;
+      if (z0 < minCz) minCz = z0;
+      if (z1 > maxCz) maxCz = z1;
+      gridCount++;
+    }
+
+    if (gridCount === 0) {
+      this.dense = true;
+      this.maxCx = -1;
+      this.maxCz = -1;
+      this.cols = 0;
+      this.sparseGrid = null;
+      return;
+    }
+
+    const cols = maxCx - minCx + 1;
+    const rows = maxCz - minCz + 1;
+    const numCells = cols * rows;
+
+    if (numCells > 0 && numCells <= MAX_DENSE_CELLS) {
+      this.dense = true;
+      this.sparseGrid = null;
+      this.minCx = minCx;
+      this.maxCx = maxCx;
+      this.minCz = minCz;
+      this.maxCz = maxCz;
+      this.cols = cols;
+
+      const offsets = new Int32Array(numCells + 1);
+      // Pass 1: count refs per cell
+      for (let i = 0; i < n; i++) {
+        const o = items[i];
+        if (o.movable && o._owner !== this) continue;
+        const p = o.movable ? o._homePos : o.position;
+        const r = o.reach;
+        const x0 = Math.floor((p.x - r) * INV_CELL) - minCx;
+        const x1 = Math.floor((p.x + r) * INV_CELL) - minCx;
+        const z0 = Math.floor((p.z - r) * INV_CELL) - minCz;
+        const z1 = Math.floor((p.z + r) * INV_CELL) - minCz;
+        for (let cz = z0; cz <= z1; cz++) {
+          const rowBase = cz * cols + 1;
+          for (let cx = x0; cx <= x1; cx++) {
+            offsets[rowBase + cx]++;
+          }
+        }
+      }
+      // Prefix sum
+      for (let c = 1; c <= numCells; c++) offsets[c] += offsets[c - 1];
+      const totalRefs = offsets[numCells];
+      const cellIdx = new Int32Array(totalRefs);
+      const cursor = offsets.slice(0, numCells);
+
+      // Pass 2: scatter into CSR arrays
+      for (let i = 0; i < n; i++) {
+        const o = items[i];
+        if (o.movable && o._owner !== this) continue;
+        const p = o.movable ? o._homePos : o.position;
+        const r = o.reach;
+        const x0 = Math.floor((p.x - r) * INV_CELL) - minCx;
+        const x1 = Math.floor((p.x + r) * INV_CELL) - minCx;
+        const z0 = Math.floor((p.z - r) * INV_CELL) - minCz;
+        const z1 = Math.floor((p.z + r) * INV_CELL) - minCz;
+        for (let cz = z0; cz <= z1; cz++) {
+          const rowBase = cz * cols;
+          for (let cx = x0; cx <= x1; cx++) {
+            cellIdx[cursor[rowBase + cx]++] = i;
+          }
+        }
+      }
+
+      this.cellOffsets = offsets;
+      this.cellIdx = cellIdx;
+    } else {
+      // Sparse integer-keyed fallback (no string allocation)
+      this.dense = false;
+      const grid = new Map<number, number[]>();
+      for (let i = 0; i < n; i++) {
+        const o = items[i];
+        if (o.movable && o._owner !== this) continue;
+        const p = o.movable ? o._homePos : o.position;
+        const r = o.reach;
+        const x0 = Math.floor((p.x - r) * INV_CELL);
+        const x1 = Math.floor((p.x + r) * INV_CELL);
+        const z0 = Math.floor((p.z - r) * INV_CELL);
+        const z1 = Math.floor((p.z + r) * INV_CELL);
+        for (let cz = z0; cz <= z1; cz++) {
+          for (let cx = x0; cx <= x1; cx++) {
+            const key = (cx + SPARSE_BIAS) * SPARSE_STRIDE + (cz + SPARSE_BIAS);
+            let bucket = grid.get(key);
+            if (!bucket) {
+              bucket = [];
+              grid.set(key, bucket);
+            }
+            bucket.push(i);
+          }
+        }
+      }
+      this.sparseGrid = grid;
     }
   }
 
-  near(p: Vector3, range: number) {
-    this.sort();
-    const found = new Set<Obstacle>();
-    const check = (o: Obstacle) => {
-      if (!o.broken && Math.hypot(o.position.x - p.x, o.position.z - p.z) < range + o.reach) found.add(o);
-    };
-    this.squares(p, range, (key) => this.grid.get(key)?.forEach(check));
-    this.movable.forEach(check);
-    return [...found];
+  /**
+   * Fill `out` with all unbroken obstacles within `range` of `(px, pz)` (excluding `exclude` if given).
+   * Zero heap allocations!
+   */
+  nearInto(px: number, pz: number, range: number, out: Obstacle[], exclude?: Obstacle): Obstacle[] {
+    if (this.indexedCount !== this.items.length) this.rebuild();
+    let count = 0;
+    const n = this.items.length;
+    if (n === 0) {
+      out.length = 0;
+      return out;
+    }
+
+    let q = (this.queryStamp + 1) >>> 0;
+    if (q === 0) {
+      this.stamp.fill(0);
+      q = 1;
+    }
+    this.queryStamp = q;
+    const stamp = this.stamp;
+
+    const qx0 = Math.floor((px - range) * INV_CELL);
+    const qx1 = Math.floor((px + range) * INV_CELL);
+    const qz0 = Math.floor((pz - range) * INV_CELL);
+    const qz1 = Math.floor((pz + range) * INV_CELL);
+
+    if (this.dense) {
+      const x0 = qx0 > this.minCx ? qx0 : this.minCx;
+      const x1 = qx1 < this.maxCx ? qx1 : this.maxCx;
+      const z0 = qz0 > this.minCz ? qz0 : this.minCz;
+      const z1 = qz1 < this.maxCz ? qz1 : this.maxCz;
+      if (x0 <= x1 && z0 <= z1) {
+        const minCx = this.minCx;
+        const minCz = this.minCz;
+        const cols = this.cols;
+        const offsets = this.cellOffsets;
+        const cellIdx = this.cellIdx;
+        const items = this.items;
+        for (let cz = z0; cz <= z1; cz++) {
+          const rowBase = (cz - minCz) * cols - minCx;
+          for (let cx = x0; cx <= x1; cx++) {
+            const cell = rowBase + cx;
+            const start = offsets[cell];
+            const end = offsets[cell + 1];
+            for (let k = start; k < end; k++) {
+              const id = cellIdx[k];
+              if (stamp[id] === q) continue;
+              stamp[id] = q;
+              const o = items[id];
+              if (o === exclude || o.broken || o._moved) continue;
+              const dx = o.position.x - px;
+              const dz = o.position.z - pz;
+              const r = range + o.reach;
+              if (dx * dx + dz * dz < r * r) out[count++] = o;
+            }
+          }
+        }
+      }
+    } else if (this.sparseGrid) {
+      const items = this.items;
+      const grid = this.sparseGrid;
+      for (let cz = qz0; cz <= qz1; cz++) {
+        for (let cx = qx0; cx <= qx1; cx++) {
+          const bucket = grid.get((cx + SPARSE_BIAS) * SPARSE_STRIDE + (cz + SPARSE_BIAS));
+          if (!bucket) continue;
+          for (let k = 0; k < bucket.length; k++) {
+            const id = bucket[k];
+            if (stamp[id] === q) continue;
+            stamp[id] = q;
+            const o = items[id];
+            if (o === exclude || o.broken || o._moved) continue;
+            const dx = o.position.x - px;
+            const dz = o.position.z - pz;
+            const r = range + o.reach;
+            if (dx * dx + dz * dz < r * r) out[count++] = o;
+          }
+        }
+      }
+    }
+
+    const moved = this.movedMovables;
+    for (let i = 0; i < moved.length; i++) {
+      const o = moved[i];
+      if (o === exclude || o.broken) continue;
+      const dx = o.position.x - px;
+      const dz = o.position.z - pz;
+      const r = range + o.reach;
+      if (dx * dx + dz * dz < r * r) out[count++] = o;
+    }
+
+    const untracked = this.untrackedMovables;
+    for (let i = 0; i < untracked.length; i++) {
+      const o = untracked[i];
+      if (o === exclude || o.broken) continue;
+      const dx = o.position.x - px;
+      const dz = o.position.z - pz;
+      const r = range + o.reach;
+      if (dx * dx + dz * dz < r * r) out[count++] = o;
+    }
+
+    out.length = count;
+    return out;
+  }
+
+  near(p: Vector3, range: number): Obstacle[] {
+    return this.nearInto(p.x, p.z, range, []);
   }
 
   step(ground: Ground, dt: number) {
+    if (this.indexedCount !== this.items.length) this.rebuild();
     if (this.sinceSearch-- <= 0) {
       this.sinceSearch = 25;
-      this.neighbours.clear();
+      this.searchEpoch++;
     }
-    this.sort();
-    for (const o of this.movable) {
+
+    const awake = this.awakeMovables;
+    const untracked = this.untrackedMovables;
+    if (awake.length === 0 && untracked.length === 0) return;
+
+    const epoch = this.searchEpoch;
+    let write = 0;
+    for (let i = 0; i < awake.length; i++) {
+      const o = awake[i];
+      if (!o.awake) {
+        o._inAwakeList = false;
+        continue;
+      }
+      let others = o._neighbours;
+      if (!others) {
+        others = [];
+        o._neighbours = others;
+      }
+      if (o._neighbourEpoch !== epoch) {
+        o._neighbourEpoch = epoch;
+        this.nearInto(o.position.x, o.position.z, o.reach + 1.5, others, o);
+      }
+      o.step(ground, others, dt);
+      if (o.awake) {
+        awake[write++] = o;
+      } else {
+        o._inAwakeList = false;
+      }
+    }
+    awake.length = write;
+
+    for (let i = 0; i < untracked.length; i++) {
+      const o = untracked[i];
       if (!o.awake) continue;
-      let others = this.neighbours.get(o);
-      if (!others) this.neighbours.set(o, (others = this.near(o.position, o.reach + 1.5).filter((n) => n !== o)));
+      let others = o._neighbours;
+      if (!others) {
+        others = [];
+        o._neighbours = others;
+      }
+      if (o._neighbourEpoch !== epoch) {
+        o._neighbourEpoch = epoch;
+        this.nearInto(o.position.x, o.position.z, o.reach + 1.5, others, o);
+      }
       o.step(ground, others, dt);
     }
   }
 
   reset() {
-    for (const o of this.items) o.reset();
-    this.neighbours.clear();
+    const items = this.items;
+    for (let i = 0; i < items.length; i++) {
+      const o = items[i];
+      o.reset();
+      o._moved = false;
+      o._inAwakeList = false;
+      o._neighbourEpoch = 0;
+    }
+    this.awakeMovables.length = 0;
+    this.movedMovables.length = 0;
+    this.searchEpoch++;
   }
 }
