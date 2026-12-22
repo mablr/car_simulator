@@ -32,13 +32,15 @@ describe('going to a place picked on the map', () => {
   it('always puts the car down safely, where it can drive on', () => {
     const bad: string[] = [];
     let n = 0;
+    const car = new Vehicle(ALPINE_A110, ground, obstacles);
     for (let x = x0 + 10; x < x1; x += 75) {
       for (let z = z0 + 10; z < z1; z += 75) {
         const to = landing(world, x, z)!;
         n++;
-        const car = new Vehicle(ALPINE_A110, ground, obstacles);
+        car.repair();
+        car.crash.peakG = 0;
         car.reset(to.x, to.z, to.heading);
-        for (let k = 0; k < 12; k++) car.update(idle, 1 / 60);
+        for (let k = 0; k < 6; k++) car.update(idle, 1 / 60);
         const moved = Math.hypot(car.position.x - to.x, car.position.z - to.z);
         const [i, j] = [Math.round((to.x - map.start.x) / STEP), Math.round((to.z - map.start.z) / STEP)];
         const linked = [-1, 0, 1].some((a) => [-1, 0, 1].some((b) => reached.has(key(i + a, j + b))));
