@@ -1,6 +1,6 @@
-import { CityGround, type CityMap, cityWalls, type Building, type Roof } from './cityGround';
+import { type BackdropBox, CityGround, type CityMap, cityWalls, type Building, type Roof } from './cityGround';
 import { wallThickness } from './cityFile';
-import { area, centre, Clipper, fromC, grow, inradius, insideAny, inter, markWalls, minus, orient, type Path, polygons, r2, roofFaces, S, thick, toC, union } from './geometry';
+import { area, centre, Clipper, computeBounds, filterByBounds, fromC, grow, inradius, insideAnyXY, inter, interPolygons, markWalls, minus, orient, type Path, polygons, r2, rasterizePolygonsToGrid, roofFaces, S, thick, toC, union } from './geometry';
 import { landing } from './landing';
 import { ObstacleSet } from '../physics/obstacles';
 import { clamp } from '../physics/util';
@@ -25,6 +25,7 @@ interface House {
   roof?: { shape?: string; height?: number; material?: string; color?: string };
 }
 interface Barrier { kind: string; line: Place[]; height?: number }
+interface BackdropInput { at: Place; w: number; d: number; h: number; yaw?: number; color?: string; roof?: string }
 export interface Carmap {
   format: 'carmap';
   version: number;
@@ -47,6 +48,7 @@ export interface Carmap {
   labels?: { at: Place; text: string }[];
   relief?: Heights;
   horizon?: Heights;
+  backdrop?: BackdropInput[];
 }
 
 /** Default widths, m. Those without a pavement of their own come second. */
@@ -181,6 +183,15 @@ export function problems(map: Carmap): string[] {
     if (!isPlace(l.at)) say(`${at}.at`, 'must be a point');
     if (typeof l.text !== 'string') say(`${at}.text`, 'must be text');
   });
+  each(map.backdrop, 'backdrop', (b, at) => {
+    if (!isPlace(b.at)) say(`${at}.at`, 'must be a point');
+    size(b.w ?? NaN, `${at}.w`, 1, 300);
+    size(b.d ?? NaN, `${at}.d`, 1, 300);
+    size(b.h ?? NaN, `${at}.h`, 1, 450);
+    size(b.yaw, `${at}.yaw`, -360, 360);
+    color(b.color, `${at}.color`);
+    color(b.roof, `${at}.roof`);
+  });
   for (const key of ['relief', 'horizon'] as const) {
     const r = map[key];
     if (r === undefined || !object(r, key)) continue;
@@ -211,15 +222,192 @@ function projection(map: Pick<Carmap, 'area' | 'units'>) {
 function surface(h: Heights, project: (p: number[]) => Spot) {
   const [x0, z0] = project([h.area[0], h.area[3]]);
   const [x1, z1] = project([h.area[2], h.area[1]]);
-  const at = (i: number, j: number) => h.heights[clamp(j, 0, h.rows - 1) * h.columns + clamp(i, 0, h.columns - 1)];
-  const curve = (a: number, b: number, c: number, d: number, t: number) => b + 0.5 * t * (c - a + t * (2 * a - 5 * b + 4 * c - d + t * (3 * (b - c) + d - a)));
+  const cols = h.columns;
+  const rows = h.rows;
+  const maxC = cols - 1;
+  const maxR = rows - 1;
+  const hs = Float64Array.from(h.heights);
+  const sx = maxC / (x1 - x0);
+  const sz = maxR / (z1 - z0);
+  const curve = (a: number, b: number, c: number, d: number, t: number) =>
+    b + 0.5 * t * (c - a + t * (2 * a - 5 * b + 4 * c - d + t * (3 * (b - c) + d - a)));
   return (x: number, z: number) => {
-    const u = clamp(((x - x0) / (x1 - x0)) * (h.columns - 1), 0, h.columns - 1);
-    const v = clamp(((z - z0) / (z1 - z0)) * (h.rows - 1), 0, h.rows - 1);
-    const [i, j] = [Math.floor(u), Math.floor(v)];
-    const row = (k: number) => curve(at(i - 1, k), at(i, k), at(i + 1, k), at(i + 2, k), u - i);
-    return curve(row(j - 1), row(j), row(j + 1), row(j + 2), v - j);
+    let u = (x - x0) * sx;
+    if (u < 0) u = 0; else if (u > maxC) u = maxC;
+    let v = (z - z0) * sz;
+    if (v < 0) v = 0; else if (v > maxR) v = maxR;
+    const i = u | 0;
+    const j = v | 0;
+    const fu = u - i;
+    const fv = v - j;
+    if (i >= 1 && i <= maxC - 2 && j >= 1 && j <= maxR - 2) {
+      const o0 = (j - 1) * cols + i;
+      const o1 = o0 + cols;
+      const o2 = o1 + cols;
+      const o3 = o2 + cols;
+      const r0 = curve(hs[o0 - 1], hs[o0], hs[o0 + 1], hs[o0 + 2], fu);
+      const r1 = curve(hs[o1 - 1], hs[o1], hs[o1 + 1], hs[o1 + 2], fu);
+      const r2v = curve(hs[o2 - 1], hs[o2], hs[o2 + 1], hs[o2 + 2], fu);
+      const r3 = curve(hs[o3 - 1], hs[o3], hs[o3 + 1], hs[o3 + 2], fu);
+      return curve(r0, r1, r2v, r3, fv);
+    }
+    const i0 = i > 0 ? i - 1 : 0;
+    const i1 = i;
+    const i2 = i < maxC ? i + 1 : maxC;
+    const i3 = i + 2 < maxC ? i + 2 : maxC;
+    const j0 = (j > 0 ? j - 1 : 0) * cols;
+    const j1 = j * cols;
+    const j2 = (j < maxR ? j + 1 : maxR) * cols;
+    const j3 = (j + 2 < maxR ? j + 2 : maxR) * cols;
+    const r0 = curve(hs[j0 + i0], hs[j0 + i1], hs[j0 + i2], hs[j0 + i3], fu);
+    const r1 = curve(hs[j1 + i0], hs[j1 + i1], hs[j1 + i2], hs[j1 + i3], fu);
+    const r2v = curve(hs[j2 + i0], hs[j2 + i1], hs[j2 + i2], hs[j2 + i3], fu);
+    const r3 = curve(hs[j3 + i0], hs[j3 + i1], hs[j3 + i2], hs[j3 + i3], fu);
+    return curve(r0, r1, r2v, r3, fv);
   };
+}
+
+/** O(1) 2D spatial hash for point spacing checks (replaces O(N²) array scans). */
+class PointGrid {
+  private readonly cells = new Map<number, number[]>();
+  private readonly inv: number;
+  constructor(cellSize: number) { this.inv = 1 / cellSize; }
+  private key(cx: number, cz: number) { return ((cx + 32768) << 16) | ((cz + 32768) & 0xffff); }
+  add(x: number, z: number) {
+    const k = this.key(Math.floor(x * this.inv), Math.floor(z * this.inv));
+    let bucket = this.cells.get(k);
+    if (!bucket) this.cells.set(k, (bucket = []));
+    bucket.push(x, z);
+  }
+  /** True if every stored point is strictly farther than `d` from `(x, z)` */
+  apart(x: number, z: number, d: number) {
+    const d2 = d * d;
+    const c0 = Math.floor((x - d) * this.inv);
+    const c1 = Math.floor((x + d) * this.inv);
+    const r0 = Math.floor((z - d) * this.inv);
+    const r1 = Math.floor((z + d) * this.inv);
+    for (let cx = c0; cx <= c1; cx++) {
+      for (let cz = r0; cz <= r1; cz++) {
+        const bucket = this.cells.get(this.key(cx, cz));
+        if (!bucket) continue;
+        for (let i = 0; i < bucket.length; i += 2) {
+          const dx = bucket[i] - x, dz = bucket[i + 1] - z;
+          if (dx * dx + dz * dz <= d2) return false;
+        }
+      }
+    }
+    return true;
+  }
+}
+
+/** O(1) spatial hash for road segments (accelerates crossing snap & parked-car junction clearance). */
+class RoadGrid {
+  private readonly cells = new Map<number, number[]>();
+  private readonly ax: Float64Array;
+  private readonly az: Float64Array;
+  private readonly dx: Float64Array;
+  private readonly dz: Float64Array;
+  private readonly invLenSq: Float64Array;
+  private readonly heading: Float64Array;
+  private readonly roadIdx: Int32Array;
+  private readonly inv = 1 / 16;
+
+  constructor(lines: Spot[][]) {
+    let total = 0;
+    for (let r = 0; r < lines.length; r++) total += Math.max(0, lines[r].length - 1);
+    this.ax = new Float64Array(total);
+    this.az = new Float64Array(total);
+    this.dx = new Float64Array(total);
+    this.dz = new Float64Array(total);
+    this.invLenSq = new Float64Array(total);
+    this.heading = new Float64Array(total);
+    this.roadIdx = new Int32Array(total);
+    let idx = 0;
+    for (let r = 0; r < lines.length; r++) {
+      const line = lines[r];
+      for (let i = 1; i < line.length; i++) {
+        const a = line[i - 1], b = line[i];
+        const ux = b[0] - a[0], uz = b[1] - a[1];
+        const m = ux * ux + uz * uz || 1e-9;
+        this.ax[idx] = a[0];
+        this.az[idx] = a[1];
+        this.dx[idx] = ux;
+        this.dz[idx] = uz;
+        this.invLenSq[idx] = 1 / m;
+        this.heading[idx] = Math.atan2(ux, uz);
+        this.roadIdx[idx] = r;
+        const c0 = Math.floor((a[0] < b[0] ? a[0] : b[0]) * this.inv);
+        const c1 = Math.floor((a[0] > b[0] ? a[0] : b[0]) * this.inv);
+        const r0 = Math.floor((a[1] < b[1] ? a[1] : b[1]) * this.inv);
+        const r1 = Math.floor((a[1] > b[1] ? a[1] : b[1]) * this.inv);
+        for (let cx = c0; cx <= c1; cx++) {
+          for (let cz = r0; cz <= r1; cz++) {
+            const key = ((cx + 32768) << 16) | ((cz + 32768) & 0xffff);
+            let bucket = this.cells.get(key);
+            if (!bucket) this.cells.set(key, (bucket = []));
+            bucket.push(idx);
+          }
+        }
+        idx++;
+      }
+    }
+  }
+
+  /** True if every road other than `skipRoad` is strictly farther than `dist` from `(x, z)` */
+  clearOfOthers(x: number, z: number, skipRoad: number, dist: number) {
+    const d2 = dist * dist;
+    const c0 = Math.floor((x - dist) * this.inv);
+    const c1 = Math.floor((x + dist) * this.inv);
+    const r0 = Math.floor((z - dist) * this.inv);
+    const r1 = Math.floor((z + dist) * this.inv);
+    for (let cx = c0; cx <= c1; cx++) {
+      for (let cz = r0; cz <= r1; cz++) {
+        const bucket = this.cells.get(((cx + 32768) << 16) | ((cz + 32768) & 0xffff));
+        if (!bucket) continue;
+        for (let k = 0; k < bucket.length; k++) {
+          const s = bucket[k];
+          if (this.roadIdx[s] === skipRoad) continue;
+          const ax = this.ax[s], az = this.az[s], ux = this.dx[s], uz = this.dz[s];
+          let t = ((x - ax) * ux + (z - az) * uz) * this.invLenSq[s];
+          if (t < 0) t = 0; else if (t > 1) t = 1;
+          const ex = x - ax - ux * t, ez = z - az - uz * t;
+          if (ex * ex + ez * ez <= d2) return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  /** Closest road segment within `maxDist` (or exact full search fallback if none nearby) */
+  nearest(x: number, z: number, maxDist: number) {
+    let bestD2 = maxDist * maxDist;
+    let bestRoad = -1;
+    let bestHeading = 0;
+    const c0 = Math.floor((x - maxDist) * this.inv);
+    const c1 = Math.floor((x + maxDist) * this.inv);
+    const r0 = Math.floor((z - maxDist) * this.inv);
+    const r1 = Math.floor((z + maxDist) * this.inv);
+    for (let cx = c0; cx <= c1; cx++) {
+      for (let cz = r0; cz <= r1; cz++) {
+        const bucket = this.cells.get(((cx + 32768) << 16) | ((cz + 32768) & 0xffff));
+        if (!bucket) continue;
+        for (let k = 0; k < bucket.length; k++) {
+          const s = bucket[k];
+          const ax = this.ax[s], az = this.az[s], ux = this.dx[s], uz = this.dz[s];
+          let t = ((x - ax) * ux + (z - az) * uz) * this.invLenSq[s];
+          if (t < 0) t = 0; else if (t > 1) t = 1;
+          const ex = x - ax - ux * t, ez = z - az - uz * t;
+          const d2 = ex * ex + ez * ez;
+          if (d2 < bestD2) {
+            bestD2 = d2;
+            bestRoad = this.roadIdx[s];
+            bestHeading = this.heading[s];
+          }
+        }
+      }
+    }
+    return { road: bestRoad, d: Math.sqrt(bestD2), heading: bestHeading };
+  }
 }
 
 const { hypot } = Math;
@@ -276,7 +464,32 @@ export function build(source: Carmap, warn: (text: string) => void = () => {}): 
   const wheels = roads.filter((r) => r.driven);
   if (roads.length < source.roads.length) warn(`roads: ${source.roads.length - roads.length} of ${source.roads.length} lie outside "area", left out`);
 
-  const areas = (source.areas ?? []).map((a) => ({ kind: a.kind, paths: inter(a.line ? thick([a.line.map(project)], a.width!) : shape(a.outline!, a.holes), grow(region, 1500)) }));
+  const EDGE = 4000;
+  // Local box covers the entire inner relief grid (+60 m past area) so Clipper never crunches 4 km horizon polygons
+  const localBox = rectangle(east - 60, south - 60, west + 60, north + 60);
+  const localMinX = Math.round((east - 60) * S);
+  const localMaxX = Math.round((west + 60) * S);
+  const localMinZ = Math.round((south - 60) * S);
+  const localMaxZ = Math.round((north + 60) * S);
+  const clipLocal = (paths: Path[]) => {
+    if (!paths.length) return [];
+    let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+    for (let i = 0; i < paths.length; i++) {
+      const r = paths[i];
+      for (let k = 0; k < r.length; k++) {
+        const { X, Y } = r[k];
+        if (X < x0) x0 = X;
+        if (X > x1) x1 = X;
+        if (Y < z0) z0 = Y;
+        if (Y > z1) z1 = Y;
+      }
+    }
+    if (x1 < localMinX || x0 > localMaxX || z1 < localMinZ || z0 > localMaxZ) return [];
+    if (x0 >= localMinX && x1 <= localMaxX && z0 >= localMinZ && z1 <= localMaxZ) return paths;
+    return inter(paths, localBox);
+  };
+  const rawAreas = (source.areas ?? []).map((a) => ({ kind: a.kind, paths: a.line ? thick([a.line.map(project)], a.width!) : shape(a.outline!, a.holes) }));
+  const areas = rawAreas.map((a) => ({ kind: a.kind, paths: clipLocal(a.paths) })).filter((a) => a.paths.length > 0);
   const kinds = (...k: string[]) => union(areas.filter((a) => k.includes(a.kind)).flatMap((a) => a.paths));
 
   // --- Relief: streets levelled across and smoothed along, water in its bed
@@ -285,38 +498,83 @@ export function build(source: Carmap, warn: (text: string) => void = () => {}): 
   const zero = source.relief ? raw(0, 0) : 0;
   const size = (west - east) * (north - south);
   const step = size > 4e6 ? 4 : size > 2.5e6 ? 2.5 : 2;
+  const invStep = 1 / step;
+  const step2 = step * step;
   const FAR = 40;
   const [x0, z0] = [Math.floor((east - 10) / FAR) * FAR, Math.floor((south - 10) / FAR) * FAR];
   const [x1, z1] = [Math.ceil((west + 10) / FAR) * FAR, Math.ceil((north + 10) / FAR) * FAR];
   const columns = Math.round((x1 - x0) / step) + 1;
   const rows = Math.round((z1 - z0) / step) + 1;
-  const node = (k: number): Spot => [x0 + (k % columns) * step, z0 + Math.floor(k / columns) * step];
-  const heights = Array.from({ length: columns * rows }, (_, k) => raw(...node(k)) - zero);
-  const pull = new Float32Array(heights.length);
-  const level = new Float64Array(heights.length);
-  const strength = new Float64Array(heights.length);
+  const totalNodes = columns * rows;
+  const heights = new Array<number>(totalNodes);
+  for (let j = 0, k = 0; j < rows; j++) {
+    const z = z0 + j * step;
+    for (let i = 0; i < columns; i++, k++) heights[k] = raw(x0 + i * step, z) - zero;
+  }
+  const pull = new Float32Array(totalNodes);
+  const level = new Float64Array(totalNodes);
+  const strength = new Float64Array(totalNodes);
   for (const r of wheels) {
-    const p = along(r.line, 1.5).map((q) => q.at);
-    p.push(r.line[r.line.length - 1]);
-    let h = p.map((q) => raw(...q) - zero);
-    if (r.bridge) h = h.map((_, i) => h[0] + ((h[h.length - 1] - h[0]) * i) / (h.length - 1));
-    // Ends stay put, so streets still meet
-    else for (let pass = 0; pass < 14; pass++) h = h.map((v, i) => (i && i < h.length - 1 ? (h[i - 1] + 2 * v + h[i + 1]) / 4 : v));
-    const [full, reach] = [r.width / 2 + r.sidewalk + 0.4 + step / 2, r.width / 2 + r.sidewalk + 1 + step * 1.6];
-    p.forEach((q, n) => {
-      const [ci, cj, R] = [(q[0] - x0) / step, (q[1] - z0) / step, reach / step];
-      for (let j = Math.max(0, Math.ceil(cj - R)); j <= Math.min(rows - 1, cj + R); j++) {
-        for (let i = Math.max(0, Math.ceil(ci - R)); i <= Math.min(columns - 1, ci + R); i++) {
-          const d = hypot(i - ci, j - cj) * step;
-          if (d > reach) continue;
-          const k = j * columns + i;
-          const w = (r.kind === 'service' || r.kind === 'track' ? 0.3 : 1) / (d ** 4 + 0.4);
-          level[k] += h[n] * w;
+    const steps = along(r.line, 1.5);
+    const plen = steps.length + 1;
+    const px = new Float64Array(plen);
+    const pz = new Float64Array(plen);
+    for (let n = 0; n < steps.length; n++) {
+      px[n] = steps[n].at[0];
+      pz[n] = steps[n].at[1];
+    }
+    const lastPt = r.line[r.line.length - 1];
+    px[plen - 1] = lastPt[0];
+    pz[plen - 1] = lastPt[1];
+    let h = new Float64Array(plen);
+    for (let n = 0; n < plen; n++) h[n] = raw(px[n], pz[n]) - zero;
+    if (r.bridge) {
+      const h0 = h[0], dh = h[plen - 1] - h0, invLast = 1 / (plen - 1);
+      for (let i = 0; i < plen; i++) h[i] = h0 + dh * i * invLast;
+    } else {
+      // Ends stay put, so streets still meet
+      let hNext = new Float64Array(plen);
+      hNext[0] = h[0];
+      hNext[plen - 1] = h[plen - 1];
+      for (let pass = 0; pass < 14; pass++) {
+        for (let i = 1; i < plen - 1; i++) hNext[i] = (h[i - 1] + 2 * h[i] + h[i + 1]) * 0.25;
+        const tmp = h; h = hNext; hNext = tmp;
+      }
+    }
+    const full = r.width * 0.5 + r.sidewalk + 0.4 + step * 0.5;
+    const reach = r.width * 0.5 + r.sidewalk + 1 + step * 1.6;
+    const reach2 = reach * reach;
+    const invSpan = 1 / (reach - full);
+    const R = reach * invStep;
+    const factor = r.kind === 'service' || r.kind === 'track' ? 0.3 : 1;
+    for (let n = 0; n < plen; n++) {
+      const ci = (px[n] - x0) * invStep;
+      const cj = (pz[n] - z0) * invStep;
+      const hn = h[n];
+      const jStart = Math.max(0, Math.ceil(cj - R));
+      const jEnd = Math.min(rows - 1, Math.floor(cj + R));
+      const iStart = Math.max(0, Math.ceil(ci - R));
+      const iEnd = Math.min(columns - 1, Math.floor(ci + R));
+      for (let j = jStart; j <= jEnd; j++) {
+        const dj = j - cj;
+        const dj2 = dj * dj;
+        const rowOff = j * columns;
+        for (let i = iStart; i <= iEnd; i++) {
+          const di = i - ci;
+          const d2 = (di * di + dj2) * step2;
+          if (d2 > reach2) continue;
+          const d = Math.sqrt(d2);
+          const k = rowOff + i;
+          const w = factor / (d2 * d2 + 0.4);
+          level[k] += hn * w;
           strength[k] += w;
-          pull[k] = Math.max(pull[k], clamp((reach - d) / (reach - full), 0, 1));
+          let pVal = (reach - d) * invSpan;
+          if (pVal > 1) pVal = 1;
+          else if (pVal < 0) pVal = 0;
+          if (pVal > pull[k]) pull[k] = pVal;
         }
       }
-    });
+    }
   }
   const water = kinds('water');
   const bed = grow(water, -0.5);
@@ -324,31 +582,44 @@ export function build(source: Carmap, warn: (text: string) => void = () => {}): 
   const banks = source.relief ? water.flatMap((p) => fromC(p)).filter((p) => within(p, 40)) : [];
   const perched = banks.filter(([x, z]) => {
     const h = raw(x, z) - 1.5;
-    return Array.from({ length: 12 }, (_, k) => (k * Math.PI) / 6).some((a) => raw(x + 40 * Math.sin(a), z + 40 * Math.cos(a)) < h);
+    for (let k = 0; k < 12; k++) {
+      const a = (k * Math.PI) / 6;
+      if (raw(x + 40 * Math.sin(a), z + 40 * Math.cos(a)) < h) return true;
+    }
+    return false;
   });
   if (perched.length > banks.length / 2) warn('relief: most of the water lies higher than ground close by. Is the grid upside down? Its first row is the northern one');
-  for (let k = 0; k < heights.length; k++) {
-    if (insideAny(node(k), bed)) heights[k] -= 1.3;
+  rasterizePolygonsToGrid(bed, x0, z0, step, columns, rows, (rowBase, iStart, iEnd) => {
+    for (let i = iStart; i <= iEnd; i++) heights[rowBase + i] -= 1.3;
+  });
+  for (let k = 0; k < totalNodes; k++) {
     if (strength[k]) heights[k] += (level[k] / strength[k] - heights[k]) * pull[k];
   }
   // Coarse hills outside, met along the border
-  const EDGE = 3400;
   const [fx0, fz0] = [x0 - Math.ceil(EDGE / FAR) * FAR, z0 - Math.ceil(EDGE / FAR) * FAR];
   const farColumns = Math.round((x1 - x0) / FAR) + 2 * Math.ceil(EDGE / FAR) + 1;
   const farRows = Math.round((z1 - z0) / FAR) + 2 * Math.ceil(EDGE / FAR) + 1;
-  const farNode = (k: number): Spot => [fx0 + (k % farColumns) * FAR, fz0 + Math.floor(k / farColumns) * FAR];
-  const covered = (x: number, z: number) => x >= x0 && x <= x1 && z >= z0 && z <= z1;
-  const farHeights = Array.from({ length: farColumns * farRows }, (_, k) => {
-    const [x, z] = farNode(k);
-    return r2((covered(x, z) ? raw : beyond)(x, z) - zero);
-  });
+  const fx1 = fx0 + (farColumns - 1) * FAR;
+  const fz1 = fz0 + (farRows - 1) * FAR;
+  const farHeights = new Array<number>(farColumns * farRows);
+  for (let j = 0, k = 0; j < farRows; j++) {
+    const z = fz0 + j * FAR;
+    const zIn = z >= z0 && z <= z1;
+    for (let i = 0; i < farColumns; i++, k++) {
+      const x = fx0 + i * FAR;
+      farHeights[k] = r2((zIn && x >= x0 && x <= x1 ? raw : beyond)(x, z) - zero);
+    }
+  }
   const plain = { tints: [], palette: [] };
   const far = new Terrain({ x0: fx0, z0: fz0, step: FAR, columns: farColumns, heights: farHeights, ...plain });
-  for (let k = 0; k < heights.length; k++) {
-    const [i, j] = [k % columns, Math.floor(k / columns)];
-    const edge = Math.min(i, j, columns - 1 - i, rows - 1 - j) * step;
-    if (edge < 20) heights[k] += (far.at(...node(k)) - heights[k]) * (1 - edge / 20);
-    heights[k] = r2(heights[k]);
+  for (let j = 0, k = 0; j < rows; j++) {
+    const ej = Math.min(j, rows - 1 - j);
+    const z = z0 + j * step;
+    for (let i = 0; i < columns; i++, k++) {
+      const edge = Math.min(i, columns - 1 - i, ej) * step;
+      if (edge < 20) heights[k] += (far.at(x0 + i * step, z) - heights[k]) * (1 - edge * 0.05);
+      heights[k] = r2(heights[k]);
+    }
   }
   const terrain = new Terrain({ x0, z0, step, columns, heights, ...plain });
   const ground = (p: Spot) => terrain.at(p[0], p[1]);
@@ -375,14 +646,18 @@ export function build(source: Carmap, warn: (text: string) => void = () => {}): 
   const everything = union(plans.filter((q) => q.solid).map((q) => toC(orient(q.p[0]))));
   const buildings: Building[] = [];
   for (const { b, p, m2, solid } of plans) {
-    const inner = inradius(p.map(toC));
+    let innerVal: number | undefined;
+    const getInner = () => (innerVal ??= inradius(p.map(toC)));
     let [touching, round] = [0, 0];
-    p[0].forEach((a, i) => {
-      const e = p[0][(i + 1) % p[0].length];
-      const l = hypot(e[0] - a[0], e[1] - a[1]) || 1e-6;
+    const outerRing = p[0];
+    for (let i = 0, n = outerRing.length; i < n; i++) {
+      const a = outerRing[i];
+      const e = outerRing[i + 1 < n ? i + 1 : 0];
+      const dx = e[0] - a[0], dz = e[1] - a[1];
+      const l = Math.hypot(dx, dz) || 1e-6;
       round += l;
-      if (insideAny([(a[0] + e[0]) / 2 + ((e[1] - a[1]) / l) * 0.5, (a[1] + e[1]) / 2 - ((e[0] - a[0]) / l) * 0.5], everything)) touching += l;
-    });
+      if (insideAnyXY((a[0] + e[0]) * 0.5 + (dz / l) * 0.5, (a[1] + e[1]) * 0.5 - (dx / l) * 0.5, everything)) touching += l;
+    }
     const terrace = touching / round > 0.12;
     const kind = (b.kind ?? '').toLowerCase();
     let style = b.style && STYLES[b.style];
@@ -397,15 +672,15 @@ export function build(source: Carmap, warn: (text: string) => void = () => {}): 
     }
     const urban = style === 'haussmann' || style === 'old' || style === 'civic' || style === 'gothic';
     const tiny = m2 < 34;
-    const roof = b.roof?.shape ?? (style === 'shed' || tiny && urban ? (m2 > 2000 ? 'flat' : 'gabled') : urban ? (m2 > 45 && inner > 2.5 && style !== 'gothic' ? 'mansard' : style === 'gothic' ? 'gabled' : 'flat') : p[0].length <= 6 ? 'gabled' : 'hipped');
-    const usual = roof === 'flat' ? 0 : roof === 'mansard' ? 3.4 : roof === 'dome' ? inner : roof === 'skillion' ? Math.min(inner, 2) : style === 'shed' ? Math.min(inner * 0.3, 2.5) : style === 'church' || style === 'gothic' ? inner * 1.1 : Math.min(inner * 0.5, 3.2);
+    const roof = b.roof?.shape ?? (style === 'shed' || tiny && urban ? (m2 > 2000 ? 'flat' : 'gabled') : urban ? (m2 > 45 && style !== 'gothic' && getInner() > 2.5 ? 'mansard' : style === 'gothic' ? 'gabled' : 'flat') : p[0].length <= 6 ? 'gabled' : 'hipped');
+    const usual = roof === 'flat' ? 0 : roof === 'mansard' ? 3.4 : roof === 'dome' ? getInner() : roof === 'skillion' ? Math.min(getInner(), 2) : style === 'shed' ? Math.min(getInner() * 0.3, 2.5) : style === 'church' || style === 'gothic' ? getInner() * 1.1 : Math.min(getInner() * 0.5, 3.2);
     const total = b.height ?? (b.levels ? b.levels * 3 + 0.6 : tiny || /garage|shed|hut|carport/.test(kind) ? 2.6 : style === 'church' || style === 'gothic' ? 10 : style === 'shed' ? 6.5 : urban ? 15 + random() * 3 : style === 'villa' ? 3.4 + random() * 2.4 : 6 + random() * 3) + (b.roof?.height ?? usual);
     const rise = Math.min(b.roof?.height ?? usual, total * 0.6);
     const levels = p[0].map(ground);
     const [low, high] = [Math.min(...levels), Math.max(...levels)];
     const foot = levels.reduce((s, v) => s + v) / levels.length;
     const eaves = Math.max(foot + total - rise, solid ? high + 2 : foot + (b.base ?? 0) + 0.2);
-    const made = roofFaces(p, eaves, roof, rise);
+    const made = roofFaces(p, eaves, roof, rise, undefined, innerVal);
     const cover = b.roof?.material ? COVERS[b.roof.material] : urban ? undefined : style === 'shed' ? 'metal' : roof === 'flat' ? 'gravel' : 'canal';
     buildings.push({
       s: style, y0: r2(solid ? low - 0.5 : foot + b.base!), y1: r2(eaves), p: (made.wall ?? p).map(flatten),
@@ -415,11 +690,7 @@ export function build(source: Carmap, warn: (text: string) => void = () => {}): 
       rc: b.roof?.color ?? (cover === 'canal' ? pick(['#ffe2cc', '#f6cdb2', '#ffd6ba', '#e9bfa4', '#ffffff']) : undefined), w: [],
     });
   }
-  const footprint = union(buildings.filter((b) => b.solid).map((b) => {
-    const ring: Spot[] = [];
-    for (let i = 0; i < b.p[0].length; i += 2) ring.push([b.p[0][i], b.p[0][i + 1]]);
-    return toC(orient(ring));
-  }));
+  const footprint = everything;
 
   // --- Streets, pavements and squares
   const open = minus(region, grow(footprint, 0.3));
@@ -428,77 +699,109 @@ export function build(source: Carmap, warn: (text: string) => void = () => {}): 
   const surfaced = (s: string) => wheels.filter((r) => r.surface === s);
   const fan = opened(inter(lay(surfaced('fan')), open), 0.4);
   const sett = opened(minus(inter(union(lay(surfaced('cobbles')), kinds('cobbles')), open), fan), 0.4);
-  const tar = union(union(lay(surfaced('asphalt')), kinds('asphalt')), parking);
+  const tar = union([...lay(surfaced('asphalt')), ...kinds('asphalt'), ...parking]);
   const asphalt = opened(minus(inter(grow(grow(tar, 1), -1), open), union(fan, sett)), 0.4);
-  const carriage = union(asphalt, union(sett, fan));
-  const free = minus(minus(region, footprint), carriage);
+  const carriage = union([...asphalt, ...sett, ...fan]);
+  const free = minus(region, union(footprint, carriage));
   const dirt = inter(lay(roads.filter((r) => r.surface === 'dirt')), free);
   const besides = opened(inter(union(wheels.filter((r) => r.sidewalk > 0).flatMap((r) => thick([r.line], r.width + 2 * r.sidewalk))), minus(free, dirt)), 0.3);
   const green = kinds(...Object.keys(GREEN));
   // In a city, whatever lies near houses and is not green is paved
-  const between = city ? minus(inter(grow(footprint, 14), free), union(green, union(dirt, water))) : [];
+  const footprint14 = city ? grow(footprint, 14) : [];
+  const between = city ? minus(inter(footprint14, free), union([...green, ...dirt, ...water])) : [];
   const yard = union(besides, minus(between, grow(water, 0.5)));
   const squares = minus(inter(union(kinds('plaza'), lay(roads.filter((r) => !r.driven && r.surface !== 'dirt'))), free), union(yard, dirt));
   const kerb = inter(minus(grow(carriage, 0.22), carriage), yard);
   const plaza = opened(minus(squares, kerb), 0.05);
   const walk = opened(minus(yard, union(kerb, plaza)), 0.1);
-  const paved = union(union(carriage, kerb), union(union(plaza, walk), dirt));
+  const paved = union([...carriage, ...kerb, ...plaza, ...walk, ...dirt]);
   const stream = minus(inter(water, region), union(paved, footprint));
   const surfaces: CityMap['surfaces'] = [];
   for (const [k, paths] of Object.entries({ stream, park: dirt, asphalt, sett, fan, kerb, plaza, walk }) as [CityMap['surfaces'][number]['k'], Path[]][]) {
+    if (!paths.length) continue;
     // Cut into squares, so out-of-view pieces are skipped and triangles stay compact
+    const pBounds = computeBounds(paths);
     for (let x = east; x < west; x += 100) {
-      const column = inter(paths, rectangle(x, south, x + 100, north));
-      if (column.length) for (let z = south; z < north; z += 100) {
-        for (const p of polygons(inter(column, rectangle(x, z, x + 100, z + 100)))) if (area(p[0]) > 0.05) surfaces.push({ k, p: p.map(flatten) });
+      const x0S = Math.round(x * S), x1S = Math.round((x + 100) * S);
+      const colIn: Path[] = [];
+      for (let pi = 0; pi < paths.length; pi++) {
+        const o = pi * 4;
+        if (pBounds[o + 2] >= x0S && pBounds[o] <= x1S) colIn.push(paths[pi]);
+      }
+      if (!colIn.length) continue;
+      const column = inter(colIn, rectangle(x, south, x + 100, north));
+      if (!column.length) continue;
+      const cBounds = computeBounds(column);
+      for (let z = south; z < north; z += 100) {
+        const z0S = Math.round(z * S), z1S = Math.round((z + 100) * S);
+        const cellIn: Path[] = [];
+        for (let ci = 0; ci < column.length; ci++) {
+          const o = ci * 4;
+          if (cBounds[o + 3] >= z0S && cBounds[o + 1] <= z1S) cellIn.push(column[ci]);
+        }
+        if (!cellIn.length) continue;
+        const pieces = interPolygons(cellIn, rectangle(x, z, x + 100, z + 100), 0.06);
+        for (const p of pieces) if (area(p[0]) > 0.05) surfaces.push({ k, p: p.map(flatten) });
       }
     }
   }
 
   // --- Things along the streets
   const [crossings, dashes, cars, lamps, hoardings]: number[][][] = [[], [], [], [], []];
-  const nearest = (p: Spot, l: Spot[]) => {
-    let best = { d: Infinity, heading: 0 };
-    for (let i = 1; i < l.length; i++) {
-      const [a, b] = [l[i - 1], l[i]];
-      const m = (b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2 || 1e-9;
-      const t = clamp(((p[0] - a[0]) * (b[0] - a[0]) + (p[1] - a[1]) * (b[1] - a[1])) / m, 0, 1);
-      const d = hypot(p[0] - a[0] - (b[0] - a[0]) * t, p[1] - a[1] - (b[1] - a[1]) * t);
-      if (d < best.d) best = { d, heading: Math.atan2(b[0] - a[0], b[1] - a[1]) };
-    }
-    return best;
-  };
+  const crossingGrid = new PointGrid(10);
+  const dashGrid = new PointGrid(4);
+  const lampGrid = new PointGrid(16);
+  const carGrid = new PointGrid(8);
+  const roadGrid = new RoadGrid(wheels.map((r) => r.line));
   for (const c of source.crossings ?? []) {
     const p = project(c);
-    const best = wheels.map((r) => ({ r, ...nearest(p, r.line) })).sort((a, b) => a.d - b.d)[0];
-    if (within(p, 2) && best.d < best.r.width) crossings.push([...p, best.heading, best.r.width]);
+    if (!within(p, 2)) continue;
+    const best = roadGrid.nearest(p[0], p[1], 45);
+    if (best.road >= 0 && best.d < wheels[best.road].width) {
+      crossings.push([p[0], p[1], best.heading, wheels[best.road].width]);
+      crossingGrid.add(p[0], p[1]);
+    }
   }
-  const inRoad = (p: Spot, d: Spot, w: number, l: number, paths: Path[]) =>
-    [[-w, -l], [w, -l], [w, l], [-w, l]].every(([u, v]) => insideAny([p[0] - d[1] * u + d[0] * v, p[1] + d[0] * u + d[1] * v], paths));
-  const apart = (l: number[][], p: Spot, d: number) => l.every((q) => hypot(q[0] - p[0], q[1] - p[1]) > d);
-  const [offRoad, offWalls, town] = [grow(carriage, 0.35), grow(footprint, 0.2), grow(footprint, 30)];
-  for (const r of wheels) {
+  const inRoad = (x: number, z: number, dx: number, dz: number, w: number, l: number, paths: Path[]) =>
+    insideAnyXY(x + dz * w - dx * l, z - dx * w - dz * l, paths) &&
+    insideAnyXY(x - dz * w - dx * l, z + dx * w - dz * l, paths) &&
+    insideAnyXY(x - dz * w + dx * l, z + dx * w + dz * l, paths) &&
+    insideAnyXY(x + dz * w + dx * l, z - dx * w + dz * l, paths);
+  const [offRoad, offWalls, town] = [grow(carriage, 0.35), grow(footprint, 0.2), city ? grow(footprint14, 16) : grow(footprint, 30)];
+  for (let ri = 0; ri < wheels.length; ri++) {
+    const r = wheels[ri];
     const side = (q: { at: Spot; d: Spot }, o: number): Spot => [q.at[0] - q.d[1] * o, q.at[1] + q.d[0] * o];
     const marked = r.surface === 'asphalt' && (r.lanes ? r.lanes > 1 : ['trunk', 'primary', 'secondary', 'tertiary'].includes(r.kind)) && r.width >= 5.4;
     if (marked) {
-      const lanes = Math.max(2, r.lanes ?? 2);
-      for (const q of along(r.line, 9, 4)) for (let k = 1; k < lanes; k++) {
-        const p = side(q, (k / lanes - 0.5) * r.width);
-        if (apart(crossings, p, 5) && inRoad(p, q.d, 0.3, 2, asphalt)) dashes.push([...p, Math.atan2(q.d[0], q.d[1])]);
+      const lanesCount = Math.max(2, r.lanes ?? 2);
+      for (const q of along(r.line, 9, 4)) for (let k = 1; k < lanesCount; k++) {
+        const o = (k / lanesCount - 0.5) * r.width;
+        const px = q.at[0] - q.d[1] * o, pz = q.at[1] + q.d[0] * o;
+        if (crossingGrid.apart(px, pz, 5) && inRoad(px, pz, q.d[0], q.d[1], 0.3, 2, asphalt)) {
+          dashes.push([px, pz, Math.atan2(q.d[0], q.d[1])]);
+          dashGrid.add(px, pz);
+        }
       }
     }
     if (extras && !source.lamps && r.sidewalk > 0) for (const q of along(r.line, 29, 9 + random() * 10)) {
       const s = random() < 0.5 ? -1 : 1;
       for (let o = r.width / 2; o < r.width / 2 + r.sidewalk; o += 0.2) {
-        const p = side(q, o * s);
-        if (!within(p, 3) || insideAny(p, offRoad) || insideAny(p, offWalls)) continue;
-        if (insideAny(p, town) && apart(lamps, p, 12)) lamps.push([...p]);
+        const px = q.at[0] - q.d[1] * o * s, pz = q.at[1] + q.d[0] * o * s;
+        if (!(px > east + 3 && px < west - 3 && pz > south + 3 && pz < north - 3) || insideAnyXY(px, pz, offRoad) || insideAnyXY(px, pz, offWalls)) continue;
+        if (insideAnyXY(px, pz, town) && lampGrid.apart(px, pz, 12)) {
+          lamps.push([px, pz]);
+          lampGrid.add(px, pz);
+        }
         break;
       }
     }
     if (extras && r.width >= 5.5 && (r.kind === 'residential' || r.kind === 'unclassified' && r.sidewalk > 0)) for (const q of along(r.line, 6.4, 6)) {
-      const p = side(q, r.width / 2 - 1.05);
-      if (random() < 0.35 && insideAny(p, town) && apart(cars, p, 5.5) && apart(crossings, p, 8) && inRoad(p, q.d, 0.92, 2.2, asphalt) && wheels.every((o) => o === r || nearest(p, o.line).d > 6)) cars.push([...p, Math.atan2(q.d[0], q.d[1])]);
+      const o = r.width / 2 - 1.05;
+      const px = q.at[0] - q.d[1] * o, pz = q.at[1] + q.d[0] * o;
+      if (random() < 0.35 && insideAnyXY(px, pz, town) && carGrid.apart(px, pz, 5.5) && crossingGrid.apart(px, pz, 8) && inRoad(px, pz, q.d[0], q.d[1], 0.92, 2.2, asphalt) && roadGrid.clearOfOthers(px, pz, ri, 6)) {
+        cars.push([px, pz, Math.atan2(q.d[0], q.d[1])]);
+        carGrid.add(px, pz);
+      }
     }
     // Barriers where a street leaves the map
     const steps = along(r.line, 0.5);
@@ -509,8 +812,8 @@ export function build(source: Carmap, warn: (text: string) => void = () => {}): 
     }
   }
   // Rows of bays in car parks
-  const lanes = union(wheels.flatMap((r) => thick([r.line], 3.4)));
-  for (const [ring] of polygons(inter(parking, region))) {
+  const lanes = parking.length ? union(wheels.flatMap((r) => thick([r.line], 3.4))) : [];
+  for (const [ring] of interPolygons(parking, region)) {
     if (area(ring) < 60) continue;
     let [long, o, d]: [number, Spot, Spot] = [0, ring[0], [1, 0]];
     ring.forEach((a, i) => { const b = ring[(i + 1) % ring.length]; const l = hypot(b[0] - a[0], b[1] - a[1]); if (l > long) [long, o, d] = [l, a, [(b[0] - a[0]) / l, (b[1] - a[1]) / l]]; });
@@ -520,14 +823,20 @@ export function build(source: Carmap, warn: (text: string) => void = () => {}): 
     const reach = ring.map((q) => (q[0] - o[0]) * d[0] + (q[1] - o[1]) * d[1]);
     for (let row = 0; row * 7.9 < deep; row++) for (let u = Math.min(...reach) + 1.4; u < Math.max(...reach); u += 2.5) {
       const v = 2.7 + Math.floor(row / 2) * 15.8 + (row % 2) * 10.6;
-      const p: Spot = [o[0] + d[0] * u + across[0] * v, o[1] + d[1] * u + across[1] * v];
-      if (!inRoad(p, across, 1.1, 2.4, lot) || [-2.3, 0, 2.3].some((m) => insideAny([p[0] + across[0] * m, p[1] + across[1] * m], lanes))) continue;
+      const px = o[0] + d[0] * u + across[0] * v, pz = o[1] + d[1] * u + across[1] * v;
+      if (!inRoad(px, pz, across[0], across[1], 1.1, 2.4, lot) || [-2.3, 0, 2.3].some((m) => insideAnyXY(px + across[0] * m, pz + across[1] * m, lanes))) continue;
       const heading = Math.atan2(across[0], across[1]);
       for (const s of [-1.25, 1.25]) for (const w of [-0.9, 0.9]) {
-        const q: Spot = [p[0] + d[0] * s + across[0] * w, p[1] + d[1] * s + across[1] * w];
-        if (apart(dashes, q, 0.4)) dashes.push([...q, heading]);
+        const qx = px + d[0] * s + across[0] * w, qz = pz + d[1] * s + across[1] * w;
+        if (dashGrid.apart(qx, qz, 0.4)) {
+          dashes.push([qx, qz, heading]);
+          dashGrid.add(qx, qz);
+        }
       }
-      if (extras && random() < 0.45 && apart(cars, p, 2.3)) cars.push([...p, heading + (random() < 0.5 ? Math.PI : 0)]);
+      if (extras && random() < 0.45 && carGrid.apart(px, pz, 2.3)) {
+        cars.push([px, pz, heading + (random() < 0.5 ? Math.PI : 0)]);
+        carGrid.add(px, pz);
+      }
     }
   }
 
@@ -555,20 +864,20 @@ export function build(source: Carmap, warn: (text: string) => void = () => {}): 
   const offStreet = grow(carriage, 0.3);
   for (const b of source.barriers ?? []) pieces(b.line.map(project), (p, q) => {
     // Never across a street
-    if (![p, [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2] as Spot, q].every((c) => within(c, 2) && !insideAny(c, offStreet))) return;
+    if (![p, [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2] as Spot, q].every((c) => within(c, 2) && !insideAnyXY(c[0], c[1], offStreet))) return;
     if (b.kind === 'wall') wallPiece(p, q, b.height ?? 1.4, '#efe3cf');
     else (b.kind === 'hedge' ? hedge : fence).push(flatten([p, q]));
   });
-  const keepOut = union(union(grow(footprint, 0.5), grow(carriage, 0.5)), union(union(grow(plaza, 1), grow(dirt, 1)), union(grow(walk, 0.05), water)));
   for (const r of wheels.filter((q) => q.bridge)) for (const s of [-1, 1]) {
     pieces(r.line.map((p, i): Spot => {
       const [a, b] = [r.line[Math.max(0, i - 1)], r.line[Math.min(r.line.length - 1, i + 1)]];
       const l = hypot(b[0] - a[0], b[1] - a[1]) || 1;
       const o = s * (r.width / 2 + r.sidewalk + 0.4);
       return [p[0] - ((b[1] - a[1]) / l) * o, p[1] + ((b[0] - a[0]) / l) * o];
-    }), (p, q) => [p, q].every((c) => within(c, 2) && !insideAny(c, offStreet)) && wallPiece(p, q, 0.95, '#f3e7d2'));
+    }), (p, q) => [p, q].every((c) => within(c, 2) && !insideAnyXY(c[0], c[1], offStreet)) && wallPiece(p, q, 0.95, '#f3e7d2'));
   }
   if (extras && !city) {
+    const keepOut = union([...grow(footprint, 0.5), ...grow(carriage, 0.5), ...grow(plaza, 1), ...grow(dirt, 1), ...grow(walk, 0.05), ...water]);
     const nearHouse = grow(footprint, 24);
     // None beside those given
     const given = union((source.barriers ?? []).flatMap((b) => thick([b.line.map(project)], 16)));
@@ -584,10 +893,10 @@ export function build(source: Carmap, warn: (text: string) => void = () => {}): 
           h = 0.9 + random() * 0.9;
           tint = pick(['#efe3cf', '#dccfbd', '#fffaf0', '#e8d6bb']);
         }
-        const m: Spot = [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2];
-        const n = [(q[1] - p[1]) / l, -(q[0] - p[0]) / l];
-        if (kind === 'none' || !within(m, 4) || [p, m, q].some((c) => insideAny(c, keepOut)) || insideAny(m, given)) return;
-        if (!insideAny(m, nearHouse) || !insideAny([m[0] + n[0] * 14, m[1] + n[1] * 14], nearHouse)) return;
+        const mx = (p[0] + q[0]) * 0.5, mz = (p[1] + q[1]) * 0.5;
+        const nx = (q[1] - p[1]) / l, nz = -(q[0] - p[0]) / l;
+        if (kind === 'none' || !(mx > east + 4 && mx < west - 4 && mz > south + 4 && mz < north - 4) || insideAnyXY(p[0], p[1], keepOut) || insideAnyXY(mx, mz, keepOut) || insideAnyXY(q[0], q[1], keepOut) || insideAnyXY(mx, mz, given)) return;
+        if (!insideAnyXY(mx, mz, nearHouse) || !insideAnyXY(mx + nx * 14, mz + nz * 14, nearHouse)) return;
         if (kind === 'wall') wallPiece(p, q, h, tint);
         else hedge.push(flatten([p, q]));
       });
@@ -595,28 +904,53 @@ export function build(source: Carmap, warn: (text: string) => void = () => {}): 
   }
 
   // --- Trees: those given, then woods and gardens
-  const obstructed = union(union(grow(footprint, 1), grow(carriage, 0.7)), water);
-  const planted = new Map<string, Spot[]>();
+  const obstructed = union([...grow(footprint, 1), ...grow(carriage, 0.7), ...water]);
+  const planted = new PointGrid(8);
   const trees: CityMap['trees'] = [];
-  const plant = (p: Spot, h: number, gap: number) => {
-    const [i, j] = [Math.floor(p[0] / 8), Math.floor(p[1] / 8)];
-    for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) if (planted.get(`${i + a},${j + b}`)?.some((q) => hypot(q[0] - p[0], q[1] - p[1]) < gap)) return;
-    if (!within(p, 1) || insideAny(p, obstructed)) return;
-    planted.set(`${i},${j}`, [...(planted.get(`${i},${j}`) ?? []), p]);
-    trees.push([r2(p[0]), 0, r2(p[1]), r2(h)]);
+  const plant = (px: number, pz: number, h: number, gap: number) => {
+    if (!planted.apart(px, pz, gap)) return;
+    if (!(px > east + 1 && px < west - 1 && pz > south + 1 && pz < north - 1) || insideAnyXY(px, pz, obstructed)) return;
+    planted.add(px, pz);
+    trees.push([r2(px), 0, r2(pz), r2(h)]);
   };
   const MOST = 14000;
-  for (const t of source.trees ?? []) if (trees.length < MOST) plant(project(t), isNumber(t[2]) ? clamp(t[2], 1, 40) : 6 + random() * 5, 1.5);
+  for (const t of source.trees ?? []) if (trees.length < MOST) {
+    const pt = project(t);
+    plant(pt[0], pt[1], isNumber(t[2]) ? clamp(t[2], 1, 40) : 6 + random() * 5, 1.5);
+  }
   if (source.trees && source.trees.length > MOST) warn(`trees: only the first ${MOST} are used`);
   const scatter = (paths: Path[], gap: number, low: number, high: number, chance: number, most: number) => {
-    const inThere = minus(inter(paths, region), grow(paved, 1));
+    if (!paths.length) return;
+    const clipped = inter(paths, region);
+    if (!clipped.length) return;
+    let cMinX = Infinity, cMaxX = -Infinity, cMinY = Infinity, cMaxY = -Infinity;
+    for (let i = 0; i < clipped.length; i++) {
+      const r = clipped[i];
+      for (let k = 0; k < r.length; k++) {
+        const { X, Y } = r[k];
+        if (X < cMinX) cMinX = X;
+        if (X > cMaxX) cMaxX = X;
+        if (Y < cMinY) cMinY = Y;
+        if (Y > cMaxY) cMaxY = Y;
+      }
+    }
+    const padS = 2 * S;
+    const localPaved = filterByBounds(paved, cMinX - padS, cMinY - padS, cMaxX + padS, cMaxY + padS);
+    const inThere = localPaved.length ? minus(clipped, grow(localPaved, 1)) : clipped;
     for (const ring of polygons(inThere)) {
-      const xs = ring[0].map((q) => q[0]);
-      const zs = ring[0].map((q) => q[1]);
+      let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+      const outer = ring[0];
+      for (let i = 0; i < outer.length; i++) {
+        const qx = outer[i][0], qz = outer[i][1];
+        if (qx < minX) minX = qx;
+        if (qx > maxX) maxX = qx;
+        if (qz < minZ) minZ = qz;
+        if (qz > maxZ) maxZ = qz;
+      }
       const one = ring.map((q) => toC(q));
-      for (let x = Math.min(...xs); x < Math.max(...xs); x += gap) for (let z = Math.min(...zs); z < Math.max(...zs); z += gap) {
-        const p: Spot = [x + random() * gap, z + random() * gap];
-        if (random() < chance && trees.length < most && insideAny(p, one)) plant(p, low + random() * (high - low), gap * 0.55);
+      for (let x = minX; x < maxX; x += gap) for (let z = minZ; z < maxZ; z += gap) {
+        const px = x + random() * gap, pz = z + random() * gap;
+        if (random() < chance && trees.length < most && insideAnyXY(px, pz, one)) plant(px, pz, low + random() * (high - low), gap * 0.55);
       }
     }
   };
@@ -624,7 +958,7 @@ export function build(source: Carmap, warn: (text: string) => void = () => {}): 
     scatter(kinds('wood'), 7, 8, 17, 0.95, MOST * 0.8);
     if ((source.trees?.length ?? 0) < 50) {
       scatter(kinds('park'), 14, 6, 13, 0.5, MOST * 0.9);
-      if (!city) scatter(minus(grow(footprint, 22), union(grow(footprint, 2.5), kinds('farmland', 'meadow', 'plaza'))), 9, 2.4, 9, 0.35, MOST);
+      if (!city) scatter(minus(grow(footprint, 22), union([...grow(footprint, 2.5), ...kinds('farmland', 'meadow', 'plaza')])), 9, 2.4, 9, 0.35, MOST);
     }
   }
 
@@ -632,26 +966,98 @@ export function build(source: Carmap, warn: (text: string) => void = () => {}): 
   const around = grow(region, 1);
   for (const b of buildings) if (!b.w.length) b.w = markWalls(b, around, footprint);
   const palette = ['#5a7440', '#617a43', '#55703d', '#66804a'];
+  const WATER_COLORS = ['#245d84', '#1f5378'];
   const covers = areas.filter((a) => a.kind in GREEN).map((a) => {
     const at = palette.length;
     palette.push(...GREEN[a.kind]);
     return { at, paths: a.paths };
   });
+  // Horizon paints all GREEN + water areas across the full 4 km horizon via scanline rasterization (zero Clipper overhead)
+  const waterAt = palette.length;
+  const hasOceanHorizon = !!(source.relief || source.horizon) && rawAreas.some((a) => a.kind === 'water' && a.paths.length > 0);
+  if (hasOceanHorizon) palette.push(...WATER_COLORS);
+  const horizonCovers = rawAreas
+    .filter((a) => a.kind in GREEN || (hasOceanHorizon && a.kind === 'water'))
+    .map((a) => {
+      if (a.kind === 'water') return { at: waterAt, paths: a.paths };
+      const at = palette.length;
+      palette.push(...GREEN[a.kind]);
+      return { at, paths: a.paths };
+    });
   // One entry per colour
   const colours = [...new Set(palette)];
   const entry = palette.map((c) => colours.indexOf(c));
-  const noise = (x: number, z: number) => Math.sin(x * 0.031 + 2 * Math.sin(z * 0.017)) + Math.sin(z * 0.043 + Math.sin(x * 0.023) * 2);
-  const tint = ([x, z]: Spot) => {
-    let at = -1;
-    for (const c of covers) if (insideAny([x, z], c.paths)) at = c.at;
-    const n = noise(x, z);
-    return at < 0 ? entry[n > 0.7 ? 1 : n < -0.7 ? 2 : n > 0 ? 0 : 3] : entry[at + (n > 0 ? 1 : 0)];
+  const rasterTints = (
+    gx0: number,
+    gz0: number,
+    gStep: number,
+    gCols: number,
+    gRows: number,
+    coverList: { at: number; paths: Path[] }[],
+    oceanHeights?: number[],
+  ) => {
+    const n = gCols * gRows;
+    const coverAt = new Int16Array(n);
+    coverAt.fill(-1);
+    for (let ci = 0; ci < coverList.length; ci++) {
+      const { at, paths } = coverList[ci];
+      rasterizePolygonsToGrid(paths, gx0, gz0, gStep, gCols, gRows, (rowBase, iStart, iEnd) => {
+        coverAt.fill(at, rowBase + iStart, rowBase + iEnd + 1);
+      });
+    }
+    const out = new Array<number>(n);
+    const e0 = entry[0], e1 = entry[1], e2 = entry[2], e3 = entry[3];
+    const w0 = hasOceanHorizon ? entry[waterAt] : e0;
+    const w1 = hasOceanHorizon ? entry[waterAt + 1] : e1;
+    for (let j = 0, k = 0; j < gRows; j++) {
+      const z = gz0 + j * gStep;
+      const sinZ17 = 2 * Math.sin(z * 0.017);
+      const z043 = z * 0.043;
+      for (let i = 0; i < gCols; i++, k++) {
+        const x = gx0 + i * gStep;
+        const nv = Math.sin(x * 0.031 + sinZ17) + Math.sin(z043 + Math.sin(x * 0.023) * 2);
+        const at = coverAt[k];
+        if (at >= 0) {
+          out[k] = entry[at + (nv > 0 ? 1 : 0)];
+        } else if (oceanHeights && oceanHeights[k] + zero <= 0.15) {
+          out[k] = nv > 0 ? w0 : w1;
+        } else {
+          out[k] = nv > 0.7 ? e1 : nv < -0.7 ? e2 : nv > 0 ? e0 : e3;
+        }
+      }
+    }
+    return out;
   };
-  const relief: Relief = { x0, z0, step, columns, heights, tints: heights.map((_, k) => tint(node(k))), palette: colours };
-  const horizon: Relief = { x0: fx0, z0: fz0, step: FAR, columns: farColumns, heights: farHeights, tints: farHeights.map((_, k) => tint(farNode(k))), palette: colours };
+  const relief: Relief = { x0, z0, step, columns, heights, tints: rasterTints(x0, z0, step, columns, rows, covers), palette: colours };
+  const horizon: Relief = {
+    x0: fx0, z0: fz0, step: FAR, columns: farColumns, heights: farHeights,
+    tints: rasterTints(fx0, fz0, FAR, farColumns, farRows, horizonCovers, hasOceanHorizon ? farHeights : undefined),
+    palette: colours,
+  };
+
+  // --- Distant 3D backdrop scenery (zero collision / Clipper cost)
+  let backdrop: BackdropBox[] | undefined;
+  if (source.backdrop?.length) {
+    backdrop = [];
+    for (let i = 0; i < source.backdrop.length; i++) {
+      const b = source.backdrop[i];
+      const [bx, bz] = project(b.at);
+      if (bx < fx0 || bx > fx1 || bz < fz0 || bz > fz1) continue;
+      const g = terrain.covers(bx, bz) ? terrain.at(bx, bz) : far.at(bx, bz);
+      const sink = Math.min(b.h * 0.5, 5);
+      const wallColor = b.color ?? '#ddd2be';
+      const roofColor = b.roof ?? '#b8ad9b';
+      const heading = b.yaw !== undefined ? (-b.yaw * Math.PI) / 180 : 0;
+      backdrop.push({
+        x: r2(bx), y0: r2(g - sink), y1: r2(g + b.h), z: r2(bz),
+        w: r2(b.w), d: r2(b.d), a: r2(heading), c: wallColor, r: roofColor,
+      });
+    }
+    if (!backdrop.length) backdrop = undefined;
+  }
 
   // --- Finished, but for the start
-  const spots = (l: Place[] | undefined, clear = obstructed) => (l ?? []).map(project).filter((p) => within(p, 2) && !insideAny(p, clear)).map((p): [number, number] => [r2(p[0]), r2(p[1])]);
+  const spots = (l: Place[] | undefined, clear = obstructed) => (l ?? []).map(project).filter((p) => within(p, 2) && !insideAnyXY(p[0], p[1], clear)).map((p): [number, number] => [r2(p[0]), r2(p[1])]);
   const round = (l: number[][]) => l.map((p) => p.map(r2));
   const labels = (source.labels ?? []).map((l) => ({ at: project(l.at), text: l.text })).filter((l) => within(l.at)).map((l) => ({ x: r2(l.at[0]), z: r2(l.at[1]), text: l.text }));
   const map: CityMap = {
@@ -659,6 +1065,7 @@ export function build(source: Carmap, warn: (text: string) => void = () => {}): 
     surfaces, edges: [], lowerEdges: [], buildings, bridges: [], trees, lamps: source.lamps ? spots(source.lamps) : round(lamps) as Spot[],
     benches: spots(source.benches), bollards: spots(source.bollards), fence, hedge, crossings: round(crossings), dashes: round(dashes), cars: round(cars), hoardings: round(hoardings),
     streets: wheels.map((r) => ({ n: r.name, p: flatten(r.line) })), relief, horizon,
+    ...(backdrop ? { backdrop } : {}),
   };
   const world = new CityGround(map);
   const place = {
@@ -676,7 +1083,7 @@ export function build(source: Carmap, warn: (text: string) => void = () => {}): 
 
   // Streets that houses stand on
   for (const r of wheels) {
-    const inTheWay = along(r.line, 4, 2).filter((q) => within(q.at, 4) && insideAny(q.at, footprint));
+    const inTheWay = along(r.line, 4, 2).filter((q) => within(q.at, 4) && insideAnyXY(q.at[0], q.at[1], footprint));
     if (inTheWay.length) warn(`road "${r.name || r.kind}": runs through a building for about ${inTheWay.length * 4} m near ${where(source, inTheWay[0].at)}`);
   }
   return map;

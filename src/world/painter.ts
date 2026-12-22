@@ -31,18 +31,37 @@ export class Painter {
 
   /** @param rough 0..1, @param relief 0 = deep, 1 = proud */
   shape(color: string, rough: number, relief: number, path: (ctx: CanvasRenderingContext2D) => void) {
-    const grey = (v: number) => `rgb(${v * 255} ${v * 255} ${v * 255})`;
-    this.layers.forEach((ctx, i) => {
-      const marked = this.part === null ? grey(rough) : `rgb(${this.part === 1 ? 255 : 0} ${rough * 255} ${this.part === 2 ? 255 : 0})`;
-      ctx.fillStyle = [color, marked, grey(relief)][i];
-      ctx.beginPath();
-      path(ctx);
-      ctx.fill();
-    });
+    const c0 = this.layers[0];
+    const c1 = this.layers[1];
+    const c2 = this.layers[2];
+    const r255 = (rough * 255) | 0;
+    const h255 = (relief * 255) | 0;
+    c0.fillStyle = color;
+    c0.beginPath();
+    path(c0);
+    c0.fill();
+    c1.fillStyle = this.part === null ? `rgb(${r255} ${r255} ${r255})` : `rgb(${this.part === 1 ? 255 : 0} ${r255} ${this.part === 2 ? 255 : 0})`;
+    c1.beginPath();
+    path(c1);
+    c1.fill();
+    c2.fillStyle = `rgb(${h255} ${h255} ${h255})`;
+    c2.beginPath();
+    path(c2);
+    c2.fill();
   }
 
   rect(x: number, y: number, w: number, h: number, color: string, rough = 0.9, relief = 0.7) {
-    this.shape(color, rough, relief, (c) => c.rect(x, y, w, h));
+    const c0 = this.layers[0];
+    const c1 = this.layers[1];
+    const c2 = this.layers[2];
+    const r255 = (rough * 255) | 0;
+    const h255 = (relief * 255) | 0;
+    c0.fillStyle = color;
+    c0.fillRect(x, y, w, h);
+    c1.fillStyle = this.part === null ? `rgb(${r255} ${r255} ${r255})` : `rgb(${this.part === 1 ? 255 : 0} ${r255} ${this.part === 2 ? 255 : 0})`;
+    c1.fillRect(x, y, w, h);
+    c2.fillStyle = `rgb(${h255} ${h255} ${h255})`;
+    c2.fillRect(x, y, w, h);
   }
 
   /** Rectangle with a round (rise = w / 2), segmental or pointed top */
@@ -63,9 +82,18 @@ export class Painter {
   grain(amount: number) {
     const ctx = this.layers[0];
     const image = ctx.getImageData(0, 0, ctx.canvas.width, ctx.canvas.height);
-    for (let i = 0; i < image.data.length; i += 4) {
-      const n = (Math.random() - 0.5) * amount;
-      for (let c = 0; c < 3; c++) image.data[i + c] += n;
+    const data = image.data;
+    const scale = amount * (1 / 4294967296);
+    const half = amount * 0.5;
+    let s = ((ctx.canvas.width * 73856093) ^ (ctx.canvas.height * 19349663) ^ ((amount * 83492791) | 0)) || 1;
+    for (let i = 0, len = data.length; i < len; i += 4) {
+      s ^= s << 13;
+      s ^= s >>> 17;
+      s ^= s << 5;
+      const n = (s >>> 0) * scale - half;
+      data[i] += n;
+      data[i + 1] += n;
+      data[i + 2] += n;
     }
     ctx.putImageData(image, 0, 0);
   }

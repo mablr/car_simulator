@@ -20,6 +20,7 @@ const STONE = new THREE.Color(0xd8ccb4);
 export function addVillageBuilding(m: Mesher, b: VillageBuilding, ground: CityGround) {
   const random = randomFrom(b.p[0][0] * 3.1 + b.p[0][1]);
   const tint = new THREE.Color(b.c ?? (b.s === 'rubble' || b.s === 'church' || b.s === 'wall' || b.s === 'hall' ? '#ffffff' : RENDERS[Math.floor(random() * RENDERS.length)]));
+  const roofColor = b.rc ? new THREE.Color(b.rc) : WHITE;
   const paint = Math.floor(random() * PAINTS.length);
   const bare: CityMaterial = b.s === 'rubble' || b.s === 'church' || b.s === 'wall' ? 'rubble' : b.s === 'shed' ? 'shed' : b.s === 'hall' ? 'stone' : 'render';
   const stone = b.s === 'rubble';
@@ -58,7 +59,7 @@ export function addVillageBuilding(m: Mesher, b: VillageBuilding, ground: CityGr
         if (Math.max(h0, h1) - low > 0.01) m.quad(mat, [at(s0, low), at(s1, low), at(s1, h1), at(s0, h0)], [...uv(s0, low), ...uv(s1, low), ...uv(s1, h1), ...uv(s0, h0)], tint, foot, paint);
       };
       const metres = (s: number, y: number) => [s * len, y];
-      const floor = (s: number) => (raised ? b.y0 : ground.hump(...(at(s, 0).filter((_, q) => q !== 1) as [number, number])));
+      const floor = (s: number) => (raised ? b.y0 : ground.hump(c[0] + (a[0] - c[0]) * s, c[1] + (a[1] - c[1]) * s));
 
       const eaves = Math.min(ta, tc, b.y1);
       const [ga, gc] = [floor(1), floor(0)];
@@ -134,7 +135,7 @@ export function addVillageBuilding(m: Mesher, b: VillageBuilding, ground: CityGr
       const o = gable ? 0.14 : b.rm === 'canal' ? 0.5 : 0.28;
       const drop = gable ? 0 : o * 0.36;
       const [l, r] = [eave(j, i, o), eave(i, i, o)];
-      const roof = b.rc ? new THREE.Color(b.rc) : WHITE;
+      const roof = roofColor;
       const edge = (p: number[], y: number): Point => [p[0], y, p[1]];
       m.quad(COVER[b.rm], [edge(l, tc - drop + 0.06), edge(r, ta - drop + 0.06), edge(a, ta + 0.06), edge(c, tc + 0.06)], [0, 0, len, 0, len, o, 0, o], roof);
       m.quad('wood', [edge(c, tc - 0.08), edge(a, ta - 0.08), edge(r, ta - drop - 0.06), edge(l, tc - drop - 0.06)], [0, 0, 1, 0, 1, 1, 0, 1], WHITE);
@@ -143,12 +144,21 @@ export function addVillageBuilding(m: Mesher, b: VillageBuilding, ground: CityGr
   });
 
   const cover: CityMaterial = b.s === 'wall' ? 'stone' : COVER[b.rm ?? 'canal'];
-  const roofTint = b.s === 'wall' ? STONE : b.rc ? new THREE.Color(b.rc) : WHITE;
+  const roofTint = b.s === 'wall' ? STONE : roofColor;
   let ridge: number[] | null = null;
-  for (const f of b.r) {
-    const rings = f.map((r) => Array.from({ length: r.length / 3 }, (_, i): Point => [r[i * 3], r[i * 3 + 1], r[i * 3 + 2]]));
+  for (let fi = 0; fi < b.r.length; fi++) {
+    const f = b.r[fi];
+    const rings: Point[][] = new Array(f.length);
+    for (let ri = 0; ri < f.length; ri++) {
+      const r = f[ri];
+      const nPts = r.length / 3;
+      const pts = new Array<Point>(nPts);
+      for (let i = 0; i < nPts; i++) pts[i] = [r[i * 3], r[i * 3 + 1], r[i * 3 + 2]];
+      rings[ri] = pts;
+    }
     m.face(cover, rings, roofTint);
-    for (const p of rings[0]) if (!ridge || p[1] > ridge[1]) ridge = p;
+    const r0 = rings[0];
+    for (let i = 0; i < r0.length; i++) if (!ridge || r0[i][1] > ridge[1]) ridge = r0[i];
   }
   if (raised) {
     const under = pairs(b.p[0]);

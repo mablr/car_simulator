@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { enhanceTerrainMaterial, enhanceWaterMaterial } from '../render/shaders';
 import { noiseTexture } from './kit';
 import { ashlar, GLASS, IRON, Painter, pick, sash } from './painter';
 
@@ -314,7 +315,7 @@ export function villageMaterials() {
     canal: () => per(canal(), 1.6),
     fan: () => per(fan(), 3),
     wood: () => new THREE.MeshStandardMaterial({ color: 0x5a4231, roughness: 0.9 }),
-    field: () => new THREE.MeshStandardMaterial({ map: noiseTexture([232, 234, 226], 46, 1, 1 / 7), roughness: 1, vertexColors: true, polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 12 }),
-    stream: () => new THREE.MeshStandardMaterial({ color: 0x3a4436, roughness: 0.15, envMapIntensity: 1.3 }),
+    field: () => enhanceTerrainMaterial(new THREE.MeshStandardMaterial({ map: noiseTexture([232, 234, 226], 46, 1, 1 / 7), roughness: 1, vertexColors: true, polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 12 })),
+    stream: () => enhanceWaterMaterial(new THREE.MeshStandardMaterial({ color: 0x3a4436, roughness: 0.15, envMapIntensity: 1.3 })),
   };
 }

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { enhanceWaterMaterial } from '../render/shaders';
 import { drawn } from '../render/texture';
 import { noiseTexture } from './kit';
 import { ashlar, GLASS, IRON, Painter, pick, sash } from './painter';
@@ -350,18 +351,34 @@ function rail(spikes: boolean) {
 
 function ripples() {
   const size = 256;
+  const mask = size - 1;
   const heights = new Float32Array(size * size);
+  const k = (2 * Math.PI) / size;
   for (const [a, b, s] of WAVES) {
     const phase = Math.random() * 6;
-    for (let i = 0; i < heights.length; i++) heights[i] += Math.sin((((i % size) * a + Math.floor(i / size) * b) * 2 * Math.PI) / size + phase) * s;
+    for (let y = 0, idx = 0; y < size; y++) {
+      const yb = y * b * k + phase;
+      const ak = a * k;
+      for (let x = 0; x < size; x++, idx++) heights[idx] += Math.sin(x * ak + yb) * s;
+    }
   }
-  const height = (x: number, y: number) => heights[((y + size) % size) * size + ((x + size) % size)];
-  const n = new THREE.Vector3();
   const data = new Uint8Array(size * size * 4);
   for (let y = 0; y < size; y++) {
+    const yPrev = ((y - 1) & mask) * size;
+    const yCurr = y * size;
+    const yNext = ((y + 1) & mask) * size;
     for (let x = 0; x < size; x++) {
-      n.set(height(x - 1, y) - height(x + 1, y), height(x, y - 1) - height(x, y + 1), 3.2).normalize();
-      data.set([n.x * 127 + 128, n.y * 127 + 128, n.z * 127 + 128, 255], (y * size + x) * 4);
+      const xPrev = (x - 1) & mask;
+      const xNext = (x + 1) & mask;
+      const nx = heights[yCurr + xPrev] - heights[yCurr + xNext];
+      const ny = heights[yPrev + x] - heights[yNext + x];
+      const nz = 3.2;
+      const inv = 127 / Math.hypot(nx, ny, nz);
+      const o = (yCurr + x) * 4;
+      data[o] = nx * inv + 128;
+      data[o + 1] = ny * inv + 128;
+      data[o + 2] = nz * inv + 128;
+      data[o + 3] = 255;
     }
   }
   const t = new THREE.DataTexture(data, size, size);
@@ -417,14 +434,27 @@ export function cityMaterials() {
     backdrop: () => ground([120, 118, 113], 20, 1, 9),
     base: () => new THREE.MeshStandardMaterial({ color: 0x6b6862, roughness: 1 }),
     leaves: () => leaves(),
-    water: () => new THREE.MeshStandardMaterial({ color: 0x3f4a37, roughness: 0.12, metalness: 0, normalMap: ripples(), normalScale: new THREE.Vector2(0.35, 0.35), envMapIntensity: 1.6 }),
+    water: () => enhanceWaterMaterial(new THREE.MeshStandardMaterial({ color: 0x3f4a37, roughness: 0.12, metalness: 0, normalMap: ripples(), normalScale: new THREE.Vector2(0.35, 0.35), envMapIntensity: 1.6 })),
     paint: () => new THREE.MeshStandardMaterial(PAINT),
     hedge: () => ground([70, 92, 48], 60, 2, 3),
     ...villageMaterials(),
   };
   const made: { [K in keyof typeof make]?: THREE.MeshStandardMaterial } = {};
   /** Drawn when first asked for: no map needs them all */
-  return (name: keyof typeof make) => (made[name] ??= make[name]());
+  const get = ((name: keyof typeof make) => (made[name] ??= make[name]())) as ((name: keyof typeof make) => THREE.MeshStandardMaterial) & { dispose(): void };
+  get.dispose = () => {
+    const textures = new Set<THREE.Texture>();
+    for (const mat of Object.values(made)) {
+      if (!mat) continue;
+      if (mat.map) textures.add(mat.map);
+      if (mat.roughnessMap) textures.add(mat.roughnessMap);
+      if (mat.bumpMap) textures.add(mat.bumpMap);
+      if (mat.normalMap) textures.add(mat.normalMap);
+      mat.dispose();
+    }
+    for (const t of textures) t.dispose();
+  };
+  return get;
 }
 export type Materials = ReturnType<typeof cityMaterials>;
 export type CityMaterial = Parameters<Materials>[0];

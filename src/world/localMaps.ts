@@ -47,9 +47,9 @@ export function pickFile() {
   });
 }
 
-/** Work out a .carmap in the background */
-function construct(source: unknown) {
-  return new Promise<{ name: string; packed: string }>((resolve, reject) => {
+/** Work out a .carmap in the background, using zero-copy Transferable ArrayBuffers both ways */
+function construct(payload: unknown, transfer: Transferable[] = []) {
+  return new Promise<{ name: string; data: ArrayBuffer; gzipped: boolean }>((resolve, reject) => {
     const worker = new Worker(new URL('./build.worker.ts', import.meta.url), { type: 'module' });
     worker.onmessage = ({ data }) => {
       worker.terminate();
@@ -60,23 +60,36 @@ function construct(source: unknown) {
       worker.terminate();
       reject(new Error('The map could not be built'));
     };
-    worker.postMessage(source);
+    worker.postMessage(payload, transfer);
   });
 }
 
-const zip = (text: string) => new Response(new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
+const zip = (input: string | ArrayBuffer) => new Response(new Blob([input]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
+
+/** Fast header peek so large .carmap files bypass main-thread JSON.parse and clone completely */
+function looksLikeCarmap(buf: ArrayBuffer): boolean {
+  const head = new TextDecoder().decode(new Uint8Array(buf, 0, Math.min(buf.byteLength, 8192)));
+  return /"format"\s*:\s*"carmap"/.test(head);
+}
 
 /** Check a file, and find the map's name and what to keep of it */
 export async function inspect(file: Blob & { name: string }) {
   if (file.size > LIMIT) throw new Error('The file is larger than 60 MB');
-  const data = await readJson(file);
+  const rawBuf = await file.arrayBuffer();
+  const bytes = new Uint8Array(rawBuf);
+  const isGzip = bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+  if (!isGzip && typeof Worker !== 'undefined' && looksLikeCarmap(rawBuf)) {
+    const res = await construct({ buffer: rawBuf, gzipped: false }, [rawBuf]);
+    return { name: res.name, data: res.gzipped ? res.data : await zip(res.data) };
+  }
+  const data = await readJson(new Blob([rawBuf]));
   if (data?.format === 'carmap') {
-    const { name, packed } = await construct(data);
-    return { name, data: await zip(packed) };
+    const res = await construct(data);
+    return { name: res.name, data: res.gzipped ? res.data : await zip(res.data) };
   }
   const map = cityFrom(data);
   if (!new CityGround(map).paved(map.start.x, map.start.z)) throw new Error('The start is not on a street');
-  return { name: map.name || file.name.replace(/\.\w+$/, ''), data: await file.arrayBuffer() };
+  return { name: map.name || file.name.replace(/\.\w+$/, ''), data: rawBuf };
 }
 
 /** Keep a map in this browser. Returns its key. */

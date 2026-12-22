@@ -41,7 +41,11 @@ export interface World {
   open?(x: number, z: number, country?: boolean): boolean;
   /** Street name at a point, if the map has any */
   streetAt?(x: number, z: number): string;
+  /** Release GPU geometries, materials and textures when leaving a map */
+  dispose?(): void;
 }
+
+let noiseSeed = 0x9e3779b9;
 
 export function noiseTexture(base: [number, number, number], spread: number, blotch: number, repeat: number) {
   const size = 512;
@@ -52,18 +56,33 @@ export function noiseTexture(base: [number, number, number], spread: number, blo
   const [ay, by] = [wave((y) => Math.cos(2 * Math.sin(2 * y))), wave((y) => Math.sin(2 * Math.sin(2 * y)))];
   const [cy, dy] = [wave((y) => Math.sin(4 * y)), wave((y) => Math.cos(4 * y))];
   const [cx, dx] = [wave((x) => Math.cos(2 * Math.sin(3 * x))), wave((x) => Math.sin(2 * Math.sin(3 * x)))];
+  const [r0, g0, b0] = base;
+  const inv90 = 1 / 90;
+  const spreadScale = spread * (1 / 4294967296);
+  const spreadHalf = spread * 0.5;
+  let s = (noiseSeed = (noiseSeed + 0x6d2b79f5) | 0) || 1;
   const t = drawn(size, size, (ctx) => {
     const img = ctx.createImageData(size, size);
+    const data = img.data;
     for (let y = 0, i = 0; y < size; y++) {
+      const ayY = ay[y];
+      const byY = by[y];
+      const cyY = cy[y];
+      const dyY = dy[y];
       for (let x = 0; x < size; x++, i += 4) {
-        const b = blotch * (ax[x] * ay[y] + bx[x] * by[y] + cy[y] * cx[x] + dy[y] * dx[x]);
-        const n = 1 + ((Math.random() - 0.5) * spread + b) / 90;
-        for (let c = 0; c < 3; c++) img.data[i + c] = base[c] * n; // clamps by itself
-        img.data[i + 3] = 255;
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const b = blotch * (ax[x] * ayY + bx[x] * byY + cyY * cx[x] + dyY * dx[x]);
+        const n = 1 + (((s >>> 0) * spreadScale - spreadHalf) + b) * inv90;
+        data[i] = r0 * n;
+        data[i + 1] = g0 * n;
+        data[i + 2] = b0 * n;
+        data[i + 3] = 255;
       }
     }
     ctx.putImageData(img, 0, 0);
-  }, 16);
+  }, 8);
   t.wrapS = t.wrapT = THREE.RepeatWrapping;
   t.repeat.set(repeat, repeat);
   return t;

@@ -51,16 +51,26 @@ function groundHeight(x: number, z: number) {
   return 0.018 * rough * clamp(off / 3, 0, 1);
 }
 
-export const provingGround: Ground = {
-  sample(x, z): GroundSample {
+export const provingGround: Ground & { sample(x: number, z: number, out?: GroundSample): GroundSample } = {
+  sample(x, z, out): GroundSample {
     const e = 0.05;
     const h = groundHeight(x, z);
     const nx = (groundHeight(x - e, z) - groundHeight(x + e, z)) / (2 * e);
     const nz = (groundHeight(x, z - e) - groundHeight(x, z + e)) / (2 * e);
+    const inv = 1 / Math.hypot(nx, 1, nz);
     const grass = offRoad(x, z) > 0;
+    if (out) {
+      out.height = h;
+      out.normal.set(nx * inv, inv, nz * inv);
+      out.grip = grass ? 0.5 : 1;
+      out.drag = grass ? 5 : 1;
+      out.kind = grass ? 'grass' : 'asphalt';
+      out.kerb = undefined;
+      return out;
+    }
     return {
       height: h,
-      normal: new THREE.Vector3(nx, 1, nz).normalize(),
+      normal: new THREE.Vector3(nx * inv, inv, nz * inv),
       grip: grass ? 0.5 : 1,
       drag: grass ? 5 : 1,
       kind: grass ? 'grass' : 'asphalt',
@@ -157,14 +167,25 @@ export class ProvingGround implements World {
   private readonly signs: { obstacle: Obstacle; group: THREE.Group; loose: Loose | null }[] = [];
   private readonly coneMesh: THREE.InstancedMesh;
   private readonly coneHome: THREE.Vector3[] = [];
+  private readonly _invRot = new THREE.Quaternion();
+  private readonly _mat = new THREE.Matrix4();
+  private readonly _quat = new THREE.Quaternion();
+  private readonly _one = new THREE.Vector3(1, 1, 1);
+  private readonly _local = new THREE.Vector3();
+  private readonly _side = new THREE.Vector3();
+  private conesDirty = true;
 
   constructor() {
     const asphalt = new THREE.MeshStandardMaterial({ map: noiseTexture([82, 80, 77], 34, 0.8, 1 / 7), roughness: 0.93 });
     const grass = new THREE.MeshStandardMaterial({ map: noiseTexture([92, 112, 58], 40, 3, 1 / 16), roughness: 1 });
     const layer = (order: number) => ({ polygonOffset: true, polygonOffsetFactor: -order, polygonOffsetUnits: -order * 4 });
     const add = (geo: THREE.BufferGeometry, mat: THREE.Material) => {
+      geo.computeBoundingBox();
+      geo.computeBoundingSphere();
       const m = new THREE.Mesh(geo, mat);
       m.receiveShadow = true;
+      m.matrixAutoUpdate = false;
+      m.updateMatrix();
       this.group.add(m);
       return m;
     };
@@ -194,9 +215,14 @@ export class ProvingGround implements World {
     const paint = new THREE.MeshStandardMaterial({ color: 0xe9e8e2, roughness: 0.7, ...layer(2) });
     for (const x of [-59.4, 59.4, -5.5, 5.5]) add(flat(0.2, 1596, x, 600), paint);
     const dash = new THREE.InstancedMesh(flat(0.15, 3, 0, 0), paint, 178);
-    for (let i = 0; i < 178; i++) dash.setMatrixAt(i, new THREE.Matrix4().makeTranslation(0, 0, -196 + i * 9));
+    const dashMat = new THREE.Matrix4();
+    for (let i = 0; i < 178; i++) dash.setMatrixAt(i, dashMat.makeTranslation(0, 0, -196 + i * 9));
+    dash.instanceMatrix.needsUpdate = true;
+    dash.computeBoundingBox();
+    dash.computeBoundingSphere();
     dash.receiveShadow = true;
-    dash.frustumCulled = false;
+    dash.matrixAutoUpdate = false;
+    dash.updateMatrix();
     this.group.add(dash);
     add(flat(11, 0.6, 0, 3), paint);
     for (const r of [30, 50, 80]) {
@@ -322,7 +348,16 @@ export class ProvingGround implements World {
       q.identity();
       n++;
     }
-    crown.frustumCulled = trunk.frustumCulled = false;
+    crown.instanceMatrix.needsUpdate = true;
+    if (crown.instanceColor) crown.instanceColor.needsUpdate = true;
+    trunk.instanceMatrix.needsUpdate = true;
+    crown.computeBoundingBox();
+    crown.computeBoundingSphere();
+    trunk.computeBoundingBox();
+    trunk.computeBoundingSphere();
+    crown.matrixAutoUpdate = trunk.matrixAutoUpdate = false;
+    crown.updateMatrix();
+    trunk.updateMatrix();
     this.group.add(crown, trunk);
   }
 
@@ -343,16 +378,20 @@ export class ProvingGround implements World {
         position: p.clone(), velocity: new THREE.Vector3(), rotation: new THREE.Euler(), spin: new THREE.Vector3(), hit: false,
       });
     }
+    this.conesDirty = true;
     this.update(new THREE.Vector3(0, 100, 0), new THREE.Quaternion(), new THREE.Vector3(), 0);
   }
 
   /** Cones weigh nothing next to a car: they get thrown, the car does not notice. */
   update(carPos: THREE.Vector3, carRot: THREE.Quaternion, carVel: THREE.Vector3, dt: number) {
-    for (const { obstacle, mesh } of this.movable) {
+    for (let i = 0; i < this.movable.length; i++) {
+      const { obstacle, mesh } = this.movable[i];
+      if (!obstacle.awake && dt > 0) continue;
       mesh.position.copy(obstacle.position);
       mesh.quaternion.copy(obstacle.rotation);
     }
-    for (const s of this.signs) {
+    for (let i = 0; i < this.signs.length; i++) {
+      const s = this.signs[i];
       const hit = s.obstacle.broken;
       if (!hit) continue;
       s.loose ??= {
@@ -366,22 +405,63 @@ export class ProvingGround implements World {
       s.group.position.copy(s.loose.position);
       s.group.rotation.copy(s.loose.rotation);
     }
-    const inverse = carRot.clone().invert();
-    const m = new THREE.Matrix4();
-    const q = new THREE.Quaternion();
-    const one = new THREE.Vector3(1, 1, 1);
-    this.cones.forEach((c, i) => {
-      const local = c.position.clone().sub(carPos).applyQuaternion(inverse);
-      if (Math.abs(local.x) < 1 && Math.abs(local.z) < 2.3 && Math.abs(local.y) < 0.8 && carVel.length() > 0.3) {
-        c.hit = true;
-        const side = new THREE.Vector3(Math.sign(local.x) * 2, 0, 0).applyQuaternion(carRot);
-        c.velocity.copy(carVel).multiplyScalar(1.1).add(side);
-        c.velocity.y = 1 + carVel.length() * 0.12;
-        c.spin.set(carVel.z, Math.random() * 6 - 3, -carVel.x).multiplyScalar(0.6);
+    const inverse = this._invRot.copy(carRot).invert();
+    const m = this._mat;
+    const q = this._quat;
+    const one = this._one;
+    const local = this._local;
+    const side = this._side;
+    const carSpeed = carVel.length();
+    let updated = this.conesDirty;
+    for (let i = 0; i < this.cones.length; i++) {
+      const c = this.cones[i];
+      let moved = this.conesDirty;
+      if (carSpeed > 0.3) {
+        const dx = c.position.x - carPos.x, dz = c.position.z - carPos.z;
+        if (dx * dx + dz * dz < 16) {
+          local.copy(c.position).sub(carPos).applyQuaternion(inverse);
+          if (Math.abs(local.x) < 1 && Math.abs(local.z) < 2.3 && Math.abs(local.y) < 0.8) {
+            c.hit = true;
+            side.set(Math.sign(local.x) * 2, 0, 0).applyQuaternion(carRot);
+            c.velocity.copy(carVel).multiplyScalar(1.1).add(side);
+            c.velocity.y = 1 + carSpeed * 0.12;
+            c.spin.set(carVel.z, Math.random() * 6 - 3, -carVel.x).multiplyScalar(0.6);
+          }
+        }
       }
-      if (c.hit) tumble(c, groundHeight, dt);
-      this.coneMesh.setMatrixAt(i, m.compose(c.position, q.setFromEuler(c.rotation), one));
+      if (c.hit) {
+        tumble(c, groundHeight, dt);
+        moved = true;
+      }
+      if (moved) {
+        this.coneMesh.setMatrixAt(i, m.compose(c.position, q.setFromEuler(c.rotation), one));
+        updated = true;
+      }
+    }
+    if (updated) {
+      this.coneMesh.instanceMatrix.needsUpdate = true;
+      this.conesDirty = false;
+    }
+  }
+
+  dispose() {
+    const geos = new Set<THREE.BufferGeometry>();
+    const mats = new Set<THREE.Material>();
+    const texs = new Set<THREE.Texture>();
+    this.group.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      if (mesh.geometry) geos.add(mesh.geometry);
+      const list = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const mat of list) {
+        if (!mat) continue;
+        mats.add(mat);
+        const std = mat as THREE.MeshStandardMaterial;
+        if (std.map) texs.add(std.map);
+      }
     });
-    this.coneMesh.instanceMatrix.needsUpdate = true;
+    for (const g of geos) g.dispose();
+    for (const m of mats) m.dispose();
+    for (const t of texs) t.dispose();
   }
 }

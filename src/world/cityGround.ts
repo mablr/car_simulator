@@ -19,6 +19,21 @@ export interface Bridge {
   width: number;
 }
 
+export interface BackdropBox {
+  x: number;
+  y0: number;
+  y1: number;
+  z: number;
+  w: number;
+  d: number;
+  /** Heading, radians */
+  a: number;
+  /** Wall colour, #rrggbb */
+  c: string;
+  /** Roof colour, #rrggbb */
+  r: string;
+}
+
 export interface CityMap {
   name: string;
   credit: string;
@@ -49,6 +64,8 @@ export interface CityMap {
   relief?: Relief;
   /** Coarser hills, out to the horizon */
   horizon?: Relief;
+  /** Distant 3D scenery boxes (favelas, skyline, landmarks) rendered in coarse merged batches */
+  backdrop?: BackdropBox[];
 }
 
 /** Rendered, with a shop, bare rubble, modern house, metal hall, rubble church, neo-Gothic town hall, garden wall */
@@ -100,22 +117,83 @@ const carriageway = (kind: number) => kind === 1 || kind === 2 || kind >= FIELD;
 
 /** Call `span(row, from, to)` for every run of cell centres inside a polygon. */
 function scan(rings: Rings, x0: number, z0: number, columns: number, lines: number, span: (row: number, from: number, to: number) => void) {
-  const crossings: number[][] = [];
-  let first = Infinity;
-  for (const ring of rings) {
-    for (let i = 0; i < ring.length; i += 2) {
-      const j = (i + 2) % ring.length;
-      let [ax, az, bx, bz] = [(ring[i] - x0) / CELL - 0.5, (ring[i + 1] - z0) / CELL - 0.5, (ring[j] - x0) / CELL - 0.5, (ring[j + 1] - z0) / CELL - 0.5];
-      if (az > bz) [ax, az, bx, bz] = [bx, bz, ax, az];
-      for (let r = Math.max(0, Math.ceil(az)); r < bz && r < lines; r++) {
-        (crossings[r] ??= []).push(ax + ((bx - ax) * (r - az)) / (bz - az));
-        first = Math.min(first, r);
+  const invCell = 1 / CELL;
+  let minR = lines;
+  let maxR = -1;
+  for (let ri = 0; ri < rings.length; ri++) {
+    const ring = rings[ri];
+    for (let i = 1; i < ring.length; i += 2) {
+      const rz = (ring[i] - z0) * invCell - 0.5;
+      const lo = Math.ceil(rz);
+      const hi = Math.floor(rz);
+      if (lo < minR) minR = lo;
+      if (hi > maxR) maxR = hi;
+    }
+  }
+  if (minR < 0) minR = 0;
+  if (maxR >= lines) maxR = lines - 1;
+  if (minR > maxR) return;
+
+  const spanLen = maxR - minR + 1;
+  const crossings: (number[] | undefined)[] = new Array(spanLen);
+
+  for (let ri = 0; ri < rings.length; ri++) {
+    const ring = rings[ri];
+    const len = ring.length;
+    for (let i = 0; i < len; i += 2) {
+      const j = i + 2 < len ? i + 2 : 0;
+      let ax = (ring[i] - x0) * invCell - 0.5;
+      let az = (ring[i + 1] - z0) * invCell - 0.5;
+      let bx = (ring[j] - x0) * invCell - 0.5;
+      let bz = (ring[j + 1] - z0) * invCell - 0.5;
+      if (az === bz) continue;
+      if (az > bz) {
+        let t = ax; ax = bx; bx = t;
+        t = az; az = bz; bz = t;
+      }
+      const rStart = Math.max(minR, Math.ceil(az));
+      const rEnd = Math.min(maxR, bz > Math.floor(bz) ? Math.floor(bz) : bz - 1);
+      if (rStart > rEnd) continue;
+      const slope = (bx - ax) / (bz - az);
+      let xAt = ax + slope * (rStart - az);
+      for (let r = rStart; r <= rEnd; r++, xAt += slope) {
+        const idx = r - minR;
+        const row = crossings[idx];
+        if (row) row.push(xAt);
+        else crossings[idx] = [xAt];
       }
     }
   }
-  for (let r = first; r < crossings.length; r++) {
-    const c = crossings[r]?.sort((a, b) => a - b);
-    if (c) for (let i = 0; i + 1 < c.length; i += 2) span(r, Math.max(0, Math.ceil(c[i])), Math.min(columns - 1, Math.floor(c[i + 1])));
+
+  const maxCol = columns - 1;
+  for (let bi = 0; bi < spanLen; bi++) {
+    const c = crossings[bi];
+    if (!c) continue;
+    const clen = c.length;
+    if (clen === 2) {
+      let a = c[0], b = c[1];
+      if (a > b) { const t = a; a = b; b = t; }
+      const from = a > 0 ? Math.ceil(a) : 0;
+      const to = b < maxCol ? Math.floor(b) : maxCol;
+      if (to >= from) span(minR + bi, from, to);
+    } else {
+      if (clen <= 16) {
+        for (let k = 1; k < clen; k++) {
+          const v = c[k];
+          let m = k - 1;
+          while (m >= 0 && c[m] > v) { c[m + 1] = c[m]; m--; }
+          c[m + 1] = v;
+        }
+      } else {
+        c.sort((a, b) => a - b);
+      }
+      const r = minR + bi;
+      for (let i = 0; i + 1 < clen; i += 2) {
+        const from = c[i] > 0 ? Math.ceil(c[i]) : 0;
+        const to = c[i + 1] < maxCol ? Math.floor(c[i + 1]) : maxCol;
+        if (to >= from) span(r, from, to);
+      }
+    }
   }
 }
 
@@ -128,7 +206,7 @@ export class CityGround implements Ground {
   private readonly z0: number;
   readonly terrain?: Terrain;
   readonly horizon?: Terrain;
-  private readonly spans: { x: number; z: number; dx: number; dz: number; length: number; half: number; rise: number }[];
+  private readonly spans: { x: number; z: number; dx: number; dz: number; length: number; half: number; rise: number; minX: number; maxX: number; minZ: number; maxZ: number }[];
 
   constructor(private readonly map: Pick<CityMap, 'bounds' | 'surfaces' | 'bridges' | 'level' | 'relief' | 'horizon'>) {
     const [x0, z0, x1, z1] = map.bounds;
@@ -136,37 +214,80 @@ export class CityGround implements Ground {
     this.z0 = z0;
     const w = (this.columns = Math.ceil((x1 - x0) / CELL));
     const h = (this.lines = Math.ceil((z1 - z0) / CELL));
-    this.kinds = new Uint8Array(w * h);
-    for (const s of map.surfaces) {
+    const kinds = (this.kinds = new Uint8Array(w * h));
+    let minRow = h, maxRow = -1;
+    for (let si = 0; si < map.surfaces.length; si++) {
+      const s = map.surfaces[si];
       const kind = KINDS[s.k];
-      if (kind) scan(s.p, x0, z0, w, h, (r, a, b) => b >= a && this.kinds.fill(kind, r * w + a, r * w + b + 1));
+      if (kind) scan(s.p, x0, z0, w, h, (r, a, b) => {
+        if (r < minRow) minRow = r;
+        if (r > maxRow) maxRow = r;
+        kinds.fill(kind, r * w + a, r * w + b + 1);
+      });
     }
-    this.closeCracks();
+    const hasRelief = !!map.relief;
+    this.closeCracks(hasRelief, minRow, maxRow);
     if (map.relief) {
       if (map.horizon) this.horizon = new Terrain(map.horizon);
       this.terrain = new Terrain(map.relief, this.horizon);
-      for (let i = 0; i < this.kinds.length; i++) this.kinds[i] ||= FIELD;
     }
 
     this.spans = map.bridges.map((b) => {
       const length = Math.hypot(b.b[0] - b.a[0], b.b[1] - b.a[1]);
-      return { x: b.a[0], z: b.a[1], dx: (b.b[0] - b.a[0]) / length, dz: (b.b[1] - b.a[1]) / length, length, half: b.width / 2 + 9, rise: b.rise };
+      const half = b.width / 2 + 9;
+      const pad = half + 0.5;
+      return {
+        x: b.a[0], z: b.a[1], dx: (b.b[0] - b.a[0]) / length, dz: (b.b[1] - b.a[1]) / length, length, half, rise: b.rise,
+        minX: Math.min(b.a[0], b.b[0]) - pad, maxX: Math.max(b.a[0], b.b[0]) + pad,
+        minZ: Math.min(b.a[1], b.b[1]) - pad, maxZ: Math.max(b.a[1], b.b[1]) + pad,
+      };
     });
   }
 
-  /** Cells that fell between two polygons take the kind of a neighbour. */
-  private closeCracks() {
-    const { kinds: k, columns: w } = this;
-    for (let i = w; i < k.length - w; i++) {
-      if (k[i]) continue;
-      if (k[i - 1] && k[i + 1]) k[i] = k[i - 1];
-      else if (k[i - w] && k[i + w]) k[i] = k[i - w];
+  /** Cells that fell between two polygons take the kind of a neighbour; optionally fill remaining 0s with FIELD in one sweep. */
+  private closeCracks(fillField: boolean, minRow: number, maxRow: number) {
+    const k = this.kinds;
+    const w = this.columns;
+    const len = k.length;
+    if (maxRow < minRow) {
+      if (fillField) k.fill(FIELD);
+      return;
+    }
+    const startRow = Math.max(1, minRow);
+    const endRow = Math.min(this.lines - 2, maxRow);
+    const start = startRow * w;
+    const end = (endRow + 1) * w;
+    if (fillField) {
+      if (start > 0) k.fill(FIELD, 0, start);
+      for (let i = start; i < end; i++) {
+        if (k[i] !== 0) continue;
+        const l = k[i - 1];
+        if (l !== 0 && l !== FIELD) {
+          const r = k[i + 1];
+          if (r !== 0 && r !== FIELD) { k[i] = l; continue; }
+        }
+        const u = k[i - w];
+        if (u !== 0 && u !== FIELD) {
+          const d = k[i + w];
+          if (d !== 0 && d !== FIELD) { k[i] = u; continue; }
+        }
+        k[i] = FIELD;
+      }
+      if (end < len) k.fill(FIELD, end, len);
+    } else {
+      for (let i = start; i < end; i++) {
+        if (k[i] !== 0) continue;
+        const l = k[i - 1];
+        if (l !== 0 && k[i + 1] !== 0) { k[i] = l; continue; }
+        const u = k[i - w];
+        if (u !== 0 && k[i + w] !== 0) k[i] = u;
+      }
     }
   }
 
   private index(x: number, z: number) {
-    const c = Math.floor((x - this.x0) / CELL);
-    const r = Math.floor((z - this.z0) / CELL);
+    const c = Math.floor((x - this.x0) * 4);
+    const r = Math.floor((z - this.z0) * 4);
     return c < 0 || r < 0 || c >= this.columns || r >= this.lines ? -1 : r * this.columns + c;
   }
 
@@ -187,56 +308,156 @@ export class CityGround implements Ground {
     return this.terrain ? this.terrain.at(x, z) + this.arch(x, z) : this.arch(x, z);
   }
 
+  private nearBridge(x: number, z: number) {
+    const spans = this.spans;
+    for (let i = 0; i < spans.length; i++) {
+      const s = spans[i];
+      if (x >= s.minX && x <= s.maxX && z >= s.minZ && z <= s.maxZ) return true;
+    }
+    return false;
+  }
+
   private arch(x: number, z: number) {
-    for (const s of this.spans) {
+    const spans = this.spans;
+    for (let i = 0; i < spans.length; i++) {
+      const s = spans[i];
+      if (x < s.minX || x > s.maxX || z < s.minZ || z > s.maxZ) continue;
       const px = x - s.x;
       const pz = z - s.z;
       const t = (px * s.dx + pz * s.dz) / s.length;
       if (t <= 0 || t >= 1 || Math.abs(px * s.dz - pz * s.dx) > s.half) continue;
-      return s.rise * Math.sin(Math.PI * t) ** 2;
+      const sn = Math.sin(Math.PI * t);
+      return s.rise * sn * sn;
     }
     return 0;
   }
 
   /** Share of a cell and its neighbours that is raised, in sixteenths: this makes a kerb a short ramp */
   private raised(i: number) {
-    const { kinds: k, columns: w } = this;
-    let sum = 0;
-    for (let r = -1; r <= 1; r++) {
-      const j = i + r * w;
-      const row = (carriageway(k[j - 1]) ? 0 : 1) + (carriageway(k[j]) ? 0 : 2) + (carriageway(k[j + 1]) ? 0 : 1);
-      sum += r ? row : row * 2;
-    }
-    return sum;
+    const k = this.kinds;
+    const w = this.columns;
+    const j0 = i - w;
+    const j2 = i + w;
+    return (
+      (carriageway(k[j0 - 1]) ? 0 : 1) + (carriageway(k[j0]) ? 0 : 2) + (carriageway(k[j0 + 1]) ? 0 : 1) +
+      ((carriageway(k[i - 1]) ? 0 : 1) + (carriageway(k[i]) ? 0 : 2) + (carriageway(k[i + 1]) ? 0 : 1)) * 2 +
+      (carriageway(k[j2 - 1]) ? 0 : 1) + (carriageway(k[j2]) ? 0 : 2) + (carriageway(k[j2 + 1]) ? 0 : 1)
+    );
   }
 
   private kerbHeight(x: number, z: number) {
-    const u = clamp((x - this.x0) / CELL - 0.5, 0, this.columns - 2);
-    const v = clamp((z - this.z0) / CELL - 0.5, 0, this.lines - 2);
-    const [c, r] = [Math.floor(u), Math.floor(v)];
-    const [fu, fv] = [u - c, v - r];
+    const u = clamp((x - this.x0) * 4 - 0.5, 0, this.columns - 2);
+    const v = clamp((z - this.z0) * 4 - 0.5, 0, this.lines - 2);
+    const c = u | 0;
+    const r = v | 0;
+    const fu = u - c;
+    const fv = v - r;
     const i = r * this.columns + c;
     const j = i + this.columns;
-    return (lerp(lerp(this.raised(i), this.raised(i + 1), fu), lerp(this.raised(j), this.raised(j + 1), fu), fv) * KERB) / 16;
+    return (lerp(lerp(this.raised(i), this.raised(i + 1), fu), lerp(this.raised(j), this.raised(j + 1), fu), fv) * KERB) * 0.0625;
   }
 
-  sample(x: number, z: number): GroundSample {
+  private localHeight(x: number, z: number, rough: number) {
+    const kh = this.kerbHeight(x, z) + (this.spans.length ? this.arch(x, z) : 0);
+    return rough ? kh + rough * Math.sin(x * 21 + Math.sin(z * 7)) * Math.sin(z * 19 + Math.sin(x * 5)) : kh;
+  }
+
+  sample(x: number, z: number, out?: GroundSample): GroundSample {
     const kind = this.kindAt(x, z);
-    const [grip, drag, name, rough] = FEEL[kind];
-    if (kind === 0) return { height: this.map.level.water, normal: new Vector3(0, 1, 0), grip, drag, kind: name };
-    const { terrain } = this;
-    const height = (a: number, b: number) =>
-      this.kerbHeight(a, b) + this.arch(a, b) + (rough ? rough * Math.sin(a * 21 + Math.sin(b * 7)) * Math.sin(b * 19 + Math.sin(a * 5)) : 0);
+    const feel = FEEL[kind];
+    const grip = feel[0], drag = feel[1], name = feel[2], rough = feel[3];
+    if (kind === 0) {
+      if (out) {
+        out.height = this.map.level.water;
+        out.normal.set(0, 1, 0);
+        out.grip = grip;
+        out.drag = drag;
+        out.kind = name;
+        out.kerb = undefined;
+        return out;
+      }
+      return { height: this.map.level.water, normal: new Vector3(0, 1, 0), grip, drag, kind: name };
+    }
+    const terrain = this.terrain;
     const e = 0.08;
-    const nx = (height(x - e, z) - height(x + e, z)) / (2 * e);
-    const nz = (height(x, z - e) - height(x, z + e)) / (2 * e);
-    const own = height(x, z);
-    if (!terrain) return { height: own, normal: new Vector3(nx, 1, nz).normalize(), grip, drag, kind: name };
-    const tx = (terrain.at(x - e, z) - terrain.at(x + e, z)) / (2 * e);
-    const tz = (terrain.at(x, z - e) - terrain.at(x, z + e)) / (2 * e);
+    const inv2e = 1 / (2 * e);
+
+    // Fast path: if the 4x4 neighbourhood around the sample is uniform carriageway/raised
+    // and there are no bridge arches or roughness, kerbHeight is constant and slope is zero.
+    let own: number;
+    let nx: number;
+    let nz: number;
+    const u = (x - this.x0) * 4 - 0.5;
+    const v = (z - this.z0) * 4 - 0.5;
+    const c = Math.floor(u);
+    const r = Math.floor(v);
+    const w = this.columns;
+    let uniform = false;
+    let isCarr = false;
+    if (rough === 0 && (this.spans.length === 0 || !this.nearBridge(x, z)) && c >= 2 && r >= 2 && c < w - 3 && r < this.lines - 3) {
+      const k = this.kinds;
+      const c0 = u - c < 0.32 ? c - 2 : c - 1;
+      const c1 = u - c > 0.68 ? c + 3 : c + 2;
+      const r0 = v - r < 0.32 ? r - 2 : r - 1;
+      const r1 = v - r > 0.68 ? r + 3 : r + 2;
+      isCarr = carriageway(k[r * w + c]);
+      uniform = true;
+      for (let rr = r0; rr <= r1 && uniform; rr++) {
+        const base = rr * w;
+        for (let cc = c0; cc <= c1; cc++) {
+          if (carriageway(k[base + cc]) !== isCarr) {
+            uniform = false;
+            break;
+          }
+        }
+      }
+    }
+    if (uniform) {
+      own = isCarr ? 0 : KERB;
+      nx = 0;
+      nz = 0;
+    } else {
+      nx = (this.localHeight(x - e, z, rough) - this.localHeight(x + e, z, rough)) * inv2e;
+      nz = (this.localHeight(x, z - e, rough) - this.localHeight(x, z + e, rough)) * inv2e;
+      own = this.localHeight(x, z, rough);
+    }
+
+    if (!terrain) {
+      const invLen = 1 / Math.hypot(nx, 1, nz);
+      if (out) {
+        out.height = own;
+        out.normal.set(nx * invLen, invLen, nz * invLen);
+        out.grip = grip;
+        out.drag = drag;
+        out.kind = name;
+        out.kerb = undefined;
+        return out;
+      }
+      return { height: own, normal: new Vector3(nx * invLen, invLen, nz * invLen), grip, drag, kind: name };
+    }
+    const tx = (terrain.at(x - e, z) - terrain.at(x + e, z)) * inv2e;
+    const tz = (terrain.at(x, z - e) - terrain.at(x, z + e)) * inv2e;
+    const nnx = nx + tx, nnz = nz + tz;
+    const invLen = 1 / Math.hypot(nnx, 1, nnz);
+    const totalH = own + terrain.at(x, z);
+    const kerbSlope = nx === 0 && nz === 0 ? 0 : Math.hypot(nx, nz);
+    if (out) {
+      out.height = totalH;
+      out.normal.set(nnx * invLen, invLen, nnz * invLen);
+      out.grip = grip;
+      out.drag = drag;
+      out.kind = name;
+      if (out.kerb) {
+        out.kerb.height = own;
+        out.kerb.slope = kerbSlope;
+      } else {
+        out.kerb = { height: own, slope: kerbSlope };
+      }
+      return out;
+    }
     return {
-      height: own + terrain.at(x, z), normal: new Vector3(nx + tx, 1, nz + tz).normalize(), grip, drag, kind: name,
-      kerb: { height: own, slope: Math.hypot(nx, nz) },
+      height: totalH, normal: new Vector3(nnx * invLen, invLen, nnz * invLen), grip, drag, kind: name,
+      kerb: { height: own, slope: kerbSlope },
     };
   }
 }

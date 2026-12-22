@@ -1,4 +1,4 @@
-import type { Building, CityMap, Rings, Roof, SurfaceKind } from './cityGround';
+import type { BackdropBox, Building, CityMap, Rings, Roof, SurfaceKind } from './cityGround';
 import type { Relief } from './relief';
 
 /**
@@ -16,37 +16,111 @@ const LARGEST = 9e6; // m2, for the memory the ground takes
 const cm = (v: number) => Math.round(v * 100);
 
 function steps(values: number[]) {
+  const n = values.length;
+  const out = new Array<number>(n);
   let last = 0;
-  return values.map((v) => -last + (last = cm(v)));
+  for (let i = 0; i < n; i++) {
+    const v = cm(values[i]);
+    out[i] = v - last;
+    last = v;
+  }
+  return out;
 }
 function sums(list: number[]) {
+  const n = list.length;
+  const out = new Array<number>(n);
   let last = 0;
-  return list.map((v) => (last += v) / 100);
+  for (let i = 0; i < n; i++) {
+    last += list[i];
+    out[i] = last / 100;
+  }
+  return out;
 }
 
 /** Rows of numbers, stored column by column */
-const table = (rows: number[][]): Table => (rows[0] ?? []).map((_, k) => steps(rows.map((r) => r[k])));
+function table(rows: number[][]): Table {
+  if (!rows.length) return [];
+  const cols = rows[0].length;
+  const n = rows.length;
+  const out = new Array<number[]>(cols);
+  for (let k = 0; k < cols; k++) {
+    const col = new Array<number>(n);
+    let last = 0;
+    for (let i = 0; i < n; i++) {
+      const v = cm(rows[i][k]);
+      col[i] = v - last;
+      last = v;
+    }
+    out[k] = col;
+  }
+  return out;
+}
 function rows<T extends number[]>(t: Table) {
-  const columns = t.map(sums);
-  return (columns[0] ?? []).map((_, i) => columns.map((c) => c[i]) as T);
+  if (!t.length) return [] as T[];
+  const cols = t.length;
+  const n = t[0].length;
+  const columns = new Array<number[]>(cols);
+  for (let k = 0; k < cols; k++) columns[k] = sums(t[k]);
+  const out = new Array<T>(n);
+  for (let i = 0; i < n; i++) {
+    const row = new Array<number>(cols);
+    for (let k = 0; k < cols; k++) row[k] = columns[k][i];
+    out[i] = row as T;
+  }
+  return out;
 }
 
 /** Lists of x, z pairs. Each point is relative to the one before, across lists too. */
 function lines(lists: number[][]): Lines {
-  const last = [0, 0];
-  return { count: lists.map((l) => l.length / 2), steps: lists.flatMap((l) => l.map((v, i) => -last[i & 1] + (last[i & 1] = cm(v)))) };
+  const count = new Array<number>(lists.length);
+  let total = 0;
+  for (let i = 0; i < lists.length; i++) {
+    const len = lists[i].length;
+    count[i] = len >> 1;
+    total += len;
+  }
+  const st = new Array<number>(total);
+  let lx = 0, lz = 0, o = 0;
+  for (let i = 0; i < lists.length; i++) {
+    const l = lists[i];
+    for (let k = 0; k < l.length; k += 2) {
+      const vx = cm(l[k]);
+      const vz = cm(l[k + 1]);
+      st[o++] = vx - lx;
+      st[o++] = vz - lz;
+      lx = vx;
+      lz = vz;
+    }
+  }
+  return { count, steps: st };
 }
 function unline({ count, steps: s }: Lines) {
-  const last = [0, 0];
-  let i = 0;
-  return count.map((n) => Array.from({ length: n * 2 }, (_, k) => (last[k & 1] += s[i++]) / 100));
+  const out = new Array<number[]>(count.length);
+  let lx = 0, lz = 0, i = 0;
+  for (let c = 0; c < count.length; c++) {
+    const len = count[c] * 2;
+    const arr = new Array<number>(len);
+    for (let k = 0; k < len; k += 2) {
+      lx += s[i++];
+      lz += s[i++];
+      arr[k] = lx / 100;
+      arr[k + 1] = lz / 100;
+    }
+    out[c] = arr;
+  }
+  return out;
 }
 
 /** Group a flat list by the given sizes */
 function groups<T>(list: T[], sizes: number[]) {
+  const out = new Array<T[]>(sizes.length);
   let i = 0;
-  return sizes.map((n) => list.slice(i, (i += n)));
+  for (let k = 0; k < sizes.length; k++) out[k] = list.slice(i, (i += sizes[k]));
+  return out;
 }
+
+/** Numeric key for centimetre-rounded (x, z) coordinates — avoids per-point string allocations */
+const cmKey = (xCm: number, zCm: number) => (xCm + 2097152) * 4194304 + (zCm + 2097152);
 
 /**
  * Roof corners are mostly wall corners, or corners of the roof face before. So each is stored as
@@ -54,76 +128,157 @@ function groups<T>(list: T[], sizes: number[]) {
  */
 function encodeRoofs(buildings: Building[]) {
   const [faces, rings, corners, at, heights]: number[][] = [[], [], [], [], []];
-  const added = buildings.map((b) => {
-    const known = new Map<string, number>();
-    const add = (x: number, z: number) => {
-      const key = `${cm(x)},${cm(z)}`;
-      if (!known.has(key)) known.set(key, known.size);
-      return known.get(key)!;
-    };
-    for (const ring of b.p) for (let i = 0; i < ring.length; i += 2) add(ring[i], ring[i + 1]);
+  const added = new Array<number[]>(buildings.length);
+  for (let bi = 0; bi < buildings.length; bi++) {
+    const b = buildings[bi];
+    const known = new Map<number, number>();
+    for (let pi = 0; pi < b.p.length; pi++) {
+      const ring = b.p[pi];
+      for (let i = 0; i < ring.length; i += 2) {
+        const key = cmKey(cm(ring[i]), cm(ring[i + 1]));
+        if (!known.has(key)) known.set(key, known.size);
+      }
+    }
     const extra: number[] = [];
     let next = 0;
     let y = cm(b.y1);
     faces.push(b.r.length);
-    for (const face of b.r) {
+    for (let fi = 0; fi < b.r.length; fi++) {
+      const face = b.r[fi];
       rings.push(face.length);
-      for (const ring of face) {
+      for (let ri = 0; ri < face.length; ri++) {
+        const ring = face[ri];
         corners.push(ring.length / 3);
         for (let i = 0; i < ring.length; i += 3) {
-          const size = known.size;
-          const k = add(ring[i], ring[i + 2]);
-          if (known.size > size) extra.push(ring[i], ring[i + 2]);
+          const rx = ring[i], ry = ring[i + 1], rz = ring[i + 2];
+          const key = cmKey(cm(rx), cm(rz));
+          let k = known.get(key);
+          if (k === undefined) {
+            k = known.size;
+            known.set(key, k);
+            extra.push(rx, rz);
+          }
+          const yCm = cm(ry);
           at.push(k - next);
-          heights.push(cm(ring[i + 1]) - y);
-          [next, y] = [k + 1, cm(ring[i + 1])];
+          heights.push(yCm - y);
+          next = k + 1;
+          y = yCm;
         }
       }
     }
-    return extra;
-  });
+    added[bi] = extra;
+  }
   return { faces, rings, corners, at, heights, added: lines(added) };
 }
 
 function decodeRoofs(f: ReturnType<typeof encodeRoofs>, walls: Rings[], eaves: number[]): Rings[][] {
   const added = unline(f.added);
-  let [face, ring, corner] = [0, 0, 0];
-  return walls.map((p, b) => {
-    const known = new Set<string>();
+  let face = 0, ring = 0, corner = 0;
+  const outAll = new Array<Rings[]>(walls.length);
+  for (let b = 0; b < walls.length; b++) {
+    const p = walls[b];
+    const known = new Set<number>();
     const points: number[] = [];
-    for (const flat of p) {
+    for (let pi = 0; pi < p.length; pi++) {
+      const flat = p[pi];
       for (let i = 0; i < flat.length; i += 2) {
-        const key = `${flat[i]},${flat[i + 1]}`;
-        if (!known.has(key)) points.push(flat[i], flat[i + 1]);
-        known.add(key);
+        const key = cmKey(cm(flat[i]), cm(flat[i + 1]));
+        if (!known.has(key)) {
+          known.add(key);
+          points.push(flat[i], flat[i + 1]);
+        }
       }
     }
-    points.push(...added[b]);
+    const addB = added[b];
+    for (let i = 0; i < addB.length; i++) points.push(addB[i]);
     let next = 0;
     let y = cm(eaves[b]);
-    return Array.from({ length: f.faces[b] }, () =>
-      Array.from({ length: f.rings[face++] }, () => {
-        const out: number[] = [];
-        for (let n = f.corners[ring++]; n > 0; n--, corner++) {
+    const nFaces = f.faces[b];
+    const bRoofs = new Array<Rings>(nFaces);
+    for (let fi = 0; fi < nFaces; fi++) {
+      const nRings = f.rings[face++];
+      const fRings = new Array<number[]>(nRings);
+      for (let ri = 0; ri < nRings; ri++) {
+        const nCorners = f.corners[ring++];
+        const out = new Array<number>(nCorners * 3);
+        let o = 0;
+        for (let n = 0; n < nCorners; n++, corner++) {
           const k = next + f.at[corner];
           y += f.heights[corner];
-          out.push(points[k * 2], y / 100, points[k * 2 + 1]);
+          out[o++] = points[k * 2];
+          out[o++] = y / 100;
+          out[o++] = points[k * 2 + 1];
           next = k + 1;
         }
-        return out;
-      }),
-    );
-  });
+        fRings[ri] = out;
+      }
+      bRoofs[fi] = fRings;
+    }
+    outAll[b] = bRoofs;
+  }
+  return outAll;
 }
 
 /** Whole numbers, each as the difference from the one before */
-const changes = (values: number[]) => values.map((v, i) => v - (i ? values[i - 1] : 0));
-function undo(list: number[]) {
+function changes(values: number[]) {
+  const n = values.length;
+  const out = new Array<number>(n);
   let last = 0;
-  return list.map((v) => (last += v));
+  for (let i = 0; i < n; i++) {
+    const v = values[i];
+    out[i] = v - last;
+    last = v;
+  }
+  return out;
+}
+function undo(list: number[]) {
+  const n = list.length;
+  const out = new Array<number>(n);
+  let last = 0;
+  for (let i = 0; i < n; i++) out[i] = (last += list[i]);
+  return out;
 }
 const packRelief = (r?: Relief) => r && { ...r, heights: steps(r.heights), tints: changes(r.tints) };
 const unpackRelief = (r?: Relief) => r && { ...r, heights: sums(r.heights), tints: undo(r.tints) };
+
+function packBackdrop(list?: BackdropBox[]) {
+  if (!list || !list.length) return undefined;
+  const palette: string[] = [];
+  const colorIdx = new Map<string, number>();
+  const colorOf = (hex: string) => {
+    let i = colorIdx.get(hex);
+    if (i === undefined) {
+      i = palette.length;
+      palette.push(hex);
+      colorIdx.set(hex, i);
+    }
+    return i;
+  };
+  const n = list.length;
+  const geom: number[][] = new Array(n);
+  const c = new Array<number>(n);
+  const r = new Array<number>(n);
+  for (let i = 0; i < n; i++) {
+    const b = list[i];
+    geom[i] = [b.x, b.y0, b.y1, b.z, b.w, b.d, b.a];
+    c[i] = colorOf(b.c);
+    r[i] = colorOf(b.r);
+  }
+  return { palette, geom: table(geom), c, r };
+}
+
+function unpackBackdrop(packed?: ReturnType<typeof packBackdrop>): BackdropBox[] | undefined {
+  if (!packed || !packed.c.length) return undefined;
+  const geom = rows(packed.geom);
+  const palette = packed.palette;
+  const n = geom.length;
+  const out = new Array<BackdropBox>(n);
+  for (let i = 0; i < n; i++) {
+    const g = geom[i];
+    out[i] = { x: g[0], y0: g[1], y1: g[2], z: g[3], w: g[4], d: g[5], a: g[6], c: palette[packed.c[i]], r: palette[packed.r[i]] };
+  }
+  return out;
+}
 
 /** Thickness of the collision box behind a wall marked 2, 3, 4... */
 export const wallThickness = (kind: number) => 1.6 / 1.4 ** (kind - 2);
@@ -154,13 +309,16 @@ export function encode(map: CityMap) {
     fence: lines(map.fence), hedge: lines(map.hedge),
     streets: { names: streets.map((s) => s.n), lines: lines(streets.map((s) => s.p)) },
     relief: packRelief(map.relief), horizon: packRelief(map.horizon),
+    ...(map.backdrop?.length ? { backdrop: packBackdrop(map.backdrop) } : {}),
   };
 }
 
 export function decode(f: ReturnType<typeof encode>): CityMap {
   const b = f.buildings;
   const walls = groups(unline(b.lines), b.rings);
-  const flags = groups([...b.walls], b.lines.count).map((w) => w.join(''));
+  const counts = b.lines.count;
+  const flags = new Array<string>(counts.length);
+  for (let i = 0, pos = 0; i < counts.length; i++) flags[i] = b.walls.slice(pos, (pos += counts[i]));
   const sides = groups(flags, b.rings);
   const eaves = b.eaves.map((v) => v / 100);
   const roofs = decodeRoofs(b.roofs, walls, eaves);
@@ -183,6 +341,7 @@ export function decode(f: ReturnType<typeof encode>): CityMap {
     fence: unline(f.fence), hedge: unline(f.hedge),
     streets: streets.map((p, i) => ({ n: f.streets.names[i], p })),
     relief: unpackRelief(f.relief), horizon: unpackRelief(f.horizon),
+    ...(f.backdrop ? { backdrop: unpackBackdrop(f.backdrop) } : {}),
   };
 }
 
