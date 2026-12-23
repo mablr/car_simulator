@@ -78,11 +78,11 @@ export class Touch {
     const arrow = (d: string) => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`;
     this.root.id = 'touch';
     this.root.innerHTML = `
-      <div id="t-steer" data-on="steer"><div class="slide"><i></i></div><b class="left">${arrow('m15 5-7 7 7 7')}</b><b class="right">${arrow('m9 5 7 7-7 7')}</b></div>
+      <div id="t-steer" data-on="steer"><div class="slide"><i></i></div><b class="left">${arrow('m16 5-7 7 7 7M11 8l-4 4 4 4')}</b><b class="right">${arrow('m8 5 7 7-7 7M13 8l4 4-4 4')}</b></div>
       <div id="t-gears"><b data-shift="-1">−</b><b data-shift="1">+</b></div>
       <b id="t-handbrake" data-on="handbrake">Hand&shy;brake</b>
-      <b id="t-brake" data-on="pedals" aria-label="Brake and reverse">${arrow('m5 9 7 7 7-7')}</b>
-      <b id="t-gas" data-on="pedals" aria-label="Accelerate">${arrow('m5 15 7-7 7 7')}</b>`;
+      <b id="t-brake" data-on="pedals" aria-label="Brake and reverse">${arrow('m5 8 7 7 7-7M8 13l4 4 4-4')}</b>
+      <b id="t-gas" data-on="pedals" aria-label="Accelerate">${arrow('m5 16 7-7 7 7M8 11l4-4 4 4')}</b>`;
     document.getElementById('hud')!.before(this.root);
     for (const n of this.root.querySelectorAll<HTMLElement>('[id]')) this.nodes[n.id.slice(2)] = n;
 

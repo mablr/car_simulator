@@ -12,6 +12,9 @@ import { clamp, G, RPM } from '../physics/util';
 
 export const NAMES = ['Front left', 'Front right', 'Rear left', 'Rear right'];
 
+const PLOT_FONT = '"JetBrains Mono", "SF Mono", ui-monospace, monospace';
+const WIRE_COLORS = ['#00f0ff', '#fcee0a', '#ff2a6d'] as const;
+
 /** Fixed decimals with an explicit sign, and no sign on zero */
 function signed(v: number, digits: number) {
   const text = Math.abs(v).toFixed(digits);
@@ -57,11 +60,11 @@ const covers = (pane: Pane | null) => pane === 'menu' || pane === 'maps';
 const icon = (path: string) => `<svg viewBox="0 0 24 24" aria-hidden="true">${path}</svg>`;
 const ICONS = {
   map: icon('<path d="m9 4-6 2.5v13L9 17l6 3 6-2.5v-13L15 7z"/><path d="M9 4v13M15 7v13"/>'),
-  telemetry: icon('<path d="M3 12h4l3-8 4 16 3-8h4"/>'),
-  damage: icon('<path d="M4 16v-4l2.2-5.2A2 2 0 0 1 8 5.5h8a2 2 0 0 1 1.8 1.3L20 12v4zM4 12h16"/><path d="M6 16v2.5M18 16v2.5"/>'),
-  camera: icon('<path d="M4 8h3l1.5-2.5h7L17 8h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="3.5"/>'),
-  maps: icon('<path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11z"/><circle cx="12" cy="10" r="2.4"/>'),
-  menu: icon('<path d="M4 7h16M4 12h16M4 17h16"/>'),
+  telemetry: icon('<path d="M2.5 12h4l3-8 4 16 3-8h5"/>'),
+  damage: icon('<path d="M4 16v-4l2.4-5.5h11.2L20 12v4zM4 12h16"/><path d="M6.5 16v2.5M17.5 16v2.5"/>'),
+  camera: icon('<path d="M3.5 8h3.5l1.5-2.5h7L17 8h3.5v11h-17z"/><circle cx="12" cy="13.5" r="3.4"/>'),
+  maps: icon('<path d="M12 21 5.5 12.2a6.5 6.5 0 1 1 13 0z"/><circle cx="12" cy="10" r="2.3"/>'),
+  menu: icon('<path d="M3.5 7h17M3.5 12h13M3.5 17h17"/>'),
 };
 
 /** Keys by position, named as printed on a US keyboard until the real layout is known */
@@ -110,6 +113,8 @@ export class Hud {
   private readonly gforceBg: HTMLCanvasElement;
   private readonly dyno: CanvasRenderingContext2D;
   private readonly dynoBg: HTMLCanvasElement;
+  private readonly damageWire: CanvasRenderingContext2D;
+  private readonly damageBg: HTMLCanvasElement;
   private readonly trailX = new Float32Array(TRAIL_MAX);
   private readonly trailY = new Float32Array(TRAIL_MAX);
   private trailHead = 0;
@@ -148,6 +153,7 @@ export class Hud {
   private readonly menuViewBtns: HTMLElement[];
   private readonly localVel = new Vector3();
   private readonly invQuat = new Quaternion();
+  private readonly maxRpm: number;
 
   private lastRevs = -1;
   private lastRed = false;
@@ -169,6 +175,7 @@ export class Hud {
   private lastWorstDamage = -1;
   private lastBodyVersion = -1;
   private cachedCrush = 0;
+  private lastWireSig = -1;
 
   private pane: Pane | null = null;
   private mapShown = true;
@@ -191,7 +198,8 @@ export class Hud {
     this.options = options;
     this.world = world;
     this.map = map;
-    const { redlineRpm } = car.drivetrain.engine.spec;
+    const { redlineRpm, limiterRpm } = car.drivetrain.engine.spec;
+    this.maxRpm = Math.max(7500, Math.ceil(limiterRpm / 500) * 500 + 500);
     const tab = (id: Pane, label: string) => `<button type="button" data-pane="${id}" aria-expanded="false" aria-controls="${id}">${ICONS[id]}<span>${label}</span></button>`;
 
     this.root.innerHTML = `
@@ -219,12 +227,13 @@ export class Hud {
           <dt>Forward</dt><dd id="gx"></dd><dt>Lateral</dt><dd id="gy"></dd>
           <dt>Body roll</dt><dd id="roll"></dd><dt>Pitch</dt><dd id="pitch"></dd>
           <dt>Drift angle</dt><dd id="drift"></dd></dl>
-          <canvas id="gforce" class="plot" style="height:96px" aria-label="G-force"></canvas></section>
-        <section><canvas id="dyno" class="plot" style="height:168px" aria-label="Engine torque and power curves with the current operating point"></canvas></section>
+          <canvas id="gforce" class="plot" style="height:90px" aria-label="G-force"></canvas></section>
+        <section><canvas id="dyno" class="plot" style="height:158px" aria-label="Engine torque and power curves with the current operating point"></canvas></section>
       </div>
 
       <div class="pane glass" id="damage" hidden>
         <h2>Damage</h2>
+        <canvas id="damage-wire" class="plot" style="height:122px" aria-hidden="true"></canvas>
         <ul>${['Bodywork', 'Engine', 'Cooling', 'Suspension', 'Tyres'].map((n) => `<li><span>${n}</span><span class="state"></span></li>`).join('')}</ul>
         <p id="impact"></p>
         <button id="repair" type="button" class="solid">Repair car</button>
@@ -289,7 +298,7 @@ export class Hud {
 
       <footer>
         <div id="bar" class="glass">
-          <div id="revs" style="--red:${(redlineRpm / 9000) * 100}%" aria-hidden="true"><i></i></div>
+          <div id="revs" style="--red:${((redlineRpm / this.maxRpm) * 100).toFixed(2)}%" aria-hidden="true"><i></i></div>
           <div class="gear"><b id="gear"></b><small id="mode"></small></div>
           <div class="speed"><b id="speed">0</b><small>km/h</small></div>
           <div id="where"><b id="street"></b><div class="lamps"><span id="l-tc">Traction</span><span id="l-esc">Stability</span><span id="l-abs">ABS</span><span id="l-hb">Handbrake</span></div></div>
@@ -352,10 +361,12 @@ export class Hud {
     this.menuViewBtns = [...this.root.querySelectorAll<HTMLElement>('[data-view]')];
 
     this.minimap = new Minimap(this.el('map-canvas'), world.chart, car);
-    this.gforce = context(this.el('gforce'), 96, 96);
-    this.dyno = context(this.el('dyno'), 288, 168);
+    this.gforce = context(this.el('gforce'), 90, 90);
+    this.dyno = context(this.el('dyno'), 314, 158);
+    this.damageWire = context(this.el('damage-wire'), 226, 122);
     this.gforceBg = document.createElement('canvas');
     this.dynoBg = document.createElement('canvas');
+    this.damageBg = document.createElement('canvas');
     this.wheelNodes = [...this.root.querySelectorAll('.wheel')].map((n) => {
       const bars = n.querySelectorAll<HTMLElement>('.track i');
       const values = n.querySelectorAll<HTMLElement>('.row span:last-child');
@@ -445,43 +456,112 @@ export class Hud {
     this.hint();
   }
 
-  /** Pre-render static axes, grid rings, and full-throttle curves once into offscreen canvases. */
+  /** Pre-render static Kiroshi Optics axes, radar rings, dyno curves & chassis grid once into offscreen canvases. */
   private renderStaticPlots() {
-    const gCtx = context(this.gforceBg, 96, 96);
-    const s = 36;
-    gCtx.strokeStyle = 'rgba(255,255,255,0.18)';
+    // --- G-Force Kiroshi Radar backdrop
+    const gCtx = context(this.gforceBg, 90, 90);
+    const s = 32;
+    gCtx.fillStyle = 'rgba(4, 8, 16, 0.78)';
+    gCtx.fillRect(0, 0, 90, 90);
+    gCtx.strokeStyle = 'rgba(0, 240, 255, 0.24)';
     gCtx.lineWidth = 1;
-    for (const g of [0.5, 1]) {
-      gCtx.beginPath();
-      gCtx.arc(48, 48, g * s, 0, Math.PI * 2);
-      gCtx.stroke();
-    }
-    gCtx.fillStyle = '#b4b9c0';
-    gCtx.font = '10px "Helvetica Neue", Arial, sans-serif';
-    gCtx.fillText('1 g', 78, 14);
+    gCtx.strokeRect(0.5, 0.5, 89, 89);
 
-    const dCtx = context(this.dynoBg, 288, 168);
-    dCtx.font = '11px "Helvetica Neue", Arial, sans-serif';
+    // Crosshairs & 45° tactical ticks
+    gCtx.strokeStyle = 'rgba(0, 240, 255, 0.16)';
+    gCtx.beginPath();
+    gCtx.moveTo(45, 5);
+    gCtx.lineTo(45, 85);
+    gCtx.moveTo(5, 45);
+    gCtx.lineTo(85, 45);
+    gCtx.stroke();
+
+    // 0.5g dashed ring
+    gCtx.save();
+    gCtx.setLineDash([3, 3]);
+    gCtx.strokeStyle = 'rgba(0, 240, 255, 0.30)';
+    gCtx.beginPath();
+    gCtx.arc(45, 45, 0.5 * s, 0, Math.PI * 2);
+    gCtx.stroke();
+    gCtx.restore();
+
+    // 1.0g crisp cyan ring + 1.25g crimson limit ring
+    gCtx.strokeStyle = 'rgba(0, 240, 255, 0.62)';
+    gCtx.beginPath();
+    gCtx.arc(45, 45, s, 0, Math.PI * 2);
+    gCtx.stroke();
+    gCtx.strokeStyle = 'rgba(255, 42, 109, 0.30)';
+    gCtx.beginPath();
+    gCtx.arc(45, 45, 1.25 * s, 0, Math.PI * 2);
+    gCtx.stroke();
+
+    gCtx.fillStyle = '#00f0ff';
+    gCtx.font = `600 8.5px ${PLOT_FONT}`;
+    gCtx.textAlign = 'right';
+    gCtx.fillText('1.0G', 86, 11);
+
+    // --- Engine Dyno Kiroshi Telemetry backdrop
+    const dCtx = context(this.dynoBg, 314, 158);
+    dCtx.font = `600 9.5px ${PLOT_FONT}`;
     dCtx.textBaseline = 'alphabetic';
-    const x = (rpm: number) => 4 + (clamp(rpm, 0, 8200) / 8200) * 280;
-    const specs: [string, number][] = [['Nm', 400], ['kW', 280]];
+    const x = (rpm: number) => 4 + (clamp(rpm, 0, 8200) / 8200) * 306;
+    const redX = x(this.car.drivetrain.engine.spec.redlineRpm);
+    const specs: [string, number, string, string][] = [
+      ['Nm', 400, '#00f0ff', 'rgba(0, 240, 255, 0.13)'],
+      ['kW', 280, '#fcee0a', 'rgba(252, 238, 10, 0.11)'],
+    ];
     for (let k = 0; k < 2; k++) {
-      const [unit, max] = specs[k];
-      const top = k * 80 + 18;
-      const h = 50;
+      const [unit, max, stroke, fill] = specs[k];
+      const top = k * 74 + 16;
+      const h = 46;
       const y = (v: number) => top + h - (v / max) * h;
-      let peak = this.power[0];
-      for (let i = 1; i < this.power.length; i++) if (this.power[i][k + 1] > peak[k + 1]) peak = this.power[i];
-      dCtx.fillStyle = '#b4b9c0';
-      dCtx.textAlign = 'right';
-      dCtx.fillText(`peak ${peak[k + 1].toFixed(0)} ${unit} at ${peak[0]} rpm`, 284, top - 6);
-      dCtx.strokeStyle = 'rgba(255,255,255,0.18)';
+
+      // Recessed dark frame + redline crimson danger band
+      dCtx.fillStyle = 'rgba(4, 8, 16, 0.72)';
+      dCtx.fillRect(4, top, 306, h);
+      dCtx.fillStyle = 'rgba(255, 42, 109, 0.14)';
+      dCtx.fillRect(redX, top, 310 - redX, h);
+
+      // Vertical RPM gridlines
+      dCtx.strokeStyle = 'rgba(0, 240, 255, 0.11)';
       dCtx.lineWidth = 1;
       dCtx.beginPath();
-      dCtx.moveTo(4, top + h + 0.5);
-      dCtx.lineTo(284, top + h + 0.5);
+      for (const r of [2000, 4000, 6000]) {
+        const gx = Math.round(x(r)) + 0.5;
+        dCtx.moveTo(gx, top);
+        dCtx.lineTo(gx, top + h);
+      }
       dCtx.stroke();
-      dCtx.strokeStyle = '#3987e5';
+
+      // Redline threshold tick
+      dCtx.strokeStyle = 'rgba(255, 42, 109, 0.55)';
+      dCtx.beginPath();
+      dCtx.moveTo(redX, top);
+      dCtx.lineTo(redX, top + h);
+      dCtx.stroke();
+
+      let peak = this.power[0];
+      for (let i = 1; i < this.power.length; i++) if (this.power[i][k + 1] > peak[k + 1]) peak = this.power[i];
+      dCtx.fillStyle = '#8aa2be';
+      dCtx.textAlign = 'right';
+      dCtx.fillText(`PK ${peak[k + 1].toFixed(0)} ${unit} @ ${peak[0]}`, 310, top - 4);
+
+      // Area fill under curve
+      dCtx.fillStyle = fill;
+      dCtx.beginPath();
+      for (let i = 0; i < this.power.length; i++) {
+        const p = this.power[i];
+        if (i) dCtx.lineTo(x(p[0]), y(p[k + 1]));
+        else dCtx.moveTo(x(p[0]), y(p[k + 1]));
+      }
+      const lastP = this.power[this.power.length - 1];
+      dCtx.lineTo(x(lastP[0]), top + h);
+      dCtx.lineTo(x(this.power[0][0]), top + h);
+      dCtx.closePath();
+      dCtx.fill();
+
+      // Neon curve line
+      dCtx.strokeStyle = stroke;
       dCtx.lineWidth = 2;
       dCtx.beginPath();
       for (let i = 0; i < this.power.length; i++) {
@@ -490,12 +570,181 @@ export class Hud {
         else dCtx.moveTo(x(p[0]), y(p[k + 1]));
       }
       dCtx.stroke();
+
+      // Crisp cyan baseline
+      dCtx.strokeStyle = 'rgba(0, 240, 255, 0.34)';
+      dCtx.lineWidth = 1;
+      dCtx.beginPath();
+      dCtx.moveTo(4, top + h + 0.5);
+      dCtx.lineTo(310, top + h + 0.5);
+      dCtx.stroke();
     }
-    dCtx.fillStyle = '#b4b9c0';
+    dCtx.fillStyle = '#8aa2be';
     for (const r of [2000, 4000, 6000, 8000]) {
       dCtx.textAlign = r === 8000 ? 'right' : 'center';
-      dCtx.fillText(r === 8000 ? '8000 rpm' : String(r), r === 8000 ? 284 : x(r), 162);
+      dCtx.fillText(r === 8000 ? '8000 RPM' : String(r), r === 8000 ? 310 : x(r), 152);
     }
+
+    // --- Damage Wireframe Kiroshi Diagnostics backdrop
+    const wCtx = context(this.damageBg, 226, 122);
+    wCtx.fillStyle = 'rgba(4, 8, 16, 0.78)';
+    wCtx.fillRect(0, 0, 226, 122);
+    wCtx.strokeStyle = 'rgba(0, 240, 255, 0.08)';
+    wCtx.lineWidth = 1;
+    wCtx.beginPath();
+    for (let gx = 18; gx < 226; gx += 20) {
+      wCtx.moveTo(gx + 0.5, 0);
+      wCtx.lineTo(gx + 0.5, 122);
+    }
+    for (let gy = 20; gy < 122; gy += 20) {
+      wCtx.moveTo(0, gy + 0.5);
+      wCtx.lineTo(226, gy + 0.5);
+    }
+    wCtx.stroke();
+
+    // Subtle centerline & corner registration brackets
+    wCtx.strokeStyle = 'rgba(0, 240, 255, 0.22)';
+    wCtx.strokeRect(0.5, 0.5, 225, 121);
+    wCtx.strokeStyle = '#ff2a6d';
+    wCtx.lineWidth = 1.5;
+    wCtx.beginPath();
+    wCtx.moveTo(1, 10); wCtx.lineTo(1, 1); wCtx.lineTo(10, 1);
+    wCtx.moveTo(216, 121); wCtx.lineTo(225, 121); wCtx.lineTo(225, 112);
+    wCtx.stroke();
+
+    wCtx.fillStyle = 'rgba(0, 240, 255, 0.58)';
+    wCtx.font = `600 8.5px ${PLOT_FONT}`;
+    wCtx.textAlign = 'left';
+    wCtx.fillText('SYS // CHASSIS SCAN', 7, 12);
+    wCtx.textAlign = 'right';
+    wCtx.fillStyle = 'rgba(252, 238, 10, 0.62)';
+    wCtx.fillText('A110-2077', 219, 12);
+  }
+
+  /** Draw the top-down Kiroshi car wireframe only when diagnostic levels change. */
+  private drawDamageWire(
+    l0: 0 | 1 | 2,
+    l1: 0 | 1 | 2,
+    l2: 0 | 1 | 2,
+    l3: 0 | 1 | 2,
+    wheelStates: [number, number, number, number],
+  ) {
+    const sig = l0 | (l1 << 2) | (l2 << 4) | (l3 << 6) |
+      (wheelStates[0] << 8) | (wheelStates[1] << 10) | (wheelStates[2] << 12) | (wheelStates[3] << 14);
+    if (sig === this.lastWireSig) return;
+    this.lastWireSig = sig;
+
+    const ctx = this.damageWire;
+    ctx.clearRect(0, 0, 226, 122);
+    ctx.drawImage(this.damageBg, 0, 0, 226, 122);
+
+    const cy = 65;
+    const bodyCol = WIRE_COLORS[l0];
+    const engCol = WIRE_COLORS[l1];
+    const radCol = WIRE_COLORS[l2];
+    const suspCol = WIRE_COLORS[l3];
+
+    // Suspension wishbone linkages (front x=156, rear x=62)
+    ctx.strokeStyle = suspCol;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    // Front axle links
+    ctx.moveTo(156, cy - 26); ctx.lineTo(148, cy - 11);
+    ctx.moveTo(156, cy + 26); ctx.lineTo(148, cy + 11);
+    ctx.moveTo(156, cy - 26); ctx.lineTo(164, cy - 11);
+    ctx.moveTo(156, cy + 26); ctx.lineTo(164, cy + 11);
+    // Rear axle links
+    ctx.moveTo(62, cy - 26); ctx.lineTo(54, cy - 11);
+    ctx.moveTo(62, cy + 26); ctx.lineTo(54, cy + 11);
+    ctx.moveTo(62, cy - 26); ctx.lineTo(70, cy - 11);
+    ctx.moveTo(62, cy + 26); ctx.lineTo(70, cy + 11);
+    ctx.stroke();
+
+    // Sleek A110-2077 top-down coupe silhouette (nose right at x=186, tail left at x=32)
+    ctx.beginPath();
+    ctx.moveTo(186, cy);
+    ctx.quadraticCurveTo(185, cy - 17, 168, cy - 22);
+    ctx.lineTo(132, cy - 24);
+    ctx.lineTo(84, cy - 24);
+    ctx.lineTo(44, cy - 22);
+    ctx.quadraticCurveTo(32, cy - 19, 32, cy);
+    ctx.quadraticCurveTo(32, cy + 19, 44, cy + 22);
+    ctx.lineTo(84, cy + 24);
+    ctx.lineTo(132, cy + 24);
+    ctx.lineTo(168, cy + 22);
+    ctx.quadraticCurveTo(185, cy + 17, 186, cy);
+    ctx.closePath();
+    ctx.fillStyle = l0 === 2 ? 'rgba(255, 42, 109, 0.14)' : l0 === 1 ? 'rgba(252, 238, 10, 0.10)' : 'rgba(0, 240, 255, 0.08)';
+    ctx.fill();
+    ctx.strokeStyle = bodyCol;
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+
+    // Cabin / cockpit glass outline
+    ctx.beginPath();
+    ctx.moveTo(138, cy - 14);
+    ctx.lineTo(94, cy - 15);
+    ctx.lineTo(74, cy - 11);
+    ctx.lineTo(74, cy + 11);
+    ctx.lineTo(94, cy + 15);
+    ctx.lineTo(138, cy + 14);
+    ctx.quadraticCurveTo(146, cy, 138, cy - 14);
+    ctx.closePath();
+    ctx.strokeStyle = 'rgba(0, 240, 255, 0.48)';
+    ctx.lineWidth = 1.1;
+    ctx.stroke();
+
+    // Front cooling radiator (nose)
+    ctx.fillStyle = radCol;
+    ctx.fillRect(172, cy - 10, 5, 20);
+
+    // Mid-rear engine core
+    ctx.fillStyle = l1 === 2 ? 'rgba(255, 42, 109, 0.35)' : l1 === 1 ? 'rgba(252, 238, 10, 0.28)' : 'rgba(0, 240, 255, 0.24)';
+    ctx.strokeStyle = engCol;
+    ctx.lineWidth = 1.5;
+    ctx.fillRect(52, cy - 9, 24, 18);
+    ctx.strokeRect(52, cy - 9, 24, 18);
+
+    // Four wheels: [0: FL, 1: FR, 2: RL, 3: RR] -> nose right, so Left is UP (cy-31), Right is DOWN (cy+21)
+    const wheelPos: [number, number][] = [
+      [146, cy - 32], // FL
+      [146, cy + 22], // FR
+      [52, cy - 32],  // RL
+      [52, cy + 22],  // RR
+    ];
+    for (let i = 0; i < 4; i++) {
+      const [wx, wy] = wheelPos[i];
+      const st = wheelStates[i]; // 0 ok, 1 worn, 2 burst, 3 lost
+      if (st === 3) {
+        ctx.save();
+        ctx.setLineDash([2, 2]);
+        ctx.strokeStyle = '#ff2a6d';
+        ctx.lineWidth = 1.3;
+        ctx.strokeRect(wx, wy, 20, 10);
+        ctx.restore();
+        ctx.strokeStyle = '#ff2a6d';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(wx + 3, wy + 2); ctx.lineTo(wx + 17, wy + 8);
+        ctx.moveTo(wx + 17, wy + 2); ctx.lineTo(wx + 3, wy + 8);
+        ctx.stroke();
+      } else {
+        const col = WIRE_COLORS[st as 0 | 1 | 2];
+        ctx.fillStyle = st === 2 ? 'rgba(255, 42, 109, 0.42)' : st === 1 ? 'rgba(252, 238, 10, 0.32)' : 'rgba(0, 240, 255, 0.25)';
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 1.6;
+        ctx.fillRect(wx, wy, 20, 10);
+        ctx.strokeRect(wx, wy, 20, 10);
+      }
+    }
+
+    // Compact callouts
+    ctx.font = `600 8px ${PLOT_FONT}`;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = engCol;
+    ctx.fillText('ENG', 64, cy + 3);
+    ctx.fillStyle = radCol;
+    ctx.fillText('RAD', 196, cy + 3);
   }
 
   /** Show the letters of the player's own keyboard, e.g. A instead of Q on a French one */
@@ -645,7 +894,7 @@ export class Hud {
     const n = this.elMap;
     const { large } = this.minimap;
     n.classList.toggle('large', large);
-    const [w, h] = large ? this.minimap.fit(innerWidth - 48, innerHeight - (this.touch.shown ? 110 : 220)) : [0, 0];
+    const [w, h] = large ? this.minimap.fit(innerWidth - 48, innerHeight - (this.touch.shown ? 110 : 236)) : [0, 0];
     n.style.width = large ? `${w}px` : '';
     n.style.height = large ? `${h}px` : '';
     this.elMapSize.setAttribute('aria-label', large ? 'Close the map' : 'Enlarge the map');
@@ -682,10 +931,11 @@ export class Hud {
     if (this.toastTimer > 0 && (this.toastTimer -= dt) <= 0) this.elToast.classList.remove('show');
 
     const { engine } = car.drivetrain;
-    const revsVal = Math.round(clamp(engine.rpm / 9000, 0, 1) * 1000) / 1000;
+    const revsVal = Math.round(clamp(engine.rpm / this.maxRpm, 0, 1) * 1000) / 1000;
     if (revsVal !== this.lastRevs) {
       this.lastRevs = revsVal;
-      this.elRevsBar.style.transform = `scaleX(${revsVal})`;
+      // Right-anchored cover scales inversely so fixed cyan->yellow->crimson segments never compress
+      this.elRevsBar.style.transform = `scaleX(${(1 - revsVal).toFixed(3)})`;
     }
     const isRed = engine.rpm > engine.spec.redlineRpm;
     if (isRed !== this.lastRed) {
@@ -896,6 +1146,9 @@ export class Hud {
     }
     if (!showPane) return;
 
+    const wState = (i: number) => (dw[i].lost ? 3 : dw[i].punctured ? 2 : wheels[i].tire.wear > 0.75 ? 2 : wheels[i].tire.wear > 0.3 ? 1 : 0);
+    this.drawDamageWire(l0, l1, l2, l3, [wState(0), wState(1), wState(2), wState(3)]);
+
     const panels = this.car.parts.loose.length - lost;
     this.setDamageRow(0, crush < 0.005 ? 'Intact' : `Crushed ${Math.round(crush * 100) || '<1'} cm${panels ? `, ${panels} off` : ''}`, l0);
     this.setDamageRow(1, power === 0 ? 'Dead' : power > 99 ? 'Full power' : `${power}% power`, l1);
@@ -914,27 +1167,41 @@ export class Hud {
 
   private drawG(ax: number, ay: number) {
     const ctx = this.gforce;
-    const s = 36; // px per g
-    ctx.clearRect(0, 0, 96, 96);
-    ctx.drawImage(this.gforceBg, 0, 0, 96, 96);
+    const s = 32; // px per g
+    ctx.clearRect(0, 0, 90, 90);
+    ctx.drawImage(this.gforceBg, 0, 0, 90, 90);
     // The dot moves the way your body is thrown.
-    this.trailX[this.trailHead] = 48 + clamp(ay, -1.3, 1.3) * s;
-    this.trailY[this.trailHead] = 48 + clamp(ax, -1.3, 1.3) * s;
-    const newest = this.trailHead;
+    const nx = 45 + clamp(ay, -1.3, 1.3) * s;
+    const ny = 45 + clamp(ax, -1.3, 1.3) * s;
+    this.trailX[this.trailHead] = nx;
+    this.trailY[this.trailHead] = ny;
     this.trailHead = (this.trailHead + 1) % TRAIL_MAX;
     if (this.trailCount < TRAIL_MAX) this.trailCount++;
 
-    ctx.fillStyle = 'rgba(57,135,229,0.45)';
+    // Live vector tether from origin
+    const mag = Math.hypot(ax, ay);
+    ctx.strokeStyle = mag > 0.95 ? 'rgba(255, 42, 109, 0.55)' : 'rgba(252, 238, 10, 0.48)';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(45, 45);
+    ctx.lineTo(nx, ny);
+    ctx.stroke();
+
+    ctx.fillStyle = 'rgba(0, 240, 255, 0.45)';
     const start = this.trailCount < TRAIL_MAX ? 0 : this.trailHead;
     for (let i = 0; i < this.trailCount - 1; i++) {
       const idx = (start + i) % TRAIL_MAX;
       ctx.beginPath();
-      ctx.arc(this.trailX[idx], this.trailY[idx], 1.5, 0, Math.PI * 2);
+      ctx.arc(this.trailX[idx], this.trailY[idx], 1.6, 0, Math.PI * 2);
       ctx.fill();
     }
-    ctx.fillStyle = '#3987e5';
+    ctx.fillStyle = mag > 0.95 ? '#ff2a6d' : '#fcee0a';
     ctx.beginPath();
-    ctx.arc(this.trailX[newest], this.trailY[newest], 4.5, 0, Math.PI * 2);
+    ctx.arc(nx, ny, 4.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#060912';
+    ctx.beginPath();
+    ctx.arc(nx, ny, 1.4, 0, Math.PI * 2);
     ctx.fill();
   }
 
@@ -942,26 +1209,48 @@ export class Hud {
   private drawDyno() {
     const ctx = this.dyno;
     const e = this.car.drivetrain.engine;
-    ctx.clearRect(0, 0, 288, 168);
-    ctx.drawImage(this.dynoBg, 0, 0, 288, 168);
-    ctx.font = '11px "Helvetica Neue", Arial, sans-serif';
+    ctx.clearRect(0, 0, 314, 158);
+    ctx.drawImage(this.dynoBg, 0, 0, 314, 158);
+    ctx.font = `700 10px ${PLOT_FONT}`;
     ctx.textBaseline = 'alphabetic';
     ctx.textAlign = 'left';
-    ctx.fillStyle = '#f4f5f6';
-    const xPos = 4 + (clamp(e.rpm, 0, 8200) / 8200) * 280;
+    const xPos = 4 + (clamp(e.rpm, 0, 8200) / 8200) * 306;
     const torque = Math.max(e.torque, 0);
     const powerKw = (torque * e.omega) / 1000;
+    const isRed = e.rpm > e.spec.redlineRpm;
+
+    // Shared live RPM cursor line
+    ctx.strokeStyle = isRed ? 'rgba(255, 42, 109, 0.55)' : 'rgba(0, 240, 255, 0.38)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(xPos, 16); ctx.lineTo(xPos, 62);
+    ctx.moveTo(xPos, 90); ctx.lineTo(xPos, 136);
+    ctx.stroke();
 
     // Torque
-    ctx.fillText(`Torque  ${torque.toFixed(0)} Nm`, 4, 12);
+    const ty = 62 - (torque / 400) * 46;
+    ctx.fillStyle = '#00f0ff';
+    ctx.fillText(`TORQUE  ${torque.toFixed(0)} Nm`, 4, 12);
+    ctx.fillStyle = isRed ? '#ff2a6d' : '#fcee0a';
     ctx.beginPath();
-    ctx.arc(xPos, 68 - (torque / 400) * 50, 4, 0, Math.PI * 2);
+    ctx.arc(xPos, ty, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#060912';
+    ctx.beginPath();
+    ctx.arc(xPos, ty, 1.4, 0, Math.PI * 2);
     ctx.fill();
 
     // Power
-    ctx.fillText(`Power  ${powerKw.toFixed(0)} kW`, 4, 92);
+    const py = 136 - (powerKw / 280) * 46;
+    ctx.fillStyle = '#fcee0a';
+    ctx.fillText(`POWER   ${powerKw.toFixed(0)} kW`, 4, 86);
+    ctx.fillStyle = isRed ? '#ff2a6d' : '#00f0ff';
     ctx.beginPath();
-    ctx.arc(xPos, 148 - (powerKw / 280) * 50, 4, 0, Math.PI * 2);
+    ctx.arc(xPos, py, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#060912';
+    ctx.beginPath();
+    ctx.arc(xPos, py, 1.4, 0, Math.PI * 2);
     ctx.fill();
   }
 }

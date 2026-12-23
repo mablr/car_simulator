@@ -3,11 +3,182 @@ import { clamp, lerp } from '../physics/util';
 import type { Chart } from '../world/kit';
 
 const LARGEST = 4096; // px, more than that is too much for phones
-const FONT = '"Helvetica Neue", Helvetica, Arial, sans-serif';
+const FONT = '"JetBrains Mono", "Inter", "SF Mono", ui-monospace, monospace';
 
-/** Small map that turns with the car; opened up, the whole area with north at the top. */
+const CYBER_BG: Record<string, string> = {
+  '#2a3037': '#060912', // CHART.land -> obsidian void
+  '#1d3d56': '#081d33', // CHART.water -> nocturnal ocean / river
+  '#31503c': '#0b191d', // CHART.green -> muted nocturnal hills / track grass
+};
+
+const CYBER_FILL: Record<string, string> = {
+  '#2a3037': '#0a0f1d', // urban ground
+  '#1d3d56': '#081d33', // nocturnal ocean / stream
+  '#31503c': '#0b191d', // deep muted forest / hills
+  '#24292f': '#0d1a2c', // lower roads / quays
+  '#363d45': '#102438', // plazas / calçadão
+  '#8b939c': '#00c4e6', // glowing electric cyan roads
+  '#434b55': '#181b2e', // dark-violet/slate building footprints
+  '#8a7748': '#2a1632', // landmark buildings (Copacabana Palace, Gothic, Hall)
+  '#5b636c': '#0d2e46', // proving ground tarmac
+  '#c9ced4': '#ff2a6d', // proving ground obstacles
+};
+
+function mapBackground(bg: string): string {
+  return CYBER_BG[bg.toLowerCase()] ?? '#060912';
+}
+
+/**
+ * One-time startup proxy around the offscreen static map Canvas2D context.
+ * Remaps default Chart colors into the Cyberpunk 2077 Night City GPS Radar palette
+ * without touching `src/world/*` and with zero per-frame cost.
+ */
+function paintCyberChart(p: CanvasRenderingContext2D, chart: Chart, px: number) {
+  let rawFill = '';
+  let rawStroke = '';
+  const invPx = 1 / px;
+
+  const proxy = new Proxy(p, {
+    set(target, prop, value) {
+      if (prop === 'fillStyle' && typeof value === 'string') {
+        rawFill = value.toLowerCase();
+        target.fillStyle = CYBER_FILL[rawFill] ?? value;
+        return true;
+      }
+      if (prop === 'strokeStyle' && typeof value === 'string') {
+        rawStroke = value.toLowerCase();
+        target.strokeStyle = rawStroke === '#8b939c' ? '#00f0ff' : value;
+        return true;
+      }
+      (target as unknown as Record<PropertyKey, unknown>)[prop] = value;
+      return true;
+    },
+    get(target, prop) {
+      if (prop === 'fill') {
+        return (fillRule?: CanvasFillRule) => {
+          const rf = rawFill;
+          if (rf === '#8b939c') {
+            // Glowing electric cyan road network: soft outer aura + bright road fill + sharp kerb edge
+            target.strokeStyle = 'rgba(0, 240, 255, 0.24)';
+            target.lineWidth = 2.6 * invPx;
+            target.lineJoin = 'round';
+            target.stroke();
+            target.fillStyle = '#00c4e6';
+            if (fillRule) target.fill(fillRule);
+            else target.fill();
+            target.strokeStyle = 'rgba(130, 252, 255, 0.52)';
+            target.lineWidth = 0.8 * invPx;
+            target.stroke();
+            return;
+          }
+          if (fillRule) target.fill(fillRule);
+          else target.fill();
+          if (rf === '#434b55') {
+            target.strokeStyle = '#303a5e';
+            target.lineWidth = 0.9 * invPx;
+            target.lineJoin = 'miter';
+            target.stroke();
+          } else if (rf === '#8a7748') {
+            target.strokeStyle = '#ff2a6d';
+            target.lineWidth = 1.6 * invPx;
+            target.lineJoin = 'miter';
+            target.stroke();
+          } else if (rf === '#1d3d56') {
+            target.strokeStyle = 'rgba(0, 224, 255, 0.34)';
+            target.lineWidth = 1.6 * invPx;
+            target.stroke();
+          } else if (rf === '#363d45') {
+            target.strokeStyle = 'rgba(0, 240, 255, 0.24)';
+            target.lineWidth = 0.9 * invPx;
+            target.stroke();
+          } else if (rf === '#31503c') {
+            target.strokeStyle = 'rgba(0, 210, 175, 0.14)';
+            target.lineWidth = 1.0 * invPx;
+            target.stroke();
+          } else if (rf === '#5b636c') {
+            target.strokeStyle = '#00c8e8';
+            target.lineWidth = 1.5 * invPx;
+            target.stroke();
+          }
+        };
+      }
+      if (prop === 'fillRect') {
+        return (x: number, y: number, w: number, h: number) => {
+          target.fillRect(x, y, w, h);
+          if (rawFill === '#5b636c') {
+            target.strokeStyle = '#00c8e8';
+            target.lineWidth = 1.5 * invPx;
+            target.strokeRect(x, y, w, h);
+          }
+        };
+      }
+      if (prop === 'stroke') {
+        return () => {
+          if (rawStroke === '#8b939c') {
+            target.strokeStyle = '#00f0ff';
+            target.lineWidth = 1.5 * invPx;
+          }
+          target.stroke();
+        };
+      }
+      const val = (target as unknown as Record<PropertyKey, unknown>)[prop];
+      return typeof val === 'function' ? (val as (...a: unknown[]) => unknown).bind(target) : val;
+    },
+  });
+
+  chart.paint(proxy);
+
+  // Subtle Night City tactical 100 m coordinate grid baked once into the static picture
+  const [x0, z0, x1, z1] = chart.bounds;
+  const step = 100;
+  p.strokeStyle = 'rgba(0, 240, 255, 0.065)';
+  p.lineWidth = invPx;
+  p.beginPath();
+  for (let gx = Math.ceil(x0 / step) * step; gx <= x1; gx += step) {
+    p.moveTo(gx, z0);
+    p.lineTo(gx, z1);
+  }
+  for (let gz = Math.ceil(z0 / step) * step; gz <= z1; gz += step) {
+    p.moveTo(x0, gz);
+    p.lineTo(x1, gz);
+  }
+  p.stroke();
+}
+
+/** Pre-render the translucent electric-cyan heading scanner cone once (zero per-frame gradient allocs). */
+function createHeadingCone(): HTMLCanvasElement {
+  const c = document.createElement('canvas');
+  c.width = 92;
+  c.height = 92;
+  const ctx = c.getContext('2d')!;
+  const cx = 46;
+  const cy = 54;
+  const r = 46;
+  const grad = ctx.createRadialGradient(cx, cy, 4, cx, cy, r);
+  grad.addColorStop(0, 'rgba(0, 240, 255, 0.42)');
+  grad.addColorStop(0.55, 'rgba(0, 240, 255, 0.14)');
+  grad.addColorStop(1, 'rgba(0, 240, 255, 0)');
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.arc(cx, cy, r, -Math.PI * 0.5 - 0.44, -Math.PI * 0.5 + 0.44);
+  ctx.closePath();
+  ctx.fill();
+
+  // Crisp Kiroshi scanner rim arc
+  ctx.strokeStyle = 'rgba(0, 240, 255, 0.28)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.arc(cx, cy, r * 0.68, -Math.PI * 0.5 - 0.4, -Math.PI * 0.5 + 0.4);
+  ctx.stroke();
+  return c;
+}
+
+/** Small tactical GPS radar that turns with the car; opened up, the whole sector with north at the top. */
 export class Minimap {
   private readonly picture = document.createElement('canvas');
+  private readonly coneSprite: HTMLCanvasElement;
+  private readonly bgColor: string;
   private readonly ctx: CanvasRenderingContext2D;
   private readonly pxPerM: number;
   private readonly labelHalfSmall: Float32Array;
@@ -35,16 +206,18 @@ export class Minimap {
 
   constructor(private readonly canvas: HTMLCanvasElement, private readonly chart: Chart, private readonly car: Vehicle) {
     this.ctx = canvas.getContext('2d')!;
+    this.bgColor = mapBackground(chart.background);
+    this.coneSprite = createHeadingCone();
     const [x0, z0, x1, z1] = chart.bounds;
     const px = (this.pxPerM = Math.min(2, LARGEST / Math.max(x1 - x0, z1 - z0)));
     this.picture.width = Math.ceil((x1 - x0) * px);
     this.picture.height = Math.ceil((z1 - z0) * px);
     const p = this.picture.getContext('2d')!;
-    p.fillStyle = chart.background;
+    p.fillStyle = this.bgColor;
     p.fillRect(0, 0, this.picture.width, this.picture.height);
     // Seen from above, +X points left and +Z up
     p.setTransform(-px, 0, 0, -px, x1 * px, z1 * px);
-    chart.paint(p);
+    paintCyberChart(p, chart, px);
 
     // Pre-measure every label once so draw() never invokes font shaping per frame
     const n = chart.labels.length;
@@ -53,10 +226,10 @@ export class Minimap {
     this.takenX = new Float32Array(n);
     this.takenY = new Float32Array(n);
     this.takenD = new Float32Array(n);
-    this.ctx.font = `500 10.5px ${FONT}`;
-    for (let i = 0; i < n; i++) this.labelHalfSmall[i] = this.ctx.measureText(chart.labels[i].text).width * 0.5 + 3;
-    this.ctx.font = `500 12px ${FONT}`;
-    for (let i = 0; i < n; i++) this.labelHalfLarge[i] = this.ctx.measureText(chart.labels[i].text).width * 0.5 + 3;
+    this.ctx.font = `600 10px ${FONT}`;
+    for (let i = 0; i < n; i++) this.labelHalfSmall[i] = this.ctx.measureText(chart.labels[i].text).width * 0.5 + 4;
+    this.ctx.font = `600 11.5px ${FONT}`;
+    for (let i = 0; i < n; i++) this.labelHalfLarge[i] = this.ctx.measureText(chart.labels[i].text).width * 0.5 + 4;
 
     if (typeof ResizeObserver !== 'undefined') {
       new ResizeObserver((entries) => {
@@ -173,7 +346,7 @@ export class Minimap {
       canvas.height = ph;
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = chart.background;
+    ctx.fillStyle = this.bgColor;
     ctx.fillRect(0, 0, w, h);
 
     const turn = large ? 0 : heading;
@@ -206,15 +379,16 @@ export class Minimap {
       ctx.restore();
     }
 
+    // Street & landmark labels in crisp cyber-cyan with obsidian halo
     const labels = chart.labels;
     if (labels.length > 0) {
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.font = `500 ${large ? 12 : 10.5}px ${FONT}`;
+      ctx.font = `600 ${large ? 11.5 : 10}px ${FONT}`;
       ctx.lineJoin = 'round';
-      ctx.strokeStyle = 'rgb(15 18 22 / 0.85)';
-      ctx.lineWidth = 3;
-      ctx.fillStyle = '#eef0f2';
+      ctx.strokeStyle = 'rgba(4, 7, 15, 0.94)';
+      ctx.lineWidth = 3.4;
+      ctx.fillStyle = '#c4f9ff';
       const halves = large ? this.labelHalfLarge : this.labelHalfSmall;
       const { takenX, takenY, takenD } = this;
       let takenCount = 0;
@@ -225,11 +399,11 @@ export class Minimap {
         const x = cx + u * c - v * s;
         const y = cy + u * s + v * c;
         const half = halves[i];
-        if (x < half || x > w - half || y < 9 || y > h - 9) continue;
+        if (x < half || x > w - half || y < 10 || y > h - 10) continue;
         if (!large) {
           const dx = x - cx;
           const dy = y - cy;
-          if (dx * dx + dy * dy < 484) continue;
+          if (dx * dx + dy * dy < 576) continue;
         }
         let overlap = false;
         for (let k = 0; k < takenCount; k++) {
@@ -248,38 +422,66 @@ export class Minimap {
       }
     }
 
-    // North, on the rim
+    // North compass tag on the rim — chamfered obsidian + crimson/yellow glyph
     if (chart.north) {
       const dx = s;
       const dy = -c;
-      const reach = Math.min(Math.abs(dx) > 1e-3 ? (w * 0.5 - 13) / Math.abs(dx) : 1e9, Math.abs(dy) > 1e-3 ? (h * 0.5 - 13) / Math.abs(dy) : 1e9);
+      const reach = Math.min(Math.abs(dx) > 1e-3 ? (w * 0.5 - 14) / Math.abs(dx) : 1e9, Math.abs(dy) > 1e-3 ? (h * 0.5 - 14) / Math.abs(dy) : 1e9);
       const nx = w * 0.5 + dx * reach;
       const ny = h * 0.5 + dy * reach;
       ctx.beginPath();
-      ctx.arc(nx, ny, 9, 0, 7);
-      ctx.fillStyle = 'rgb(15 18 22 / 0.85)';
+      ctx.moveTo(nx - 6, ny - 9);
+      ctx.lineTo(nx + 9, ny - 9);
+      ctx.lineTo(nx + 9, ny + 6);
+      ctx.lineTo(nx + 6, ny + 9);
+      ctx.lineTo(nx - 9, ny + 9);
+      ctx.lineTo(nx - 9, ny - 6);
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(6, 9, 18, 0.94)';
       ctx.fill();
-      ctx.fillStyle = '#ff8a5c';
-      ctx.font = `700 11px ${FONT}`;
+      ctx.strokeStyle = '#ff2a6d';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      ctx.fillStyle = '#fcee0a';
+      ctx.font = `700 10.5px ${FONT}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText('N', nx, ny + 0.5);
     }
 
+    // Waypoint reticle on the enlarged map
     if (hasPin) {
       const pu = -(pinX - mx) * scale;
       const pv = -(pinZ - mz) * scale;
       const px = cx + pu * c - pv * s;
       const py = cy + pu * s + pv * c;
       ctx.beginPath();
-      ctx.arc(px, py, 7, 0, 7);
-      ctx.fillStyle = '#ff6a3d';
+      ctx.arc(px, py, 10, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(252, 238, 10, 0.85)';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(px - 14, py);
+      ctx.lineTo(px - 7, py);
+      ctx.moveTo(px + 7, py);
+      ctx.lineTo(px + 14, py);
+      ctx.moveTo(px, py - 14);
+      ctx.lineTo(px, py - 7);
+      ctx.moveTo(px, py + 7);
+      ctx.lineTo(px, py + 14);
+      ctx.strokeStyle = '#ff2a6d';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(px, py, 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#fcee0a';
       ctx.fill();
-      ctx.strokeStyle = '#fff';
-      ctx.lineWidth = 3;
+      ctx.strokeStyle = '#060912';
+      ctx.lineWidth = 1.5;
       ctx.stroke();
     }
 
+    // Player tactical chevron + translucent electric-cyan heading cone
     const au = -(carX - mx) * scale;
     const av = -(carZ - mz) * scale;
     const ax = cx + au * c - av * s;
@@ -287,16 +489,22 @@ export class Minimap {
     ctx.save();
     ctx.translate(ax, ay);
     ctx.rotate(turn - heading);
+    if (large) {
+      ctx.drawImage(this.coneSprite, -26, -31, 52, 52);
+    } else {
+      ctx.drawImage(this.coneSprite, -46, -54);
+    }
     ctx.beginPath();
-    ctx.moveTo(0, -10);
-    ctx.lineTo(7, 8);
-    ctx.lineTo(0, 4);
-    ctx.lineTo(-7, 8);
+    ctx.moveTo(0, -10.5);
+    ctx.lineTo(7.5, 8);
+    ctx.lineTo(0, 3.8);
+    ctx.lineTo(-7.5, 8);
     ctx.closePath();
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#060912';
+    ctx.lineWidth = 3.2;
+    ctx.lineJoin = 'miter';
     ctx.stroke();
-    ctx.fillStyle = '#ff6a3d';
+    ctx.fillStyle = '#fcee0a';
     ctx.fill();
     ctx.restore();
   }
