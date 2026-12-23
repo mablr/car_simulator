@@ -5,18 +5,28 @@ import {
   configureSky,
   configureSunLight,
   createEnvironmentGround,
+  createEnvironmentNeonRing,
   createHemisphereLight,
+  CYBER_SKY_FRAGMENT_SHADER,
+  DEFAULT_ENVIRONMENT_INTENSITY,
+  DEFAULT_EXPOSURE,
   DEFAULT_HEMI_GROUND,
+  DEFAULT_HEMI_INTENSITY,
   DEFAULT_HEMI_SKY,
   DEFAULT_SKY_SCALE,
+  DEFAULT_SUN_COLOR,
 } from '../src/render/lighting';
 import {
   applyAerialPerspective,
   createFogUniforms,
+  createGlowTexture,
+  DEFAULT_HAZE_COLOR,
   DEFAULT_SUN_DIRECTION,
+  DEFAULT_SUN_SCATTER_COLOR,
   enhanceBackdropMaterial,
   enhanceCarGlass,
   enhanceCarPaint,
+  enhanceRoadMaterial,
   enhanceTerrainMaterial,
   enhanceWaterMaterial,
   installAerialPerspective,
@@ -119,9 +129,12 @@ afterEach(() => {
   resetAerialPerspective();
 });
 
-describe('aerial perspective shader chunks', () => {
+describe('Night City aerial perspective shader chunks', () => {
   it('installs cleanly into Three.js ShaderChunk and expands validly across every material class', () => {
-    const uniforms = installAerialPerspective(0xa8cae6, DEFAULT_SUN_DIRECTION, { haze: [1500, 7500] });
+    expect(DEFAULT_HAZE_COLOR).toBe(0x171430);
+    expect(DEFAULT_SUN_SCATTER_COLOR).toBe(0xb8346e);
+
+    const uniforms = installAerialPerspective(DEFAULT_HAZE_COLOR, DEFAULT_SUN_DIRECTION, { haze: [1500, 7500] });
     expect(uniforms).toBe(SHARED_FOG_UNIFORMS);
     expect(uniforms.uFogNear.value).toBe(1500);
     expect(uniforms.uFogFar.value).toBe(7500);
@@ -139,6 +152,7 @@ describe('aerial perspective shader chunks', () => {
       expect(THREE.ShaderChunk.fog_vertex).toContain('mvPosition');
       expect(THREE.ShaderChunk.fog_fragment).toContain('apHeightFactor');
       expect(THREE.ShaderChunk.fog_fragment).toContain('apSunScatter');
+      expect(THREE.ShaderChunk.fog_fragment).toContain('apEmissiveKeep');
     }
   });
 
@@ -158,7 +172,7 @@ describe('aerial perspective shader chunks', () => {
       shader.fragmentShader = shader.fragmentShader.replace('#include <color_fragment>', '#include <color_fragment>\n// existing-hook');
     };
 
-    const uniforms = createFogUniforms(0x9fc2de, new THREE.Vector3(1, 1, 0), { haze: [1200, 7000] });
+    const uniforms = createFogUniforms(0x1a1536, new THREE.Vector3(1, 1, 0), { haze: [1200, 7000] });
     applyAerialPerspective(mat, uniforms);
     // Calling twice must be idempotent
     applyAerialPerspective(mat, uniforms);
@@ -181,10 +195,10 @@ describe('aerial perspective shader chunks', () => {
   });
 
   it('updates shared fogUniforms in-place with zero new wrapper allocations', () => {
-    const u = createFogUniforms(0xa8cae6, DEFAULT_SUN_DIRECTION, { haze: [400, 4200] });
+    const u = createFogUniforms(DEFAULT_HAZE_COLOR, DEFAULT_SUN_DIRECTION, { haze: [400, 4200] });
     const sunRef = u.uSunDir;
     const colorRef = u.uHazeColor;
-    updateFogUniforms(u, [1500, 7500], 0x99bfe0, new THREE.Vector3(0, 1, 1));
+    updateFogUniforms(u, [1500, 7500], 0x1b163a, new THREE.Vector3(0, 1, 1));
     expect(u.uSunDir).toBe(sunRef);
     expect(u.uHazeColor).toBe(colorRef);
     expect(u.uFogNear.value).toBe(1500);
@@ -193,8 +207,70 @@ describe('aerial perspective shader chunks', () => {
   });
 });
 
-describe('zero-cost material shader enhancers', () => {
-  it('enhanceWaterMaterial patches standard water (with & without normalMap) cleanly', () => {
+describe('Cyberpunk 2077 zero-cost material shader enhancers', () => {
+  it('enhanceRoadMaterial patches wet puddles, roughness drop, bump flattening, and Fresnel neon reflections cleanly', () => {
+    installAerialPerspective();
+    const asphalt = enhanceRoadMaterial(new THREE.MeshStandardMaterial({ color: 0x262a34, roughness: 0.95 }));
+    // Idempotent if called twice
+    enhanceRoadMaterial(asphalt);
+    expect(asphalt.envMapIntensity).toBeGreaterThanOrEqual(1.1);
+    expect(asphalt.customProgramCacheKey()).toContain('road-wet-cyber-v1');
+
+    for (const kind of ['standard', 'physical'] as const) {
+      const mat =
+        kind === 'standard'
+          ? enhanceRoadMaterial(new THREE.MeshStandardMaterial({ color: 0x262a34, roughness: 0.95 }), { wetness: 1.1 })
+          : enhanceRoadMaterial(new THREE.MeshPhysicalMaterial({ color: 0x242832, roughness: 0.9 }), { puddleRoughness: 0.08 });
+      const { shader, expandedVert, expandedFrag } = compileSimulated(mat, kind);
+      assertValidGlsl(expandedVert, STOCK_EXPANDED[kind].vert, `road ${kind} vert`);
+      assertValidGlsl(expandedFrag, STOCK_EXPANDED[kind].frag, `road ${kind} frag`);
+      assertVaryingsMatch(expandedVert, expandedFrag, ['vRoadWorldPos']);
+      expect(shader.uniforms.uRoadTime).toBe(SHARED_TIME_UNIFORM);
+      expect(expandedFrag).toContain('roadPuddle');
+      expect(expandedFrag).toContain('nonPerturbedNormal');
+      expect(expandedFrag).toContain('rFresnel');
+      expect(expandedFrag).toContain('rNeonCol');
+      expect(expandedFrag).not.toContain('rShimmer');
+    }
+  });
+
+  it('createGlowTexture returns a cached 128x128 CanvasTexture singleton and draws radial gradient when canvas exists', () => {
+    const texA = createGlowTexture();
+    const texB = createGlowTexture();
+    expect(texA).toBe(texB);
+    expect(texA).toBeInstanceOf(THREE.CanvasTexture);
+    expect(texA.colorSpace).toBe(THREE.SRGBColorSpace);
+    expect(texA.wrapS).toBe(THREE.ClampToEdgeWrapping);
+    expect(texA.wrapT).toBe(THREE.ClampToEdgeWrapping);
+
+    // Also verify canvas drawing path with a mocked document
+    const stops: [number, string][] = [];
+    const mockCtx = {
+      createRadialGradient: vi.fn(() => ({
+        addColorStop: (offset: number, color: string) => stops.push([offset, color]),
+      })),
+      clearRect: vi.fn(),
+      fillRect: vi.fn(),
+      fillStyle: '',
+    };
+    const mockCanvas = { width: 0, height: 0, getContext: vi.fn(() => mockCtx) };
+    vi.stubGlobal('document', { createElement: vi.fn(() => mockCanvas) });
+    try {
+      const canvasTex = createGlowTexture();
+      expect(canvasTex).toBeInstanceOf(THREE.CanvasTexture);
+      expect(mockCanvas.width).toBe(128);
+      expect(mockCanvas.height).toBe(128);
+      expect(stops[0]).toEqual([0.0, 'rgba(255, 255, 255, 1.0)']);
+      expect(stops[stops.length - 1]).toEqual([1.0, 'rgba(255, 255, 255, 0.0)']);
+      expect(mockCtx.fillRect).toHaveBeenCalledWith(0, 0, 128, 128);
+      // Cached after creation
+      expect(createGlowTexture()).toBe(canvasTex);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('enhanceWaterMaterial patches nocturnal ocean water (with & without normalMap) cleanly', () => {
     installAerialPerspective();
     const ocean = enhanceWaterMaterial(
       new THREE.MeshStandardMaterial({ color: 0x3a4436, roughness: 0.15 }),
@@ -211,6 +287,7 @@ describe('zero-cost material shader enhancers', () => {
     expect(shader.uniforms.uWaterTime).toBe(SHARED_TIME_UNIFORM);
     expect(shader.uniforms.uWaterSunDir.value).toBe(SHARED_SUN_DIRECTION);
     expect(expandedFrag).toContain('wFresnel');
+    expect(expandedFrag).toContain('wCityGlow');
     expect(expandedFrag).toContain('wGlintTight');
     expect(ocean.customProgramCacheKey()).toContain('water-coastal-v1');
   });
@@ -223,17 +300,19 @@ describe('zero-cost material shader enhancers', () => {
           ? new THREE.MeshStandardMaterial({ roughness: 1, vertexColors: true })
           : new THREE.MeshLambertMaterial({ vertexColors: true });
       enhanceTerrainMaterial(mat);
-      const { expandedVert, expandedFrag } = compileSimulated(mat, kind);
+      const { shader, expandedVert, expandedFrag } = compileSimulated(mat, kind);
       assertValidGlsl(expandedVert, STOCK_EXPANDED[kind].vert, `terrain ${kind} vert`);
       assertValidGlsl(expandedFrag, STOCK_EXPANDED[kind].frag, `terrain ${kind} frag`);
       assertVaryingsMatch(expandedVert, expandedFrag, ['vTerrainWorldPos', 'vTerrainWorldNormal']);
+      expect(shader.uniforms.uTerrainSunDir.value).toBe(SHARED_SUN_DIRECTION);
       expect(expandedFrag).toContain('terrainCliffMask');
       expect(expandedFrag).toContain('terrainWaterMask');
-      if (kind === 'standard') expect(expandedFrag).toContain('roughnessFactor = mix( roughnessFactor, 0.18, terrainWaterMask )');
+      expect(expandedFrag).toContain('tElevRim');
+      if (kind === 'standard') expect(expandedFrag).toContain('roughnessFactor = mix( roughnessFactor, 0.16, terrainWaterMask )');
     }
   });
 
-  it('enhanceBackdropMaterial patches both MeshLambertMaterial and MeshStandardMaterial cleanly', () => {
+  it('enhanceBackdropMaterial patches glowing Cyberpunk hillside favelas & Cristo Redentor uplight cleanly', () => {
     installAerialPerspective();
     for (const kind of ['lambert', 'standard'] as const) {
       const mat =
@@ -248,49 +327,63 @@ describe('zero-cost material shader enhancers', () => {
       expect(shader.uniforms.uBackdropSunDir.value).toBe(SHARED_SUN_DIRECTION);
       expect(expandedFrag).toContain('roofLift');
       expect(expandedFrag).toContain('bFloorBand');
+      expect(expandedFrag).toContain('bWinCol');
+      expect(expandedFrag).toContain('bCristo');
+      expect(expandedFrag).toContain('bUplight');
     }
   });
 
-  it('enhanceCarPaint & enhanceCarGlass patch physical & standard car materials cleanly', () => {
+  it('enhanceCarPaint & enhanceCarGlass patch stealth-cyber physical & standard car materials cleanly', () => {
     installAerialPerspective();
     const paint = enhanceCarPaint(
-      new THREE.MeshPhysicalMaterial({ color: 0x0667b2, metalness: 0.35, roughness: 0.34, clearcoat: 1, clearcoatRoughness: 0.05 }),
+      new THREE.MeshPhysicalMaterial({ color: 0x111828, metalness: 0.35, roughness: 0.34, clearcoat: 1, clearcoatRoughness: 0.05 }),
     );
     expect(paint.clearcoat).toBe(1);
-    expect(paint.clearcoatRoughness).toBeLessThanOrEqual(0.04);
-    expect(paint.envMapIntensity).toBeGreaterThanOrEqual(1.4);
+    expect(paint.clearcoatRoughness).toBeLessThanOrEqual(0.03);
+    expect(paint.envMapIntensity).toBeGreaterThanOrEqual(1.8);
 
     const { expandedVert, expandedFrag } = compileSimulated(paint, 'physical');
     assertValidGlsl(expandedVert, STOCK_EXPANDED.physical.vert, 'car paint vert');
     assertValidGlsl(expandedFrag, STOCK_EXPANDED.physical.frag, 'car paint frag');
     expect(expandedFrag).toContain('cpFresnel');
     expect(expandedFrag).toContain('cpFlop');
+    expect(expandedFrag).toContain('cpNeonSheen');
 
     const glass = enhanceCarGlass(new THREE.MeshPhysicalMaterial({ color: 0x0b0e12, metalness: 0.2, roughness: 0.06, clearcoat: 1 }));
-    expect(glass.envMapIntensity).toBeGreaterThanOrEqual(1.6);
-    expect(glass.clearcoatRoughness).toBeLessThanOrEqual(0.03);
+    expect(glass.envMapIntensity).toBeGreaterThanOrEqual(2.0);
+    expect(glass.clearcoatRoughness).toBeLessThanOrEqual(0.025);
+    const { expandedVert: gVert, expandedFrag: gFrag } = compileSimulated(glass, 'physical');
+    assertValidGlsl(gVert, STOCK_EXPANDED.physical.vert, 'car glass vert');
+    assertValidGlsl(gFrag, STOCK_EXPANDED.physical.frag, 'car glass frag');
+    expect(gFrag).toContain('cgFresnel');
   });
 
-  it('composes material enhancers with applyAerialPerspective cleanly with unique cache keys', () => {
-    const u = createFogUniforms(0xa8cae6, DEFAULT_SUN_DIRECTION, { haze: [1500, 7500] });
+  it('composes all material enhancers with applyAerialPerspective cleanly with unique cache keys', () => {
+    const u = createFogUniforms(DEFAULT_HAZE_COLOR, DEFAULT_SUN_DIRECTION, { haze: [1500, 7500] });
+    const road = applyAerialPerspective(enhanceRoadMaterial(new THREE.MeshStandardMaterial()), u);
     const water = applyAerialPerspective(enhanceWaterMaterial(new THREE.MeshStandardMaterial()), u);
     const terrain = applyAerialPerspective(enhanceTerrainMaterial(new THREE.MeshStandardMaterial({ vertexColors: true })), u);
     const backdrop = applyAerialPerspective(enhanceBackdropMaterial(new THREE.MeshLambertMaterial({ vertexColors: true })), u);
     const paint = applyAerialPerspective(enhanceCarPaint(new THREE.MeshPhysicalMaterial({ clearcoat: 1 })), u);
+    const glass = applyAerialPerspective(enhanceCarGlass(new THREE.MeshPhysicalMaterial({ clearcoat: 1 })), u);
 
     const keys = new Set([
+      road.customProgramCacheKey(),
       water.customProgramCacheKey(),
       terrain.customProgramCacheKey(),
       backdrop.customProgramCacheKey(),
       paint.customProgramCacheKey(),
+      glass.customProgramCacheKey(),
     ]);
-    expect(keys.size).toBe(4);
+    expect(keys.size).toBe(6);
 
     for (const [mat, kind, label] of [
+      [road, 'standard', 'composed road'],
       [water, 'standard', 'composed water'],
       [terrain, 'standard', 'composed terrain'],
       [backdrop, 'lambert', 'composed backdrop'],
       [paint, 'physical', 'composed paint'],
+      [glass, 'physical', 'composed glass'],
     ] as const) {
       const { expandedVert, expandedFrag } = compileSimulated(mat, kind);
       assertValidGlsl(expandedVert, STOCK_EXPANDED[kind].vert, `${label} vert`);
@@ -300,28 +393,49 @@ describe('zero-cost material shader enhancers', () => {
   });
 });
 
-describe('zero-cost coastal lighting rig helpers', () => {
-  it('configures Sky with 9000 m scale and without deprecated turbidity warnings', () => {
+describe('Cyberpunk 2077 Night City lighting rig helpers', () => {
+  it('configures Night City Sky with 9000 m scale, custom neon-twilight shader, and zero turbidity warnings', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const sky = configureSky(new Sky(), DEFAULT_SUN_DIRECTION);
+    const rawSky = new Sky();
+    const stockSkyFrag = resolveIncludes(rawSky.material.fragmentShader);
+    const sky = configureSky(rawSky, DEFAULT_SUN_DIRECTION);
     expect(sky.scale.x).toBe(DEFAULT_SKY_SCALE);
     expect(sky.scale.x).toBe(9000);
     expect(sky.material.uniforms.rayleigh.value).toBeLessThan(1.1);
     expect(sky.material.uniforms.mieCoefficient.value).toBeLessThan(0.004);
     expect((sky.material.uniforms.sunPosition.value as THREE.Vector3).distanceTo(DEFAULT_SUN_DIRECTION)).toBeLessThan(1e-6);
+    expect(sky.material.fragmentShader).toBe(CYBER_SKY_FRAGMENT_SHADER);
     expect(warnSpy).not.toHaveBeenCalled();
+
+    // Expand Three.js chunks in our custom Sky fragment shader and validate structural GLSL integrity
+    const expandedSkyFrag = resolveIncludes(sky.material.fragmentShader);
+    assertValidGlsl(expandedSkyFrag, stockSkyFrag, 'cyber sky frag');
+    assertVaryingsMatch(sky.material.vertexShader, expandedSkyFrag, ['vWorldPosition', 'vSunDirection']);
+    expect(expandedSkyFrag).toContain('zenithCol');
+    expect(expandedSkyFrag).toContain('magentaHorizonCol');
+    expect(expandedSkyFrag).toContain('amberHorizonCol');
+    expect(expandedSkyFrag).toContain('cityUnder');
+    expect(expandedSkyFrag).toContain('pinpoint');
+
     warnSpy.mockRestore();
     sky.dispose();
   });
 
-  it('creates HemisphereLight with coastal sky & warm earth bounce colors', () => {
+  it('creates Night City HemisphereLight with electric cobalt sky & neon magenta bounce colors', () => {
     const hemi = createHemisphereLight();
     expect(hemi.color.getHex()).toBe(DEFAULT_HEMI_SKY);
+    expect(hemi.color.getHex()).toBe(0x4678d4);
     expect(hemi.groundColor.getHex()).toBe(DEFAULT_HEMI_GROUND);
-    expect(hemi.intensity).toBeGreaterThan(0.5);
+    expect(hemi.groundColor.getHex()).toBe(0x6e2758);
+    expect(hemi.intensity).toBe(DEFAULT_HEMI_INTENSITY);
+    expect(hemi.intensity).toBeGreaterThanOrEqual(1.0);
+    expect(hemi.intensity).toBeLessThanOrEqual(1.25);
+    expect(DEFAULT_ENVIRONMENT_INTENSITY).toBeGreaterThanOrEqual(0.8);
+    expect(DEFAULT_ENVIRONMENT_INTENSITY).toBeLessThanOrEqual(0.92);
+    expect(DEFAULT_EXPOSURE).toBeGreaterThanOrEqual(0.75);
   });
 
-  it('builds vertex-colored sunlit environment ground disc for PMREM bounce', () => {
+  it('builds dark wet environment ground disc & HDR neon reflection strip ring for PMREM capture', () => {
     const ground = createEnvironmentGround(6500);
     expect(ground.material.vertexColors).toBe(true);
     const colAttr = ground.geometry.getAttribute('color');
@@ -329,13 +443,29 @@ describe('zero-cost coastal lighting rig helpers', () => {
     expect(colAttr.count).toBeGreaterThan(30);
     ground.geometry.dispose();
     ground.material.dispose();
+
+    const ring = createEnvironmentNeonRing(2400);
+    expect(ring.material.vertexColors).toBe(true);
+    expect(ring.material.toneMapped).toBe(false);
+    const ringColors = ring.geometry.getAttribute('color') as THREE.BufferAttribute;
+    expect(ringColors.count).toBeGreaterThanOrEqual(128);
+    let maxChannel = 0;
+    for (let i = 0; i < ringColors.count; i++) {
+      maxChannel = Math.max(maxChannel, ringColors.getX(i), ringColors.getY(i), ringColors.getZ(i));
+    }
+    // Bright HDR neon reflections without risking mobile half-float overflow
+    expect(maxChannel).toBeGreaterThan(1.5);
+    expect(maxChannel).toBeLessThanOrEqual(3.5);
+    ring.geometry.dispose();
+    ring.material.dispose();
   });
 
-  it('configures single shadow-casting sun light cleanly for desktop and handheld', () => {
+  it('configures single shadow-casting cool moonlight key cleanly for desktop and handheld', () => {
     const desktopSun = new THREE.DirectionalLight();
     const dCfg = configureSunLight(desktopSun, 110, false);
     expect(dCfg.shadowRes).toBe(2048);
     expect(dCfg.wide).toBe(true);
+    expect(desktopSun.color.getHex()).toBe(DEFAULT_SUN_COLOR);
     expect(desktopSun.castShadow).toBe(true);
     expect(desktopSun.shadow.mapSize.x).toBe(2048);
     expect(desktopSun.shadow.camera.right).toBe(110);

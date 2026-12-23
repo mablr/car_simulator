@@ -13,38 +13,51 @@ export interface AerialPerspectiveUniforms {
 export interface AerialPerspectiveOptions {
   /** Haze [near, far] in metres (e.g. [1500, 7500] on horizon maps, [180, 1250] on compact maps) */
   haze?: readonly [number, number];
-  /** Base coastal aerial blue tint */
+  /** Base Night City deep violet-indigo aerial haze tint (default 0x171430) */
   hazeColor?: THREE.ColorRepresentation;
-  /** Warm forward Mie scattering color when looking toward the sun */
+  /** Neon magenta-amber twilight forward-scatter tint when looking toward the horizon glow (default 0xb8346e) */
   sunScatterColor?: THREE.ColorRepresentation;
-  /** Exponential height attenuation factor (1/m). Higher peaks emerge clearer through thinner upper air. */
+  /** Exponential height attenuation factor (1/m). Higher peaks emerge crisply above low coastal night mist. */
   heightFalloff?: number;
 }
 
+export interface RoadShaderOptions {
+  /** Overall wetness & rain-puddle coverage multiplier (0..1.5, default 1.0) */
+  wetness?: number;
+  /** Surface roughness inside mirror-slick rain puddles (default 0.09, range ~0.07–0.16) */
+  puddleRoughness?: number;
+  /** Surface roughness on damp dark asphalt/stone outside puddles (default 0.62, range ~0.55–0.75) */
+  dampRoughness?: number;
+  /** Intensity of Fresnel cyan/magenta/amber neon reflections in puddles (default 1.0) */
+  neonReflection?: number;
+  /** Environment map reflection intensity override (default preserves/raises to >= 1.15) */
+  envMapIntensity?: number;
+}
+
 export interface WaterShaderOptions {
-  /** Steep look-down coastal turquoise-teal tint */
+  /** Steep look-down nocturnal coastal teal-indigo tint (default 0x091d36) */
   shallowColor?: THREE.ColorRepresentation;
-  /** Mid-to-far deep Atlantic blue tint */
+  /** Mid-to-far midnight Atlantic indigo tint (default 0x050b1c) */
   deepColor?: THREE.ColorRepresentation;
-  /** Strength of sunlit specular wave sparkle (default 1.0) */
+  /** Strength of moonlight & shoreline neon wave glint (default 1.0) */
   sparkleIntensity?: number;
   /** Strength of procedural world-space wave normal perturbation (default 1.0) */
   waveStrength?: number;
 }
 
 export interface TerrainShaderOptions {
-  /** Granite cliff color blended on steep slopes (default 0x7d776d) */
+  /** Moonlit dark-slate Rio granite cliff color blended on steep slopes (default 0x252c3d) */
   cliffColor?: THREE.ColorRepresentation;
   /** Amplitude of world-space organic luminance detail (default 1.0) */
   detailStrength?: number;
-  /** Give sea-level blue horizon water triangles smooth ocean specular & Fresnel sheen (default true) */
+  /** Give sea-level blue horizon water triangles smooth nocturnal ocean specular & Fresnel sheen (default true) */
   waterSheen?: boolean;
 }
 
 export interface BackdropShaderOptions {
-  /** Normalized sun direction for rooftop & directional facade lighting */
+  /** Normalized key/moonlight direction for directional silhouette contrast */
   sunDirection?: THREE.Vector3;
-  /** Intensity of subtle procedural storey/window architectural rhythm (default 1.0) */
+  /** Intensity of procedural glowing Cyberpunk hillside favela & skyline window clusters (default 1.0) */
   facadeDetail?: number;
 }
 
@@ -53,23 +66,28 @@ export interface CarPaintOptions {
   roughness?: number;
   clearcoatRoughness?: number;
   envMapIntensity?: number;
-  /** Strength of metallic two-tone flop & grazing Fresnel clearcoat sheen (default 1.0) */
+  /** Strength of stealth-cyber metallic flop & iridescent cyan/magenta grazing Fresnel sheen (default 1.0) */
   flopStrength?: number;
 }
 
-/** Default coastal late-morning sun direction: polar 50°, azimuth 125° (40° elevation from SW). */
+/**
+ * Default Night City neon-twilight key direction: polar 58° (32° elevation), azimuth -25° (SSW).
+ * Positioned over the open Atlantic / Arpoador ahead-left of Copacabana's spawn so Avenida Atlântica,
+ * beachfront skyscrapers, ocean glints, and the magenta-amber twilight horizon all align cinematically
+ * with zero foreground building shadow blockage.
+ */
 export const DEFAULT_SUN_DIRECTION = new THREE.Vector3().setFromSphericalCoords(
   1,
-  THREE.MathUtils.degToRad(50),
-  THREE.MathUtils.degToRad(125),
+  THREE.MathUtils.degToRad(58),
+  THREE.MathUtils.degToRad(-25),
 );
 
-/** Crisp coastal azure haze color calibrated to the Preetham coastal sky. */
-export const DEFAULT_HAZE_COLOR = 0xa8cae6;
-/** Warm golden-peach forward sun scattering tint. */
-export const DEFAULT_SUN_SCATTER_COLOR = 0xf7dfc2;
-/** Default height falloff (1/m): Sugarloaf (~396 m) & Corcovado (~701 m) emerge cleanly above low sea mist. */
-export const DEFAULT_HEIGHT_FALLOFF = 0.0028;
+/** Deep violet-indigo Night City aerial haze color calibrated to the neon-twilight sky dome. */
+export const DEFAULT_HAZE_COLOR = 0x171430;
+/** Vivid cyberpunk magenta-amber forward horizon glow tint. */
+export const DEFAULT_SUN_SCATTER_COLOR = 0xb8346e;
+/** Crisp height falloff (1/m): Sugarloaf (~396 m), Corcovado (~701 m), and hillside favelas emerge clearly. */
+export const DEFAULT_HEIGHT_FALLOFF = 0.0034;
 
 /**
  * Shared zero-allocation singletons updated in-place by `setupLighting` / `installAerialPerspective`.
@@ -114,6 +132,71 @@ export function updateFogUniforms(
   if (fogColor !== undefined) uniforms.uHazeColor.value.set(fogColor);
   if (sunDirection !== undefined) uniforms.uSunDir.value.copy(sunDirection).normalize();
   if (heightFalloff !== undefined) uniforms.uHeightFalloff.value = heightFalloff;
+}
+
+// ---------------------------------------------------------------------------
+// Shared Procedural Radial Glow Texture Singleton (0 extra passes fake-bloom)
+// ---------------------------------------------------------------------------
+
+let cachedGlowTexture: THREE.CanvasTexture | null = null;
+let cachedGlowFallback: THREE.CanvasTexture | null = null;
+
+/**
+ * Returns a cached singleton 128×128 procedural soft radial glow `CanvasTexture`
+ * (pure white hot core fading smoothly to exact alpha 0 at the borders).
+ *
+ * Designed for zero-cost additive fake-bloom halos (`AdditiveBlending`, `depthWrite: false`)
+ * on street lamps, headlights, tail-light bars, car underglow, and billboards — tint freely
+ * via material `color` or vertex colors while sharing ONE GPU texture across the entire app.
+ */
+export function createGlowTexture(): THREE.CanvasTexture {
+  if (cachedGlowTexture) return cachedGlowTexture;
+
+  if (typeof document !== 'undefined') {
+    const size = 128;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      const half = size * 0.5;
+      const grad = ctx.createRadialGradient(half, half, 0, half, half, half - 1);
+      grad.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
+      grad.addColorStop(0.14, 'rgba(255, 255, 255, 0.90)');
+      grad.addColorStop(0.32, 'rgba(255, 255, 255, 0.44)');
+      grad.addColorStop(0.58, 'rgba(255, 255, 255, 0.13)');
+      grad.addColorStop(0.82, 'rgba(255, 255, 255, 0.025)');
+      grad.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
+      ctx.clearRect(0, 0, size, size);
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, size, size);
+
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.wrapS = THREE.ClampToEdgeWrapping;
+      tex.wrapT = THREE.ClampToEdgeWrapping;
+      tex.magFilter = THREE.LinearFilter;
+      tex.minFilter = THREE.LinearMipmapLinearFilter;
+      tex.generateMipmaps = true;
+      tex.needsUpdate = true;
+      cachedGlowTexture = tex;
+      return tex;
+    }
+  }
+
+  // Headless Node/Vitest fallback when DOM canvas is unavailable
+  if (!cachedGlowFallback) {
+    const stub = { width: 128, height: 128 } as unknown as HTMLCanvasElement;
+    const tex = new THREE.CanvasTexture(stub);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.magFilter = THREE.LinearFilter;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.generateMipmaps = true;
+    cachedGlowFallback = tex;
+  }
+  return cachedGlowFallback;
 }
 
 // ---------------------------------------------------------------------------
@@ -163,7 +246,7 @@ function glslColorSRGB(c: THREE.Color): string {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Altitude- & Sun-Aware Atmospheric Aerial Perspective
+// 1. Night City Altitude- & Horizon-Aware Atmospheric Aerial Perspective
 // ---------------------------------------------------------------------------
 
 const ORIGINAL_FOG_CHUNKS = {
@@ -245,32 +328,46 @@ function buildAerialChunks(
 		float apDist = length( vAerialOffset );
 		vec3 apViewDir = vAerialOffset / max( apDist, 1e-4 );
 
-		// Smooth radial distance falloff: crystal-clear foreground/midground, gradual aerial veil far out,
+		// Smooth radial distance falloff: crystal-clear foreground/midground, rich neon twilight haze far out,
 		// reaching seamless horizon blend past apFar so compact maps also hide far edges cleanly.
 		float apSpan = max( apFar - apNear, 1.0 );
 		float apNorm = clamp( ( apDist - apNear ) / apSpan, 0.0, 1.35 );
-		float apDistFactor = 1.0 - exp( -2.6 * apNorm * apNorm );
+		float apDistFactor = 1.0 - exp( -2.45 * apNorm * apNorm );
 
-		// Altitude attenuation: peaks (Sugarloaf 396m, Corcovado 701m) emerge clearer through thinner upper air,
-		// while sea-level valley & ocean horizon carry realistic light coastal mist.
+		// Crisp altitude falloff: Sugarloaf (396m), Corcovado (701m), Morro do Leme, Morro de Sao Joao,
+		// and glowing hillside favelas emerge dramatically above low coastal Night City mist.
 		float apFragY = cameraPosition.y + vAerialOffset.y;
 		float apAvgY = max( 0.0, 0.5 * ( max( 0.0, cameraPosition.y ) + max( 0.0, apFragY ) ) );
-		float apHeightFactor = mix( 0.34, 1.0, exp( -apAvgY * apHeightScale ) );
-		float apFactor = clamp( apDistFactor * apHeightFactor, 0.0, 0.99 );
+		float apHeightFactor = mix( 0.24, 1.0, exp( -apAvgY * apHeightScale ) );
 
-		// Directional atmosphere color:
-		// - Away from sun: crisp coastal azure-blue
-		// - Near horizon: gentle airy bright-coastal blend matching the Preetham sky horizon
-		// - Toward sun: warm golden-peach Mie forward in-scattering
+		// Let vivid emissive lights (favela windows, billboards, Cristo uplight) punch crisply through mid-distance haze
+		// while still dissolving cleanly at the extreme far clipping boundary.
+		float apLuma = dot( gl_FragColor.rgb, vec3( 0.2126, 0.7152, 0.0722 ) );
+		float apEmissiveKeep = 1.0 - smoothstep( 0.42, 0.92, apLuma ) * 0.34 * ( 1.0 - smoothstep( 0.85, 1.18, apNorm ) );
+		float apFactor = clamp( apDistFactor * apHeightFactor * apEmissiveKeep, 0.0, 0.985 );
+
+		// Directional Night City atmosphere (calibrated in sRGB output space to match the cyber-twilight sky dome):
+		// - Base: deep violet-indigo (#171430)
+		// - Horizon ring: vibrant neon magenta-violet city pollution glow (with subtle cobalt-cyan opposite side)
+		// - Toward twilight azimuth: glowing cyberpunk magenta-amber scatter (#b8346e -> coral-amber rim)
+		vec2 apViewHz = normalize( apViewDir.xz + vec2( 1e-5, 0.0 ) );
+		vec2 apSunHz = normalize( apSunDir.xz + vec2( 1e-5, 0.0 ) );
+		float apAzAlign = dot( apViewHz, apSunHz );
 		float apSunCos = max( 0.0, dot( apViewDir, apSunDir ) );
 		float apSunCos2 = apSunCos * apSunCos;
-		float apSunScatter = apSunCos2 * apSunCos2 * apSunCos2 * 0.50 + apSunCos2 * 0.16;
-		float apHorizonMask = 1.0 - smoothstep( 0.0, 0.08, max( 0.0, apViewDir.y ) );
-		float apElevMask = clamp( apViewDir.y * 3.0, 0.0, 1.0 );
+		float apAzPos = max( 0.0, apAzAlign );
+		float apAzPos2 = apAzPos * apAzPos;
+		float apHorizonMask = 1.0 - smoothstep( 0.0, 0.11, max( 0.0, apViewDir.y ) );
+		float apElevMask = clamp( apViewDir.y * 2.8, 0.0, 1.0 );
+		float apSunScatter = apAzPos2 * ( 0.36 + 0.44 * apHorizonMask ) + apSunCos2 * apSunCos2 * 0.28;
 
-		vec3 apColor = mix( apHazeBase, vec3( 0.85, 0.91, 0.95 ), apHorizonMask * 0.42 );
-		apColor = mix( apColor, apHazeBase * vec3( 0.85, 0.94, 1.08 ), apElevMask * 0.45 );
-		apColor = mix( apColor, apSunTint, clamp( apSunScatter, 0.0, 0.65 ) );
+		vec3 apSideGlow = mix( vec3( 0.11, 0.20, 0.36 ), vec3( 0.38, 0.12, 0.34 ), apAzAlign * 0.5 + 0.5 );
+		vec3 apColor = mix( apHazeBase, apSideGlow, apHorizonMask * 0.58 );
+		apColor = mix( apColor, apHazeBase * vec3( 0.56, 0.58, 0.88 ), apElevMask * 0.55 );
+		apColor = mix( apColor, apSunTint, clamp( apSunScatter, 0.0, 0.72 ) );
+		// Subtle warm neon-amber horizon lip directly toward the twilight sun azimuth
+		float apAmberRim = apHorizonMask * apAzPos2 * apAzPos * sqrt( apAzPos + 1e-5 );
+		apColor = mix( apColor, vec3( 0.86, 0.34, 0.32 ), apAmberRim * 0.34 );
 
 		gl_FragColor.rgb = mix( gl_FragColor.rgb, apColor, apFactor );
 	#endif
@@ -281,9 +378,9 @@ function buildAerialChunks(
 }
 
 /**
- * Globally upgrades Three.js's built-in `fog_*` ShaderChunks with altitude- & sun-aware
- * aerial perspective so every material in the scene (buildings, hills, favelas, ocean,
- * trees, roads, car) shares one seamless, zero-extra-pass atmospheric model.
+ * Globally upgrades Three.js's built-in `fog_*` ShaderChunks with Night City altitude- &
+ * twilight-aware aerial perspective so every material in the scene (buildings, hills, favelas,
+ * ocean, trees, roads, car) shares one seamless, zero-extra-pass atmospheric model.
  *
  * Call once before `renderer.compile(scene, camera)` (handled automatically by `setupLighting`).
  */
@@ -363,14 +460,158 @@ export function applyAerialPerspective<T extends PatchableMaterial>(
 }
 
 // ---------------------------------------------------------------------------
-// 2. Zero-Cost Water Material Upgrade (ocean & river: Fresnel, glint, depth tint)
+// 2. Signature Cyberpunk 2077 Wet-Street Shader (puddles + Fresnel neon streaks)
+// ---------------------------------------------------------------------------
+
+/**
+ * Upgrades road, cobblestone, sidewalk, and plaza `MeshStandardMaterial`s (`asphalt`, `sett`,
+ * `fan`, `walk`, `plaza`) into rain-slicked Cyberpunk 2077 wet streets using lightweight
+ * world-space XZ procedural puddle noise (~12 ALU ops, 0 extra textures, 0 extra passes):
+ * - Organic standing rainwater puddles (roughness 0.07–0.16, darkened wet stone, flattened bump)
+ *   contrasted against damp dark asphalt (roughness 0.55–0.75).
+ * - Parallax-projected Fresnel neon reflections inside puddles (electric cyan `#00f0ff`,
+ *   hot magenta `#ff2a78`, warm sodium/amber `#ffae2b`) modulated by world position & view angle.
+ */
+export function enhanceRoadMaterial<T extends THREE.MeshStandardMaterial>(
+  mat: T,
+  options: RoadShaderOptions = {},
+): T {
+  const wetness = THREE.MathUtils.clamp(options.wetness ?? 1.0, 0, 1.5);
+  const puddleRough = THREE.MathUtils.clamp(options.puddleRoughness ?? 0.09, 0.05, 0.22);
+  const dampRough = THREE.MathUtils.clamp(options.dampRoughness ?? 0.62, 0.45, 0.85);
+  const neonStrength = Math.max(0, options.neonReflection ?? 1.0);
+  // Lower threshold -> wider puddles; at default wetness=1.0, thresh=0.06 (~38% crisp organic puddles)
+  const puddleThresh = THREE.MathUtils.lerp(0.26, -0.04, wetness / 1.5);
+
+  mat.envMapIntensity = options.envMapIntensity ?? Math.max(mat.envMapIntensity ?? 1, 1.15);
+
+  return chainOnBeforeCompile<T>(mat, 'road-wet-cyber-v1', (shader) => {
+    shader.uniforms.uRoadTime = SHARED_TIME_UNIFORM;
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        /* glsl */ `
+#include <common>
+varying vec3 vRoadWorldPos;
+`,
+      )
+      .replace(
+        '#include <project_vertex>',
+        /* glsl */ `
+#include <project_vertex>
+vec4 roadWp = vec4( transformed, 1.0 );
+#ifdef USE_BATCHING
+	roadWp = batchingMatrix * roadWp;
+#endif
+#ifdef USE_INSTANCING
+	roadWp = instanceMatrix * roadWp;
+#endif
+vRoadWorldPos = ( modelMatrix * roadWp ).xyz;
+`,
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        /* glsl */ `
+#include <common>
+uniform float uRoadTime;
+varying vec3 vRoadWorldPos;
+`,
+      )
+      .replace(
+        '#include <map_fragment>',
+        /* glsl */ `
+#include <map_fragment>
+float roadPuddle = 0.0;
+{
+	// Lightweight world-space XZ cross-warped organic rain puddle noise (~12 ALU ops, 0 textures)
+	vec2 rp = vRoadWorldPos.xz;
+	float rWarp = sin( rp.x * 0.083 + rp.y * 0.061 ) * 1.35 + cos( rp.x * 0.052 - rp.y * 0.097 ) * 1.15;
+	float rP1 = sin( rp.x * 0.145 - rp.y * 0.112 + rWarp ) * cos( rp.x * 0.091 + rp.y * 0.168 - rWarp * 0.70 );
+	float rP2 = sin( rp.x * 0.37 + rp.y * 0.29 + rP1 * 1.8 ) * cos( rp.y * 0.41 - rp.x * 0.23 );
+	float rMacro = sin( rp.x * 0.031 + rp.y * 0.027 ) * 0.22;
+	float rField = rP1 * 0.62 + rP2 * 0.26 + rMacro;
+	roadPuddle = smoothstep( ${(puddleThresh - 0.14).toFixed(4)}, ${(puddleThresh + 0.16).toFixed(4)}, rField );
+	float roadDampRim = smoothstep( ${(puddleThresh - 0.34).toFixed(4)}, ${(puddleThresh + 0.04).toFixed(4)}, rField );
+	// Deep obsidian moisture darkening inside standing rainwater puddles & damp borders
+	diffuseColor.rgb *= mix( 1.0, 0.46, roadPuddle * 0.82 + roadDampRim * 0.18 );
+	diffuseColor.rgb *= mix( vec3( 1.0 ), vec3( 0.88, 0.94, 1.06 ), roadPuddle * 0.30 );
+}
+`,
+      )
+      .replace(
+        '#include <roughnessmap_fragment>',
+        /* glsl */ `
+#include <roughnessmap_fragment>
+{
+	float rDamp = clamp( roughnessFactor * 0.72, 0.48, ${dampRough.toFixed(3)} );
+	roughnessFactor = mix( rDamp, ${puddleRough.toFixed(3)}, roadPuddle );
+}
+`,
+      )
+      .replace(
+        '#include <normal_fragment_maps>',
+        /* glsl */ `
+#include <normal_fragment_maps>
+// Standing rainwater fills cobblestone/asphalt micro-crevices for glassy mirror puddle reflections
+normal = normalize( mix( normal, nonPerturbedNormal, roadPuddle * 0.88 ) );
+`,
+      )
+      .replace(
+        '#include <opaque_fragment>',
+        /* glsl */ `
+{
+	vec3 rN = normalize( ( vec4( geometryNormal, 0.0 ) * viewMatrix ).xyz );
+	float rUpMask = smoothstep( 0.52, 0.88, rN.y );
+	if ( rUpMask > 0.01 ) {
+		vec3 rV = normalize( cameraPosition - vRoadWorldPos );
+		float rNdotV = clamp( dot( rN, rV ), 0.0, 1.0 );
+		float rOm = 1.0 - rNdotV;
+		float rOm2 = rOm * rOm;
+		float rFresnel = 0.04 + 0.96 * ( rOm2 * rOm2 * rOm );
+		float rDist = length( vRoadWorldPos - cameraPosition );
+		float rDistFade = 1.0 / ( 1.0 + rDist * 0.0042 );
+
+		// Parallax-projected silky organic neon reflections inside dark mirror puddles (zero zebra striping)
+		vec3 rR = reflect( -rV, rN );
+		vec2 rProj = vRoadWorldPos.xz + rR.xz * ( 18.0 / max( rR.y + 0.16, 0.20 ) );
+		vec2 rW = rProj * 0.044;
+		rW += vec2( sin( rW.y * 1.3 + 0.7 ), cos( rW.x * 1.1 - 0.5 ) ) * 0.85;
+		float rDrift = uRoadTime * 0.12;
+
+		// Localized saturated neon reflection lobes: electric cyan (#00f0ff), hot magenta (#ff2a78), sodium amber (#ffae2b)
+		float sCyan = smoothstep( 0.42, 0.92, sin( rW.x * 1.15 + rW.y * 0.65 + rDrift ) * cos( rW.y * 0.92 - rW.x * 0.54 ) );
+		float sMag  = smoothstep( 0.46, 0.94, sin( rW.x * 0.82 - rW.y * 1.24 + 2.1 ) * cos( rW.x * 1.08 + rW.y * 0.47 - rDrift * 0.7 ) );
+		float sAmb  = smoothstep( 0.52, 0.96, cos( rW.x * 0.96 + rW.y * 1.05 - 1.4 ) * sin( rW.y * 0.76 - rW.x * 0.88 ) );
+
+		vec3 rNeonCol =
+			vec3( 0.00, 0.86, 1.00 ) * sCyan * 0.86 +
+			vec3( 1.00, 0.08, 0.38 ) * sMag  * 0.80 +
+			vec3( 1.00, 0.50, 0.06 ) * sAmb  * 0.68;
+
+		// Deep nocturnal indigo/violet mirror sky reflection confined tightly to puddles so dry sidewalks stay rich & dark
+		vec3 rSkySheen = mix( vec3( 0.024, 0.042, 0.115 ), vec3( 0.115, 0.028, 0.115 ), clamp( rR.x * 0.5 + 0.5, 0.0, 1.0 ) );
+		float rReflMask = ( roadPuddle * 0.96 + 0.03 ) * rFresnel * rDistFade * rUpMask;
+		outgoingLight += ( rSkySheen * 0.34 + rNeonCol * ${neonStrength.toFixed(3)} ) * rReflMask;
+	}
+}
+#include <opaque_fragment>
+`,
+      );
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Cost Nocturnal Ocean Water Upgrade (deep indigo, neon shoreline glow, moonlight glints)
 // ---------------------------------------------------------------------------
 
 /**
  * Upgrades a water `MeshStandardMaterial` (both `water` with normalMap and `stream` without)
- * with animated procedural multi-wave micro-normals, Schlick Fresnel coastal sky reflection,
- * view-angle turquoise-to-deep-ocean tint, and crisp sunlit wave sparkle — 0 extra draw calls,
- * 0 extra textures, 0 per-frame allocations.
+ * into a dark nocturnal Atlantic Ocean reflecting deep indigo sky, shimmering cyan/magenta
+ * shoreline city glow, animated multi-wave micro-normals, and crisp moonlight wave glints —
+ * 0 extra draw calls, 0 extra textures, 0 per-frame allocations.
  */
 export function enhanceWaterMaterial<T extends THREE.MeshStandardMaterial>(
   mat: T,
@@ -378,12 +619,12 @@ export function enhanceWaterMaterial<T extends THREE.MeshStandardMaterial>(
   timeUniform: { value: number } = SHARED_TIME_UNIFORM,
   options: WaterShaderOptions = {},
 ): T {
-  mat.roughness = Math.min(mat.roughness, 0.11);
-  mat.metalness = Math.max(mat.metalness, 0.05);
-  mat.envMapIntensity = Math.max(mat.envMapIntensity ?? 1, 1.85);
+  mat.roughness = Math.min(mat.roughness, 0.09);
+  mat.metalness = Math.max(mat.metalness, 0.08);
+  mat.envMapIntensity = Math.max(mat.envMapIntensity ?? 1, 2.0);
 
-  const shallowCol = new THREE.Color(options.shallowColor ?? 0x1a7f91);
-  const deepCol = new THREE.Color(options.deepColor ?? 0x0d3d66);
+  const shallowCol = new THREE.Color(options.shallowColor ?? 0x091d36);
+  const deepCol = new THREE.Color(options.deepColor ?? 0x050b1c);
   const sparkle = options.sparkleIntensity ?? 1.0;
   const waveAmp = options.waveStrength ?? 1.0;
   const sunUniform = { value: sunDirection };
@@ -430,12 +671,12 @@ varying vec3 vWaterWorldPos;
         /* glsl */ `
 #include <color_fragment>
 {
-	// View-angle water body absorption applied before lighting so cast shadows (e.g. bridges) stay intact:
-	// translucent coastal turquoise looking down, deep Atlantic sapphire toward the horizon.
+	// Dark nocturnal Atlantic absorption applied before lighting so bridge/coast shadows stay intact:
+	// dark teal-indigo looking down, deep midnight obsidian-indigo toward the horizon.
 	vec3 wbV = normalize( cameraPosition - vWaterWorldPos );
-	float wbNdotV = clamp( wbV.y, 0.0, 1.0 );
+	float wbNdotV = clamp( wbV.y, 1e-4, 1.0 );
 	vec3 waterBody = mix( ${glslColorLinear(deepCol)}, ${glslColorLinear(shallowCol)}, pow( wbNdotV, 0.65 ) );
-	diffuseColor.rgb = mix( diffuseColor.rgb, waterBody, 0.85 );
+	diffuseColor.rgb = mix( diffuseColor.rgb, waterBody, 0.90 );
 }
 `,
       )
@@ -456,8 +697,8 @@ varying vec3 vWaterWorldPos;
 	float c1 = cos( a1 );
 	float c2 = cos( a2 );
 	float c3 = cos( a3 );
-	float wx = ( c1 * 0.042 + c2 * -0.032 ) * wMid + c3 * 0.026 * wNear;
-	float wz = ( c1 * 0.022 + c2 * 0.052 ) * wMid + c3 * -0.022 * wNear;
+	float wx = ( c1 * 0.044 + c2 * -0.034 ) * wMid + c3 * 0.028 * wNear;
+	float wz = ( c1 * 0.024 + c2 * 0.054 ) * wMid + c3 * -0.024 * wNear;
 	vec3 wPerturb = ( viewMatrix * vec4( wx * ${waveAmp.toFixed(3)}, 0.0, wz * ${waveAmp.toFixed(3)}, 0.0 ) ).xyz;
 	normal = normalize( normal + wPerturb );
 }
@@ -472,20 +713,36 @@ varying vec3 vWaterWorldPos;
 	float wNdotV = clamp( dot( wN, wV ), 0.0, 1.0 );
 	float wOm = 1.0 - wNdotV;
 	float wOm2 = wOm * wOm;
-	float wFresnel = 0.02 + 0.98 * ( wOm2 * wOm2 * wOm );
+	float wFresnel = 0.03 + 0.97 * ( wOm2 * wOm2 * wOm );
 
-	// Grazing Fresnel coastal sky reflection
+	// Grazing Fresnel deep indigo sky & neon-twilight horizon reflection
 	vec3 wR = reflect( -wV, wN );
-	vec3 wSkyRefl = mix( vec3( 0.42, 0.62, 0.78 ), vec3( 0.10, 0.27, 0.58 ), pow( clamp( wR.y, 0.0, 1.0 ), 0.55 ) );
-	outgoingLight = mix( outgoingLight, max( outgoingLight, wSkyRefl * 0.92 ), wFresnel * 0.68 );
+	vec2 wSunHz = normalize( uWaterSunDir.xz + vec2( 1e-5, 0.0 ) );
+	float wAz = clamp( dot( normalize( wR.xz + vec2( 1e-5, 0.0 ) ), wSunHz ) * 0.5 + 0.5, 1e-4, 1.0 );
+	vec3 wHorizonRefl = mix( vec3( 0.06, 0.18, 0.36 ), vec3( 0.44, 0.10, 0.32 ), pow( wAz, 1.6 ) );
+	vec3 wSkyRefl = mix( wHorizonRefl, vec3( 0.025, 0.042, 0.14 ), sqrt( clamp( wR.y, 0.0, 1.0 ) ) );
+	outgoingLight = mix( outgoingLight, max( outgoingLight, wSkyRefl * 0.96 ), wFresnel * 0.78 );
 
-	// Crisp sunlit wave sparkle & shimmer path (softened gently inside cast shadows)
-	float wSunVis = clamp( ( reflectedLight.directDiffuse.b + reflectedLight.directSpecular.r ) * 5.0, 0.22, 1.0 );
+	// Shimmering cyan/magenta shoreline Night City skyline reflection broken across moving waves
+	float wWaveRipple = sin( vWaterWorldPos.x * 0.28 - vWaterWorldPos.z * 0.22 + wN.x * 16.0 + uWaterTime * 1.1 );
+	float wCityCyanRaw = max( 0.0, sin( vWaterWorldPos.x * 0.042 + vWaterWorldPos.z * 0.031 + wN.z * 11.0 ) * ( 0.5 + 0.5 * wWaveRipple ) );
+	float wCityMagRaw  = max( 0.0, cos( vWaterWorldPos.x * 0.035 - vWaterWorldPos.z * 0.048 + wN.x * 11.0 ) * ( 0.5 - 0.5 * wWaveRipple ) );
+	float wCityCyan = wCityCyanRaw * wCityCyanRaw * wCityCyanRaw;
+	float wCityMag  = wCityMagRaw * wCityMagRaw * wCityMagRaw;
+	vec3 wCityGlow = vec3( 0.00, 0.78, 0.98 ) * wCityCyan * 0.52 + vec3( 0.96, 0.12, 0.46 ) * wCityMag * 0.44;
+	outgoingLight += wCityGlow * ( 0.22 + 0.78 * wFresnel );
+
+	// Crisp cool-cyan moonlight wave glints & twilight shimmer path
+	float wSunVis = clamp( ( reflectedLight.directDiffuse.b + reflectedLight.directSpecular.r ) * 5.0, 0.26, 1.0 );
 	vec3 wH = normalize( uWaterSunDir + wV );
-	float wNdotH = max( 0.0, dot( wN, wH ) );
-	float wGlintTight = pow( wNdotH, 240.0 );
-	float wGlintBroad = pow( wNdotH, 28.0 );
-	outgoingLight += vec3( 1.0, 0.93, 0.78 ) * wSunVis * ( wGlintTight * ${(3.6 * sparkle).toFixed(3)} + wGlintBroad * ${(0.24 * sparkle).toFixed(3)} );
+	float wNdotH = max( 1e-4, dot( wN, wH ) );
+	float wGlintTight = pow( wNdotH, 260.0 );
+	float wGlintBroad = pow( wNdotH, 30.0 );
+	outgoingLight += vec3( 0.76, 0.90, 1.00 ) * wSunVis * ( wGlintTight * ${(3.4 * sparkle).toFixed(3)} + wGlintBroad * ${(0.22 * sparkle).toFixed(3)} );
+	// Subtle magenta-amber twilight rim glint along the low horizon axis
+	vec3 wLowDir = normalize( vec3( wSunHz.x, 0.12, wSunHz.y ) );
+	float wLowH = max( 1e-4, dot( wN, normalize( wLowDir + wV ) ) );
+	outgoingLight += vec3( 0.95, 0.24, 0.46 ) * pow( wLowH, 72.0 ) * ${(0.62 * sparkle).toFixed(3)};
 }
 #include <opaque_fragment>
 `,
@@ -494,24 +751,29 @@ varying vec3 vWaterWorldPos;
 }
 
 // ---------------------------------------------------------------------------
-// 3. Zero-Cost Terrain & Horizon Hills Upgrade (slope rock, micro-detail, ocean horizon sheen)
+// 4. Zero-Cost Nocturnal Terrain & Rio Morros Upgrade (dark lush hills, granite cliffs, cyan rim)
 // ---------------------------------------------------------------------------
 
 /**
- * Upgrades the terrain/horizon `field` material with lightweight world-space multi-scale
- * organic luminance variation, slope-driven Rio granite cliff contrast (so Sugarloaf,
- * Corcovado, and steep morros look sculpted instead of flat Gouraud triangles), and
- * smooth sunlit ocean sheen on sea-level blue horizon water triangles.
+ * Upgrades the terrain/horizon `field` material for Night City Rio:
+ * - Dark lush nocturnal tropical morros (keeping beach sand subtly readable in moonlight),
+ * - Dramatic striated dark-slate Rio granite cliff contrast on steep slopes (Sugarloaf,
+ *   Morro de São João, Corcovado, Morro do Leme),
+ * - Subtle cool-cyan moonlight rim glow on elevated ridges/cliffs so peaks sculpt crisply,
+ * - Smooth nocturnal indigo/magenta ocean sheen on sea-level blue horizon water triangles.
  */
 export function enhanceTerrainMaterial<T extends THREE.MeshStandardMaterial | THREE.MeshLambertMaterial>(
   mat: T,
   options: TerrainShaderOptions = {},
 ): T {
-  const cliffCol = new THREE.Color(options.cliffColor ?? 0x7d776d);
+  const cliffCol = new THREE.Color(options.cliffColor ?? 0x252c3d);
   const detail = options.detailStrength ?? 1.0;
   const waterSheen = options.waterSheen !== false;
+  const sunUniform = { value: SHARED_SUN_DIRECTION };
 
   return chainOnBeforeCompile<T>(mat, 'terrain-relief-v1', (shader) => {
+    shader.uniforms.uTerrainSunDir = sunUniform;
+
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
@@ -545,6 +807,7 @@ vTerrainWorldNormal = normalize( mat3( modelMatrix ) * terrainWn );
         '#include <common>',
         /* glsl */ `
 #include <common>
+uniform vec3 uTerrainSunDir;
 varying vec3 vTerrainWorldPos;
 varying vec3 vTerrainWorldNormal;
 `,
@@ -576,20 +839,25 @@ float terrainCliffMask = 0.0;
 	float nFineFade = 1.0 / ( 1.0 + tDist * 0.0025 );
 	float nFine = sin( tp.x * 0.24 - tp.y * 0.19 ) * cos( tp.y * 0.29 + tp.x * 0.17 ) * nFineFade;
 
+	// Grade daytime terrain vertex colors into rich dark tropical emerald morros & moonlit Copacabana beach sand
+	float tSandMask = smoothstep( 9.0, 2.0, vTerrainWorldPos.y ) * smoothstep( 0.02, 0.10, diffuseColor.r - diffuseColor.b ) * tLandMask;
+	vec3 tNightGrade = mix( vec3( 0.16, 0.30, 0.28 ), vec3( 0.32, 0.35, 0.42 ), tSandMask );
+	diffuseColor.rgb = mix( diffuseColor.rgb, diffuseColor.rgb * tNightGrade, tLandMask );
+
 	float tSlope = 1.0 - clamp( tN.y, 0.0, 1.0 );
-	terrainCliffMask = smoothstep( 0.15, 0.42, tSlope + nMacro * 0.05 ) * tLandMask;
+	terrainCliffMask = smoothstep( 0.14, 0.40, tSlope + nMacro * 0.05 ) * tLandMask;
 
-	// Striated granite cliff rock contrast for steep morros (Sugarloaf, Corcovado, Babilonia)
-	float strata = 0.88 + 0.12 * sin( vTerrainWorldPos.y * 0.22 + nMacro * 2.4 + nMid * 0.8 );
+	// Striated dark-slate granite cliff contrast for steep Rio morros (Sugarloaf, Corcovado, Morro de Sao Joao)
+	float strata = 0.78 + 0.22 * sin( vTerrainWorldPos.y * 0.24 + nMacro * 2.4 + nMid * 0.9 );
 	vec3 granite = ${glslColorLinear(cliffCol)} * strata;
-	diffuseColor.rgb = mix( diffuseColor.rgb, granite, terrainCliffMask * 0.72 );
+	diffuseColor.rgb = mix( diffuseColor.rgb, granite, terrainCliffMask * 0.82 );
 
-	// Subtle organic luminance & sunlit elevation warmth across hillside foliage and rock
-	float lumVar = 1.0 + ( nMacro * 0.11 + nMid * 0.055 + nFine * 0.035 ) * ${detail.toFixed(3)} * tLandMask;
+	// Subtle organic luminance detail across hillside jungle canopy and rock faces
+	float lumVar = 1.0 + ( nMacro * 0.14 + nMid * 0.065 + nFine * 0.04 ) * ${detail.toFixed(3)} * tLandMask;
 	diffuseColor.rgb *= lumVar;
 
-	// Deepen horizon ocean water slightly toward rich Atlantic sapphire
-	diffuseColor.rgb = mix( diffuseColor.rgb, diffuseColor.rgb * vec3( 0.78, 0.92, 1.06 ), terrainWaterMask * 0.6 );
+	// Deepen horizon ocean water into dark nocturnal Atlantic indigo
+	diffuseColor.rgb = mix( diffuseColor.rgb, diffuseColor.rgb * vec3( 0.14, 0.22, 0.40 ), terrainWaterMask * 0.85 );
 }
 `,
       );
@@ -599,38 +867,55 @@ float terrainCliffMask = 0.0;
         '#include <roughnessmap_fragment>',
         /* glsl */ `
 #include <roughnessmap_fragment>
-roughnessFactor = mix( roughnessFactor, 0.82, terrainCliffMask * 0.65 );
-roughnessFactor = mix( roughnessFactor, 0.18, terrainWaterMask );
+roughnessFactor = mix( roughnessFactor, 0.76, terrainCliffMask * 0.65 );
+roughnessFactor = mix( roughnessFactor, 0.16, terrainWaterMask );
 `,
       );
     }
 
-    if (waterSheen) {
-      shader.fragmentShader = shader.fragmentShader.replace(
-        '#include <opaque_fragment>',
-        /* glsl */ `
-if ( terrainWaterMask > 0.01 ) {
-	vec3 hwV = normalize( cameraPosition - vTerrainWorldPos );
-	float hwFresnel = pow4( 1.0 - clamp( hwV.y, 0.0, 1.0 ) );
-	vec3 hwSky = vec3( 0.26, 0.48, 0.72 );
-	outgoingLight = mix( outgoingLight, max( outgoingLight, hwSky ), hwFresnel * 0.45 * terrainWaterMask );
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <opaque_fragment>',
+      /* glsl */ `
+{
+	vec3 tN = normalize( vTerrainWorldNormal );
+	vec3 tV = normalize( cameraPosition - vTerrainWorldPos );
+	// Subtle cool-cyan moonlight rim highlight on elevated morro ridges & granite cliffs (Sugarloaf, Corcovado, Leme)
+	float tElevRim = smoothstep( 28.0, 220.0, vTerrainWorldPos.y ) * ( 1.0 - terrainWaterMask );
+	if ( tElevRim > 0.01 ) {
+		float tGrazing = pow( max( 1.0 - saturate( dot( tN, tV ) ), 1e-4 ), 3.2 );
+		float tSunRim = 0.30 + 0.70 * max( 0.0, dot( tN, uTerrainSunDir ) );
+		float tRidgeBoost = mix( 0.55, 1.30, terrainCliffMask );
+		outgoingLight += vec3( 0.045, 0.18, 0.36 ) * tGrazing * tSunRim * tElevRim * tRidgeBoost;
+	}
+	${
+    waterSheen
+      ? /* glsl */ `
+	if ( terrainWaterMask > 0.01 ) {
+		float hwFresnel = pow4( 1.0 - clamp( tV.y, 0.0, 1.0 ) );
+		vec3 hwNightSky = mix( vec3( 0.05, 0.10, 0.24 ), vec3( 0.28, 0.09, 0.24 ), clamp( dot( normalize( -tV.xz + vec2( 1e-5, 0.0 ) ), normalize( uTerrainSunDir.xz + vec2( 1e-5, 0.0 ) ) ) * 0.5 + 0.5, 0.0, 1.0 ) );
+		outgoingLight = mix( outgoingLight, max( outgoingLight, hwNightSky ), hwFresnel * 0.62 * terrainWaterMask );
+	}
+	`
+      : ''
+  }
 }
 #include <opaque_fragment>
 `,
-      );
-    }
+    );
   });
 }
 
 // ---------------------------------------------------------------------------
-// 4. Zero-Cost Distant Backdrop Upgrade (favelas, hillside houses, skyline towers)
+// 5. Glowing Cyberpunk Hillside Favelas, Skyline & Cristo Redentor Landmark
 // ---------------------------------------------------------------------------
 
 /**
- * Upgrades the distant 3D `backdrop` material (`MeshLambertMaterial` or `MeshStandardMaterial`
- * with `vertexColors: true`) so rooftops catch warm sunlight, vertical faces separate cleanly
- * with directional contrast, and mid-distance skyline/favela facades gain a subtle distance-faded
- * architectural storey rhythm — 0 extra draw calls, 0 extra textures.
+ * Transforms the 4,336 distant 3D `backdrop` boxes (`MeshLambertMaterial` or `MeshStandardMaterial`
+ * with `vertexColors: true`) into dark architectural Night City silhouettes studded with sparkling
+ * procedural glowing window clusters (warm amber, electric cyan, neon magenta, cool white) so
+ * Babilônia, Chapéu Mangueira, Pavão-Pavãozinho, Cantagalo, Tabajaras, Leme & Botafogo shimmer
+ * like a futuristic Rio panorama — plus a warm-gold/cyan monumental uplight on Cristo Redentor (>650 m)!
+ * 0 extra draw calls, 0 extra textures, 0 per-frame allocations.
  */
 export function enhanceBackdropMaterial<T extends THREE.MeshLambertMaterial | THREE.MeshStandardMaterial>(
   mat: T,
@@ -688,50 +973,108 @@ varying vec3 vBackdropWorldNormal;
 {
 	vec3 bN = normalize( vBackdropWorldNormal );
 	float bRoof = smoothstep( 0.55, 0.85, bN.y );
-	float bWall = 1.0 - bRoof;
 	float bSunFace = max( 0.0, dot( bN, uBackdropSunDir ) );
+	float bCristo = smoothstep( 648.0, 665.0, vBackdropWorldPos.y );
 
-	// Subtle sunlit rooftop warmth + directional contrast between adjacent wall planes
-	vec3 roofLift = vec3( 1.07, 1.04, 0.99 );
-	vec3 wallTone = mix( vec3( 0.88, 0.92, 1.01 ), vec3( 1.05, 1.02, 0.97 ), bSunFace );
-	diffuseColor.rgb *= mix( wallTone, roofLift, bRoof );
-
-	// Distance-faded architectural storey/window micro-rhythm (~3m floors) on vertical walls
+	// Dark architectural Night City silhouettes with crisp moonlight vs violet-indigo shadow plane separation
+	vec3 roofLift = vec3( 0.24, 0.26, 0.38 );
+	vec3 wallTone = mix( vec3( 0.16, 0.17, 0.29 ), vec3( 0.30, 0.34, 0.48 ), bSunFace );
+	vec3 nightTint = mix( wallTone, roofLift, bRoof );
+	// Keep Cristo Redentor's stone brighter to catch its monumental uplight cleanly
+	nightTint = mix( nightTint, vec3( 0.72, 0.76, 0.86 ), bCristo );
+	diffuseColor.rgb *= nightTint;
+}
+`,
+      )
+      .replace(
+        '#include <opaque_fragment>',
+        /* glsl */ `
+{
+	vec3 bN = normalize( vBackdropWorldNormal );
+	float bRoof = smoothstep( 0.55, 0.85, bN.y );
+	float bWall = 1.0 - bRoof;
 	float bDist = length( vBackdropWorldPos - cameraPosition );
-	float bDetailFade = ( 1.0 - smoothstep( 900.0, 2600.0, bDist ) ) * bWall * ${detail.toFixed(3)};
-	if ( bDetailFade > 0.005 ) {
-		float bFloorBand = sin( vBackdropWorldPos.y * 2.05 );
-		float bBayBand = sin( ( vBackdropWorldPos.x * bN.z - vBackdropWorldPos.z * bN.x ) * 1.45 );
-		float bWindow = smoothstep( 0.15, 0.65, bFloorBand ) * smoothstep( -0.1, 0.55, bBayBand );
-		diffuseColor.rgb *= 1.0 - bWindow * 0.16 * bDetailFade;
+	float bCristo = smoothstep( 648.0, 665.0, vBackdropWorldPos.y );
+
+	// 1. Sparkling procedural glowing window clusters on vertical favela & skyline facades
+	float bWallActive = bWall * ( 1.0 - bCristo ) * ${detail.toFixed(3)};
+	if ( bWallActive > 0.005 ) {
+		float bHoriz = vBackdropWorldPos.x * bN.z - vBackdropWorldPos.z * bN.x;
+		float bVert = vBackdropWorldPos.y;
+
+		// Architectural window cell grid (~2.7m bays x ~2.7m storeys)
+		vec2 bGrid = vec2( bHoriz * 0.37, bVert * 0.37 );
+		vec2 bCell = floor( bGrid );
+		vec2 bFrac = fract( bGrid );
+
+		// Crisp rectangular window panes, smoothly blended at multi-km distance to prevent sub-pixel shimmer
+		float bPaneX = smoothstep( 0.14, 0.26, bFrac.x ) * ( 1.0 - smoothstep( 0.74, 0.86, bFrac.x ) );
+		float bPaneY = smoothstep( 0.20, 0.34, bFrac.y ) * ( 1.0 - smoothstep( 0.74, 0.86, bFrac.y ) );
+		float bFloorBand = bPaneX * bPaneY;
+		float bFarSoft = smoothstep( 1500.0, 4200.0, bDist );
+		float bPane = mix( bFloorBand, 0.44, bFarSoft * 0.65 );
+
+		// Lively irregular cluster masks so favelas & towers glow organically rather than in flat rows
+		vec2 bBlockId = floor( vBackdropWorldPos.xz * 0.055 );
+		float bFaceId = floor( bN.x * 3.1 + bN.z * 7.3 );
+		float bCluster = fract( sin( dot( bBlockId + vec2( floor( bVert * 0.085 ), bFaceId ), vec2( 269.5, 183.3 ) ) ) * 43758.5453 );
+		float bSeed = fract( sin( dot( bCell + bBlockId * 13.7 + vec2( bFaceId * 5.3, 0.0 ), vec2( 127.1, 311.7 ) ) ) * 43758.5453 );
+		float bColHash = fract( sin( dot( bCell + bBlockId * 7.1, vec2( 419.2, 371.9 ) ) ) * 43758.5453 );
+
+		// Hillside favelas (y > 22m) glow richly with lively clusters; low skyline towers have crisp office/neon bands
+		float bThreshold = mix( 0.36, 0.78, bCluster );
+		float bLit = step( bThreshold, bSeed );
+		float bBright = 0.68 + 0.52 * fract( bSeed * 19.7 );
+
+		// Curated futuristic Rio Night City palette: warm amber-gold, electric cyan, neon magenta, cool white-blue
+		vec3 bWinCol = vec3( 1.55, 0.88, 0.26 );
+		if ( bColHash > 0.82 ) {
+			bWinCol = vec3( 1.18, 1.36, 1.62 );
+		} else if ( bColHash > 0.66 ) {
+			bWinCol = vec3( 1.58, 0.16, 0.66 );
+		} else if ( bColHash > 0.44 ) {
+			bWinCol = vec3( 0.06, 1.34, 1.68 );
+		}
+
+		outgoingLight += bWinCol * bPane * bLit * bBright * bWallActive;
+	}
+
+	// 2. Monumental warm-gold & ethereal cyan uplight glow on Cristo Redentor (> 650 m atop Corcovado)
+	if ( bCristo > 0.005 ) {
+		vec3 bV = normalize( cameraPosition - vBackdropWorldPos );
+		float bRim = 0.42 + 0.58 * pow( max( 1.0 - saturate( dot( bN, bV ) ), 1e-4 ), 1.8 );
+		float bHeightMix = smoothstep( 658.0, 712.0, vBackdropWorldPos.y );
+		vec3 bUplight = mix( vec3( 1.48, 1.02, 0.52 ), vec3( 0.42, 1.24, 1.62 ), bHeightMix * 0.55 );
+		outgoingLight += bUplight * bRim * bCristo;
 	}
 }
+#include <opaque_fragment>
 `,
       );
   });
 }
 
 // ---------------------------------------------------------------------------
-// 5. Zero-Cost Car Paint & Glass Clearcoat Polish
+// 6. Zero-Cost Stealth-Cyber Iridescent Car Paint & Armored Cyber-Visor Glass
 // ---------------------------------------------------------------------------
 
 /**
- * Enhances automotive paint (`MeshPhysicalMaterial` or `MeshStandardMaterial`) with refined
- * metallic clearcoat response, subtle two-tone metallic flop, and crisp grazing Fresnel sky
- * sheen — 0 extra draw calls, 0 extra render passes, 0 extra varyings.
+ * Enhances automotive paint (`MeshPhysicalMaterial` or `MeshStandardMaterial`) with deep
+ * stealth-cyber metallic clearcoat response, two-tone obsidian-indigo flop, and dramatic
+ * iridescent cyan/magenta grazing Fresnel sheen — 0 extra draw calls, 0 extra passes, 0 extra varyings.
  */
 export function enhanceCarPaint<T extends THREE.MeshPhysicalMaterial | THREE.MeshStandardMaterial>(
   mat: T,
   options: CarPaintOptions = {},
 ): T {
-  mat.metalness = options.metalness ?? 0.46;
-  mat.roughness = options.roughness ?? 0.26;
-  mat.envMapIntensity = options.envMapIntensity ?? 1.45;
+  mat.metalness = options.metalness ?? 0.62;
+  mat.roughness = options.roughness ?? 0.20;
+  mat.envMapIntensity = options.envMapIntensity ?? 1.85;
   if ('clearcoat' in mat) {
     mat.clearcoat = 1.0;
-    mat.clearcoatRoughness = options.clearcoatRoughness ?? 0.035;
-    mat.ior = 1.55;
-    mat.reflectivity = 0.92;
+    mat.clearcoatRoughness = options.clearcoatRoughness ?? 0.025;
+    mat.ior = 1.6;
+    mat.reflectivity = 0.98;
   }
 
   const flop = options.flopStrength ?? 1.0;
@@ -743,10 +1086,13 @@ export function enhanceCarPaint<T extends THREE.MeshPhysicalMaterial | THREE.Mes
 {
 	float cpNdotV = saturate( dot( geometryNormal, geometryViewDir ) );
 	float cpFresnel = pow4( 1.0 - cpNdotV );
-	// Automotive metallic flop: deeper saturated tone on curving flanks, luminous clearcoat sky sheen at grazing angles
-	vec3 cpFlop = mix( vec3( 0.84, 0.90, 1.05 ), vec3( 1.04, 1.05, 1.06 ), cpNdotV );
+	// Stealth-cyber metallic flop: deep obsidian-indigo on curving flanks, crisp metallic highlight face-on
+	vec3 cpFlop = mix( vec3( 0.74, 0.82, 1.08 ), vec3( 1.06, 1.08, 1.14 ), cpNdotV );
 	outgoingLight = mix( outgoingLight, outgoingLight * cpFlop, ${(0.85 * flop).toFixed(3)} );
-	outgoingLight += vec3( 0.13, 0.21, 0.34 ) * cpFresnel * ${flop.toFixed(3)};
+	// Dramatic cyan <-> magenta iridescent clearcoat grazing Fresnel sheen
+	float cpIridesc = saturate( geometryNormal.y * 0.55 + geometryNormal.x * 0.35 + 0.45 );
+	vec3 cpNeonSheen = mix( vec3( 0.56, 0.06, 0.34 ), vec3( 0.02, 0.52, 0.72 ), cpIridesc );
+	outgoingLight += cpNeonSheen * cpFresnel * ${(0.68 * flop).toFixed(3)};
 }
 #include <opaque_fragment>
 `,
@@ -756,14 +1102,31 @@ export function enhanceCarPaint<T extends THREE.MeshPhysicalMaterial | THREE.Mes
 
 /**
  * Polishes automotive window glass (`MeshPhysicalMaterial` or `MeshStandardMaterial`)
- * for crisp coastal sky reflections without interfering with shatter state changes in `breakParts()`.
+ * into dark reflective cyber-visor glass with crisp cyan grazing sheen and high PMREM
+ * neon reflection — without interfering with shatter state changes in `breakParts()`.
  */
 export function enhanceCarGlass<T extends THREE.MeshPhysicalMaterial | THREE.MeshStandardMaterial>(mat: T): T {
-  mat.envMapIntensity = Math.max(mat.envMapIntensity ?? 1, 1.65);
+  mat.envMapIntensity = Math.max(mat.envMapIntensity ?? 1, 2.15);
+  mat.roughness = Math.min(mat.roughness ?? 0.06, 0.04);
+  mat.metalness = Math.max(mat.metalness ?? 0.2, 0.25);
   if ('clearcoat' in mat) {
-    mat.clearcoatRoughness = Math.min(mat.clearcoatRoughness ?? 0.05, 0.025);
-    mat.ior = 1.52;
-    mat.reflectivity = 0.95;
+    mat.clearcoat = 1.0;
+    mat.clearcoatRoughness = Math.min(mat.clearcoatRoughness ?? 0.05, 0.018);
+    mat.ior = 1.56;
+    mat.reflectivity = 0.98;
   }
-  return mat;
+
+  return chainOnBeforeCompile<T>(mat, 'car-glass-cyber-v1', (shader) => {
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <opaque_fragment>',
+      /* glsl */ `
+{
+	float cgNdotV = saturate( dot( geometryNormal, geometryViewDir ) );
+	float cgFresnel = pow4( 1.0 - cgNdotV );
+	outgoingLight += vec3( 0.03, 0.30, 0.48 ) * cgFresnel;
+}
+#include <opaque_fragment>
+`,
+    );
+  });
 }
