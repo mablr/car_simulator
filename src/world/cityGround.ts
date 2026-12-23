@@ -526,7 +526,7 @@ function gardenWall(b: Building, ground: CityGround) {
   const [a, c] = [end(first), end(first + 2)];
   const tall = Math.max(a.top - a.low, c.top - c.low);
   if (tall < 0.3 || tall > 3.5) return undefined;
-  return new Wall(a.at, c.at, thick, [a.top - tall, c.top - tall], tall, 26000);
+  return new Wall(a.at, c.at, thick, [a.top - tall, c.top - tall], tall, 4500);
 }
 
 /** Everything that never moves: house fronts, parapets, trees and the hoardings at the map's limit */
@@ -555,6 +555,7 @@ export function cityWalls(map: CityMap, ground: CityGround, garden = new Map<Bui
       const roof = b.solid && b.s !== 'wall' && b.y1 - (b.y0 ?? 0) > 2;
       const top = roof ? Math.max(b.y1, Math.max(ground.hump(...a), ground.hump(...c)) + 1.2) : b.y1;
       items.push(solidBox((a[0] + c[0]) / 2 - d[1] * half, (a[1] + c[1]) / 2 + d[0] * half, Math.atan2(d[0], d[1]), half, l / 2, Math.min(top - low, 12), low));
+      items[items.length - 1].stone = top;
       items[items.length - 1].glazed = b.glazed ?? b.s === 'shop';
     }));
   }
@@ -571,6 +572,7 @@ export function cityWalls(map: CityMap, ground: CityGround, garden = new Map<Bui
       const low = ground.terrain ? Math.min(ground.hump(...a), ground.hump(...c)) : 0;
       const y = Math.max(ground.hump(...a), ground.hump(...c)) - low + KERB + 1.4;
       items.push(solidBox((a[0] + c[0]) / 2 + n[0] * o, (a[1] + c[1]) / 2 + n[1] * o, Math.atan2(c[0] - a[0], c[1] - a[1]), (out + t) / 2, l / 2, y, low));
+      items[items.length - 1].stone = Math.min(ground.hump(...a), ground.hump(...c)) + KERB + PARAPET.height;
     }
   }
   for (const laid of ground.decks?.all ?? []) {
@@ -605,4 +607,4 @@ export function cityWalls(map: CityMap, ground: CityGround, garden = new Map<Bui
 }
 
 /** Impact force that snaps each kind of street furniture, N */
-export const BREAK = { lamp: 45000, bench: 12000, bollard: 30000, fence: 20000 };
+export const BREAK = { lamp: 45000, bench: 12000, bollard: 30000, fence: 38000 };

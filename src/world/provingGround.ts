@@ -6,6 +6,8 @@ import { clamp, smoothstep } from '../physics/util';
 import { photo } from '../render/photo';
 import { drawn, lettering } from '../render/texture';
 import { Post } from '../physics/post';
+import { Rail } from '../physics/rail';
+import { railing } from './railing';
 import { Wall } from '../physics/wall';
 import { Breakage } from './breakage';
 import { type Planted, Trees } from './trees';
@@ -132,7 +134,7 @@ export class ProvingGround implements World {
   readonly ground = provingGround;
   readonly start = { x: 0, z: 0, heading: 0 };
   readonly shadowReach = 14;
-  private readonly trees: Trees;
+  readonly trees: Trees;
   readonly chart: Chart = {
     bounds: [-140, -260, 320, 1440],
     background: CHART.green,
@@ -304,7 +306,7 @@ export class ProvingGround implements World {
       const side = new THREE.MeshStandardMaterial({ color: 0xa9aaa6, roughness: 0.95 });
       const wide = w > d;
       const [dx, dz] = wide ? [(Math.cos(heading) * w) / 2, (-Math.sin(heading) * w) / 2] : [(Math.sin(heading) * d) / 2, (Math.cos(heading) * d) / 2];
-      const o = new Wall([x - dx, z - dz], [x + dx, z + dz], wide ? d : w, [0, 0], h, 52000);
+      const o = new Wall([x - dx, z - dz], [x + dx, z + dz], wide ? d : w, [0, 0], h, 6500);
       const mesh = new THREE.Mesh(twoSided(new THREE.BoxGeometry(w, h, d), 4), [side, face]);
       mesh.position.set(x, h / 2, z);
       mesh.rotation.y = heading;
@@ -320,6 +322,7 @@ export class ProvingGround implements World {
     solid(new Obstacle({ kind: 'cylinder', radius: 0.18, half: 3 }, new THREE.Vector3(39, 3, 75)), new THREE.CylinderGeometry(0.18, 0.18, 6, 24), steel);
 
     this.columns();
+    this.fence();
 
     const light = (x: number, z: number, w: number, h: number, d: number, mass: number, geo: THREE.BufferGeometry, mat: THREE.Material) =>
       solid(new Obstacle({ kind: 'box', half: new THREE.Vector3(w / 2, h / 2, d / 2) }, new THREE.Vector3(x, h / 2, z), { mass }), geo, mat);
@@ -359,6 +362,23 @@ export class ProvingGround implements World {
       }
       this.obstacles.items.push(o);
       this.breakage.post(o, [{ geometry: body, material: steel }, { geometry: glass, material: lens, glass: true }], new THREE.Matrix4().makeTranslation(13, 0, z), (on) => { for (const m of meshes) m.visible = on; });
+    }
+  }
+
+  /** Iron railings to run into */
+  private fence() {
+    const iron = new THREE.MeshStandardMaterial({ color: 0x20302a, roughness: 0.5, metalness: 0.4 });
+    const [whole, fine] = [railing(2), railing(2, true)];
+    for (let i = 0; i < 6; i++) {
+      const at = new THREE.Vector3(18 + i * 2, 0, 112);
+      const o = new Rail(at, Math.PI / 2, 2, 1.1, 38000, 35);
+      const mesh = new THREE.Mesh(whole, iron);
+      mesh.position.copy(at);
+      mesh.rotation.y = Math.PI / 2;
+      mesh.castShadow = mesh.receiveShadow = true;
+      this.group.add(mesh);
+      this.obstacles.items.push(o);
+      this.breakage.rail(o, fine, iron, new THREE.Matrix4().makeRotationY(Math.PI / 2).setPosition(at), (on) => { mesh.visible = on; });
     }
   }
 

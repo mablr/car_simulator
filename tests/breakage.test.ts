@@ -4,6 +4,7 @@ import { ALPINE_A110 } from '../src/physics/carSpec';
 import { FLAT } from '../src/physics/ground';
 import { loosened, Obstacle, ObstacleSet } from '../src/physics/obstacles';
 import { Post } from '../src/physics/post';
+import { Rail } from '../src/physics/rail';
 import { Vehicle } from '../src/physics/vehicle';
 import { Wall } from '../src/physics/wall';
 
@@ -23,7 +24,7 @@ function crash(items: Obstacle[], kmh: number, seconds = 1.5) {
   return car;
 }
 const post = () => new Post(0.13, 6, new Vector3(), 40000, 95);
-const wall = () => new Wall([-2, 0], [2, 0], 0.34, [0, 0], 1.4, 26000);
+const wall = () => new Wall([-2, 0], [2, 0], 0.34, [0, 0], 1.4, 4500);
 const box = (half: [number, number, number], heading = 0, z = 0) => new Obstacle({ kind: 'box', half: new Vector3(...half) }, new Vector3(0, half[1], z), { heading });
 
 describe('lamp posts', () => {
@@ -60,6 +61,18 @@ describe('concrete walls', () => {
     expect(lost[0]).toBe(0);
     expect(lost[1]).toBeGreaterThan(0);
     expect(lost[2]).toBeGreaterThan(lost[1] * 2);
+  });
+
+  it('wear down under small blows', () => {
+    const w = wall();
+    const worn = [1, 2, 3, 4].map(() => {
+      crash([w], 15);
+      return Math.max(...w.harm);
+    });
+    expect(worn[0]).toBeGreaterThan(0.2);
+    expect(worn[0]).toBeLessThan(1);
+    expect(worn[1]).toBeGreaterThan(worn[0]);
+    expect(worn[3]).toBe(1);
   });
 
   it('are whole again after a reset', () => {
@@ -110,6 +123,41 @@ describe('nothing goes through anything', () => {
     for (const o of lumps) {
       at.copy(o.position).sub(car.position).applyQuaternion(car.orientation.clone().conjugate());
       expect(Math.abs(at.x) < 0.65 && Math.abs(at.z) < 1.8 && at.y > -0.15).toBe(false);
+    }
+  });
+});
+
+describe('railings', () => {
+  const rail = () => new Rail(new Vector3(), Math.PI / 2, 2, 1.1, 38000, 35);
+  it('fold the way they are pushed, more so in a harder blow, then come off', () => {
+    const [nudge, knock, crashed] = [8, 15, 50].map((kmh) => {
+      const r = rail();
+      crash([r], kmh);
+      return r;
+    });
+    expect(Math.abs(nudge.dent)).toBeGreaterThan(0.01);
+    expect(Math.abs(knock.dent)).toBeGreaterThan(Math.abs(nudge.dent) * 2);
+    expect(knock.broken).toBeFalsy();
+    expect(crashed.broken).toBeTruthy();
+    // Heading 90 degrees: its own x axis looks to -z, and the car came towards +z
+    expect(knock.dent).toBeLessThan(0);
+    crashed.reset();
+    expect(crashed.dent).toBe(0);
+    expect(crashed.broken).toBeFalsy();
+  });
+});
+
+describe('blows', () => {
+  it('carry the energy of the crash to whatever stands in the way', () => {
+    for (const kmh of [30, 50, 70]) {
+      const house = box([4, 3, 0.5]);
+      const car = crash([house], kmh);
+      const energy = (car.spec.mass * (kmh / 3.6) ** 2) / 2;
+      expect(car.blows).toHaveLength(1);
+      expect(car.blows[0].on).toBe(house);
+      // The tyres have taken some of it on the way
+      expect(car.blows[0].work / energy).toBeLessThan(1.2);
+      expect(car.blows[0].work / energy).toBeGreaterThan(0.5);
     }
   });
 });

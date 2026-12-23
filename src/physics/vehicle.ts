@@ -74,6 +74,18 @@ for (let i = 0; i < 12; i++) {
 const UP = new Vector3(0, 1, 0);
 const _resetQ = new Quaternion();
 
+/** What the car has put into one fixed thing since somebody last emptied the list */
+export interface Blow {
+  on: Obstacle;
+  /** Energy of the knock and of the rubbing along, J */
+  work: number;
+  rub: number;
+  /** Sum of the pushes, N s; the two below are weighted by it */
+  push: number;
+  at: Vector3;
+  normal: Vector3;
+}
+
 /**
  * 14 degree-of-freedom car: 6 for the body, plus vertical travel and spin for each wheel.
  * Wheels are FL, FR, RL, RR.
@@ -103,6 +115,7 @@ export class Vehicle {
    * The latest impact: speed when it began (m/s) and peak deceleration (g).
    * `frameG` is the peak since a listener last set it to 0; `point` is where, in the world.
    */
+  readonly blows: Blow[] = [];
   readonly crash = { speed: 0, peakG: 0, frameG: 0, point: new Vector3(), on: null as Obstacle | null };
   private pulse = 0;
   private eventPeak = 0;
@@ -868,6 +881,7 @@ export class Vehicle {
     this._colTotZ += fz;
     if (obstacle) {
       this._touchingLoads[touchIdx] += push;
+      if (!obstacle.movable) this.blow(obstacle, vn < 0 ? -vn * push * dt : 0, -drag * slideLen * slideLen * dt, push * dt, depth);
       if (obstacle.movable || obstacle.yields) {
         const wfx = -(ux * fx + vx * fy + wx * fz);
         const wfy = -(uy * fx + vy * fy + wy * fz);
@@ -882,6 +896,25 @@ export class Vehicle {
       this.crash.point.z = point.z;
       this.crash.on = obstacle;
     }
+  }
+
+  /** Adds one push at `_colPoint` along `_colNormal` to what a thing has had to take */
+  private blow(on: Obstacle, work: number, rub: number, push: number, depth: number) {
+    const { blows, _colPoint: p, _colNormal: n } = this;
+    let b: Blow | undefined;
+    for (let i = 0; i < blows.length; i++) if (blows[i].on === on) b = blows[i];
+    if (!b) {
+      if (blows.length > 11) return;
+      blows.push((b = { on, work: 0, rub: 0, push: 0, at: new Vector3(), normal: new Vector3() }));
+    }
+    b.work += work;
+    b.rub += rub;
+    b.push += push;
+    b.at.x += (p.x + n.x * depth) * push;
+    b.at.y += (p.y + n.y * depth) * push;
+    b.at.z += (p.z + n.z * depth) * push;
+    b.normal.addScaledVector(n, push);
+    on.take(work);
   }
 
   /**
@@ -1245,6 +1278,9 @@ export class Vehicle {
       const { inertia, mass } = this.spec;
       const give = 1 / mass + (armX * armX) / inertia.x + (armY * armY) / this.yawInertia + (armZ * armZ) / inertia.z;
       const mag = closing / give / 0.006; // brings it to rest in about 6 ms
+      this._colPoint.set(o.position.x + nwx * o.hx, pcy, o.position.z + nwz * o.hx);
+      this._colNormal.set(nwx, 0, nwz);
+      this.blow(o, mag * closing * dt, 0, mag * dt, 0);
       const sfx = nbx * mag;
       const sfy = nby * mag;
       const sfz = nbz * mag;

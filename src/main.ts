@@ -213,22 +213,17 @@ function tick(dt: number) {
       sinceDust = 0;
       sparks.crash(car.crash.point, car, strength);
     }
-    // Houses and bridges hold, but show it; walls that give way look after themselves
     const { on, point } = car.crash;
-    if (on?.isBox && !on.movable && !on.yields && sinceScar > 0.35 && strength > 0.1) {
-      if (on.glazed) {
-        shatter(point, 0.9 + 2.2 * strength);
-        debris.glass(point.clone().setY(point.y + 0.7), still, 0.4 + 0.6 * strength, 0.5, 0.6);
-        audio.shatter('glass', 0.4 + strength);
-      }
-      if (strength > 0.25 && world.breakage.scar(on, point, strength)) {
-        debris.crumble(point, still, strength * 0.7);
-        audio.shatter('concrete', strength);
-      }
+    if (on?.glazed && sinceScar > 0.35 && strength > 0.1) {
+      shatter(point, 0.9 + 2.2 * strength);
+      debris.glass(point.clone().setY(point.y + 0.7), still, 0.4 + 0.6 * strength, 0.5, 0.6);
+      audio.shatter('glass', 0.4 + strength);
       sinceScar = 0;
     }
     shadowHold = 2.5;
   }
+  for (const b of car.blows) if (!world.trees?.bruise(b)) world.breakage.feed(b);
+  car.blows.length = 0;
   sinceScar += dt;
   const panes = debris.windows(car);
   if (panes) audio.shatter('glass', 0.3 + 0.2 * panes);
@@ -250,12 +245,16 @@ function tick(dt: number) {
   wheelsLost = lost;
   smoke.update(car, rig.camera.position, dt);
   world.update(car.position, car.orientation, car.velocity, dt);
+  const chips = world.trees?.chips;
+  if (chips?.length) world.breakage.events.push(...chips.splice(0));
   for (const b of world.breakage.events) {
     if (b.kind === 'metal') audio.impact(b.size * 0.5);
-    else audio.shatter(b.kind, b.size);
+    else if (b.kind !== 'wood') audio.shatter(b.kind, b.size);
+    if (b.kind === 'wood') debris.crumble(b.at, b.v, b.size, true);
     if (b.kind === 'glass') debris.glass(b.at, b.v, b.size);
     if (b.kind === 'concrete') {
       debris.crumble(b.at, b.v, b.size);
+      if (b.size < 0.2) continue;
       if (sinceDust > 0.12) smoke.burst(b.at, b.v, DUST, 0.4 + 0.8 * b.size);
       sinceDust = 0;
     }

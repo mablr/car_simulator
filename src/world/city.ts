@@ -1,7 +1,9 @@
 import * as THREE from 'three';
+import { railing } from './railing';
 import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import { loosened, Obstacle, ObstacleSet } from '../physics/obstacles';
 import { Post } from '../physics/post';
+import { Rail } from '../physics/rail';
 import type { Wall } from '../physics/wall';
 import { mirrorStreet } from '../render/reflections';
 import { enhanceBackdropMaterial } from '../render/shaders';
@@ -948,6 +950,8 @@ interface Fallen {
 
 interface PropChunk extends Extent {
   maxDistSq: number;
+  /** Closer than this the first mesh shows, beyond it the others */
+  nearSq?: number;
   meshes: THREE.InstancedMesh[];
   fragile: Fallen[];
 }
@@ -1110,7 +1114,7 @@ export class City implements World {
   private readonly extraMaterials: THREE.Material[] = [];
   private readonly extraGeometries: THREE.BufferGeometry[] = [];
   private readonly water?: THREE.MeshStandardMaterial;
-  private readonly trees?: Trees;
+  readonly trees?: Trees;
   private readonly casters: Caster[] = [];
   /** Where the car was when distances were last looked at */
   private readonly sorted = new THREE.Vector2(Infinity, Infinity);
@@ -1600,6 +1604,7 @@ export class City implements World {
       maxDist: number,
       bent?: PostPart[],
       loose: [thin: number, mass: number] = [0.3, 60],
+      near?: number,
     ) => {
       if (!at.length) return;
       for (const [g] of geometries) {
@@ -1626,13 +1631,18 @@ export class City implements World {
           const obstacle = make(x, y, z, heading);
           this.obstacles.items.push(obstacle);
           for (let mi = 0; mi < meshes.length; mi++) meshes[mi].setMatrixAt(index, home);
+          const show = (on: boolean) => {
+            for (const mesh of meshes) {
+              mesh.setMatrixAt(index, on ? home : GONE);
+              mesh.instanceMatrix.needsUpdate = true;
+            }
+          };
           if (bent && obstacle instanceof Post) {
-            this.breakage.post(obstacle, bent, home, (on) => {
-              for (const mesh of meshes) {
-                mesh.setMatrixAt(index, on ? home : GONE);
-                mesh.instanceMatrix.needsUpdate = true;
-              }
-            });
+            this.breakage.post(obstacle, bent, home, show);
+            continue;
+          }
+          if (bent && obstacle instanceof Rail) {
+            this.breakage.rail(obstacle, bent[0].geometry, bent[0].material, home, show);
             continue;
           }
           const fallen: Fallen = { meshes, index, obstacle, home, thin: loose[0], mass: loose[1] };
@@ -1646,7 +1656,7 @@ export class City implements World {
           finalizeInstanced(mesh, 4);
           this.group.add(mesh);
         }
-        this.propChunks.push({ ...extentOf(list.map(([x, z]) => ({ x, z })), 2), maxDistSq, meshes, fragile: chunkFragile });
+        this.propChunks.push({ ...extentOf(list.map(([x, z]) => ({ x, z })), 2), maxDistSq, nearSq: near && near * near, meshes, fragile: chunkFragile });
       }
     };
     const post = (radius: number, height: number, breakForce: number) => (x: number, y: number, z: number) =>
@@ -1662,7 +1672,8 @@ export class City implements World {
     const lamp = lathe(column, 8);
     const cap = lathe([[0.24, 3.95], [0.26, 3.98], [0.12, 4.12], [0.03, 4.25], [0, 4.32]], 6);
     place([[mergeGeometries([lamp, cap])!, iron, true], [lathe([[0.14, 3.42], [0.23, 3.95]], 6, true), lantern, false]], map.lamps, metal(0.16, 4.3, BREAK.lamp, 110), 900, [
-      { geometry: finer(mergeGeometries([lathe(refined(column), 12), cap.clone()])!), material: iron },
+      { geometry: finer(lathe(refined(column), 12)), material: iron },
+      { geometry: finer(cap.clone()), material: iron, hat: true },
       { geometry: lathe([[0.14, 3.42], [0.23, 3.95]], 6, true), material: lantern, glass: true },
     ]);
 
@@ -1715,7 +1726,8 @@ export class City implements World {
     if (panels.length) {
       const panel = new THREE.PlaneGeometry(size, 1.1).rotateY(Math.PI / 2).translate(0, 0.55, 0);
       panel.setAttribute('uv', new THREE.Float32BufferAttribute([0, 1, size, 1, 0, 0, size, 0], 2));
-      place([[panel, materials('fence'), false]], panels, box(0.16, 1.1, size, BREAK.fence), 450, undefined, [0.06, 35]);
+      const whole = railing(size);
+      place([[whole, iron, true], [panel, materials('fence'), false]], panels, (x, y, z, heading) => new Rail(new THREE.Vector3(x, y, z), heading, size, 1.1, BREAK.fence, 35), 450, [{ geometry: railing(size, true), material: iron }], undefined, 90);
     }
 
     if (map.hoardings.length) {
@@ -1825,7 +1837,8 @@ export class City implements World {
     for (let i = 0; i < this.propChunks.length; i++) {
       const ch = this.propChunks[i];
       const vis = distanceSq(px, pz, ch) < ch.maxDistSq;
-      for (let mi = 0; mi < ch.meshes.length; mi++) ch.meshes[mi].visible = vis;
+      const near = !ch.nearSq || distanceSq(px, pz, ch) < ch.nearSq;
+      for (let mi = 0; mi < ch.meshes.length; mi++) ch.meshes[mi].visible = vis && (!ch.nearSq || near === !mi);
     }
     for (let i = 0; i < this.carChunks.length; i++) {
       const ch = this.carChunks[i];

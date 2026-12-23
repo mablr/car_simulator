@@ -11,8 +11,8 @@ const OVERHANG = 2;
 
 /**
  * A wall that breaks up where it is hit. It is cut beforehand into lumps that hold on to their neighbours, as
- * game engines do it (NVIDIA Blast: chunks and a graph of what supports what). A lump pushed harder than it can
- * bear cracks, then comes out; whatever no longer rests on the ground follows.
+ * game engines do it (NVIDIA Blast: chunks and a graph of what supports what). Every blow uses up some of what a
+ * lump can take, however small: it cracks, then comes out; whatever no longer rests on the ground follows.
  */
 export class Wall extends Obstacle {
   override readonly yields = true;
@@ -21,12 +21,13 @@ export class Wall extends Obstacle {
   readonly layers: number;
   /** 0 = sound, 1 = gone */
   readonly harm: Float32Array;
-  /** Lumps that came out since somebody last looked: which, whether knocked out rather than dropped, and by what speed */
-  readonly out: { lump: Lump; hit: boolean; by: Vector3 }[] = [];
+  /** Lumps that came out since somebody last looked: which, whether knocked out rather than dropped, at what speed and by how hard a blow */
+  readonly out: { lump: Lump; hit: boolean; by: Vector3; kJ: number }[] = [];
   /** Bumped whenever it looks different */
   version = 0;
-  private readonly load: Float32Array;
-  private readonly strain: Float32Array;
+  private readonly given: Float32Array;
+  /** Energy of the blow it is taking, J */
+  private blow = 0;
   private readonly along: Spot;
   private at = 0;
   private lively = false;
@@ -34,9 +35,9 @@ export class Wall extends Obstacle {
   /**
    * @param a one end, on its middle line; the wall runs from there to `b`
    * @param foot height of its foot at each end; `tall` is what stands above
-   * @param strength push that breaks one lump out of a single layer, N
+   * @param toughness energy that breaks one lump out of a single layer, J
    */
-  constructor(readonly a: Spot, readonly b: Spot, readonly thick: number, readonly foot: Spot, readonly tall: number, readonly strength: number, lump = 0.36) {
+  constructor(readonly a: Spot, readonly b: Spot, readonly thick: number, readonly foot: Spot, readonly tall: number, readonly toughness: number, lump = 0.36) {
     const long = Math.hypot(b[0] - a[0], b[1] - a[1]);
     // Its box reaches a little below ground, as those of other walls do
     const [low, high] = [Math.min(...foot) - 0.5, Math.max(...foot) + tall];
@@ -47,8 +48,8 @@ export class Wall extends Obstacle {
     this.layers = Math.max(1, Math.round(thick / lump));
     const n = this.cols * this.rows * this.layers;
     this.harm = new Float32Array(n);
-    this.load = new Float32Array(n);
-    this.strain = new Float32Array(n);
+    this.given = new Float32Array(n);
+    this.stone = Math.max(...foot) + tall;
   }
 
   get long() {
@@ -131,38 +132,37 @@ export class Wall extends Obstacle {
   }
 
   /** Follows the probe that found this contact */
-  override pushScalar(fx: number, fy: number, fz: number) {
-    this.load[this.at] += Math.hypot(fx, fy, fz);
+  override take(joules: number) {
+    this.given[this.at] += joules;
+    this.blow += joules;
     this.lively = true;
   }
 
+  override pushScalar() {}
+
   override struck(total: number, by: Vector3, dt: number) {
     if (total > this.jolt) this.jolt = total;
+    this.blow *= Math.exp(-dt / 0.15);
     if (!this.lively) return 0;
-    const { load, strain, harm, layers } = this;
-    let busy = false;
+    this.lively = false;
+    const { given, harm, layers } = this;
     let kg = 0;
-    const share = Math.min(1, dt / 0.004);
     const broke: number[] = [];
-    for (let n = 0; n < load.length; n++) {
-      if (!load[n] && !strain[n]) continue;
-      strain[n] += (load[n] - strain[n]) * share;
-      load[n] = 0;
-      if (strain[n] < 50) { strain[n] = 0; continue; }
-      busy = true;
+    for (let n = 0; n < given.length; n++) {
+      const joules = given[n];
+      if (!joules) continue;
+      given[n] = 0;
       if (harm[n] >= 1) continue;
       // What stands behind a lump holds it up
       const k = n % layers;
       let backed = 0;
       for (let m = n - k; m < n - k + layers; m++) if (m !== n && harm[m] < 1) backed++;
-      const over = strain[n] / (this.strength * (1 + 0.5 * backed)) - 1;
-      if (over <= 0) continue;
       const before = harm[n];
-      harm[n] += (0.15 + over) * (dt / 0.004);
+      // It takes a moment to come loose, however hard the blow
+      harm[n] += Math.min(joules / (this.toughness * (1 + 0.35 * backed)), dt / 0.004);
       if (Math.floor(before * 4) !== Math.floor(harm[n] * 4)) this.version++;
       if (harm[n] >= 1) broke.push(n);
     }
-    this.lively = busy;
     for (const n of broke) {
       kg += this.lumpMass;
       this.drop(n, true, by);
@@ -170,7 +170,7 @@ export class Wall extends Obstacle {
       // Cracks run into what is left around it
       for (const [x, y, z] of AROUND) if (this.stands(i + x, j + y, k + z)) {
         const m = this.id(i + x, j + y, k + z);
-        harm[m] = Math.min(0.95, harm[m] + 0.3);
+        harm[m] = Math.min(0.95, harm[m] + 0.2);
       }
     }
     if (broke.length) this.settle(by);
@@ -185,9 +185,8 @@ export class Wall extends Obstacle {
 
   private drop(n: number, hit: boolean, by: Vector3) {
     this.harm[n] = 1;
-    this.strain[n] = 0;
     this.version++;
-    this.out.push({ lump: this.lump(n), hit, by: by.clone() });
+    this.out.push({ lump: this.lump(n), hit, by: by.clone(), kJ: this.blow / 1000 });
   }
 
   /** Whatever has lost its footing comes down */
@@ -219,8 +218,8 @@ export class Wall extends Obstacle {
   override reset() {
     super.reset();
     this.harm.fill(0);
-    this.load.fill(0);
-    this.strain.fill(0);
+    this.given.fill(0);
+    this.blow = 0;
     this.out.length = 0;
     this.version = 0;
     this.lively = false;

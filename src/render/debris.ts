@@ -155,6 +155,18 @@ class Pieces {
   }
 }
 
+/** Split along the grain: long, flat and pointed */
+function splinter() {
+  const g = new THREE.BoxGeometry(2, 0.14, 0.34, 3, 1, 1);
+  const p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i);
+    const thin = Math.abs(x) > 0.9 ? (x > 0 ? 0.12 : 0.45) : 1;
+    p.setXYZ(i, x + (p.getZ(i) > 0 ? 0.16 : 0), p.getY(i) * thin + 0.05 * Math.sin(x * 2.3), p.getZ(i) * thin + 0.05 * x);
+  }
+  return g;
+}
+
 /** Wheels flick the pieces they roll over, and the nose shoves the rest along */
 function sweep(body: Obstacle, car: Vehicle) {
   if (body.position.distanceToSquared(car.position) > 9) return;
@@ -259,6 +271,7 @@ export class Debris {
   private readonly shards: Pieces[];
   private readonly strips: Pieces;
   private readonly chips: Pieces;
+  private readonly splinters: Pieces;
   private readonly dice: Dice;
   private readonly whole = [true, true, true, true];
   private readonly rubber = new THREE.Color(0x141516);
@@ -283,14 +296,15 @@ export class Debris {
     this.shards = [1, 2, 3, 4].map((seed) => new Pieces(shard(seed), plastic, Math.max(4, Math.ceil(most * 0.75)), shadows));
     this.strips = new Pieces(strip(), tread, 48, shadows);
     this.chips = new Pieces(lump(7), new THREE.MeshStandardMaterial({ roughness: 1, flatShading: true }), most * 3, shadows);
+    this.splinters = new Pieces(splinter(), new THREE.MeshStandardMaterial({ roughness: 0.9, flatShading: true }), most * 2, shadows);
     const g = createGroundSample();
     this.dice = new Dice(dice, (x, z) => ground.sample(x, z, g).height);
     this.crumbs = dice;
-    this.group.add(...this.shards.map((s) => s.mesh), this.strips.mesh, this.chips.mesh, this.dice.mesh);
+    this.group.add(...this.shards.map((s) => s.mesh), this.strips.mesh, this.chips.mesh, this.splinters.mesh, this.dice.mesh);
   }
 
   clear() {
-    for (const p of [...this.shards, this.strips, this.chips]) p.clear();
+    for (const p of [...this.shards, this.strips, this.chips, this.splinters]) p.clear();
     this.dice.clear();
     this.whole.fill(true);
     this.left.fill(1);
@@ -319,14 +333,15 @@ export class Debris {
     }
   }
 
-  /** Bits of stone or concrete spat out by a blow. `size` 0 to 1 */
-  crumble(at: THREE.Vector3, v: THREE.Vector3, size: number) {
-    const n = Math.round(this.most * (0.3 + size));
+  /** Bits of stone, or splinters of wood, spat out by a blow: more and larger ones as `size` goes from 0 to 1 */
+  crumble(at: THREE.Vector3, v: THREE.Vector3, size: number, wood = false) {
+    const n = Math.round(this.most * (0.12 + 1.1 * size));
     for (let i = 0; i < n; i++) {
       this.pos.set(at.x + about(0.9), at.y + about(0.7), at.z + about(0.9));
       this.pos.y = Math.max(this.pos.y, this.ground.sample(this.pos.x, this.pos.z).height + 0.1);
       this.vel.set(about(5), Math.random() * 3, about(5)).multiplyScalar(0.4 + size).addScaledVector(v, 0.15 + 0.35 * Math.random());
-      this.chips.launch(this.pos, this.vel, 20, 0.03 + 0.09 * Math.random() ** 2, this.grit.setHex(0x9b958b).multiplyScalar(0.6 + 0.5 * Math.random()));
+      if (wood) this.splinters.launch(this.pos, this.vel, 24, 0.04 + 0.05 * size + 0.2 * size * Math.random() ** 2, this.grit.setHex(0xd2ac74).multiplyScalar(0.6 + 0.5 * Math.random()));
+      else this.chips.launch(this.pos, this.vel, 20, 0.018 + 0.03 * size + 0.13 * size * Math.random() ** 2, this.grit.setHex(0x9b958b).multiplyScalar(0.6 + 0.5 * Math.random()));
     }
     this.moving = true;
   }
@@ -409,6 +424,7 @@ export class Debris {
     for (const p of this.shards) if (p.update(steps, search, this.ground, this.obstacles, car)) this.moving = true;
     this.dice.update(dt);
     if (this.chips.update(steps, search, this.ground, this.obstacles, car)) this.moving = true;
+    if (this.splinters.update(steps, search, this.ground, this.obstacles, car)) this.moving = true;
     if (this.strips.update(steps, search, this.ground, this.obstacles, car)) this.moving = true;
   }
 }

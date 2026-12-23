@@ -1,18 +1,20 @@
 import * as THREE from 'three';
-import { Obstacle, type ObstacleSet } from '../physics/obstacles';
+import { loosened, Obstacle, type ObstacleSet } from '../physics/obstacles';
 import type { Post } from '../physics/post';
+import type { Rail } from '../physics/rail';
 import { Timber } from '../physics/timber';
+import type { Blow } from '../physics/vehicle';
 import type { Wall } from '../physics/wall';
 import { photo } from '../render/photo';
 import { chosenQuality, COST } from '../render/quality';
-import { drawn } from '../render/texture';
 import { noiseTexture } from './kit';
+import { Masonry } from './masonry';
 
 /** Something for the eyes and ears: `size` 0 to 1 */
-export interface Break { kind: 'glass' | 'concrete' | 'metal'; at: THREE.Vector3; v: THREE.Vector3; size: number }
+export interface Break { kind: 'glass' | 'concrete' | 'wood' | 'metal'; at: THREE.Vector3; v: THREE.Vector3; size: number }
 
-/** One part of a post, modelled standing on y = 0. Glass goes at the first real shock. */
-export interface PostPart { geometry: THREE.BufferGeometry; material: THREE.Material; glass?: boolean }
+/** One part of a post, modelled standing on y = 0. Glass goes at the first real shock, and a hat that rests on it comes off. */
+export interface PostPart { geometry: THREE.BufferGeometry; material: THREE.Material; glass?: boolean; hat?: boolean }
 
 export interface WallLook {
   skin: THREE.Material;
@@ -23,8 +25,10 @@ export interface WallLook {
   fit?: boolean;
 }
 
-interface Bent { post: Post; parts: PostPart[]; home: THREE.Matrix4; show: (on: boolean) => void; group?: THREE.Group; shape: number; wobble: number; age: number; glassGone: boolean; body?: Timber; base?: THREE.Matrix4 }
+interface Bent { post: Post; parts: PostPart[]; home: THREE.Matrix4; show: (on: boolean) => void; group?: THREE.Group; shape: number; wobble: number; age: number; glassGone: boolean; bare?: boolean; body?: Timber; base?: THREE.Matrix4 }
 interface Broken { wall: Wall; look: WallLook; show: (on: boolean) => void; seen: number; mesh?: THREE.Mesh }
+interface Fence { rail: Rail; geometry: THREE.BufferGeometry; material: THREE.Material; home: THREE.Matrix4; show: (on: boolean) => void; seen: number; mesh?: THREE.Mesh; body?: Obstacle }
+interface Hat { mesh: THREE.Mesh; body: Obstacle; base: THREE.Matrix4; hops: number }
 interface Chunk { body: Obstacle; shape: number; slot: number }
 
 const hash = (a: number, b: number, c = 0) => { const s = Math.sin(a * 127.1 + b * 311.7 + c * 74.7) * 43758.5453; return s - Math.floor(s); };
@@ -33,8 +37,13 @@ const about = (spread: number) => (Math.random() - 0.5) * spread;
 const [FOLD0, FOLD1] = [0.08, 0.62];
 /** Posts lying about at once */
 const MOST_TORN = 10;
+/** Panels of railing bent or lying about at once */
+const MOST_BENT = 40;
 const WHITE = new THREE.Color(1, 1, 1);
-const DARK = new THREE.Color(0x2b2925);
+const LIMESTONE = new THREE.Color(1.12, 1.06, 0.95);
+const DARK = new THREE.Color(0x4a4640);
+/** Bends in one crack */
+const STEPS = 6;
 
 /** The middle line of a post bent by `angle`, at height `s` along it: how far over, how high, and its slope there */
 function curve(s: number, angle: number) {
@@ -80,46 +89,6 @@ export function lump(seed: number) {
   return g.center().scale(1 / size.x, 1 / size.y, 1 / size.z);
 }
 
-/** Where a building was hit: a shallow crater in the render, with cracks running from it */
-function crater() {
-  return drawn(256, 256, (ctx) => {
-    ctx.translate(128, 128);
-    const ring = (r: number, rough: number, seed: number) => {
-      ctx.beginPath();
-      for (let i = 0; i <= 26; i++) {
-        const a = (i / 26) * Math.PI * 2;
-        const d = r * (1 - rough / 2 + rough * hash(i % 26, seed));
-        ctx.lineTo(Math.cos(a) * d, Math.sin(a) * d);
-      }
-    };
-    ctx.strokeStyle = 'rgba(38,34,30,0.75)';
-    for (let i = 0; i < 11; i++) {
-      let [a, r] = [(i / 11) * Math.PI * 2 + hash(i, 3), 46];
-      const end = 78 + 46 * hash(i, 7);
-      ctx.beginPath();
-      ctx.moveTo(Math.cos(a) * r, Math.sin(a) * r);
-      ctx.lineWidth = 1 + 1.6 * hash(i, 5);
-      for (let k = 0; r < end; k++) { r += 9; a += (hash(i, k, 2) - 0.5) * 0.28; ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r); }
-      ctx.stroke();
-    }
-    ring(74, 0.5, 1);
-    ctx.fillStyle = 'rgba(205,198,186,0.95)';
-    ctx.fill();
-    ring(62, 0.55, 2);
-    ctx.fillStyle = 'rgba(128,120,110,1)';
-    ctx.fill();
-    ctx.save();
-    ctx.clip();
-    for (let i = 0; i < 260; i++) {
-      const v = 70 + 90 * hash(i, 11);
-      ctx.fillStyle = `rgba(${v + 6},${v},${v - 6},0.7)`;
-      const s = 2 + 7 * hash(i, 12);
-      ctx.fillRect((hash(i, 13) - 0.5) * 140, (hash(i, 14) - 0.5) * 140, s, s * 0.7);
-    }
-    ctx.restore();
-  });
-}
-
 /** Everything on a map that bends, crumbles or shatters. The map starts over with `reset`. */
 export class Breakage {
   readonly group = new THREE.Group();
@@ -135,11 +104,12 @@ export class Breakage {
   private readonly free: number[][];
   private readonly raw: THREE.MeshStandardMaterial;
   private readonly crack = new THREE.MeshBasicMaterial({ color: DARK, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2 });
-  private readonly scars: THREE.InstancedMesh;
-  private scarred = 0;
+  private readonly fences: Fence[] = [];
+  private bent: Fence[] = [];
+  private hats: Hat[] = [];
+  private readonly masonry = new Masonry((on, at, normal, kJ) => this.spall(on, at, normal, kJ));
   private readonly most = COST[chosenQuality()].rubble;
   private readonly m = new THREE.Matrix4();
-  private readonly q = new THREE.Quaternion();
   private readonly v = new THREE.Vector3();
   private readonly w = new THREE.Vector3();
   private readonly size = new THREE.Vector3();
@@ -158,10 +128,7 @@ export class Breakage {
       return mesh;
     });
     this.free = this.lumps.map(() => []);
-    this.scars = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshStandardMaterial({ map: crater(), roughness: 1, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4 }), 32);
-    this.scars.frustumCulled = false;
-    this.scars.receiveShadow = true;
-    this.group.add(...this.lumps, this.scars);
+    this.group.add(...this.lumps, this.masonry.mesh);
     this.empty();
   }
 
@@ -174,8 +141,39 @@ export class Breakage {
     this.walls.push({ wall, look, show, seen: 0 });
   }
 
+  /** A panel of railings, modelled like a post, its length along z */
+  rail(rail: Rail, geometry: THREE.BufferGeometry, material: THREE.Material, home: THREE.Matrix4, show: (on: boolean) => void) {
+    this.fences.push({ rail, geometry, material, home, show, seen: 0 });
+  }
+
+  /** What the car has just done to something fixed */
+  feed(b: Blow) {
+    this.masonry.feed(b);
+  }
+
   update(dt: number) {
     this.moving = false;
+    this.masonry.update(dt);
+    for (let i = 0; i < this.fences.length; i++) {
+      const f = this.fences[i];
+      if (f.rail.version !== f.seen || (f.rail.broken && !f.body)) this.fold(f);
+    }
+    for (const f of this.bent) if (f.body?.awake) {
+      this.moving = true;
+      f.mesh!.matrix.compose(f.body.position, f.body.rotation, this.size.set(1, 1, 1)).multiply(this.m.makeTranslation(-0.35 * f.rail.dent, -f.rail.hy, 0));
+      f.mesh!.matrixWorldNeedsUpdate = true;
+    }
+    for (const h of this.hats) if (h.body.awake) {
+      this.moving = true;
+      // It cannot stand on its tip
+      const { rotation: r, velocity, spin } = h.body;
+      if (r.x * r.x + r.z * r.z > 0.75 && velocity.lengthSq() < 0.3 && h.hops++ < 5) {
+        velocity.y = 1.3;
+        spin.set(about(9), 0, 7);
+      }
+      h.mesh.matrix.compose(h.body.position, h.body.rotation, this.size.set(1, 1, 1)).multiply(h.base);
+      h.mesh.matrixWorldNeedsUpdate = true;
+    }
     for (let i = 0; i < this.posts.length; i++) {
       const b = this.posts[i];
       if (b.post.stirred || b.group) this.sway(b, dt);
@@ -234,6 +232,7 @@ export class Breakage {
     }
     b.age += dt;
     const shake = b.wobble * Math.exp(-b.age * 1.6);
+    if (b.glassGone && !b.bare) this.doff(b);
     const angle = post.angle + (shake > 0.0004 ? shake * Math.sin(b.age * 19) : 0);
     if (post.broken) return this.fell(b);
     if (angle === b.shape) return;
@@ -253,15 +252,59 @@ export class Breakage {
     way.normalize().transformDirection(this.m.copy(b.home).invert());
     b.parts.forEach((p, i) => {
       const mesh = b.group!.children[i] as THREE.Mesh;
-      mesh.visible = !(p.glass && b.glassGone);
+      mesh.visible = !((p.glass || p.hat) && b.glassGone);
       if (mesh.visible) bend(p.geometry, mesh.geometry, angle, way.x, way.z);
     });
+  }
+
+  /** Nothing holds the hat of a lantern up once its panes are gone */
+  private doff(b: Bent) {
+    b.bare = true;
+    b.shape = NaN;
+    const { post } = b;
+    for (const p of b.parts) if (p.hat) {
+      const g = p.geometry;
+      if (!g.boundingBox) g.computeBoundingBox();
+      const middle = g.boundingBox!.getCenter(new THREE.Vector3());
+      const half = g.boundingBox!.getSize(new THREE.Vector3()).multiplyScalar(0.5);
+      // The middle of the hat, wherever the post has got to by now
+      const [over, up, a] = curve(middle.y, post.angle);
+      const way = this.v.copy(post.lean).setY(0);
+      if (way.lengthSq() > 1e-8) way.normalize();
+      const at = new THREE.Vector3().setFromMatrixPosition(b.home).addScaledVector(way, over);
+      at.y += up;
+      const body = new Obstacle({ kind: 'box', half }, at, { mass: 6 });
+      body.rotation.setFromAxisAngle(this.w.set(way.z, 0, -way.x), a);
+      if (a < 1e-4) body.rotation.identity();
+      body.syncTransform();
+      body.velocity.copy(way).multiplyScalar(1 + 3 * a);
+      body.velocity.x += about(0.8);
+      body.velocity.z += about(0.8);
+      body.spin.set(way.z * 3 + about(3), about(4), -way.x * 3 + about(3));
+      body.awake = true;
+      this.obstacles.add(body);
+      const mesh = new THREE.Mesh(g, p.material);
+      mesh.castShadow = mesh.receiveShadow = true;
+      mesh.matrixAutoUpdate = false;
+      this.group.add(mesh);
+      this.hats.push({ mesh, body, base: new THREE.Matrix4().makeTranslation(-middle.x, -middle.y, -middle.z), hops: 0 });
+      if (this.hats.length > MOST_TORN * 2) this.lose(this.hats.shift()!);
+    }
+  }
+
+  private lose(h: Hat) {
+    this.obstacles.remove(h.body);
+    this.group.remove(h.mesh);
   }
 
   /** Torn off its foot: from now on a loose, bent pole that the car can hit again */
   private fell(b: Bent) {
     const { post } = b;
     const hit = post.broken!;
+    if (!b.glassGone && b.parts.some((p) => p.glass)) {
+      b.glassGone = true;
+      this.doff(b);
+    }
     this.form(b, post.angle);
     const way = this.v.copy(post.lean).setY(0).normalize().clone();
     const foot = new THREE.Vector3().setFromMatrixPosition(b.home);
@@ -301,6 +344,53 @@ export class Breakage {
     b.show(true);
   }
 
+  // --- Railings
+
+  private fold(f: Fence) {
+    const { rail } = f;
+    if (!f.mesh) {
+      f.show(false);
+      f.mesh = new THREE.Mesh(f.geometry.clone(), f.material);
+      f.mesh.castShadow = f.mesh.receiveShadow = true;
+      f.mesh.matrixAutoUpdate = false;
+      f.mesh.matrix.copy(f.home);
+      this.group.add(f.mesh);
+      this.bent.push(f);
+      this.events.push({ kind: 'metal', at: rail.position, v: rail.velocity, size: Math.min(0.7, rail.jolt / 1.5e5) });
+      if (this.bent.length > MOST_BENT) {
+        const old = this.bent.shift()!;
+        if (old.body) this.obstacles.remove(old.body);
+        this.group.remove(old.mesh!);
+      }
+    }
+    this.moving = true;
+    if (f.seen !== rail.version) {
+      f.seen = rail.version;
+      const [p, q] = [f.geometry.attributes.position, f.mesh.geometry.attributes.position];
+      for (let i = 0; i < p.count; i++) {
+        const [x, y, z] = [p.getX(i), p.getY(i), p.getZ(i)];
+        const s = rail.shift(z, y);
+        // It gets no longer by folding, and bars bow a little each their own way
+        const own = s * 0.12 * (hash(Math.round(z * 8), 3) - 0.5);
+        q.setXYZ(i, x + s, y - Math.min(y, (0.32 * s * s) / Math.max(0.3, y)), z + own);
+      }
+      q.needsUpdate = true;
+      f.mesh.geometry.computeVertexNormals();
+      f.mesh.geometry.computeBoundingSphere();
+    }
+    if (!rail.broken || f.body) return;
+    const half = rail.extent.clone();
+    half.x = Math.max(0.06, Math.abs(rail.dent) * 0.35);
+    // Its box reaches from the frame to the deepest of the dent
+    const [sin, cos] = [Math.sin(rail.heading), Math.cos(rail.heading)];
+    const middle = this.v.copy(rail.position).add(this.w.set(cos, 0, -sin).multiplyScalar(0.35 * rail.dent));
+    f.body = loosened(middle.clone(), rail.heading, half, rail.weight, rail.broken);
+    // Nothing holds it upright any more
+    f.body.spin.addScaledVector(this.w.set(sin, 0, cos), -3.2 * Math.sign(rail.dent));
+    this.obstacles.add(f.body);
+    this.events.push({ kind: 'metal', at: rail.position, v: rail.broken, size: 0.8 });
+  }
+
   // --- Walls
 
   private crumble(b: Broken) {
@@ -315,6 +405,7 @@ export class Breakage {
     b.seen = wall.version;
     b.mesh.geometry.dispose();
     b.mesh.geometry = ruin(wall, look);
+    this.masonry.prune(wall);
     this.moving = true;
     if (!wall.out.length) return;
 
@@ -323,10 +414,11 @@ export class Breakage {
     const from = new THREE.Vector3();
     const heading = Math.atan2(wall.b[0] - wall.a[0], wall.b[1] - wall.a[1]);
     let hits = 0;
-    for (const { lump: { i, j, k }, hit, by } of wall.out) {
+    for (const { lump: { i, j, k }, hit, by, kJ } of wall.out) {
       wall.place((i + 0.5) / cols, (j + 0.5) / rows, (k + 0.5) / layers, from);
       if (hit) hits++;
-      const pieces = hit ? [0.8, 0.5] : [0.92];
+      // A light blow leaves gravel, a hard one throws whole blocks
+      const pieces = !hit ? [0.92] : kJ < 20 ? [0.42, 0.34, 0.26] : kJ < 60 ? [0.62, 0.42] : kJ < 150 ? [0.82, 0.4] : [0.96];
       for (const s of pieces) {
         const size = this.size.set(dz * s * (0.75 + 0.25 * Math.random()), dy * s * (0.8 + 0.2 * Math.random()), dx * s * (0.8 + 0.2 * Math.random()));
         this.w.copy(by).setY(0);
@@ -386,33 +478,40 @@ export class Breakage {
     this.free[c.shape].push(c.slot);
   }
 
-  // --- Houses
+  // --- Stone that stands
 
-  /** Leave a mark on a wall that holds: plaster and stone come off where it was hit */
-  scar(o: Obstacle, point: THREE.Vector3, strength: number) {
-    const normal = this.w;
-    const depth = o.probe(point, normal);
-    if (depth <= 0 || depth > 0.6 || Math.abs(normal.y) > 0.3) return false;
-    // Not beyond the end of the wall
-    const [sx, sz] = [-normal.z, normal.x];
-    const heading = 2 * Math.atan2(o.rotation.y, o.rotation.w);
-    const long = Math.abs(sx * Math.sin(heading) + sz * Math.cos(heading)) > 0.7 ? o.hz : o.hx;
-    const off = Math.abs((point.x - o.position.x) * sx + (point.z - o.position.z) * sz);
-    const size = Math.min(0.7 + 1.1 * strength, (long - off) * 2);
-    if (size < 0.3) return true;
-    const at = point.clone().addScaledVector(normal, depth + 0.012);
-    this.q.setFromUnitVectors(new THREE.Vector3(0, 0, 1), normal).multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), Math.random() * 6.28));
-    this.scars.setMatrixAt(this.scarred++ % 32, this.m.compose(at, this.q, this.size.setScalar(size)));
-    this.scars.count = Math.min(32, this.scarred);
-    this.scars.visible = true;
-    this.scars.instanceMatrix.needsUpdate = true;
-    return true;
+  /** What a blow of so many kJ knocks out of a wall */
+  private spall(on: Obstacle, at: THREE.Vector3, normal: THREE.Vector3, kJ: number) {
+    if (kJ < 0.4) return;
+    const size = Math.min(1, Math.cbrt(kJ) / 8);
+    this.events.push({ kind: 'concrete', at: at.clone().addScaledVector(normal, 0.05), v: normal.clone().multiplyScalar(1 + 3 * size), size });
+    // Walls that give way throw out their own lumps
+    if (on.yields || kJ < 18) return;
+    const big = Math.min(0.5, 0.065 * Math.cbrt(kJ));
+    const n = Math.min(6, Math.round(1 + kJ / 50));
+    for (let i = 0; i < n; i++) {
+      const s = big * (i ? 0.45 + 0.4 * Math.random() : 1);
+      // Out to the sides, as the car stands in front
+      const side = (i % 2 ? 1 : -1) * (0.95 + 0.25 * Math.random());
+      this.v.copy(at).addScaledVector(normal, s * 0.7 + 0.05);
+      this.v.x -= normal.z * side;
+      this.v.z += normal.x * side;
+      this.v.y += Math.random() * 0.4;
+      this.w.copy(normal).multiplyScalar(0.6 + 2 * size * Math.random());
+      const out = Math.sign(side) * (0.4 + 2.5 * size * Math.random());
+      this.w.x -= normal.z * out;
+      this.w.z += normal.x * out;
+      this.w.y = 1.5 * size * Math.random();
+      this.scatter(this.v, this.size.set(s * (0.5 + 0.4 * Math.random()), s * (0.6 + 0.4 * Math.random()), s), this.w, Math.random() * 6.28, 6, LIMESTONE);
+    }
   }
 
   private empty() {
-    for (const mesh of [...this.lumps, this.scars]) { mesh.count = 0; mesh.visible = false; }
+    for (const mesh of this.lumps) { mesh.count = 0; mesh.visible = false; }
+    this.masonry.clear();
+    for (const h of this.hats) this.lose(h);
+    this.hats = [];
     for (const f of this.free) f.length = 0;
-    this.scarred = 0;
     this.chunks.length = 0;
     this.torn = [];
     this.events.length = 0;
@@ -423,7 +522,7 @@ export class Breakage {
     for (const b of this.posts) {
       if (b.group || b.body) this.straighten(b);
       b.body = b.base = undefined;
-      b.glassGone = false;
+      b.glassGone = b.bare = false;
       b.wobble = b.age = 0;
     }
     for (const b of this.walls) {
@@ -434,15 +533,25 @@ export class Breakage {
       b.mesh = undefined;
       b.show(true);
     }
+    for (const f of this.fences) {
+      f.seen = 0;
+      f.body = undefined;
+      if (!f.mesh) continue;
+      this.group.remove(f.mesh);
+      f.mesh.geometry.dispose();
+      f.mesh = undefined;
+      f.show(true);
+    }
+    this.bent = [];
     this.empty();
   }
 
   dispose() {
     this.reset();
-    for (const mesh of [...this.lumps, this.scars]) mesh.geometry.dispose();
-    (this.scars.material as THREE.MeshStandardMaterial).map!.dispose();
+    for (const mesh of this.lumps) mesh.geometry.dispose();
+    this.masonry.dispose();
     this.raw.map!.dispose();
-    for (const mat of [this.raw, this.crack, this.scars.material, this.lumps[0].material]) (mat as THREE.Material).dispose();
+    for (const mat of [this.raw, this.crack, this.lumps[0].material]) (mat as THREE.Material).dispose();
   }
 }
 
@@ -487,16 +596,23 @@ export function ruin(wall: Wall, look: WallLook) {
   const [ox, oz] = [(wall.b[1] - wall.a[1]) / long, -(wall.b[0] - wall.a[0]) / long];
   /** A dark, uneven line on the face, from one corner to the next */
   const crack = (a: C, b: C, side: number, wide: number, seed: number) => {
-    const at = [a.p, [0, 1, 2].map((n) => (a.p[n] + b.p[n]) / 2 + (hash(seed, n + 20) - 0.5) * (n === 1 ? 0.12 : 0)), b.p];
-    for (let s = 0; s < 2; s++) {
+    const span = Math.hypot(b.p[0] - a.p[0], b.p[1] - a.p[1], b.p[2] - a.p[2]) || 1;
+    // It wanders on its way, within the face
+    const [dy, dl] = [(b.p[1] - a.p[1]) / span, ((b.p[2] - a.p[2]) * ox - (b.p[0] - a.p[0]) * oz) / span];
+    const at = Array.from({ length: STEPS + 1 }, (_, s) => {
+      const f = s / STEPS;
+      const off = s && s < STEPS ? (hash(seed, s + 20) - 0.5) * 0.26 * span * (s % 2 ? 1 : 0.6) : 0;
+      return [a.p[0] + (b.p[0] - a.p[0]) * f + oz * dy * off, a.p[1] + (b.p[1] - a.p[1]) * f + dl * off, a.p[2] + (b.p[2] - a.p[2]) * f - ox * dy * off];
+    });
+    const width = at.map((_, s) => wide * (0.3 + 0.9 * hash(seed, s + 40)));
+    for (let s = 0; s < STEPS; s++) {
       const [p, q] = [at[s], at[s + 1]];
       const [lx, ly, lz] = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
       // Across it, on the face
       const [nx, ny, nz] = [ly * oz, lz * ox - lx * oz, -ly * ox];
       const l = Math.hypot(nx, ny, nz) || 1;
-      const width = [wide * (s ? 1 : 0.35), wide * (s ? 0.35 : 1)];
       const e = (o: number[], f: number) => ({ p: [o[0] + (nx / l) * f + ox * side * 0.004, o[1] + (ny / l) * f, o[2] + (nz / l) * f + oz * side * 0.004], t: [0, 0] });
-      const quad = [e(p, -width[0]), e(q, -width[1]), e(q, width[1]), e(p, width[0])];
+      const quad = [e(p, -width[s]), e(q, -width[s + 1]), e(q, width[s + 1]), e(p, width[s])];
       tri(3, side > 0 ? [quad[0], quad[1], quad[2], quad[0], quad[2], quad[3]] : [quad[0], quad[2], quad[1], quad[0], quad[3], quad[2]], WHITE);
     }
   };
@@ -527,7 +643,7 @@ export function ruin(wall: Wall, look: WallLook) {
     if (harm < 0.2) continue;
     for (const [side, face, shown] of [[1, right, k === layers - 1], [-1, left, k === 0]] as const) if (shown) {
       const q = face();
-      for (let e = 0; e < 4; e++) if (hash(seed, e, side) < harm + 0.3) crack(q[e], q[(e + 1) % 4], side, 0.003 + 0.009 * harm, seed * 7 + e);
+      for (let e = 0; e < 4; e++) if (hash(seed, e, side) < harm + 0.3) crack(q[e], q[(e + 1) % 4], side, 0.001 + 0.0055 * harm ** 1.5, seed * 7 + e);
     }
   }
   const g = new THREE.BufferGeometry();

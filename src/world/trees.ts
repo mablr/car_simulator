@@ -1,6 +1,9 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Obstacle, ObstacleSet } from '../physics/obstacles';
+import type { Blow } from '../physics/vehicle';
+import { CRATER, Marks, stage } from '../render/wounds';
+import type { Break } from './breakage';
 import { type Limb, Timber, type Wood } from '../physics/timber';
 import { barkMaterial, leafMaterial, piecesDepth, TREE_FOCUS, WIND_TIME } from '../render/foliage';
 import { chosenQuality } from '../render/quality';
@@ -39,6 +42,10 @@ interface Tree extends Planted {
 
 /** How far the top is out of place, m, how fast that changes, and how much the limbs rattle */
 interface Shake { x: number; z: number; vx: number; vz: number; rattle: number; last: number }
+
+/** Bark and wood knocked off a trunk. `kJ` is all it has taken there, `fresh` what has not yet thrown out chips. */
+interface Gash { t: Tree; m: THREE.Matrix4; at: THREE.Vector3; way: THREE.Vector3; kJ: number; fresh: number; quiet: number; age: number; slot: number }
+const GASHES = 24;
 
 interface Square {
   x0: number; x1: number; z0: number; z1: number;
@@ -104,6 +111,12 @@ export class Trees {
   stirring = false;
   /** How hard a tree has just cracked or hit the ground, 0 to 1. Whoever makes the noise sets it back. */
   thud = 0;
+  /** Bits of wood that have come off since somebody last emptied the list */
+  readonly chips: Break[] = [];
+  private readonly gashes = new Marks(sleeve(), true, GASHES);
+  private hurt: Gash[] = [];
+  private nextGash = 0;
+  private readonly byTrunk = new Map<Obstacle, Tree>();
   private readonly shapes: TreeShape[];
   private readonly trees: Tree[] = [];
   private readonly squares: Square[] = [];
@@ -134,6 +147,7 @@ export class Trees {
 
   constructor(planted: Planted[], private readonly obstacles: ObstacleSet, private readonly ground: (x: number, z: number) => number, widest: number) {
     this.shapes = treeShapes();
+    this.group.add(this.gashes.mesh);
     const keep = <T extends THREE.BufferGeometry>(g: T) => (this.geometries.push(g), g);
     const leaf = { full: leafMaterial('full'), light: leafMaterial('light'), far: leafMaterial('far'), felled: leafMaterial('felled') };
     const bark = { full: barkMaterial('full', this.bark), light: barkMaterial('light', this.bark), felled: barkMaterial('felled', this.bark) };
@@ -159,6 +173,7 @@ export class Trees {
         bark: [new THREE.Color(1.12, 1.08, 0.95), new THREE.Color(0.86, 0.82, 0.76), new THREE.Color(0.95, 0.93, 0.9), new THREE.Color(1.02, 1.04, 1.03), new THREE.Color(1.22, 1.16, 1.04)][kind].multiplyScalar(0.85 + luck(7) * 0.25),
       };
       this.trees.push(tree);
+      if (p.obstacle) this.byTrunk.set(p.obstacle, tree);
       const key = `${Math.floor(x / SQUARE)}/${Math.floor(z / SQUARE)}`;
       (squares.get(key) ?? squares.set(key, []).get(key)!).push(tree);
     });
@@ -382,11 +397,74 @@ export class Trees {
       this.bend(t);
     }
 
+    this.splinter(dt);
     this.stirring = false;
     for (const f of this.down) this.follow(f, velocity, dt);
     for (const f of this.torn) this.follow(f, velocity, dt);
     this.settle(dt);
     if (this.bitsAlive) this.blow(dt);
+  }
+
+  /** A blow against a trunk scrapes the bark, then strips it, then bites into the wood. @returns whether it hit a tree */
+  bruise(b: Blow) {
+    const t = this.byTrunk.get(b.on);
+    if (!t) return false;
+    const kJ = b.work / 1000;
+    if (kJ < 0.02 || b.push <= 0 || t.down) return true;
+    const at = this.v.copy(b.at).divideScalar(b.push);
+    const way = this.w.copy(b.normal).setY(0).normalize();
+    let g = this.hurt.find((o) => o.t === t && o.way.dot(way) > 0.6);
+    if (!g) {
+      const slot = this.nextGash++ % GASHES;
+      this.hurt = this.hurt.filter((o) => o.slot !== slot);
+      this.hurt.push((g = { t, m: new THREE.Matrix4(), at: at.clone(), way: way.clone(), kJ: 0, fresh: 0, quiet: 0, age: 0, slot }));
+    }
+    g.kJ += kJ;
+    g.fresh += kJ;
+    g.quiet = 0;
+    const share = Math.min(1, kJ / g.kJ);
+    g.at.lerp(at, share);
+    g.way.lerp(way, share).normalize();
+    this.gash(g);
+    return true;
+  }
+
+  private gash(g: Gash) {
+    const { t } = g;
+    const s = this.shapes[t.shape];
+    const { path, r0, r1 } = s.trunk;
+    const [wide, tall] = [t.radius / s.spread, t.height / s.height];
+    const cell = stage(g.kJ);
+    const high = Math.min(1.9, Math.max(0.26, 0.24 * Math.cbrt(g.kJ)));
+    const middle = Math.max(g.at.y - t.y, high * 0.46);
+    // The trunk as it is drawn at that height
+    const y = middle / tall;
+    let k = 1;
+    while (k < path.length - 1 && path[k].y < y) k++;
+    const f = (y - path[k - 1].y) / (path[k].y - path[k - 1].y);
+    const core = path[k - 1].clone().lerp(path[k], f).setY(y).applyMatrix4(t.matrix);
+    // Its roots spread it at the foot, more to some sides than to others
+    const [sin, cos] = [t.matrix.elements[8] / wide, t.matrix.elements[0] / wide];
+    const a = Math.atan2(-(g.way.x * sin + g.way.z * cos), g.way.x * cos - g.way.z * sin);
+    const bulge = Math.max(...[-0.5, 0, 0.5].map((o) => 0.75 + 0.45 * Math.sin((a + o) * 5 + 1)));
+    const ring = (n: number) => (r0 + ((r1 - r0) * n) / (path.length - 1)) * (1 + 0.55 * Math.max(0, 1 - (path[n].y - path[0].y) / (r0 * 5)) ** 2 * bulge);
+    const r = (ring(k - 1) + (ring(k) - ring(k - 1)) * f) * wide * 1.02 + 0.004;
+    g.m.makeBasis(new THREE.Vector3(g.way.z, 0, -g.way.x), UP, g.way).scale(this.w.set(r, high, r)).setPosition(core);
+    this.gashes.set(g.slot, cell === CRATER ? CRATER + (g.slot % 2) : cell, g.m);
+  }
+
+  private splinter(dt: number) {
+    for (const g of this.hurt) if (g.fresh) {
+      g.quiet += dt;
+      g.age += dt;
+      if (g.quiet < 0.05 && g.age < 0.15) continue;
+      const size = Math.min(1, Math.cbrt(g.fresh) / 8);
+      if (g.fresh > 0.8) this.chips.push({ kind: 'wood', at: g.at.clone().addScaledVector(g.way, 0.1), v: g.way.clone().multiplyScalar(1 + 3 * size), size: size * 0.8 });
+      g.fresh = g.age = 0;
+      // The wood that is gone no longer holds: the next blow finds a weaker tree
+      const o = g.t.obstacle!;
+      o.wear = Math.min(0.5, (0.5 * g.kJ) / (o.breakForce * 0.0002));
+    }
   }
 
   /** The car ploughs through a shrub */
@@ -539,6 +617,9 @@ export class Trees {
   private place(f: Piece) {
     const { tree: t } = f;
     this.pose(t, f.slot, this.whereabouts(f, this.m));
+    if (f.stump !== -2) for (const g of this.hurt) if (g.t === t) {
+      this.gashes.set(g.slot, this.gashes.cellOf(g.slot), this.m2.copy(t.matrix).invert().premultiply(this.m).multiply(g.m));
+    }
     if (f.plate < 0) return;
     const s = this.shapes[t.shape];
     const r = Math.max(trunkRadius(t.height, t.palm), s.trunk.r0 * (t.radius / s.spread)) * 5.2;
@@ -660,6 +741,7 @@ export class Trees {
   }
 
   private clear(f: Piece) {
+    if (f.stump !== -2) this.hurt = this.hurt.filter((g) => g.t !== f.tree || void this.gashes.hide(g.slot));
     const set = this.fallen[f.tree.shape];
     for (const slot of [f.slot, f.stump]) if (slot >= 0) {
       set.taken[slot] = false;
@@ -678,6 +760,9 @@ export class Trees {
   reset() {
     for (const f of [...this.down, ...this.torn]) this.clear(f);
     this.down.length = this.torn.length = 0;
+    this.hurt = [];
+    this.chips.length = this.nextGash = 0;
+    this.gashes.clear();
     for (const t of this.trees) {
       if (t.obstacle) t.obstacle.jolt = 0;
       if (t.down) { t.down = false; this.show(t); }
@@ -695,8 +780,14 @@ export class Trees {
     for (const g of this.geometries) g.dispose();
     for (const m of this.materials) m.dispose();
     this.bark.dispose();
+    this.gashes.dispose();
     this.group.traverse((o) => { if (o instanceof THREE.InstancedMesh) o.dispose(); });
   }
+}
+
+/** The side of a trunk that faces +z, radius 1 and height 1 */
+function sleeve() {
+  return new THREE.CylinderGeometry(1, 1, 1, 14, 1, true, -1.35, 2.7);
 }
 
 const paintWith = (g: THREE.BufferGeometry, shade: (x: number, y: number, z: number) => number[], size: number) => {

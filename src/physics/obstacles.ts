@@ -34,6 +34,10 @@ export class Obstacle {
   heft: number;
   /** Fixed, but wants to hear of every push through `pushScalar`, as it bends or crumbles */
   readonly yields: boolean = false;
+  /** How high the masonry that is seen stands, world; 0 = not of stone */
+  stone = 0;
+  /** What earlier blows have taken from its strength, 0 to 1 */
+  wear = 0;
   /** Has shop windows */
   glazed = false;
   private _awake = false;
@@ -230,6 +234,7 @@ export class Obstacle {
     this.velocity.set(0, 0, 0);
     this.spin.set(0, 0, 0);
     this.broken = null;
+    this.wear = 0;
     this.jolt = 0;
     this.quiet = 0;
     this.awake = false;
@@ -410,7 +415,7 @@ export class Obstacle {
    */
   struck(load: number, by: Vector3, _dt: number): number {
     if (load > this.jolt) this.jolt = load;
-    if (load > this.breakForce) this.broken = by.clone();
+    if (load > this.breakForce * (1 - this.wear)) this.broken = by.clone();
     return 0;
   }
 
@@ -428,6 +433,9 @@ export class Obstacle {
       sx * ry - sy * rx + this.velocity.z,
     );
   }
+
+  /** The energy of the push that comes next, J. Only for things that crumble. */
+  take(_joules: number) {}
 
   push(force: Vector3, point: Vector3, dt: number) {
     this.pushScalar(force.x, force.y, force.z, point.x, point.y, point.z, dt);
