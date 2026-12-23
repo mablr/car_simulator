@@ -213,4 +213,9 @@ export class Deformer {
       geometry.index!.needsUpdate = true;
     }
   }
+
+  /** Release retained skin references when disposing a CarModel. */
+  dispose() {
+    this.skins.length = 0;
+  }
 }
