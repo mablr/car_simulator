@@ -257,15 +257,19 @@ export class Driver {
     const v = Math.max(local.z, 0);
     const wheelbase = front.z - rear.z;
     const mode = car.driveMode;
+    const onDirt = car.surfaceKind === 'dirt';
     const latG = mode === 'drift' ? 12.0 : 10.8;
-    const slipMargin = mode === 'drift' ? 1.45 : 1.12;
+    const baseSlipMargin = mode === 'drift' ? 1.45 : 1.12;
+    const slipMargin = onDirt ? baseSlipMargin * 1.45 : baseSlipMargin;
     const limit = Math.min(steering.maxAngle, Math.atan((wheelbase * latG) / Math.max(v * v, 1)) + front.tire.peakSlipY * slipMargin);
     const slideBlend = smoothstep(3, 9, v);
     const slide = slideBlend > 0 ? clamp(Math.atan2(local.x, Math.max(local.z, 1)), -0.65, 0.65) * slideBlend : 0;
-    const counterGain = mode === 'drift' ? 0.48 : mode === 'pro' ? 0.14 : 0.32;
+    const baseCounter = mode === 'drift' ? 0.48 : mode === 'pro' ? 0.14 : 0.32;
+    const counterGain = onDirt ? Math.min(baseCounter + 0.12, 0.58) : baseCounter;
     const target = clamp((input * limit + slide * counterGain) / steering.maxAngle, -1, 1);
     const returning = Math.abs(target) < Math.abs(controls.steer) || target * controls.steer < 0;
-    const rate = (analog ? 10 : returning ? 7.6 : 4.6) / (1 + v * 0.008);
+    const baseRate = onDirt ? (analog ? 9.5 : returning ? 8.2 : 3.9) : analog ? 10 : returning ? 7.6 : 4.6;
+    const rate = baseRate / (1 + v * 0.008);
     controls.steer = approach(controls.steer, target, rate * dt);
   }
 }
