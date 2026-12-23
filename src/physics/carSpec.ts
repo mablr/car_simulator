@@ -237,7 +237,7 @@ export const ALPINE_A110: CarSpec = {
     clutchCapacity: 520,
     shiftTime: 0.1,
     dualClutch: true,
-    // An open differential: only its own friction. Stability control brakes a spinning wheel.
+    // An open differential: only its own friction. Traction control brakes a spinning wheel.
     lsdPreload: 20,
     lsdRampPower: 0.06,
     lsdRampCoast: 0.06,

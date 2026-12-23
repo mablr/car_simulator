@@ -89,9 +89,9 @@ export class Vehicle {
 
   readonly wheels: Wheel[];
   readonly drivetrain: Drivetrain;
-  readonly abs = new Abs();
-  readonly tc = new TractionControl();
-  readonly esc = new StabilityControl();
+  readonly abs: Abs;
+  readonly tc: TractionControl;
+  readonly esc: StabilityControl;
   absEnabled = true;
   /** Traction and stability control */
   tcEnabled = true;
@@ -160,6 +160,9 @@ export class Vehicle {
 
   constructor(readonly spec: CarSpec, public ground: Ground, public obstacles = new ObstacleSet()) {
     const { front, rear } = spec;
+    this.abs = new Abs(spec);
+    this.tc = new TractionControl(spec);
+    this.esc = new StabilityControl(spec);
     this.unsprungMass = 2 * (front.unsprungMass + rear.unsprungMass);
     this.sprungMass = spec.mass - this.unsprungMass;
     const wheelbase = front.z - rear.z;
@@ -264,7 +267,9 @@ export class Vehicle {
     this.sinceSearch = 0;
     this.nearby.length = 0;
     this.drivetrain.reset();
-    this.tc.factor = this.esc.throttle = 1;
+    this.abs.reset();
+    this.tc.reset();
+    this.esc.reset();
   }
 
   /** Advance by a frame's worth of time in fixed 1 ms steps. */
@@ -321,6 +326,7 @@ export class Vehicle {
     }
 
     // Forces along the suspension axis on each wheel, resolved after the body accelerates.
+    let footing = 0;
     const wheelForce = this._wheelForce;
     const roadTorque = this._roadTorque;
     const axles = this._axles;
@@ -446,6 +452,7 @@ export class Vehicle {
       pack[3] = this.wheelSpeeds[index];
       pack[4] = inclination;
       pack[5] = g.grip * (1 - tire.flat * (0.6 - 0.15 * harm.carcass));
+      footing += g.grip;
       pack[6] = g.drag;
       pack[7] = harm.carcass;
       pack[8] = g.kind === 'grass' ? 0.15 : g.grip;
@@ -508,37 +515,33 @@ export class Vehicle {
     }
 
     // --- Brakes, engine and drivetrain
-    const braking = controls.brake > 0.02;
+    const { engine } = this.drivetrain;
+    const governor = spec.topSpeed ? clamp((spec.topSpeed + 1 - vbz) / 1.5, 0, 1) : 1;
+    const pedal = controls.throttle * governor;
     const absVbz = vbz < 0 ? -vbz : vbz;
-    pack[0] = absVbz;
-    pack[1] = dt;
-    this.abs.updatePacked(this.absEnabled, braking, this.tires, pack);
-
     pack[0] = vbz;
     pack[1] = dt;
     pack[2] = angY;
     pack[3] = Math.atan2(vbx, absVbz);
     pack[4] = (wheels[0].steerAngle + wheels[1].steerAngle) * 0.5;
-    pack[5] = spec.front.z - spec.rear.z;
-    this.esc.updatePacked(this.tcEnabled, pack);
+    pack[5] = footing * 0.25;
+    this.esc.update(this.tcEnabled, pack);
+    pack[0] = absVbz;
+    const ratio = this.drivetrain.ratio();
+    const clutch = this.drivetrain.clutchEngagement;
+    this.tc.update(this.tcEnabled, pedal, this.tires, ratio, engine.fullThrottleTorque(engine.rpm), clutch, pack);
+    this.abs.update(this.absEnabled, controls.brake, this.tires, this.esc, this.tc, 0.5 * clutch * ratio * ratio * spec.engine.inertia, pack);
 
     const brakeTorque = this._brakeTorque;
     const before = this._before;
     const ws = this.wheelSpeeds;
     for (let i = 0; i < 4; i++) {
       const dmg = this.damage.wheels[i];
-      const axle = wheels[i].axle;
-      brakeTorque[i] =
-        (dmg.lost ? 40 : dmg.rub) +
-        this.esc.brakes[i] +
-        controls.brake * axle.brakeTorque * this.abs.pressure[i] +
-        controls.handbrake * axle.handbrakeTorque;
+      brakeTorque[i] = (dmg.lost ? 40 : dmg.rub) + this.abs.torque[i] + controls.handbrake * wheels[i].axle.handbrakeTorque;
       before[i] = ws[i];
     }
-    const engineSpeedBefore = this.drivetrain.engine.omega;
-    const governor = spec.topSpeed ? clamp((spec.topSpeed + 1 - vbz) / 1.5, 0, 1) : 1;
-    this.tc.updatePacked(this.tcEnabled, this.tires, pack);
-    const throttle = controls.throttle * governor * this.esc.throttle * this.tc.factor;
+    const engineSpeedBefore = engine.omega;
+    const throttle = Math.min(pedal * this.esc.throttle, this.tc.limit);
     pack[0] = this.drivetrain.engine.charge;
     pack[1] = dt;
     this.damage.updatePacked(pack);
@@ -712,7 +715,9 @@ export class Vehicle {
     wheel.travel = wheel.travelRate = wheel.load = 0;
     wheel.onGround = false;
     wheel.force.set(0, 0, 0);
-    wheel.tire.update(0, 0, 0, 0, 0, 0, 0);
+    this._pack.fill(0, 0, 9);
+    this._pack[9] = FIXED_DT;
+    wheel.tire.stepPacked(this._pack);
     const off = this.damage.wheels[wheel.index].offset;
     const ux = this._ux;
     const uy = this._uy;

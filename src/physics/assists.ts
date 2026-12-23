@@ -1,178 +1,232 @@
+import type { CarSpec } from './carSpec';
 import type { Tire } from './tire';
-import { clamp } from './util';
-
-/** Anti-lock brakes: one pressure modulator per wheel. */
-export class Abs {
-  readonly pressure = [1, 1, 1, 1];
-  active = false;
-
-  update(enabled: boolean, braking: boolean, speed: number, tires: readonly Tire[], dt: number) {
-    if (!enabled || !braking || speed < 1.5) {
-      this.active = false;
-      this.pressure[0] = this.pressure[1] = this.pressure[2] = this.pressure[3] = 1;
-      return;
-    }
-    let active = false;
-    for (let i = 0; i < 4; i++) {
-      const tire = tires[i];
-      const slip = -tire.slipX / tire.spec.peakSlipX;
-      // Release quickly past the grip peak, re-apply more gently below it.
-      const rate = slip > 1 ? -1 - 14 * (slip - 1 < 1.5 ? slip - 1 : 1.5) : 1 + 6 * (1 - (slip > 0 ? slip : 0));
-      const p = clamp(this.pressure[i] + rate * dt, 0.05, 1);
-      this.pressure[i] = p;
-      if (p < 0.97) active = true;
-    }
-    this.active = active;
-  }
-
-  /** Packed variant reading [0]=speed, [1]=dt from `buf` (zero HeapNumber boxing). */
-  updatePacked(enabled: boolean, braking: boolean, tires: readonly Tire[], buf: Float64Array) {
-    if (!enabled || !braking || buf[0] < 1.5) {
-      this.active = false;
-      this.pressure[0] = this.pressure[1] = this.pressure[2] = this.pressure[3] = 1;
-      return;
-    }
-    const dt = buf[1];
-    let active = false;
-    for (let i = 0; i < 4; i++) {
-      const tire = tires[i];
-      const slip = -tire.slipX / tire.spec.peakSlipX;
-      const rate = slip > 1 ? -1 - 14 * (slip - 1 < 1.5 ? slip - 1 : 1.5) : 1 + 6 * (1 - (slip > 0 ? slip : 0));
-      const p = clamp(this.pressure[i] + rate * dt, 0.05, 1);
-      this.pressure[i] = p;
-      if (p < 0.97) active = true;
-    }
-    this.active = active;
-  }
-}
-
-/** Traction control: trims the throttle when the driven wheels spin past the grip peak. */
-export class TractionControl {
-  factor = 1;
-  active = false;
-
-  update(enabled: boolean, tires: readonly Tire[], dt: number) {
-    if (!enabled) {
-      this.factor = 1;
-      this.active = false;
-      return 1;
-    }
-    const t2 = tires[2];
-    const t3 = tires[3];
-    const s2 = Math.abs(t2.slipX) / t2.spec.peakSlipX;
-    const s3 = Math.abs(t3.slipX) / t3.spec.peakSlipX;
-    const slip = s2 > s3 ? s2 : s3;
-    const rate = slip > 1 ? -1 - 5 * (slip - 1 < 1.5 ? slip - 1 : 1.5) : 1 + 6 * (1 - slip);
-    this.factor = clamp(this.factor + rate * dt, 0.2, 1);
-    this.active = this.factor < 0.95;
-    return this.factor;
-  }
-
-  /** Packed variant reading [1]=dt from `buf`; writes `this.factor` without float return boxing. */
-  updatePacked(enabled: boolean, tires: readonly Tire[], buf: Float64Array) {
-    if (!enabled) {
-      this.factor = 1;
-      this.active = false;
-      return;
-    }
-    const dt = buf[1];
-    const t2 = tires[2];
-    const t3 = tires[3];
-    const s2 = Math.abs(t2.slipX) / t2.spec.peakSlipX;
-    const s3 = Math.abs(t3.slipX) / t3.spec.peakSlipX;
-    const slip = s2 > s3 ? s2 : s3;
-    const rate = slip > 1 ? -1 - 5 * (slip - 1 < 1.5 ? slip - 1 : 1.5) : 1 + 6 * (1 - slip);
-    this.factor = clamp(this.factor + rate * dt, 0.2, 1);
-    this.active = this.factor < 0.95;
-  }
-}
+import { clamp, G } from './util';
 
 /**
- * Stability control. Compares the yaw rate with what the steering asks for and brakes
- * a single wheel to pull the car back: outer front against a spin, inner rear against a push.
+ * Driving aids, layered like the ones in production cars: stability control sits on top and only
+ * states what it wants (extra braking on a wheel, or less slip on it), and one slip regulator per
+ * wheel has the last word on brake torque. So the aids can never fight each other over a wheel.
+ *
+ * Slips are in units of the tyre's own grip peak: 1 = most force, above = sliding.
  */
-export class StabilityControl {
-  readonly brakes = [0, 0, 0, 0];
-  throttle = 1;
-  active = false;
 
-  /**
-   * @param speed     forward speed, m/s
-   * @param yawRate   rad/s, positive left
-   * @param slide     angle between nose and travel, rad, positive = travelling left of the nose
-   * @param roadWheel mean front wheel angle, rad
-   */
-  update(enabled: boolean, speed: number, yawRate: number, slide: number, roadWheel: number, wheelbase: number, dt: number) {
-    const brakes = this.brakes;
-    brakes[0] = brakes[1] = brakes[2] = brakes[3] = 0;
-    let cut = 0;
-    let brakingActive = false;
-    if (enabled && speed > 5) {
-      const limit = (0.92 * 9.81) / speed;
-      const s32 = speed / 32;
-      const wanted = clamp((speed * roadWheel) / (wheelbase * (1 + s32 * s32)), -limit, limit);
-      const turn = yawRate > 0 ? 1 : yawRate < 0 ? -1 : 1;
-      // Too much rotation, or the tail already hanging out in the direction of the spin
-      const o1 = (yawRate - wanted) * turn - 0.08;
-      const o2 = -slide * turn - 0.1;
-      const over = (o1 > 0 ? o1 : 0) + 1.6 * (o2 > 0 ? o2 : 0);
-      const wSign = wanted > 0 ? 1 : wanted < 0 ? -1 : 0;
-      const u1 = (wanted - yawRate) * wSign - 0.18;
-      const under = u1 > 0 ? u1 : 0;
-      if (over > 0) {
-        const b = clamp(over * 7000, 0, 2400);
-        brakes[turn > 0 ? 1 : 0] = b;
-        brakingActive = b > 100;
-        cut = clamp(over * 4, 0, 1);
-      } else if (under > 0) {
-        const b = clamp(under * 1500, 0, 500);
-        brakes[wanted > 0 ? 2 : 3] = b;
-        brakingActive = b > 100;
-        cut = clamp(under * 1.2, 0, 0.6);
-      }
-    }
-    const target = 1 - cut;
-    this.throttle += clamp(target - this.throttle, -15 * dt, 2.5 * dt);
-    this.active = this.throttle < 0.9 || brakingActive;
+/** Below this, m/s, wheels may lock: the car stops within a few centimetres anyway */
+const CRAWL = 1.2;
+/** Time constant of the hydraulics, s */
+const HYDRAULICS = 0.012;
+
+/** Anti-lock brakes: holds each wheel at the slip that brakes hardest while it still steers. */
+export class Abs {
+  /** Brake torque applied to each wheel, Nm */
+  readonly torque = new Float64Array(4);
+  active = false;
+  private readonly cap = new Float64Array(4);
+
+  constructor(private readonly spec: CarSpec) {}
+
+  reset() {
+    this.torque.fill(0);
+    this.active = false;
   }
 
-  /** Packed variant reading [0]=speed, [1]=dt, [2]=yawRate, [3]=slide, [4]=roadWheel, [5]=wheelbase. */
-  updatePacked(enabled: boolean, buf: Float64Array) {
+  /**
+   * @param pedal   0..1
+   * @param coupled inertia of the engine as each rear wheel feels it through the gears, kg m²
+   * @param buf     [0] = speed, m/s, [1] = dt
+   */
+  update(enabled: boolean, pedal: number, tires: readonly Tire[], aids: StabilityControl, tc: TractionControl, coupled: number, buf: Float64Array) {
+    const speed = buf[0];
+    const dt = buf[1];
+    const { cap, torque, spec } = this;
+    const regulating = speed > CRAWL;
+    const slowing = -(tires[0].fx + tires[1].fx + tires[2].fx + tires[3].fx) / spec.mass;
+    for (let i = 0; i < 4; i++) {
+      const tire = tires[i];
+      const axle = i < 2 ? spec.front : spec.rear;
+      const radius = axle.tire.radius;
+      const inertia = axle.wheelInertia + (i < 2 ? 0 : coupled);
+      // Grip already spent on cornering is not available for braking, unless stability control
+      // wants this wheel to pull the car round. The rear keeps some in reserve.
+      const free = aids.brakes[i] > 0 ? 1 : 1 - tire.gripY * tire.gripY;
+      const aim = (i < 2 ? 1 : 0.88) * Math.sqrt(free > 0.4 ? free : 0.4) * aids.slip[i];
+      // What the road gives back and what it takes to slow the wheel along with the car hold the
+      // slip where it is; the rest moves it to the target.
+      const push = tire.fx < 0 ? -tire.fx : tire.fx;
+      const pace = speed > 5 ? speed : 5;
+      const change = (slowing > 0 ? slowing : 0) + 30 * pace * axle.tire.peakSlipX * (aim + tire.gripX);
+      const limit = push * radius + (inertia * change) / radius;
+      cap[i] = limit > 0 ? limit : 0;
+    }
+    // Rear wheels follow the one with less grip, so that uneven ground does not spin the car round
+    if (tires[2].fx !== 0 && tires[3].fx !== 0) cap[2] = cap[3] = Math.min(cap[2], cap[3]);
+
+    const ease = 1 - Math.exp(-dt / HYDRAULICS);
+    let active = false;
+    for (let i = 0; i < 4; i++) {
+      const foot = pedal * (i < 2 ? spec.front : spec.rear).brakeTorque;
+      const extra = aids.brakes[i] + (i < 2 ? 0 : tc.brakes[i - 2]);
+      let want = foot + extra;
+      if (regulating && want > cap[i]) {
+        if (enabled) {
+          want = cap[i];
+          if (foot > want * 1.05 && tires[i].gripX < -0.6) active = true;
+        } else if (extra > 0) {
+          // Without anti-lock the pedal does what it likes, but the aids never lock a wheel by themselves
+          want = foot > cap[i] ? foot : cap[i];
+        }
+      }
+      torque[i] += (want - torque[i]) * ease;
+    }
+    this.active = active;
+  }
+}
+
+/** Traction control: engine torque follows what the driven tyres can take, brakes calm a lone spinning wheel. */
+export class TractionControl {
+  /** Most throttle allowed */
+  limit = 1;
+  /** Brake torque asked for at the rear, Nm */
+  readonly brakes = new Float64Array(2);
+  active = false;
+
+  constructor(private readonly spec: CarSpec) {}
+
+  reset() {
+    this.limit = 1;
+    this.brakes.fill(0);
+    this.active = false;
+  }
+
+  /**
+   * @param throttle what the driver asks for
+   * @param ratio    overall, between crank and wheels
+   * @param full     crank torque at full throttle, Nm
+   * @param clutch   0 = open, 1 = closed
+   */
+  update(enabled: boolean, throttle: number, tires: readonly Tire[], ratio: number, full: number, clutch: number, buf: Float64Array) {
+    const { brakes, spec } = this;
+    brakes[0] = brakes[1] = 0;
+    this.active = false;
+    const g = ratio < 0 ? -ratio : ratio;
+    if (!enabled || g === 0 || throttle < 0.02) {
+      this.limit = 1;
+      return;
+    }
+    const speed = buf[0];
+    const way = ratio < 0 ? -1 : 1;
+    const { tire, wheelInertia } = spec.rear;
+    const left = tires[2].gripX * way;
+    const right = tires[3].gripX * way;
+    const pace = speed > 5 ? speed : 5;
+    const inertia = (2 * wheelInertia) / g + spec.engine.inertia * g;
+    const road = ((tires[2].fx + tires[3].fx) * way * tire.radius) / (g * spec.drivetrain.efficiency);
+    // Taking engine and wheels up to speed with the car costs torque too, on top of the push itself
+    const gaining = ((tires[2].fx + tires[3].fx) * way) / spec.mass;
+    const more = (inertia * (gaining + 12 * pace * tire.peakSlipX * (0.95 - (left + right) / 2))) / tire.radius;
+    // The clutch needs some revs to pull away
+    const least = 0.45 * (1 - clutch);
+    const wanted = clamp((road + more) / full, least, 1);
+    const dt = buf[1];
+    this.limit += clamp(wanted - this.limit, -25 * dt, 8 * dt);
+
+    const apart = left - right;
+    if (apart > 0.4 && left > 0.8) brakes[0] = clamp((apart - 0.4) * 500, 0, 1000);
+    else if (apart < -0.4 && right > 0.8) brakes[1] = clamp((-apart - 0.4) * 500, 0, 1000);
+    this.active = this.limit < throttle - 0.05 && left + right > 1.4;
+  }
+}
+
+/** Yaw error, rad/s, and sideslip error, rad, that are left to the driver */
+const YAW_MARGIN = 0.13;
+const SLIDE_MARGIN = 0.06;
+
+/**
+ * Stability control. Runs a small model of the same car on tyres that never let go, fed with the
+ * driver's steering up to what the ground can hold, and steps in only when the real car strays from
+ * it. The model swings into a bend the way the car does, so ordinary corrections pass untouched.
+ */
+export class StabilityControl {
+  /** Brake torque asked for on each wheel, Nm */
+  readonly brakes = [0, 0, 0, 0];
+  /** Share of the usual slip each wheel may use while braking */
+  readonly slip = [1, 1, 1, 1];
+  throttle = 1;
+  active = false;
+  /** Yaw rate and sideslip of the model */
+  private yaw = 0;
+  private slide = 0;
+  private readonly front: number;
+  private readonly rear: number;
+
+  constructor(private readonly spec: CarSpec) {
+    // Cornering stiffness per unit of load: the slope of the tyre curve at the origin
+    const slope = ({ tire: t }: CarSpec['front']) => (t.muY * t.shape * Math.tan(Math.PI / (2 * t.shape))) / t.peakSlipY;
+    // less what load transfer, camber and roll take away, more at the front
+    this.front = 0.7 * slope(spec.front);
+    this.rear = 0.8 * slope(spec.rear);
+  }
+
+  reset() {
+    this.yaw = this.slide = 0;
+    this.throttle = 1;
+    this.active = false;
+    for (let i = 0; i < 4; i++) {
+      this.brakes[i] = 0;
+      this.slip[i] = 1;
+    }
+  }
+
+  /**
+   * @param buf [0] = forward speed, m/s, [1] = dt, [2] = yaw rate, rad/s, positive left,
+   *            [3] = angle from nose to travel, rad, positive = travelling left of the nose,
+   *            [4] = mean front wheel angle, rad, [5] = grip of the ground
+   */
+  update(enabled: boolean, buf: Float64Array) {
     const speed = buf[0];
     const dt = buf[1];
     const yawRate = buf[2];
     const slide = buf[3];
-    const roadWheel = buf[4];
-    const wheelbase = buf[5];
-    const brakes = this.brakes;
+    const { brakes, slip } = this;
     brakes[0] = brakes[1] = brakes[2] = brakes[3] = 0;
+    slip[0] = slip[1] = slip[2] = slip[3] = 1;
     let cut = 0;
-    let brakingActive = false;
     if (enabled && speed > 5) {
-      const limit = (0.92 * 9.81) / speed;
-      const s32 = speed / 32;
-      const wanted = clamp((speed * roadWheel) / (wheelbase * (1 + s32 * s32)), -limit, limit);
-      const turn = yawRate > 0 ? 1 : yawRate < 0 ? -1 : 1;
-      const o1 = (yawRate - wanted) * turn - 0.08;
-      const o2 = -slide * turn - 0.1;
-      const over = (o1 > 0 ? o1 : 0) + 1.6 * (o2 > 0 ? o2 : 0);
-      const wSign = wanted > 0 ? 1 : wanted < 0 ? -1 : 0;
-      const u1 = (wanted - yawRate) * wSign - 0.18;
-      const under = u1 > 0 ? u1 : 0;
+      const a = this.spec.front.z;
+      const b = -this.spec.rear.z;
+      const most = buf[5] * ((G * (a + b)) / (speed * speed) + 1 / this.front - 1 / this.rear);
+      const steer = clamp(buf[4], -most, most);
+      // Side force per unit of load at each axle
+      const front = this.front * (steer - this.slide - (a * this.yaw) / speed);
+      const rear = this.rear * ((b * this.yaw) / speed - this.slide);
+      const load = this.spec.mass * G;
+      const atFront = (load * b) / (a + b);
+      const atRear = (load * a) / (a + b);
+      this.yaw += ((a * atFront * front - b * atRear * rear) / this.spec.inertia.y) * dt;
+      this.slide += ((atFront * front + atRear * rear) / (this.spec.mass * speed) - this.yaw) * dt;
+
+      const turn = yawRate < 0 ? -1 : 1;
+      const spin = (yawRate - this.yaw) * turn - YAW_MARGIN;
+      const tail = (this.slide - slide) * turn - SLIDE_MARGIN;
+      const over = (spin > 0 ? spin : 0) + 2 * (tail > 0 ? tail : 0);
+      const side = this.yaw < 0 ? -1 : 1;
+      const under = (this.yaw - yawRate) * side - 0.15;
       if (over > 0) {
-        const b = clamp(over * 7000, 0, 2400);
-        brakes[turn > 0 ? 1 : 0] = b;
-        brakingActive = b > 100;
+        // Spinning: brake the outer front, and let the rear tyres spend their grip on holding the line
+        brakes[turn > 0 ? 1 : 0] = clamp(over * 7000, 0, 2400);
+        slip[2] = slip[3] = clamp(1 - 2 * over, 0.4, 1);
+        slip[turn > 0 ? 0 : 1] = clamp(1 - 2 * over, 0.4, 1);
         cut = clamp(over * 4, 0, 1);
       } else if (under > 0) {
-        const b = clamp(under * 1500, 0, 500);
-        brakes[wanted > 0 ? 2 : 3] = b;
-        brakingActive = b > 100;
+        // Pushing wide: brake the inner rear, and give the front tyres back their grip to steer
+        brakes[side > 0 ? 2 : 3] = clamp(under * 1500, 0, 500);
+        slip[0] = slip[1] = clamp(1 - under, 0.6, 1);
         cut = clamp(under * 1.2, 0, 0.6);
       }
+    } else {
+      this.yaw = yawRate;
+      this.slide = slide;
     }
-    const target = 1 - cut;
-    this.throttle += clamp(target - this.throttle, -15 * dt, 2.5 * dt);
-    this.active = this.throttle < 0.9 || brakingActive;
+    this.throttle += clamp(1 - cut - this.throttle, -15 * dt, 4 * dt);
+    this.active = this.throttle < 0.9 || brakes[0] + brakes[1] + brakes[2] + brakes[3] > 100;
   }
 }
