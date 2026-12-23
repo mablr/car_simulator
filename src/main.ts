@@ -305,6 +305,7 @@ function switchCar(nextId: CarId) {
   hud.updateScore(score.getSnapshot());
   hud.updateNitro(car.nitro, car.boosting);
   hud.updateFlight();
+  hud.updateSurface();
   rig.snap(car);
   rig.update(car, 0, model.driverEyeLocal);
   cyberRain.setNearCull(isCockpit ? 3.2 : 1.6);
@@ -373,6 +374,7 @@ function startRace(routeId: string) {
   hud.updateScore(score.getSnapshot());
   hud.updateNitro(car.nitro, car.boosting);
   hud.updateFlight();
+  hud.updateSurface();
   rig.snap(car);
   clearTransientFx();
   model.update(0, 0);
@@ -467,6 +469,7 @@ function restart() {
   hud.updateScore(score.getSnapshot());
   hud.updateNitro(car.nitro, car.boosting);
   hud.updateFlight();
+  hud.updateSurface();
   rig.snap(car);
   clearTransientFx();
   world.reset();
@@ -489,6 +492,7 @@ function go(to: Pose) {
   hud.updateScore(score.getSnapshot());
   hud.updateNitro(car.nitro, car.boosting);
   hud.updateFlight();
+  hud.updateSurface();
   rig.snap(car);
   clearTransientFx();
   model.update(0, 0);
@@ -580,6 +584,7 @@ function tick(dt: number) {
   }
 
   debris.sparks(car, dt);
+  debris.gravel(car, dt);
   debris.update(dt);
   const burst = shreds.shed(car);
   shreds.update(dt);
@@ -733,6 +738,9 @@ if (import.meta.env.DEV) {
       stuntRamps,
       cyberSky,
       cyberRain,
+      skids,
+      debris,
+      steam,
       nitroFlames,
       lightTrails,
       speedLines,

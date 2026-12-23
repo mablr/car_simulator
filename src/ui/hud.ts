@@ -7,6 +7,7 @@ import { localId, MAPS } from '../world/maps';
 import { landing, type Pose } from '../world/landing';
 import { Minimap, type MinimapGateMarker, type MinimapRampMarker } from './minimap';
 import { HINTS, STEERING, type Steering, type Touch } from './touch';
+import type { GroundKind } from '../physics/ground';
 import type { Vehicle } from '../physics/vehicle';
 import { clamp, G, RPM } from '../physics/util';
 
@@ -241,6 +242,12 @@ const DEFAULT_LIVERIES: readonly HudLiveryOption[] = [
   { id: 5, name: 'Cybercab Gold', bodyColor: '#c9ad6a', accentColor: '#00f0ff' },
 ];
 
+const SURFACE_LABELS: Record<Exclude<GroundKind, 'asphalt'>, string> = {
+  dirt: 'GRAVEL',
+  cobbles: 'COBBLES',
+  grass: 'OFF-ROAD',
+};
+
 type FlightHudVehicle = Vehicle & {
   flying?: boolean;
   flightEnergy?: number;
@@ -302,6 +309,7 @@ export class Hud {
   private readonly elBtnFlyUp: HTMLButtonElement;
   private readonly elBtnFlyDn: HTMLButtonElement;
   private readonly elStreet: HTMLElement;
+  private readonly elSurfaceBadge: HTMLElement;
   private readonly elSpeed: HTMLElement;
   private readonly elGear: HTMLElement;
   private readonly elMode: HTMLElement;
@@ -377,6 +385,7 @@ export class Hud {
   private holdingAscend = false;
   private holdingDescend = false;
   private lastStreet = '';
+  private lastSurfaceKind: GroundKind = 'asphalt';
   private lastStreetX = NaN;
   private lastStreetZ = NaN;
   private lastSpeed = '';
@@ -685,7 +694,7 @@ export class Hud {
             </div>
             <div id="flight-track"><i id="flight-fill"></i></div>
           </div>
-          <div id="where"><b id="street"></b><div class="lamps"><span id="l-tc">Traction</span><span id="l-esc">Stability</span><span id="l-abs">ABS</span><span id="l-hb">Handbrake</span></div></div>
+          <div id="where"><div class="where-row"><b id="street"></b><span id="surface-badge" data-surface="asphalt" hidden>GRAVEL</span></div><div class="lamps"><span id="l-tc">Traction</span><span id="l-esc">Stability</span><span id="l-abs">ABS</span><span id="l-hb">Handbrake</span></div></div>
           <div class="tabs">
             <button type="button" id="map-toggle" aria-pressed="true">${ICONS.map}<span>Radar</span></button>
             ${tab('garage', 'Garage')}
@@ -732,6 +741,7 @@ export class Hud {
     this.elBtnFlyUp = this.el<HTMLButtonElement>('btn-fly-up');
     this.elBtnFlyDn = this.el<HTMLButtonElement>('btn-fly-dn');
     this.elStreet = this.el<HTMLElement>('street');
+    this.elSurfaceBadge = this.el<HTMLElement>('surface-badge');
     this.elSpeed = this.el<HTMLElement>('speed');
     this.elGear = this.el<HTMLElement>('gear');
     this.elMode = this.el<HTMLElement>('mode');
@@ -972,6 +982,7 @@ export class Hud {
     } catch { /* nothing saved, or not allowed to */ }
     this.renderRaceList();
     this.syncCameraView(rig.view);
+    this.updateSurface();
     this.show();
     this.renderStaticPlots();
     this.hint();
@@ -1013,6 +1024,7 @@ export class Hud {
     this.lastIntact = null;
     this.trailCount = 0;
     this.trailHead = 0;
+    this.updateSurface();
     this.renderStaticPlots();
     for (let i = 0; i < this.carBtns.length; i++) {
       const b = this.carBtns[i];
@@ -1208,6 +1220,21 @@ export class Hud {
     if (cooling !== this.lastFlipCooling) {
       this.lastFlipCooling = cooling;
       this.elBtnFlip.classList.toggle('cooling', cooling);
+    }
+  }
+
+  /** Value-diffed zero-reflow surface badge update (`GRAVEL` / `COBBLES` / `OFF-ROAD`; hidden on normal asphalt & in flight). */
+  updateSurface(kind?: GroundKind) {
+    const resolved: GroundKind = this.car.flying ? 'asphalt' : (kind ?? this.car.surfaceKind);
+    if (resolved === this.lastSurfaceKind) return;
+    this.lastSurfaceKind = resolved;
+    if (resolved === 'asphalt') {
+      this.elSurfaceBadge.hidden = true;
+      this.elSurfaceBadge.dataset.surface = 'asphalt';
+    } else {
+      this.elSurfaceBadge.textContent = SURFACE_LABELS[resolved];
+      this.elSurfaceBadge.dataset.surface = resolved;
+      this.elSurfaceBadge.hidden = false;
     }
   }
 
@@ -1983,6 +2010,7 @@ export class Hud {
       this.elRevs.classList.toggle('red', isRed);
     }
     this.updateFlight();
+    this.updateSurface();
     if (this.mapShown || this.minimap.large) this.minimap.draw(dt);
 
     // Digits at 15 Hz are readable; at 60 Hz they are noise.

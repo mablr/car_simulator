@@ -218,6 +218,101 @@ describe('sound', () => {
     }
     expect(maxPeak).toBeLessThan(2.5);
   });
+
+  it('synthesizes distinct granular loose-gravel crunch and crisp metallic wheel-arch stone pings with zero asphalt leakage', () => {
+    // Broadband high-frequency RMS (2nd-order finite difference isolates >1.5 kHz granular/ping energy with ~0% variance)
+    const highRms = (x: Float32Array) => {
+      let s = 0;
+      for (let i = 2; i < x.length; i++) {
+        const d = x[i] - 2 * x[i - 1] + x[i - 2];
+        s += d * d;
+      }
+      return Math.sqrt(s / (x.length - 2));
+    };
+
+    // 1. Rolling on asphalt vs rolling on loose gravel vs hard gravel spray at identical speed & idle engine
+    const asphaltRoll = listen({ speed: 22, rpm: 0, load: 0, dirtIntensity: 0, gravelSpray: 0 });
+    const dirtRoll = listen({ speed: 22, rpm: 0, load: 0, dirtIntensity: 0.72, gravelSpray: 0.08 });
+    const dirtSpray = listen({ speed: 26, rpm: 0, load: 0, slide: 9, dirtIntensity: 0.95, gravelSpray: 0.9 });
+
+    for (const buf of [asphaltRoll, dirtRoll, dirtSpray]) {
+      const { peak, allFinite } = peakAndFinite(buf);
+      expect(allFinite).toBe(true);
+      expect(peak).toBeLessThan(2.0);
+    }
+
+    // Loose gravel crunch adds substantial, distinct non-silent energy over asphalt
+    expect(loudness(dirtRoll)).toBeGreaterThan(loudness(asphaltRoll) * 1.45);
+    expect(highRms(dirtRoll)).toBeGreaterThan(highRms(asphaltRoll) * 1.8);
+
+    // Hard gravel spray (> 0.15) adds crisp sporadic metallic wheel-arch stone pings & stronger peak transients
+    const rollStats = peakAndFinite(dirtRoll);
+    const sprayStats = peakAndFinite(dirtSpray);
+    expect(loudness(dirtSpray)).toBeGreaterThan(loudness(dirtRoll) * 1.25);
+    expect(sprayStats.peak).toBeGreaterThan(rollStats.peak * 1.2);
+    expect(highRms(dirtSpray)).toBeGreaterThan(highRms(dirtRoll) * 1.4);
+
+    // Zero asphalt leakage: dirtIntensity < 0.01 early-outs cleanly to silence when stationary
+    expect(loudness(listen({ dirtIntensity: 0.005, gravelSpray: 0.005 }))).toBeLessThan(1e-4);
+
+    // 2. CarAudio.update(car) forwards dirtIntensity & gravelSpray cleanly and suppresses asphalt squeal on dirt wheels
+    const posted: SoundState[] = [];
+    const carAudio = new CarAudio();
+    Object.assign(carAudio as unknown as Record<string, unknown>, {
+      car: { port: { postMessage: (m: SoundState) => posted.push({ ...m }) } },
+    });
+    const mockDirtCar = {
+      drivetrain: {
+        shifting: false,
+        gear: 2,
+        targetGear: 2,
+        engine: { rpm: 4200, limiting: false, charge: 0.8, health: 1, boost: 0.6 },
+      },
+      speed: 24,
+      wheels: Array.from({ length: 4 }, () => ({
+        onGround: true,
+        surface: 'dirt',
+        groundKind: 'dirt',
+        load: 3500,
+        tire: { rho: 1.8, slideSpeed: 6.5, flat: 0 },
+      })),
+      dirtIntensity: 0.84,
+      gravelSpray: 0.68,
+    } as unknown as Parameters<CarAudio['update']>[0];
+    carAudio.update(mockDirtCar);
+    expect(posted).toHaveLength(1);
+    expect(posted[0].dirtIntensity).toBeCloseTo(0.84, 5);
+    expect(posted[0].gravelSpray).toBeCloseTo(0.68, 5);
+    expect(posted[0].skid).toBe(0);
+    expect(posted[0].slide).toBeCloseTo(6.5, 5);
+
+    // 3. Stress test: toggling dirt & stone spray across all 3 engine profiles stays finite and bounded
+    const voice = new CarVoice(RATE);
+    const block = new Float32Array(128);
+    const profiles = ['alpine', 'v8', 'electric'] as const;
+    let maxPeak = 0;
+    for (let i = 0; i < 900; i++) {
+      const onDirt = i % 100 < 60;
+      const spray = onDirt && i % 40 < 25 ? 0.95 : 0;
+      voice.render(block, {
+        rpm: 5200,
+        load: 0.85,
+        boost: 0.8,
+        shifts: i >> 6,
+        speed: onDirt ? 34 : 28,
+        skid: onDirt ? 0 : 0.4,
+        slide: onDirt ? 11 : 2,
+        rough: 0,
+        profile: profiles[(i >> 7) % 3],
+        dirtIntensity: onDirt ? 0.95 : 0,
+        gravelSpray: spray,
+      });
+      const { peak, allFinite } = peakAndFinite(block);
+      expect(allFinite).toBe(true);
+      if (peak > maxPeak) maxPeak = peak;
+    }
+    expect(maxPeak).toBeLessThan(2.5);
+  });
 });
 
 describe('CyberRadio & CarAudio API', () => {

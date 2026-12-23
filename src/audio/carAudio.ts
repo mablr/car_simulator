@@ -13,6 +13,8 @@ export interface CarAudioUpdateExtras {
   boosting?: boolean;
   flightBlend?: number;
   flightThrust?: number;
+  dirtIntensity?: number;
+  gravelSpray?: number;
 }
 
 const VOLUME = 0.8;
@@ -52,6 +54,8 @@ export class CarAudio {
     nitro: 0,
     flightBlend: 0,
     flightThrust: 0,
+    dirtIntensity: 0,
+    gravelSpray: 0,
   };
   muted = false;
 
@@ -330,9 +334,13 @@ export class CarAudio {
     for (let i = 0; i < wheels.length; i++) {
       const w = wheels[i];
       if (!w.onGround) continue;
-      if (w.surface !== 'asphalt') rough += 0.25;
+      const onDirt = w.groundKind === 'dirt';
+      if (w.groundKind !== 'asphalt' && !onDirt) rough += 0.25;
       rough += 0.6 * w.tire.flat; // thumping along on the rim
-      if (w.surface === 'grass') continue;
+      if (w.groundKind === 'grass' || onDirt) {
+        if (onDirt && w.tire.slideSpeed > slide) slide = w.tire.slideSpeed;
+        continue;
+      }
       skid +=
         clamp((w.tire.rho - 0.85) * 0.6, 0, 1) *
         clamp(w.tire.slideSpeed / 3, 0, 1) *
@@ -340,13 +348,13 @@ export class CarAudio {
       if (w.tire.slideSpeed > slide) slide = w.tire.slideSpeed;
     }
 
-    // Read telemetry directly from Vehicle (compatible both before and after physics telemetry lands)
-    const telemetry = car as Vehicle & CarAudioUpdateExtras;
-    const backfire = extras?.backfire ?? telemetry.backfire ?? 0;
-    const bov = extras?.bovPulse ?? telemetry.bovPulse ?? 0;
-    const boosting = extras?.boosting ?? telemetry.boosting ?? false;
-    const flightBlend = extras?.flightBlend ?? telemetry.flightBlend ?? 0;
-    const flightThrust = extras?.flightThrust ?? telemetry.flightThrust ?? 0;
+    const backfire = extras?.backfire ?? car.backfire;
+    const bov = extras?.bovPulse ?? car.bovPulse;
+    const boosting = extras?.boosting ?? car.boosting;
+    const flightBlend = extras?.flightBlend ?? car.flightBlend;
+    const flightThrust = extras?.flightThrust ?? car.flightThrust;
+    const dirtIntensity = extras?.dirtIntensity ?? car.dirtIntensity;
+    const gravelSpray = extras?.gravelSpray ?? car.gravelSpray;
 
     const m = this.msg;
     m.rpm = engine.rpm;
@@ -363,6 +371,8 @@ export class CarAudio {
     m.nitro = boosting ? 1 : 0;
     m.flightBlend = clamp(flightBlend, 0, 1);
     m.flightThrust = clamp(flightThrust, 0, 1);
+    m.dirtIntensity = clamp(dirtIntensity, 0, 1);
+    m.gravelSpray = clamp(gravelSpray, 0, 1);
     this.car.port.postMessage(m);
   }
 }

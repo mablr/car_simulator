@@ -5,10 +5,15 @@ import { drawn } from './texture';
 
 /** Strips across the width of a wheel, as shares of it: a tyre lays one band, bare metal cuts a few lines */
 const BAND = [[-0.42, 0.42]] as const;
+const DIRT_BAND = [[-0.55, 0.55]] as const;
 const SCRATCHES = [[-0.52, -0.38], [-0.14, -0.07], [0.18, 0.25], [0.36, 0.52]] as const;
 const RUBBER_R = 0.014;
 const RUBBER_G = 0.015;
 const RUBBER_B = 0.024;
+/** Deep compacted ochre-brown gravel rut (linear RGB calibrated for crisp contrast over golden gravel) */
+const DIRT_RUT_R = 0.036;
+const DIRT_RUT_G = 0.017;
+const DIRT_RUT_B = 0.006;
 const SCRATCH_R = 0.72;
 const SCRATCH_G = 0.88;
 const SCRATCH_B = 0.98;
@@ -22,7 +27,8 @@ interface SkidSlot {
   sy: number;
   sz: number;
   alpha: number;
-  metal: boolean;
+  /** 0 = asphalt rubber, 1 = bare-metal scratch, 2 = compacted gravel rut */
+  kind: 0 | 1 | 2;
 }
 
 /** Rubber laid on the road, and scratches from bare rims: a ring buffer of quads with sub-range GPU uploads. */
@@ -36,7 +42,7 @@ export class SkidMarks {
   private next = 0;
   private used = 0;
   private readonly last: SkidSlot[] = Array.from({ length: 4 }, () => ({
-    active: false, ax: 0, ay: 0, az: 0, sx: 0, sy: 0, sz: 0, alpha: 0, metal: false,
+    active: false, ax: 0, ay: 0, az: 0, sx: 0, sy: 0, sz: 0, alpha: 0, kind: 0,
   }));
   private readonly sideScratch = new THREE.Vector3();
 
@@ -91,14 +97,29 @@ export class SkidMarks {
     const col = this.col;
     const sideVec = this.sideScratch;
 
+    const gravelSpray = clamp(car.gravelSpray, 0, 1);
+    const driftIntensity = clamp(car.driftIntensity, 0, 1);
+
     for (let i = 0; i < wheels.length; i++) {
       const w = wheels[i];
       const dw = dmgWheels[i];
       const metal = dw.lost || (dw.punctured && dw.carcass === 0);
+      const onDirt = !metal && w.groundKind === 'dirt';
+      const kind: 0 | 1 | 2 = metal ? 1 : onDirt ? 2 : 0;
       let alpha = 0;
-      if (w.surface === 'grass') alpha = 0;
+      if (w.groundKind === 'grass') alpha = 0;
       else if (metal) alpha = w.scrape > 0.5 ? 0.7 : 0;
-      else if (w.onGround) alpha = clamp((w.tire.rho - 1.12) * 0.55, 0, 0.78) * clamp(w.tire.slideSpeed / 1.8, 0, 1) * clamp(w.load / 3500, 0.25, 1.35);
+      else if (w.onGround && onDirt) {
+        // Carve dark compacted ochre-brown gravel ruts even at moderate gravel slip angles or brisk pace
+        const slipRut = clamp((w.tire.rho - 0.30) * 0.74, 0, 0.88) * clamp(w.tire.slideSpeed / 1.0, 0, 1);
+        const driftRut = driftIntensity * 0.68 * clamp(car.speed / 5.5, 0, 1);
+        const sprayRut = gravelSpray * 0.62;
+        const rollRut = car.speed > 5 ? clamp((car.speed - 5) / 13, 0, 1) * 0.28 : 0;
+        const base = Math.max(slipRut, driftRut, sprayRut, rollRut);
+        alpha = clamp(base * clamp(w.load / 3100, 0.42, 1.3), 0, 0.88);
+      } else if (w.onGround) {
+        alpha = clamp((w.tire.rho - 1.12) * 0.55, 0, 0.78) * clamp(w.tire.slideSpeed / 1.8, 0, 1) * clamp(w.load / 3500, 0.25, 1.35);
+      }
       const prev = this.last[i];
       if (alpha < 0.02) {
         prev.active = false;
@@ -108,7 +129,7 @@ export class SkidMarks {
       const cy = w.contact.y;
       const cz = w.contact.z;
       let distSq = 0;
-      if (prev.active && prev.metal === metal) {
+      if (prev.active && prev.kind === kind) {
         const dx = prev.ax - cx;
         const dy = prev.ay - cy;
         const dz = prev.az - cz;
@@ -120,14 +141,16 @@ export class SkidMarks {
       const nsy = sideVec.y;
       const nsz = sideVec.z;
 
-      if (prev.active && prev.metal === metal && distSq < 25) {
-        const lx = w.normal.x * 0.006;
-        const ly = w.normal.y * 0.006;
-        const lz = w.normal.z * 0.006;
-        const strips = metal ? SCRATCHES : BAND;
-        const cr = metal ? SCRATCH_R : RUBBER_R;
-        const cg = metal ? SCRATCH_G : RUBBER_G;
-        const cb = metal ? SCRATCH_B : RUBBER_B;
+      if (prev.active && prev.kind === kind && distSq < 25) {
+        // Lift gravel ruts slightly higher along normal to clear washboard gravel micro-dips cleanly
+        const lift = onDirt ? 0.022 : 0.006;
+        const lx = w.normal.x * lift;
+        const ly = w.normal.y * lift;
+        const lz = w.normal.z * lift;
+        const strips = kind === 1 ? SCRATCHES : kind === 2 ? DIRT_BAND : BAND;
+        const cr = kind === 1 ? SCRATCH_R : kind === 2 ? DIRT_RUT_R : RUBBER_R;
+        const cg = kind === 1 ? SCRATCH_G : kind === 2 ? DIRT_RUT_G : RUBBER_G;
+        const cb = kind === 1 ? SCRATCH_B : kind === 2 ? DIRT_RUT_B : RUBBER_B;
         const pax = prev.ax + lx;
         const pay = prev.ay + ly;
         const paz = prev.az + lz;
@@ -171,7 +194,7 @@ export class SkidMarks {
       prev.sy = nsy;
       prev.sz = nsz;
       prev.alpha = alpha;
-      prev.metal = metal;
+      prev.kind = kind;
     }
 
     if (dirtyCount > 0) {
@@ -250,6 +273,7 @@ class Bits {
   private next = 0;
   private liveCount = 0;
   private activeCount = 0;
+  private hasPermanent = false;
   private readonly bits;
   private readonly mat = new THREE.Matrix4();
   private readonly quat = new THREE.Quaternion();
@@ -277,6 +301,7 @@ class Bits {
     this.next = 0;
     this.liveCount = 0;
     this.activeCount = 0;
+    this.hasPermanent = false;
     this.mesh.count = 0;
     this.mesh.visible = false;
     this.mesh.instanceMatrix.clearUpdateRanges();
@@ -292,6 +317,7 @@ class Bits {
     b.size = size;
     b.spark = spark;
     b.live = true;
+    if (!spark) this.hasPermanent = true;
     if (color) {
       this.mesh.setColorAt(idx, color);
       const ic = this.mesh.instanceColor!;
@@ -331,11 +357,28 @@ class Bits {
           b.live = false;
           this.liveCount--;
         }
-        if (b.spark) b.size = b.live ? b.size * 0.6 : 0;
+        if (b.spark) {
+          b.size *= 0.6;
+          if (!b.live || b.size < 0.004) {
+            b.size = 0;
+            if (b.live) {
+              b.live = false;
+              this.liveCount--;
+            }
+          }
+        }
       }
       this.writeSlot(i, b);
       if (i < minDirty) minDirty = i;
       if (i > maxDirty) maxDirty = i;
+    }
+    if (this.liveCount === 0 && !this.hasPermanent) {
+      this.mesh.visible = false;
+      this.activeCount = 0;
+      this.mesh.count = 0;
+      this.next = 0;
+      this.mesh.instanceMatrix.clearUpdateRanges();
+      return;
     }
     if (maxDirty >= minDirty) {
       const im = this.mesh.instanceMatrix;
@@ -352,6 +395,8 @@ class Bits {
 
 const about = (spread: number) => (Math.random() - 0.5) * spread;
 const DEBRIS_COLORS = [0x141d32, 0x101218, 0x4b778e, 0x8f9aa8].map((c) => new THREE.Color(c));
+/** Bright Minho ochre-quartz gravel pebbles & earth clods for rally roostertails (zero allocs). */
+const GRAVEL_COLORS = [0xcda872, 0xb58952, 0xd9b884, 0x8f693c].map((c) => new THREE.Color(c));
 /** Electric hot-amber, molten orange, white-hot arc, electric cyan, neon magenta & Cybercab gold sparks (linear RGB, toneMapped: false) */
 const SPARK_COLORS = [
   new THREE.Color(1.0, 0.44, 0.04),
@@ -537,9 +582,13 @@ export class Debris extends Bits {
   private readonly sparkEmitter: CyberSparks;
   private landingCooldown = 0;
   private lastSideflipCount = 0;
+  private gravelDue = 0;
+  private gravelCursor = 0;
   private readonly tmpPos = new THREE.Vector3();
   private readonly tmpVel = new THREE.Vector3();
   private readonly tmpOff = new THREE.Vector3();
+  private readonly tmpBack = new THREE.Vector3();
+  private readonly tmpRight = new THREE.Vector3();
 
   constructor(heightAt: (x: number, z: number) => number) {
     super(heightAt, new THREE.TetrahedronGeometry(1).scale(1, 0.4, 1), new THREE.MeshStandardMaterial({ roughness: 0.32, metalness: 0.35 }), 160);
@@ -556,6 +605,8 @@ export class Debris extends Bits {
     super.clear();
     this.landingCooldown = 0;
     this.lastSideflipCount = 0;
+    this.gravelDue = 0;
+    this.gravelCursor = 0;
     this.sparkEmitter?.clear();
   }
 
@@ -708,6 +759,88 @@ export class Debris extends Bits {
       this.sparkEmitter.emit(w.contact, vel, 0.016 + Math.random() * 0.014, 0.28 + Math.random() * 0.38, cIdx);
     }
   }
+
+  /**
+   * Flying ochre-brown gravel pebbles & dirt clod roostertails arcing off slipping wheels on `'dirt'`.
+   * Shares the existing `Debris` InstancedMesh pool -> 0 extra draw calls, 0 per-frame allocations!
+   */
+  gravel(car: Vehicle, dt: number) {
+    const spray = clamp(car.gravelSpray, 0, 1);
+    if (spray <= 0.12 || dt <= 0) {
+      this.gravelDue = 0;
+      return;
+    }
+
+    const wheels = car.wheels;
+    const dmgWheels = car.damage.wheels;
+    let dirtMask = 0;
+    for (let i = 0; i < wheels.length; i++) {
+      const w = wheels[i];
+      if (w.onGround && !dmgWheels[i].lost && w.groundKind === 'dirt') {
+        dirtMask |= 1 << i;
+      }
+    }
+    if (dirtMask === 0) {
+      this.gravelDue = 0;
+      return;
+    }
+
+    const intensity = clamp((spray - 0.12) / 0.88, 0, 1);
+    const rate = 18 + 64 * intensity;
+    this.gravelDue = Math.min(this.gravelDue + rate * dt, 4);
+    if (this.gravelDue < 1) return;
+
+    this.tmpBack.set(0, 0, -1).applyQuaternion(car.orientation);
+    this.tmpRight.set(1, 0, 0).applyQuaternion(car.orientation);
+    const bx = this.tmpBack.x;
+    const by = this.tmpBack.y;
+    const bz = this.tmpBack.z;
+    const rx = this.tmpRight.x;
+    const ry = this.tmpRight.y;
+    const rz = this.tmpRight.z;
+    const pos = this.tmpPos;
+    const vel = this.tmpVel;
+
+    while (this.gravelDue >= 1) {
+      this.gravelDue--;
+      this.gravelCursor = (this.gravelCursor + 1) & 3;
+      // Pick the most active slipping dirt wheel, rotating tie-break so both rear/driven tires roostertail evenly
+      let pick = -1;
+      let bestScore = -1;
+      for (let k = 0; k < wheels.length; k++) {
+        const idx = (k + this.gravelCursor) & 3;
+        if ((dirtMask & (1 << idx)) === 0) continue;
+        const w = wheels[idx];
+        const score = w.tire.slideSpeed + w.tire.rho * 1.35 + (idx >= 2 ? 0.85 : 0) + ((k === 0) ? 0.45 : 0);
+        if (score > bestScore) {
+          bestScore = score;
+          pick = idx;
+        }
+      }
+      if (pick < 0) break;
+
+      const w = wheels[pick];
+      const lat = w.side * (0.04 + Math.random() * 0.12) + about(0.14);
+      pos.set(
+        w.contact.x + bx * 0.24 + rx * lat,
+        w.contact.y + 0.06 + Math.random() * 0.08,
+        w.contact.z + bz * 0.24 + rz * lat,
+      );
+
+      const kickBack = 5.2 + 9.2 * spray + Math.random() * 4.5;
+      const kickOut = w.side * (0.65 + Math.random() * 1.65) + about(1.75);
+      const kickUp = 2.1 + 3.6 * spray + Math.random() * 2.3;
+      vel.set(
+        car.velocity.x * 0.30 + bx * kickBack + rx * kickOut,
+        Math.max(0.8, car.velocity.y * 0.25) + by * kickBack + ry * kickOut + kickUp,
+        car.velocity.z * 0.30 + bz * kickBack + rz * kickOut,
+      );
+
+      const size = 0.032 + Math.random() * 0.032;
+      const color = GRAVEL_COLORS[(this.gravelCursor + pick) & 3];
+      this.launch(pos, vel, 16 + 22 * spray, size, color, true);
+    }
+  }
 }
 
 /** Strips of tread coming off burst tyres: curved, ragged and black. */
@@ -791,12 +924,15 @@ interface PuffSlot {
   maxOpacity: number;
   baseScale: number;
   growScale: number;
+  drag: number;
+  spin: number;
   v: THREE.Vector3;
 }
 
 /**
- * Radiator steam, overheated engine smoke, burst-tyre dust, and subtle night-lit
- * violet-cyan illuminated drift tyre smoke — 0 draw calls when idle, zero per-frame allocations.
+ * Radiator steam, overheated engine smoke, burst-tyre dust, subtle night-lit
+ * violet-cyan illuminated drift tyre smoke, and billowing golden-ochre Portuguese
+ * rally gravel dust clouds — 0 draw calls when idle, zero per-frame allocations.
  */
 export class Steam {
   readonly group = new THREE.Group();
@@ -805,12 +941,16 @@ export class Steam {
   private due = 0;
   private driftDue = 0;
   private driftToggle = 0;
+  private dirtDue = 0;
+  private dirtToggle = 0;
   private next = 0;
   private activeCount = 0;
   private readonly noseProbe = new THREE.Vector3(0, 0.3, 1.9);
   private readonly noseOff = new THREE.Vector3();
   private readonly tmpPos = new THREE.Vector3();
   private readonly tmpVel = new THREE.Vector3();
+  private readonly tmpBack = new THREE.Vector3();
+  private readonly tmpRight = new THREE.Vector3();
 
   constructor() {
     // Soft multi-lobe wispy smoke texture (64x64, created once)
@@ -829,7 +969,7 @@ export class Steam {
       drawLobe(30, 40, 17, 0.24);
     }, 1);
     this.texture = map;
-    for (let i = 0; i < 64; i++) {
+    for (let i = 0; i < 96; i++) {
       const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map, transparent: true, depthWrite: false }));
       sprite.visible = false;
       this.group.add(sprite);
@@ -840,6 +980,8 @@ export class Steam {
         maxOpacity: 0.36,
         baseScale: 0.3,
         growScale: 1.4,
+        drag: 0,
+        spin: 0,
         v: new THREE.Vector3(),
       });
     }
@@ -854,6 +996,7 @@ export class Steam {
     this.activeCount = 0;
     this.due = 0;
     this.driftDue = 0;
+    this.dirtDue = 0;
     this.group.visible = false;
   }
 
@@ -880,6 +1023,8 @@ export class Steam {
     maxOpacity: number,
     baseScale: number,
     growScale: number,
+    drag = 0,
+    spin = 0,
   ) {
     const p = this.puffs[this.next];
     this.next = this.next + 1 === this.puffs.length ? 0 : this.next + 1;
@@ -892,6 +1037,9 @@ export class Steam {
     p.maxOpacity = maxOpacity;
     p.baseScale = baseScale;
     p.growScale = growScale;
+    p.drag = drag;
+    p.spin = spin;
+    p.sprite.material.rotation = Math.random() * Math.PI * 2;
     p.sprite.material.color.setRGB(r, g, b);
     p.sprite.scale.setScalar(baseScale);
     p.sprite.material.opacity = 0;
@@ -904,16 +1052,41 @@ export class Steam {
     const smoking = d.temperature > 118 || (d.engine <= 0 && d.temperature > 60) ? 0.7 : 0;
     const rate = Math.max(steaming, smoking) * 16;
 
-    // Check tyre slide intensity across grounded paved wheels + vehicle driftIntensity for neon drift plumes
+    // Check tyre slide intensity across grounded paved wheels + loose-dirt gravel dust across dirt wheels
     const driftIntensity = clamp(car.driftIntensity, 0, 1);
+    const gravelSpray = clamp(car.gravelSpray, 0, 1);
     const wheels = car.wheels;
     const dmgWheels = car.damage.wheels;
     let driftSum = 0;
     let bestWheel = -1;
     let bestSlip = 0;
+    let dirtSum = 0;
+    let bestDirtWheel = -1;
+    let bestDirtScore = 0;
+
     for (let i = 0; i < wheels.length; i++) {
       const w = wheels[i];
-      if (!w.onGround || w.surface === 'grass' || dmgWheels[i].lost) continue;
+      if (!w.onGround || dmgWheels[i].lost) continue;
+      if (w.groundKind === 'dirt') {
+        const speedRamp = car.speed > 6 ? 0.24 + 0.76 * smoothstep(6, 26, car.speed) : 0;
+        const rolling = speedRamp * (i >= 2 ? 0.72 : 0.36);
+        const slipping = w.tire.rho > 0.5 && w.tire.slideSpeed > 1.2 && w.load > 500
+          ? clamp((w.tire.rho - 0.5) * 0.72, 0, 1) * clamp(w.tire.slideSpeed / 3.6, 0, 1)
+          : 0;
+        const rearDrift = i >= 2 && driftIntensity > 0.15 && car.speed > 4 ? smoothstep(0.15, 0.75, driftIntensity) * 0.94 : 0;
+        const sprayBoost = gravelSpray > 0.12 ? gravelSpray * (i >= 2 ? 0.78 : 0.36) : 0;
+        const dust = Math.max(rolling, slipping, rearDrift, sprayBoost);
+        if (dust > 0.02) {
+          dirtSum += dust;
+          const score = dust + ((i + this.dirtToggle) & 3) * 0.08 + (i >= 2 ? 0.18 : 0);
+          if (score > bestDirtScore) {
+            bestDirtScore = score;
+            bestDirtWheel = i;
+          }
+        }
+        continue;
+      }
+      if (w.groundKind === 'grass') continue;
       const slipFromTire = w.tire.rho > 1.3 && w.tire.slideSpeed > 2.6 && w.load > 900
         ? clamp((w.tire.rho - 1.3) * 0.65, 0, 1) * clamp((w.tire.slideSpeed - 2.4) / 7, 0, 1)
         : 0;
@@ -930,8 +1103,10 @@ export class Steam {
     }
     const neonDrift = smoothstep(0.2, 0.75, driftIntensity);
     const driftRate = Math.min(driftSum * (8.5 + 5.5 * neonDrift), 13 + 8 * neonDrift);
+    const rallyIntensity = Math.max(driftIntensity, gravelSpray);
+    const dirtRate = dirtSum > 0 ? Math.min(dirtSum * (9.5 + 10.5 * rallyIntensity), 32) : 0;
 
-    if (rate === 0 && driftRate === 0 && this.activeCount === 0) return;
+    if (rate === 0 && driftRate === 0 && dirtRate === 0 && this.activeCount === 0) return;
 
     this.due = Math.min(this.due + rate * dt, 3);
     while (this.due >= 1) {
@@ -986,6 +1161,84 @@ export class Steam {
       this.driftDue = 0;
     }
 
+    if (bestDirtWheel >= 0 && dirtRate > 0) {
+      this.dirtDue = Math.min(this.dirtDue + dirtRate * dt, 4);
+      if (this.dirtDue >= 1) {
+        this.tmpBack.set(0, 0, -1).applyQuaternion(car.orientation);
+        this.tmpRight.set(1, 0, 0).applyQuaternion(car.orientation);
+        const bx = this.tmpBack.x;
+        const by = this.tmpBack.y;
+        const bz = this.tmpBack.z;
+        const rx = this.tmpRight.x;
+        const ry = this.tmpRight.y;
+        const rz = this.tmpRight.z;
+        const speedNorm = smoothstep(6, 32, car.speed);
+
+        while (this.dirtDue >= 1) {
+          this.dirtDue--;
+          this.dirtToggle = (this.dirtToggle + 1) & 7;
+          // Alternate across grounded dirt wheels so twin rear rooster-plumes billow symmetrically
+          let pick = bestDirtWheel;
+          for (let k = 0; k < 4; k++) {
+            const idx = (bestDirtWheel + this.dirtToggle + k) & 3;
+            const cand = wheels[idx];
+            if (cand.onGround && !dmgWheels[idx].lost && cand.groundKind === 'dirt') {
+              if (idx >= 2 || (this.dirtToggle & 3) === 0) {
+                pick = idx;
+                break;
+              }
+            }
+          }
+          const w = wheels[pick];
+          const isRear = pick >= 2;
+          const backOff = isRear ? 0.45 : 0.26;
+          const sideJitter = isRear
+            ? w.side * (0.18 + Math.random() * 0.22) + about(0.28)
+            : w.side * (0.28 + Math.random() * 0.18) + about(0.16);
+          this.tmpPos.set(
+            w.contact.x + bx * backOff + rx * sideJitter,
+            w.contact.y + (isRear ? 0.28 + Math.random() * 0.18 : 0.16 + Math.random() * 0.08),
+            w.contact.z + bz * backOff + rz * sideJitter,
+          );
+
+          const trailBack = (isRear ? 1.6 : 1.0) + 2.2 * speedNorm + 2.2 * gravelSpray + Math.random() * 1.1;
+          const trailOut = isRear
+            ? w.side * (0.65 + 1.25 * driftIntensity + Math.random() * 0.70) + about(1.30)
+            : w.side * (0.85 + 0.65 * driftIntensity + Math.random() * 0.45) + about(0.55);
+          const trailUp = isRear
+            ? 1.05 + Math.random() * 0.85 + 0.65 * rallyIntensity
+            : 0.48 + Math.random() * 0.35 + 0.25 * speedNorm;
+          this.tmpVel.set(
+            car.velocity.x * 0.24 + bx * trailBack + rx * trailOut,
+            car.velocity.y * 0.15 + by * trailBack + ry * trailOut + trailUp,
+            car.velocity.z * 0.24 + bz * trailBack + rz * trailOut,
+          );
+
+          // Luminous warm golden-ochre Portuguese rally dust (softly feathered translucent clouds, never opaque white!)
+          // Rear plumes catch warm crimson-amber taillight scatter; front mist catches subtle headlight scatter
+          const warmMix = Math.random();
+          const shade = 0.88 + Math.random() * 0.22;
+          const tailCatch = isRear && (this.dirtToggle & 1) === 0 ? 0.25 + 0.35 * rallyIntensity : 0;
+          const headCatch = !isRear ? 0.18 + 0.20 * speedNorm : 0;
+          const r = (0.58 + 0.18 * warmMix + 0.22 * tailCatch + 0.08 * headCatch) * shade;
+          const g = (0.37 + 0.13 * warmMix + 0.04 * tailCatch + 0.07 * headCatch) * shade;
+          const b = (0.15 + 0.08 * warmMix + 0.015 * tailCatch + 0.045 * headCatch) * shade;
+
+          const maxAge = isRear ? 1.65 + 0.55 * rallyIntensity : 1.15 + 0.30 * speedNorm;
+          const maxOp = isRear
+            ? 0.44 + 0.20 * Math.max(speedNorm * 0.55, rallyIntensity)
+            : 0.26 + 0.14 * Math.max(speedNorm * 0.6, rallyIntensity);
+          const baseScale = isRear ? 0.68 + 0.28 * rallyIntensity : 0.42 + 0.18 * speedNorm;
+          const growScale = isRear
+            ? 2.85 + 1.55 * Math.max(speedNorm * 0.65, rallyIntensity)
+            : 1.75 + 0.85 * speedNorm;
+          this.emitRgb(this.tmpPos, this.tmpVel, r, g, b, maxAge, maxOp, baseScale, growScale, 1.65, about(1.1));
+        }
+      }
+    } else {
+      this.dirtDue = 0;
+    }
+
     let alive = 0;
     for (let i = 0; i < this.puffs.length; i++) {
       const p = this.puffs[i];
@@ -998,9 +1251,18 @@ export class Steam {
       }
       alive++;
       p.sprite.visible = true;
+      if (p.drag > 0) {
+        const horiz = Math.max(0, 1 - p.drag * dt);
+        const vert = Math.max(0, 1 - p.drag * 0.55 * dt);
+        p.v.x *= horiz;
+        p.v.z *= horiz;
+        p.v.y *= vert;
+      }
       p.sprite.position.addScaledVector(p.v, dt);
-      p.sprite.scale.setScalar(p.baseScale + t * p.growScale);
-      p.sprite.material.opacity = p.maxOpacity * (1 - t) * Math.min(1, p.age * 7);
+      if (p.spin !== 0) p.sprite.material.rotation += p.spin * dt;
+      const expand = p.drag > 0 ? t * (1.38 - 0.38 * t) : t;
+      p.sprite.scale.setScalar(p.baseScale + expand * p.growScale);
+      p.sprite.material.opacity = p.maxOpacity * (1 - t) * Math.min(1, p.age * 8.5);
     }
     this.activeCount = alive;
     if (alive === 0) this.group.visible = false;

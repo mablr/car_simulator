@@ -28,6 +28,10 @@ export interface SoundState {
   flightBlend?: number;
   /** Live vertical VTOL thrust output, 0..1 */
   flightThrust?: number;
+  /** Loose dirt / gravel rolling & drifting intensity, 0..1 */
+  dirtIntensity?: number;
+  /** Sharp gravel stone-spray intensity off driven/sliding wheels, 0..1 */
+  gravelSpray?: number;
 }
 
 export const SILENT: SoundState = {
@@ -45,6 +49,8 @@ export const SILENT: SoundState = {
   nitro: 0,
   flightBlend: 0,
   flightThrust: 0,
+  dirtIntensity: 0,
+  gravelSpray: 0,
 };
 
 const noise = () => Math.random() * 2 - 1;
@@ -1181,15 +1187,215 @@ class RoadVoice {
   }
 }
 
+const PING_VOICES = 4;
+
+/**
+ * Crunchy loose-gravel granular bed + crisp sporadic metallic underbody / wheel-arch stone pings (zero GC).
+ * Early-outs at 0 CPU cost on asphalt whenever `dirtIntensity < 0.01` and all decay tails have finished.
+ */
+class GravelVoice {
+  private dirt = 0;
+  private spray = 0;
+  private speed = 0;
+  private slide = 0;
+  private flightBlend = 0;
+  private grainEnv = 0;
+  private churnPhase = 0;
+  private pingCooldown = 0;
+  private pingCursor = 0;
+  private activePings = 0;
+
+  // Fixed 4-voice zero-alloc stone-ping resonators (crisp strike click + 2 inharmonic sheet-metal modes)
+  private readonly pingAmp = new Float64Array(PING_VOICES);
+  private readonly pingDecay = new Float64Array(PING_VOICES);
+  private readonly pingClick = new Float64Array(PING_VOICES);
+  private readonly pingPhase1 = new Float64Array(PING_VOICES);
+  private readonly pingPhase2 = new Float64Array(PING_VOICES);
+  private readonly pingStep1 = new Float64Array(PING_VOICES);
+  private readonly pingStep2 = new Float64Array(PING_VOICES);
+
+  private readonly invRate: number;
+  private readonly envAlpha: number;
+  private readonly grainDecay: number;
+  private readonly clickDecay: number;
+  private readonly crunchLow: Filter;
+  private readonly crunchHigh: Filter;
+
+  constructor(rate: number) {
+    this.invRate = 1 / rate;
+    this.envAlpha = 26 / rate;
+    this.grainDecay = Math.exp(-1 / (0.0065 * rate));
+    this.clickDecay = Math.exp(-1 / (0.0011 * rate));
+    this.crunchLow = new Filter(rate, 520, 1.15);
+    this.crunchHigh = new Filter(rate, 2150, 1.45);
+  }
+
+  prepare(s: SoundState, dt: number) {
+    const rawDirt = limit(s.dirtIntensity ?? 0);
+    const rawSpray = limit(s.gravelSpray ?? 0);
+    if (rawDirt < 0.01 && rawSpray < 0.01 && this.dirt < 1e-4 && this.spray < 1e-4 && this.activePings === 0) {
+      this.dirt = 0;
+      this.spray = 0;
+      this.grainEnv = 0;
+      return;
+    }
+    const ease = 1 - Math.exp(-dt / 0.045);
+    this.speed += (s.speed - this.speed) * ease;
+    this.slide += (s.slide - this.slide) * ease;
+    this.flightBlend += (limit(s.flightBlend ?? 0) - this.flightBlend) * ease;
+
+    const speedNorm = limit(this.speed / 45);
+    const slideNorm = limit(this.slide / 16);
+    // Retune earthy aggregate rumble + crisp dry pebble crackle bands with speed & slip
+    this.crunchLow.tune(360 + 360 * speedNorm + 140 * slideNorm, 1.15);
+    this.crunchHigh.tune(1450 + 1350 * speedNorm + 650 * slideNorm + 380 * rawSpray, 1.45);
+  }
+
+  add(out: Float32Array, s: SoundState) {
+    const targetDirt = limit(s.dirtIntensity ?? 0);
+    const targetSpray = limit(s.gravelSpray ?? 0);
+    if (targetDirt < 0.01 && targetSpray < 0.01 && this.dirt < 1e-4 && this.spray < 1e-4 && this.activePings === 0) {
+      return;
+    }
+
+    const {
+      invRate,
+      envAlpha,
+      grainDecay,
+      clickDecay,
+      crunchLow,
+      crunchHigh,
+      pingAmp,
+      pingDecay,
+      pingClick,
+      pingPhase1,
+      pingPhase2,
+      pingStep1,
+      pingStep2,
+    } = this;
+
+    const groundMix = 1 - 0.88 * this.flightBlend;
+    const speedNorm = limit(this.speed / 40);
+    const slideNorm = limit(this.slide / 14);
+    const speedGate = limit(Math.max(this.speed / 8, targetSpray * 1.15, slideNorm * 0.85, 0.25));
+    const churnStep = (11 + 24 * speedNorm + 12 * slideNorm) * invRate;
+
+    let dirt = this.dirt;
+    let spray = this.spray;
+    let grainEnv = this.grainEnv;
+    let churnPhase = this.churnPhase;
+    let pingCooldown = this.pingCooldown;
+    let pingCursor = this.pingCursor;
+    let activePings = this.activePings;
+
+    for (let k = 0; k < out.length; k++) {
+      dirt += (targetDirt - dirt) * envAlpha;
+      spray += (targetSpray - spray) * envAlpha;
+
+      let sample = 0;
+
+      // Layer 1: Granular loose-gravel crunch bed (modulated earth band + coarse stochastic pebble crackle)
+      if (dirt > 1e-4 && groundMix > 1e-3) {
+        const white = noise();
+        churnPhase += churnStep;
+        if (churnPhase >= 1) churnPhase -= Math.floor(churnPhase);
+        const churn = 0.5 + 0.5 * Math.sin(churnPhase * TWO_PI);
+
+        grainEnv *= grainDecay;
+        const grainProb = (48 + 190 * dirt + 130 * spray + 85 * slideNorm) * invRate;
+        if (Math.random() < grainProb) {
+          const impulse = 0.45 + 0.75 * Math.random();
+          grainEnv = grainEnv + impulse > 1.75 ? 1.75 : grainEnv + impulse;
+        }
+
+        const earth = crunchLow.run(white) * (0.45 + 0.55 * churn);
+        const crackle = crunchHigh.run(white) * (0.18 + 0.92 * grainEnv);
+        const bedLevel = dirt * (0.15 + 0.26 * dirt + 0.18 * spray + 0.10 * slideNorm) * speedGate * groundMix;
+        sample += (earth * 0.62 + crackle * 0.78) * bedLevel;
+      }
+
+      // Layer 2: Crisp sporadic metallic wheel-arch / skidplate stone pings when gravelSpray > 0.15
+      if (pingCooldown > 0) pingCooldown -= invRate;
+      if (spray > 0.15 && groundMix > 0.1 && pingCooldown <= 0) {
+        const sprayExcess = (spray - 0.15) / 0.85;
+        const pingProb = (8 + 38 * sprayExcess) * invRate;
+        if (Math.random() < pingProb) {
+          const slot = pingCursor;
+          pingCursor = (pingCursor + 1) & (PING_VOICES - 1);
+          if (pingAmp[slot] <= 1e-4) activePings++;
+          // Damped aluminum/steel wheel-arch resonance (1.95–4.4 kHz + inharmonic plate mode)
+          const f1 = 1950 + Math.random() * 2450;
+          const f2 = f1 * (1.52 + Math.random() * 0.28);
+          const amp = (0.16 + 0.24 * Math.random()) * (0.35 + 0.65 * sprayExcess) * groundMix;
+          const tau = 0.007 + Math.random() * 0.012;
+          pingAmp[slot] = amp;
+          pingDecay[slot] = Math.exp(-invRate / tau);
+          pingClick[slot] = amp * 1.15;
+          pingPhase1[slot] = 0;
+          pingPhase2[slot] = 0;
+          pingStep1[slot] = f1 * invRate;
+          pingStep2[slot] = f2 * invRate;
+          pingCooldown = 0.011 + Math.random() * 0.014;
+        }
+      }
+
+      if (activePings > 0) {
+        let pingSum = 0;
+        let stillAlive = 0;
+        for (let i = 0; i < PING_VOICES; i++) {
+          let a = pingAmp[i];
+          if (a <= 1e-4) continue;
+          let p1 = pingPhase1[i] + pingStep1[i];
+          if (p1 >= 1) p1 -= Math.floor(p1);
+          pingPhase1[i] = p1;
+          let p2 = pingPhase2[i] + pingStep2[i];
+          if (p2 >= 1) p2 -= Math.floor(p2);
+          pingPhase2[i] = p2;
+
+          let clk = pingClick[i];
+          const ring = Math.sin(p1 * TWO_PI) * 0.68 + Math.sin(p2 * TWO_PI) * 0.38;
+          pingSum += ring * a + noise() * clk * 0.55;
+
+          a *= pingDecay[i];
+          clk *= clickDecay;
+          pingClick[i] = clk;
+          if (a <= 1e-4) {
+            pingAmp[i] = 0;
+          } else {
+            pingAmp[i] = a;
+            stillAlive++;
+          }
+        }
+        activePings = stillAlive;
+        sample += pingSum;
+      }
+
+      if (sample !== 0) {
+        out[k] = Math.tanh(out[k] + sample) * 0.98;
+      }
+    }
+
+    this.dirt = dirt;
+    this.spray = spray;
+    this.grainEnv = grainEnv;
+    this.churnPhase = churnPhase;
+    this.pingCooldown = pingCooldown;
+    this.pingCursor = pingCursor;
+    this.activePings = activePings;
+  }
+}
+
 /** Everything that sounds without a break, one sample at a time. Runs in the audio thread. */
 export class CarVoice {
   private readonly engine: EngineVoice;
   private readonly road: RoadVoice;
+  private readonly gravel: GravelVoice;
   private readonly flight: FlightVoice;
 
   constructor(private readonly rate: number) {
     this.engine = new EngineVoice(rate);
     this.road = new RoadVoice(rate);
+    this.gravel = new GravelVoice(rate);
     this.flight = new FlightVoice(rate);
   }
 
@@ -1197,9 +1403,11 @@ export class CarVoice {
     const dt = out.length / this.rate;
     this.engine.prepare(state, dt);
     this.road.prepare(state, dt);
+    this.gravel.prepare(state, dt);
     this.flight.prepare(state, dt);
     this.engine.fill(out, state);
     this.road.add(out);
+    this.gravel.add(out, state);
     this.flight.add(out, state);
   }
 }
