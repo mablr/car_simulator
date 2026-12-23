@@ -74,7 +74,7 @@ const heightAt = (x: number, z: number) => world.ground.sample(x, z, groundScrat
 const debris = new Debris(heightAt);
 const shreds = new Shreds(heightAt);
 const steam = new Steam();
-scene.add(world.group, model.root, model.loose, skids.mesh, arrows.group, debris.mesh, shreds.mesh, steam.group);
+scene.add(world.group, model.root, model.loose, skids.mesh, arrows.group, debris.mesh, debris.sparksMesh, shreds.mesh, steam.group);
 
 const rig = new CameraRig(canvas);
 const audio = new CarAudio();
@@ -176,6 +176,7 @@ function tick(dt: number) {
     const strength = Math.min(car.crash.frameG / 35, 1);
     audio.impact(strength);
     if (strength > 0.15) debris.burst(car.crash.point, car.velocity, strength);
+    else debris.burstSparks(car.crash.point, car.velocity, strength);
     shadowHold = 2.5;
   }
   car.crash.frameG = 0;
@@ -213,9 +214,10 @@ function updateLighting(dt = 0) {
   );
 }
 
-// Pre-compile all shader programs behind the loading screen (including initially hidden effects & LOD chunks)
-// so driving, skidding, crashing, or approaching distant groves never triggers mid-drive shader stalls.
-model.update(0);
+// Pre-compile all shader programs behind the loading screen (including initially hidden effects,
+// cyberpunk emissive/glow/wet-road materials, and LOD chunks) so driving, braking, skidding,
+// crashing, or approaching distant groves never triggers mid-drive shader stalls.
+model.update(0, 0);
 rig.update(car, 0);
 updateLighting(0);
 const hiddenDuringCompile: THREE.Object3D[] = [];
@@ -259,7 +261,7 @@ function frame(now: number) {
   }
 
   tick(dt);
-  model.update(driver.controls.brake);
+  model.update(driver.controls.brake, dt);
   arrows.update(car);
   audio.update(car);
   rig.update(car, dt);
