@@ -1057,10 +1057,10 @@ roughnessFactor = mix( roughnessFactor, 0.095, terrainWaterMask * 0.9 );
 
 /**
  * Transforms the 4,336 distant 3D `backdrop` boxes (`MeshLambertMaterial` or `MeshStandardMaterial`
- * with `vertexColors: true`) into dark architectural Night City silhouettes studded with sparkling
- * procedural glowing window clusters (warm amber, electric cyan, neon magenta, cool white) so
- * Babilônia, Chapéu Mangueira, Pavão-Pavãozinho, Cantagalo, Tabajaras, Leme & Botafogo shimmer
- * like a futuristic Rio panorama — plus a warm-gold/cyan monumental uplight on Cristo Redentor (>650 m)!
+ * with `vertexColors: true`) into dark architectural silhouettes studded with photorealistic Rio de Janeiro
+ * nocturnal window lights (warm sodium-amber & tungsten glow, crisp neutral/office white, and rare subtle
+ * pale cool-blue highlights) so Babilônia, Chapéu Mangueira, Pavão-Pavãozinho, Cantagalo, Tabajaras, Leme
+ * & Botafogo shimmer like real Rio at night — plus Cristo Redentor's warm-gold uplight (>650 m)!
  * 0 extra draw calls, 0 extra textures, 0 per-frame allocations.
  */
 export function enhanceBackdropMaterial<T extends THREE.MeshLambertMaterial | THREE.MeshStandardMaterial>(
@@ -1131,7 +1131,7 @@ varying vec3 vBackdropWorldNormal;
 	vec3 wallLit = mix( vec3( 0.30, 0.34, 0.48 ), vec3( 0.19, 0.23, 0.35 ), bNight );
 	vec3 wallTone = mix( wallShadow, wallLit, bSunFace );
 	vec3 nightTint = mix( wallTone, roofLift, bRoof );
-	// Keep Cristo Redentor's stone crisp to catch its monumental warm-gold/cyan uplight
+	// Keep Cristo Redentor's stone crisp to catch its monumental warm-gold architectural uplight
 	nightTint = mix( nightTint, mix( vec3( 0.72, 0.76, 0.86 ), vec3( 0.84, 0.86, 0.94 ), bNight ), bCristo );
 	diffuseColor.rgb *= nightTint;
 }
@@ -1148,7 +1148,7 @@ varying vec3 vBackdropWorldNormal;
 	float bDist = length( vBackdropWorldPos - cameraPosition );
 	float bCristo = smoothstep( 648.0, 665.0, vBackdropWorldPos.y );
 
-	// 1. Breathtaking nocturnal Rio constellation on vertical favela & skyline facades
+	// 1. Photorealistic nocturnal Rio constellation on vertical favela & skyline facades
 	float bWallActive = bWall * ( 1.0 - bCristo ) * ${detail.toFixed(3)};
 	if ( bWallActive > 0.005 ) {
 		float bHoriz = vBackdropWorldPos.x * bN.z - vBackdropWorldPos.z * bN.x;
@@ -1164,7 +1164,7 @@ varying vec3 vBackdropWorldNormal;
 		float bPaneY = smoothstep( 0.20, 0.34, bFrac.y ) * ( 1.0 - smoothstep( 0.74, 0.86, bFrac.y ) );
 		float bFloorBand = bPaneX * bPaneY;
 		float bFarSoft = smoothstep( 1500.0, 4200.0, bDist );
-		float bPane = mix( bFloorBand, mix( 0.44, 0.56, bNight ), bFarSoft * 0.65 );
+		float bPane = mix( bFloorBand, mix( 0.34, 0.44, bNight ), bFarSoft * 0.65 );
 
 		// Lively irregular cluster masks so Babilonia, Chapeu Mangueira, Pavao-Pavaozinho, Cantagalo & Tabajaras sparkle organically
 		vec2 bBlockId = floor( vBackdropWorldPos.xz * 0.055 );
@@ -1173,33 +1173,43 @@ varying vec3 vBackdropWorldNormal;
 		float bSeed = fract( sin( dot( bCell + bBlockId * 13.7 + vec2( bFaceId * 5.3, 0.0 ), vec2( 127.1, 311.7 ) ) ) * 43758.5453 );
 		float bColHash = fract( sin( dot( bCell + bBlockId * 7.1, vec2( 419.2, 371.9 ) ) ) * 43758.5453 );
 
-		// Hillside favelas (y > 20m) burst richly with golden-amber sodium + cyber neon accents in Deep Night
+		// Hillside favelas (y > 20m) glow richly with warm golden-amber sodium & natural white lights in Deep Night
 		float bHillside = smoothstep( 18.0, 75.0, bVert );
-		float bThreshold = mix( 0.36, 0.78, bCluster ) - bNight * ( 0.06 + 0.07 * bHillside );
+		float bThreshold = mix( 0.44, 0.84, bCluster ) - bNight * ( 0.05 + 0.06 * bHillside );
 		float bLit = step( bThreshold, bSeed );
-		float bBright = ( 0.68 + 0.52 * fract( bSeed * 19.7 ) ) * mix( 1.0, 1.38, bNight );
+		float bBright = ( 0.48 + 0.68 * fract( bSeed * 19.7 ) ) * mix( 0.92, 1.24, bNight );
 
-		// Futuristic Rio Night City palette: rich golden-amber sodium lights + electric cyan + hot magenta + ice white
-		vec3 bWinCol = mix( vec3( 1.55, 0.88, 0.26 ), vec3( 1.92, 1.06, 0.24 ), bNight );
-		if ( bColHash > 0.88 - 0.06 * ( 1.0 - bNight ) ) {
-			bWinCol = mix( vec3( 1.18, 1.36, 1.62 ), vec3( 1.42, 1.64, 1.96 ), bNight );
-		} else if ( bColHash > 0.74 - 0.08 * ( 1.0 - bNight ) ) {
-			bWinCol = mix( vec3( 1.58, 0.16, 0.66 ), vec3( 1.92, 0.18, 0.78 ), bNight );
-		} else if ( bColHash > 0.52 - 0.08 * ( 1.0 - bNight ) ) {
-			bWinCol = mix( vec3( 0.06, 1.34, 1.68 ), vec3( 0.06, 1.66, 2.08 ), bNight );
+		// Photorealistic Rio de Janeiro night palette (calibrated in linear HDR before ACES tone mapping so gold stays rich & never clips white):
+		// ~75% warm golden-amber sodium & tungsten, ~22% crisp neutral/office white, ~3% subtle pale cyan-blue highlight
+		vec3 bWinCol = vec3( 1.00, 0.54, 0.14 );
+		if ( bColHash < 0.30 ) {
+			bWinCol = vec3( 0.95, 0.42, 0.08 );
+		} else if ( bColHash < 0.58 ) {
+			bWinCol = vec3( 1.00, 0.54, 0.14 );
+		} else if ( bColHash < 0.75 ) {
+			bWinCol = vec3( 1.00, 0.70, 0.30 );
+		} else if ( bColHash < 0.88 ) {
+			bWinCol = vec3( 0.84, 0.85, 0.90 ) * 0.78;
+		} else if ( bColHash < 0.97 ) {
+			bWinCol = vec3( 0.58, 0.72, 0.90 ) * 0.74;
+		} else {
+			bWinCol = vec3( 0.26, 0.62, 0.88 ) * 0.72;
 		}
+		// Gently enrich hillside favela sodium warmth & scale cleanly for Deep Night vs Neon Dusk
+		bWinCol = mix( bWinCol, bWinCol * vec3( 1.08, 0.92, 0.70 ), bHillside * 0.55 );
+		bWinCol *= mix( 1.05, 1.38, bNight );
 
 		outgoingLight += bWinCol * bPane * bLit * bBright * bWallActive;
 	}
 
-	// 2. Monumental warm-gold & ethereal cyan uplight halo on Cristo Redentor (> 650 m atop Corcovado)
+	// 2. Monumental warm-gold architectural uplight halo on Cristo Redentor (> 650 m atop Corcovado)
 	if ( bCristo > 0.005 ) {
 		vec3 bV = normalize( cameraPosition - vBackdropWorldPos );
 		float bRim = 0.42 + 0.58 * pow( max( 1.0 - saturate( dot( bN, bV ) ), 1e-4 ), 1.8 );
 		float bHeightMix = smoothstep( 658.0, 712.0, vBackdropWorldPos.y );
 		vec3 bGoldBase = mix( vec3( 1.48, 1.02, 0.52 ), vec3( 2.18, 1.48, 0.66 ), bNight );
-		vec3 bCyanCrown = mix( vec3( 0.42, 1.24, 1.62 ), vec3( 0.68, 1.72, 2.20 ), bNight );
-		vec3 bUplight = mix( bGoldBase, bCyanCrown, bHeightMix * 0.55 );
+		vec3 bWarmCrown = mix( vec3( 1.38, 1.22, 0.94 ), vec3( 1.96, 1.72, 1.26 ), bNight );
+		vec3 bUplight = mix( bGoldBase, bWarmCrown, bHeightMix * 0.45 );
 		outgoingLight += bUplight * bRim * bCristo;
 	}
 }
