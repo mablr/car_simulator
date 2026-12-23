@@ -52,6 +52,24 @@ describe('maps in the older plain form', () => {
     expect(again).toMatchObject({ name: map.name, labels: map.labels, bounds: map.bounds, surfaces: map.surfaces, streets: map.streets });
   });
 
+  it('preserve optional atmosphere hint across plain and packed formats without breaking existing bins', async () => {
+    const nightPlain = await readCity(file({ name: 'Night Town', atmosphere: 'night', start, surfaces: [street] }));
+    expect(nightPlain.atmosphere).toBe('night');
+    const nightPacked = await readCity(file(encode(nightPlain)));
+    expect(nightPacked.atmosphere).toBe('night');
+
+    const duskPlain = await readCity(file({ name: 'Dusk Town', atmosphere: 'dusk', start, surfaces: [street] }));
+    expect(duskPlain.atmosphere).toBe('dusk');
+    const duskPacked = await readCity(file(encode(duskPlain)));
+    expect(duskPacked.atmosphere).toBe('dusk');
+
+    // Existing built-in maps decode cleanly with undefined atmosphere (defaulting to Deep Night in runtime)
+    const citeBin = readFileSync(new URL('../public/maps/cite.bin', import.meta.url));
+    const citeMap = await readCity(new Blob([citeBin]));
+    expect(citeMap.atmosphere).toBeUndefined();
+    expect(citeMap.lamps.length).toBeGreaterThan(100);
+  });
+
   it.each([
     ['a file that is not JSON', 'hello', 'not valid JSON'],
     ['another JSON file', { name: 'package' }, 'not a map'],

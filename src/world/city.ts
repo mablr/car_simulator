@@ -4,9 +4,18 @@ import { Obstacle, ObstacleSet } from '../physics/obstacles';
 import { createGlowTexture, enhanceBackdropMaterial } from '../render/shaders';
 import { drawn } from '../render/texture';
 import { readCity } from './cityFile';
-import { type BackdropBox, BREAK, type Bridge, type Building, CityGround, type CityMap, cityWalls, isShrub, KERB, pairs, PARAPET, solidBox } from './cityGround';
+import { type BackdropBox, BREAK, type Bridge, type Building, CityGround, type CityMap, cityWalls, isShrub, KERB, type MapAtmosphere, pairs, PARAPET, solidBox } from './cityGround';
 import { BAY, cityMaterials, type CityMaterial, FLOOR, GROUND_FLOOR, LANCET, type Materials, PAINT, VARIANTS, WEST_FRONT } from './cityMaterials';
 import { CHART, type Chart, type World } from './kit';
+
+declare module './kit' {
+  interface World {
+    /** Optional map-authored default atmosphere ('night' | 'dusk') */
+    readonly atmosphere?: MapAtmosphere;
+    /** Live zero-allocation atmosphere intensity adjustment ('night' = Deep Night Cyberpunk, 'dusk' = Neon Dusk) */
+    setAtmosphere?(mode: MapAtmosphere): void;
+  }
+}
 import type { Spot, Terrain } from './relief';
 import { addVillageBuilding, isVillage } from './village';
 
@@ -822,6 +831,9 @@ interface Fallen {
   angle: number;
   rate: number;
   slid: THREE.Vector3;
+  poolMesh?: THREE.InstancedMesh;
+  poolIndex?: number;
+  poolHome?: THREE.Matrix4;
 }
 
 interface Grove {
@@ -1309,12 +1321,19 @@ export class City implements World {
   readonly shadowReach = 110;
   readonly haze: World['haze'];
   readonly credit: string;
+  readonly atmosphere?: MapAtmosphere;
   readonly chart: Chart;
   private readonly materials: Materials;
   private readonly extraMaterials: THREE.Material[] = [];
   private readonly extraGeometries: THREE.BufferGeometry[] = [];
   private readonly extraTextures: THREE.Texture[] = [];
   private readonly water?: THREE.MeshStandardMaterial;
+  private lampHaloMat?: THREE.MeshBasicMaterial;
+  private lampPoolMat?: THREE.MeshBasicMaterial;
+  private neonStripMat?: THREE.MeshBasicMaterial;
+  private billboardMat?: THREE.MeshBasicMaterial;
+  private backdropGlowMat?: THREE.MeshBasicMaterial;
+  private paintMarkMat?: THREE.MeshStandardMaterial;
   /** Trees by map square: near ones have all their leaves + shadows */
   private readonly groves: Grove[] = [];
   private readonly propChunks: PropChunk[] = [];
@@ -1337,6 +1356,7 @@ export class City implements World {
 
   private constructor(private readonly map: CityMap, readonly name: string) {
     this.credit = map.credit;
+    this.atmosphere = map.atmosphere;
     this.ground = new CityGround(map);
     this.start = map.start;
     this.haze = map.horizon ? [1500, 7500] : [180, 1250];
@@ -1490,6 +1510,7 @@ export class City implements World {
     this.extraMaterials.push(mat);
     const col = new THREE.Color();
     const rCol = new THREE.Color();
+    const glowBoxes: BackdropBox[] = [];
 
     for (const list of groups.values()) {
       const n = list.length;
@@ -1542,9 +1563,15 @@ export class City implements World {
         const cx = b.x + ux - vx, cz = b.z + uz - vz; // (+1, -1)
         const dx = b.x - ux - vx, dz = b.z - uz - vz; // (-1, -1)
         const y0 = b.y0, y1 = b.y1;
-        const wR = Math.round(col.r * 255), wG = Math.round(col.g * 255), wB = Math.round(col.b * 255);
+        const lift = b.glow ? 1.24 : 1;
+        if (b.glow) glowBoxes.push(b);
+        const wR = Math.min(255, Math.round(col.r * 255 * lift));
+        const wG = Math.min(255, Math.round(col.g * 255 * lift));
+        const wB = Math.min(255, Math.round(col.b * 255 * lift));
         const bR = Math.round(wR * 0.84), bG = Math.round(wG * 0.84), bB = Math.round(wB * 0.84);
-        const rR = Math.round(rCol.r * 255), rG = Math.round(rCol.g * 255), rB = Math.round(rCol.b * 255);
+        const rR = Math.min(255, Math.round(rCol.r * 255 * lift));
+        const rG = Math.min(255, Math.round(rCol.g * 255 * lift));
+        const rB = Math.min(255, Math.round(rCol.b * 255 * lift));
 
         // +d face (normal = (s, 0, c))
         pushQuad(ax, y0, az, bx, y0, bz, bx, y1, bz, ax, y1, az, s, 0, c, bR, bG, bB, wR, wG, wB);
@@ -1572,6 +1599,49 @@ export class City implements World {
       mesh.matrixAutoUpdate = false;
       mesh.updateMatrix();
       this.group.add(mesh);
+    }
+
+    // Optional batched additive uplight halos for hero skyline monuments marked with `glow: true` (0 draw calls if unused)
+    if (glowBoxes.length) {
+      const g1 = new THREE.PlaneGeometry(1, 1);
+      const g2 = new THREE.PlaneGeometry(1, 1).rotateY(Math.PI / 2);
+      const glowGeo = mergeGeometries([g1, g2])!;
+      g1.dispose();
+      g2.dispose();
+      glowGeo.computeBoundingBox();
+      glowGeo.computeBoundingSphere();
+      const glowMat = new THREE.MeshBasicMaterial({
+        map: createGlowTexture(),
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        transparent: true,
+        opacity: 0.5,
+        side: THREE.DoubleSide,
+        toneMapped: false,
+      });
+      this.backdropGlowMat = glowMat;
+      this.extraGeometries.push(glowGeo);
+      this.extraMaterials.push(glowMat);
+      const glowMesh = new THREE.InstancedMesh(glowGeo, glowMat, glowBoxes.length);
+      const gm = new THREE.Matrix4();
+      const gq = new THREE.Quaternion();
+      const gp = new THREE.Vector3();
+      const gs = new THREE.Vector3();
+      const warmTint = new THREE.Color(0xffd28a);
+      for (let i = 0; i < glowBoxes.length; i++) {
+        const b = glowBoxes[i];
+        const h = Math.max(4, b.y1 - b.y0);
+        const span = Math.max(b.w, b.d) * 2.1;
+        gq.setFromAxisAngle(UP, b.a);
+        gm.compose(gp.set(b.x, b.y0 + h * 0.58, b.z), gq, gs.set(span, h * 1.35, span));
+        glowMesh.setMatrixAt(i, gm);
+        col.set(b.c).lerp(warmTint, 0.45);
+        glowMesh.setColorAt(i, col);
+      }
+      glowMesh.castShadow = false;
+      glowMesh.receiveShadow = false;
+      finalizeInstanced(glowMesh);
+      this.group.add(glowMesh);
     }
   }
 
@@ -2019,6 +2089,7 @@ export class City implements World {
     // Finalize chunked neon rooftop edge trim meshes
     if (stripChunks.size) {
       const stripMat = new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false });
+      this.neonStripMat = stripMat;
       this.extraMaterials.push(stripMat);
       for (const ch of stripChunks.values()) {
         if (!ch.idx.length) continue;
@@ -2044,6 +2115,7 @@ export class City implements World {
       const atlas = createBillboardAtlas();
       this.extraTextures.push(atlas);
       const boardMat = new THREE.MeshBasicMaterial({ map: atlas, toneMapped: false });
+      this.billboardMat = boardMat;
       this.extraMaterials.push(boardMat);
       for (const ch of boardChunks.values()) {
         if (!ch.idx.length) continue;
@@ -2114,6 +2186,7 @@ export class City implements World {
     }
     // Spatially chunked frustum-culled markings for flat maps
     const paint = new THREE.MeshStandardMaterial(PAINT);
+    this.paintMarkMat = paint;
     const quad = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
     quad.computeBoundingBox();
     quad.computeBoundingSphere();
@@ -2234,7 +2307,7 @@ export class City implements World {
     }
   }
 
-  /** Lamps (cyber gunmetal + neon heads + zero-cost fake-bloom halos), bollards, benches, railings and hoardings */
+  /** Lamps (cyber gunmetal + neon heads + zero-cost fake-bloom halos & wet-street light pools), bollards, benches, railings and hoardings */
   private furniture(materials: Materials) {
     const { map, ground } = this;
     const iron = new THREE.MeshStandardMaterial({ color: 0x1a212e, roughness: 0.32, metalness: 0.76 });
@@ -2244,10 +2317,11 @@ export class City implements World {
       blending: THREE.AdditiveBlending,
       depthWrite: false,
       transparent: true,
-      opacity: 0.42,
+      opacity: 0.5,
       side: THREE.DoubleSide,
       toneMapped: false,
     });
+    this.lampHaloMat = haloMat;
     const propMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.52, metalness: 0.35 });
     const hoardingMat = new THREE.MeshStandardMaterial({ color: 0x262e3d, roughness: 0.58, metalness: 0.35 });
     this.extraMaterials.push(iron, lantern, haloMat, propMat, hoardingMat);
@@ -2260,6 +2334,7 @@ export class City implements World {
       at: number[][],
       make: (x: number, y: number, z: number, heading: number) => Obstacle,
       maxDist: number,
+      onPlaced?: (fallen: Fallen, x: number, y: number, z: number, chunkIndex: number) => void,
     ) => {
       if (!at.length) return;
       for (const [g] of geometries) {
@@ -2294,6 +2369,7 @@ export class City implements World {
             }
           }
           const fallen: Fallen = { meshes, index, obstacle, home, angle: 0, rate: 0, slid: new THREE.Vector3() };
+          if (onPlaced) onPlaced(fallen, x, y, z, index);
           this.fragile.push(fallen);
           chunkFragile.push(fallen);
         }
@@ -2323,6 +2399,36 @@ export class City implements World {
     };
     const lamp = lathe([[0.2, 0], [0.2, 0.25], [0.13, 0.35], [0.11, 0.9], [0.14, 0.95], [0.06, 1.05], [0.045, 3.2], [0.09, 3.25], [0.05, 3.3], [0.14, 3.42]], 8);
     const cap = lathe([[0.25, 3.95], [0.28, 3.98], [0.12, 4.12], [0.03, 4.25], [0, 4.32]], 6);
+
+    // ONE batched frustum-culled InstancedMesh projecting soft glowing wet-street light pools beneath every street lamp (1 draw call, 0 shadows)
+    let lampPoolMesh: THREE.InstancedMesh | undefined;
+    let poolCursor = 0;
+    const poolUp = new THREE.Vector3();
+    const poolQuat = new THREE.Quaternion();
+    const poolPos = new THREE.Vector3();
+    const poolOne = new THREE.Vector3(1, 1, 1);
+    const { terrain } = ground;
+    if (map.lamps.length) {
+      const poolGeo = new THREE.PlaneGeometry(7.8, 7.8).rotateX(-Math.PI / 2);
+      poolGeo.computeBoundingBox();
+      poolGeo.computeBoundingSphere();
+      const poolMat = new THREE.MeshBasicMaterial({
+        map: createGlowTexture(),
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        transparent: true,
+        opacity: 0.46,
+        polygonOffset: true,
+        polygonOffsetFactor: -4,
+        polygonOffsetUnits: -16,
+        toneMapped: false,
+      });
+      this.lampPoolMat = poolMat;
+      this.extraGeometries.push(poolGeo);
+      this.extraMaterials.push(poolMat);
+      lampPoolMesh = new THREE.InstancedMesh(poolGeo, poolMat, map.lamps.length);
+    }
+
     place(
       [
         [mergeGeometries([lamp, cap])!, iron, true, true],
@@ -2332,7 +2438,33 @@ export class City implements World {
       map.lamps,
       post(0.16, 3.6, BREAK.lamp),
       900,
+      lampPoolMesh
+        ? (fallen, x, y, z, chunkIndex) => {
+            const pi = poolCursor++;
+            if (terrain) {
+              poolUp.set(-terrain.gradientX(x, z), 1, -terrain.gradientZ(x, z)).normalize();
+              poolQuat.setFromUnitVectors(UP, poolUp);
+            } else {
+              poolQuat.identity();
+            }
+            const poolHome = new THREE.Matrix4().compose(poolPos.set(x, y + 0.035, z), poolQuat, poolOne);
+            lampPoolMesh!.setMatrixAt(pi, poolHome);
+            lampColor(x, z, chunkIndex, tmpColor, true);
+            tmpColor.multiplyScalar(0.88);
+            lampPoolMesh!.setColorAt(pi, tmpColor);
+            fallen.poolMesh = lampPoolMesh;
+            fallen.poolIndex = pi;
+            fallen.poolHome = poolHome;
+          }
+        : undefined,
     );
+
+    if (lampPoolMesh) {
+      lampPoolMesh.castShadow = false;
+      lampPoolMesh.receiveShadow = false;
+      finalizeInstanced(lampPoolMesh);
+      this.group.add(lampPoolMesh);
+    }
 
     // Merged vertex-colored cyber bollard (1 draw call per chunk)
     const post2 = colorGeo(lathe([[0.07, 0], [0.06, 0.1], [0.045, 0.14], [0.04, 0.92], [0.055, 0.94]], 8), 0x1c2330);
@@ -2560,9 +2692,29 @@ export class City implements World {
         at.setFromMatrixPosition(f.home).add(f.slid);
         m.makeRotationAxis(axis, f.angle).multiply(rot.extractRotation(f.home)).setPosition(at);
         this.setFragile(f, m);
+        // Smoothly fade & hide the ground light pool beneath a knocked-over street lamp (zero allocations)
+        if (f.poolMesh && f.poolHome && f.poolIndex !== undefined) {
+          const fade = Math.max(0, left * 1.4 - 0.4);
+          if (fade <= 0.001) m.makeScale(0, 0, 0);
+          else m.copy(f.poolHome).scale(vHit.set(fade, fade, fade));
+          f.poolMesh.setMatrixAt(f.poolIndex, m);
+          f.poolMesh.instanceMatrix.needsUpdate = true;
+        }
         if (left < 0.021) this.falling.delete(f);
       }
     }
+  }
+
+  /** Live zero-allocation atmosphere intensity adjustment for Deep Night vs Neon Dusk. */
+  setAtmosphere(mode: MapAtmosphere) {
+    const night = mode === 'night';
+    if (this.lampHaloMat) this.lampHaloMat.opacity = night ? 0.5 : 0.36;
+    if (this.lampPoolMat) this.lampPoolMat.opacity = night ? 0.46 : 0.26;
+    if (this.neonStripMat) this.neonStripMat.color.setScalar(night ? 1 : 0.86);
+    if (this.billboardMat) this.billboardMat.color.setScalar(night ? 1 : 0.9);
+    if (this.backdropGlowMat) this.backdropGlowMat.opacity = night ? 0.5 : 0.28;
+    if (this.paintMarkMat) this.paintMarkMat.emissiveIntensity = night ? 0.46 : 0.34;
+    this.materials.setEmissiveScale(night ? 1 : 0.88);
   }
 
   lost(at: THREE.Vector3) {
@@ -2578,6 +2730,10 @@ export class City implements World {
       f.angle = f.rate = 0;
       f.slid.set(0, 0, 0);
       this.setFragile(f, f.home);
+      if (f.poolMesh && f.poolHome && f.poolIndex !== undefined) {
+        f.poolMesh.setMatrixAt(f.poolIndex, f.poolHome);
+        f.poolMesh.instanceMatrix.needsUpdate = true;
+      }
     }
     for (let ci = 0; ci < this.carChunks.length; ci++) {
       const ch = this.carChunks[ci];

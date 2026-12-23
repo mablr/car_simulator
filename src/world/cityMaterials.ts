@@ -35,8 +35,10 @@ function upper(style: 'haussmann' | 'old' | 'civic') {
     for (let i = 0; i < VARIANTS; i++) {
       const cx = (i + 0.5) * BAY;
       const y = j * FLOOR;
-      // ~50% balanced Night City lit pattern across all 16 bay/floor cells
-      const lit = ((i * 5 + j * 3 + (style === 'old' ? 2 : style === 'civic' ? 1 : 0)) % 11) < 6;
+      // Balanced Night City lit pattern across all 16 bay/floor cells (civic landmarks glow slightly richer)
+      const lit = style === 'civic'
+        ? ((i * 5 + j * 3 + 1) % 11) < 7
+        : ((i * 5 + j * 3 + (style === 'old' ? 2 : 0)) % 11) < 6;
       if (style === 'haussmann') {
         p.rect(cx - 0.82, y + 0.3, 1.64, 2.54, '#545e72', 0.62, 0.86);
         p.rect(cx - 0.92, y + 2.74, 1.84, 0.14, '#626e84', 0.52, 1);
@@ -61,14 +63,21 @@ function upper(style: 'haussmann' | 'old' | 'civic') {
           for (let k = 0.08; k < 1.76; k += 0.075) p.rect(sx + 0.06, y + 0.72 + k, 0.4, 0.02, '#1f2532', 0.65, 0.72);
         }
       } else {
-        // Sleek corporate/hotel cyber-monolith facade (e.g. Copacabana Palace & landmarks)
+        // Sleek corporate/hotel cyber-monolith facade (e.g. Copacabana Palace & monumental landmarks)
+        // Warm-gold architectural pilaster uplighting rising cleanly between window bays
+        em.gradRect(i * BAY - 0.28, y + 0.26, 0.56, 2.38, '#ffae3e', '#000000', 0.44);
+        if (i === 0) em.gradRect(VARIANTS * BAY - 0.28, y + 0.26, 0.56, 2.38, '#ffae3e', '#000000', 0.44);
         p.rect(cx - 0.96, y + 0.38, 1.92, 2.38, '#5a6478', 0.56, 0.9);
         cyberSash(p, em, cx - 0.7, y + 0.44, 1.4, 2.12, 4, lit, rng, 'corporate', '#273142');
         p.rect(cx - 1.06, y + 2.68, 2.12, 0.18, '#69758c', 0.48, 1);
         p.rect(cx - 1.06, y + 2.62, 2.12, 0.06, '#232a36', 0.82, 0.42);
         p.rect(cx - 1.02, y + 0.28, 2.04, 0.12, '#647086', 0.52, 1);
-        if (i === 1 && j % 2 === 0) {
-          em.rect(cx - 0.98, y + 2.82, 1.96, 0.04, '#00e8ff', 0.6);
+        // Subtle warm-gold sill uplight & electric-cyan penthouse/entablature accent hairlines
+        em.gradRect(cx - 0.92, y + 0.38, 1.84, 0.22, '#ffba52', '#000000', 0.24);
+        if (j === VARIANTS - 1) {
+          em.rect(cx - 1.04, y + 2.84, 2.08, 0.055, '#00ecff', 0.88);
+        } else if (j === 1 && i % 2 === 1) {
+          em.rect(cx - 1.0, y + 2.83, 2.0, 0.045, '#00e4ff', 0.70);
         }
       }
     }
@@ -77,7 +86,7 @@ function upper(style: 'haussmann' | 'old' | 'civic') {
   return p.material({
     emissive: 0xffffff,
     emissiveMap: em.texture(),
-    emissiveIntensity: style === 'civic' ? 1.85 : 1.72,
+    emissiveIntensity: style === 'civic' ? 1.98 : 1.82,
   });
 }
 
@@ -112,19 +121,21 @@ function street(style: 'shops' | 'old' | 'civic') {
       const wy = door ? 0.06 : 0.62;
       const wh = door ? 2.74 : 2.18;
       p.rect(x + 0.28, wy, BAY - 0.56, wh, '#142030', 0.06, 0.28);
-      em.gradRect(x + 0.30, wy + 0.04, BAY - 0.60, wh - 0.08, '#1a1428', intCol, 0.88);
-      em.rect(x + 0.30, wy + wh - 0.12, BAY - 0.60, 0.08, '#ffffff', 0.82);
-      em.rect(x + 0.30, wy + 0.04, 0.045, wh - 0.08, signCol, 0.85);
-      em.rect(x + BAY - 0.345, wy + 0.04, 0.045, wh - 0.08, signCol, 0.85);
+      em.gradRect(x + 0.30, wy + 0.04, BAY - 0.60, wh - 0.08, '#140f22', intCol, 0.92);
+      em.rect(x + 0.30, wy + wh - 0.11, BAY - 0.60, 0.075, '#fff6e0', 0.86);
+      em.rect(x + 0.30, wy + 0.04, 0.048, wh - 0.08, signCol, 0.9);
+      em.rect(x + BAY - 0.348, wy + 0.04, 0.048, wh - 0.08, signCol, 0.9);
       for (const u of door ? [0.9, 1.7] : [0.95, 1.6]) {
         p.rect(x + u, 0.28, 0.05, 2.52, '#222a3a', 0.36, 0.8);
-        em.rect(x + u, 0.28, 0.05, 2.52, '#000000', 0.88);
+        em.rect(x + u, 0.28, 0.05, 2.52, '#000000', 0.9);
       }
       if (!door) {
         for (let k = 0; k < 5; k++) {
-          em.rect(x + 0.42 + k * 0.36, 0.66, 0.18, 0.35 + rng() * 0.65, '#000000', 0.52);
+          em.rect(x + 0.42 + k * 0.36, 0.66, 0.18, 0.35 + rng() * 0.65, '#000000', 0.64);
         }
       }
+      // Subtle lower storefront neon kick-trim for dark rain-slicked avenue continuity
+      em.rect(x + 0.16, 0.14, BAY - 0.32, 0.04, signCol, 0.48);
       p.rect(x + 0.1, 3.6, BAY - 0.2, 0.1, '#58647a', 0.52, 1);
     } else if (style === 'old') {
       if (i === 1) {
@@ -145,28 +156,38 @@ function street(style: 'shops' | 'old' | 'civic') {
         for (let u = -0.5; u < 0.55; u += 0.15) p.rect(cx + u, 1.02, 0.028, 1.92, IRON, 0.36, 1);
       }
     } else {
+      // Warm-gold architectural flood-uplighting rising along colonnade piers & arch reveals (Copacabana Palace, civic halls)
+      em.gradRect(i * BAY - 0.30, 0.44, 0.60, 3.32, '#ffb03e', '#000000', 0.62);
+      if (i === 0) em.gradRect(VARIANTS * BAY - 0.30, 0.44, 0.60, 3.32, '#ffb03e', '#000000', 0.62);
+      em.arch(cx - 0.94, 0.50, 1.88, 3.24, 0.94, '#ffaa38', false, 0.24);
       p.arch(cx - 1.0, 0.48, 2.0, 3.32, 1.0, '#5a6478', 0.62, 1);
       p.arch(cx - 0.78, 0.54, 1.56, 3.02, 0.78, '#364054', 0.45, 0.35);
       const lit = i !== 2;
       const col = pickWindowColor(rng, 'corporate');
       for (const u of [-0.7, 0.05]) {
         p.rect(cx + u, 0.6, 0.65, 1.95, lit ? '#1e2c42' : pickRng(CYBER_GLASS, rng), 0.06, 0.2);
-        if (lit) em.glowWindow(cx + u + 0.02, 0.62, 0.61, 1.9, col, 3, rng, 0.9);
+        if (lit) em.glowWindow(cx + u + 0.02, 0.62, 0.61, 1.9, col, 3, rng, 0.95);
+        else em.rect(cx + u + 0.02, 0.62, 0.61, 1.9, '#000000', 0.75);
       }
       p.arch(cx - 0.68, 2.65, 1.36, 0.78, 0.68, lit ? '#1e2c42' : pickRng(CYBER_GLASS, rng), 0.06, 0.2);
-      if (lit) em.arch(cx - 0.64, 2.67, 1.28, 0.74, 0.64, col, false, 0.85);
+      if (lit) em.arch(cx - 0.64, 2.67, 1.28, 0.74, 0.64, col, false, 0.92);
+      else em.arch(cx - 0.64, 2.67, 1.28, 0.74, 0.64, '#000000', false, 0.75);
       p.rect(cx - 0.03, 2.65, 0.06, 0.75, '#364054', 0.45, 0.35);
-      em.rect(cx - 0.035, 2.65, 0.07, 0.75, '#000000', 0.9);
+      em.rect(cx - 0.035, 2.65, 0.07, 0.75, '#000000', 0.92);
     }
   }
   p.rect(0, 0, p.width, style === 'shops' ? 0.12 : 0.45, '#363f50', 0.72, 0.95);
   p.rect(0, GROUND_FLOOR - 0.22, p.width, 0.22, '#626e84', 0.55, 1);
   p.rect(0, GROUND_FLOOR - 0.27, p.width, 0.05, '#232a36', 0.82, 0.45);
+  if (style === 'civic') {
+    em.gradRect(0, 0.45, p.width, 0.24, '#ffae3c', '#000000', 0.34);
+    em.rect(0, GROUND_FLOOR - 0.30, p.width, 0.055, '#00e8ff', 0.68);
+  }
   p.grain(10);
   return p.material({
     emissive: 0xffffff,
     emissiveMap: em.texture(),
-    emissiveIntensity: style === 'shops' ? 2.05 : 1.65,
+    emissiveIntensity: style === 'shops' ? 2.12 : style === 'civic' ? 1.92 : 1.72,
   });
 }
 
@@ -177,34 +198,40 @@ function gothic() {
   const em = new EmissivePainter(width, height, 64, 512);
   cyberConcrete(p, 0.36, 0.8, 76, rng);
   const cx = width / 2;
+  // Warm-gold architectural flood-uplighting rising up gothic piers & lower plinth
+  em.gradRect(0, 0.05, 0.76, 4.2, '#ffae3c', '#000000', 0.56);
+  em.gradRect(width - 0.52, 0.05, 0.52, 4.2, '#ffae3c', '#000000', 0.42);
+  em.gradRect(cx - 1.2, 0.85, 2.4, 1.35, '#ffaa38', '#000000', 0.32);
   p.arch(cx - 1.25, 1.1, 2.5, 7.1, 2.1, '#60697d', 0.68, 1, true);
   p.arch(cx - 1.05, 1.2, 2.1, 6.75, 1.9, '#363e4e', 0.78, 0.4, true);
   p.arch(cx - 0.92, 1.3, 1.84, 6.5, 1.75, '#162238', 0.1, 0.2, true);
   // Luminous nocturnal gothic stained glass
-  em.arch(cx - 0.88, 1.34, 1.76, 6.42, 1.7, '#2c78ff', true, 0.72);
+  em.arch(cx - 0.88, 1.34, 1.76, 6.42, 1.7, '#2276ff', true, 0.86);
   for (const u of [-0.48, 0.04]) {
     p.arch(cx + u - 0.36, 1.3, 0.8, 4.9, 0.7, '#1b2640', 0.1, 0.25, true);
-    em.arch(cx + u - 0.34, 1.36, 0.76, 4.78, 0.66, u < 0 ? '#00d8ff' : '#c848ff', true, 0.82);
-    em.rect(cx + u - 0.28, 2.1, 0.64, 2.6, '#ffbe55', 0.42);
+    em.arch(cx + u - 0.34, 1.36, 0.76, 4.78, 0.66, u < 0 ? '#00eeff' : '#d848ff', true, 0.94);
+    em.rect(cx + u - 0.28, 2.05, 0.64, 2.75, '#ffca55', 0.56);
   }
   for (const u of [-0.94, -0.05, 0.84]) {
     p.rect(cx + u, 1.3, 0.1, 4.6, '#50596c', 0.72, 0.8);
-    em.rect(cx + u, 1.3, 0.1, 4.6, '#000000', 0.92);
+    em.rect(cx + u, 1.3, 0.1, 4.6, '#000000', 0.95);
   }
   p.shape('#545e72', 0.7, 0.8, (c) => { c.arc(cx, 6.45, 0.52, 0, 7); });
   p.shape('#1a223a', 0.1, 0.25, (c) => { c.arc(cx, 6.45, 0.4, 0, 7); });
-  em.shape('#ff3898', (c) => { c.arc(cx, 6.45, 0.38, 0, 7); }, 0.95);
-  em.shape('#00f0ff', (c) => { c.arc(cx, 6.45, 0.20, 0, 7); }, 0.95);
+  em.shape('#ff3898', (c) => { c.arc(cx, 6.45, 0.40, 0, 7); }, 1);
+  em.shape('#00f4ff', (c) => { c.arc(cx, 6.45, 0.22, 0, 7); }, 1);
+  em.shape('#ffd460', (c) => { c.arc(cx, 6.45, 0.09, 0, 7); }, 1);
   for (let a = 0; a < 6; a++) {
     p.shape('#545e72', 0.72, 0.8, (c) => c.arc(cx + Math.cos(a * 1.047) * 0.3, 6.45 + Math.sin(a * 1.047) * 0.3, 0.06, 0, 7));
   }
   p.rect(0, 0.75, width, 0.16, '#626c80', 0.66, 1);
   p.rect(0, height - 0.45, width, 0.45, '#5b6578', 0.66, 0.95);
+  em.rect(0, height - 0.50, width, 0.08, '#00e4ff', 0.45);
   for (let u = 0.1; u < width; u += 0.4) p.arch(u, height - 0.4, 0.24, 0.3, 0.12, '#343c4c', 0.76, 0.35, true);
   p.rect(0, 0, 0.35, height, '#586276', 0.68, 1);
   p.rect(0.35, 0, 0.05, height, '#2d3442', 0.78, 0.4);
   p.grain(12);
-  return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.55 });
+  return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.88 });
 }
 
 export const WEST_FRONT = { width: 43, height: 69, shoulder: 45 };
@@ -220,9 +247,11 @@ function westFront() {
   const mid = W / 2;
   const centres = [W * 0.19, mid, W * 0.81];
 
-  // Portals
+  // Portals bathed in monumental warm-gold architectural flood-uplighting
   centres.forEach((c, k) => {
     const [w, h] = k === 1 ? [10.6, 15.6] : [8.8, 14.2];
+    em.arch(c - w * 0.49, 0.1, w * 0.98, h * 0.94, (h - 6.4) * 0.95, '#ffaa38', true, 0.34);
+    em.gradRect(c - w * 0.46, 0.1, w * 0.92, h * 0.78, '#ffb642', '#000000', 0.56);
     for (let i = 0; i < 7; i++) {
       const s = 1 - i * 0.075;
       p.arch(c - (w * s) / 2, 0, w * s, h - i * 0.75, (h - 6.4) * s, i % 2 ? '#3d4658' : light, 0.7, 1 - i * 0.12, true);
@@ -232,8 +261,9 @@ function westFront() {
     for (let i = 0; i < 7; i++) p.rect(c - iw * 0.4 + (i * iw * 0.8) / 7, 5.8, iw * 0.07, 1.1, dark, 0.78, 0.25);
     p.rect(c - iw / 2, 0, iw, 5.4, '#241e26', 0.55, 0.1);
     p.rect(c - 0.22, 0, 0.44, 5.5, light, 0.7, 0.6);
-    // Warm architectural uplight inside cathedral portals
-    em.gradRect(c - iw * 0.45, 0.2, iw * 0.9, 5.0, '#ff9c38', '#000000', 0.45);
+    // Warm golden candlelit uplight inside cathedral portals
+    em.gradRect(c - iw * 0.46, 0.15, iw * 0.92, 5.2, '#ffc052', '#1a0a04', 0.78);
+    em.rect(c - 0.22, 0, 0.44, 5.5, '#000000', 0.55);
     for (const u of [-0.25, 0.25]) {
       p.shape('#14171f', 0.45, 0.2, (x) => {
         for (let y = 1; y < 5; y += 1.3) x.rect(c + u * iw - iw * 0.18, y, iw * 0.36, 0.1);
@@ -244,15 +274,17 @@ function westFront() {
     }
   });
 
-  // Gallery of kings
+  // Gallery of kings: electric-cyan ledger line & warm-gold backlit statue niches
   p.rect(0, 17.2, W, 0.5, light, 0.68, 1);
-  em.rect(0.8, 17.7, W - 1.6, 0.3, '#00d8ff', 0.35);
+  em.rect(0.8, 17.68, W - 1.6, 0.34, '#00e8ff', 0.64);
   const kings = 28;
   for (let i = 0; i < kings; i++) {
     const x = 1 + (i * (W - 2)) / kings;
     p.arch(x + 0.12, 17.9, 1.22, 4.3, 0.6, dark, 0.8, 0.2);
+    em.gradRect(x + 0.16, 17.95, 1.14, 4.1, '#ffad3c', '#180c28', 0.56);
     p.rect(x + 0.45, 18, 0.56, 2.9, '#555f74', 0.72, 0.7);
     p.shape('#555f74', 0.72, 0.75, (c) => c.arc(x + 0.73, 21.15, 0.26, 0, 7));
+    em.rect(x + 0.48, 18.0, 0.50, 2.85, '#000000', 0.62);
   }
   const balustrade = (x: number, y: number, w: number) => {
     p.rect(x, y, w, 0.3, light, 0.68, 1);
@@ -268,7 +300,7 @@ function westFront() {
   p.arch(mid - 6.4, 25, 12.8, 12.2, 6.1, '#586276', 0.7, 0.85);
   disc(rr + 0.5, light, 0.68, 1);
   disc(rr, glass, 0.1, 0.2);
-  em.shape('#2860ff', (c) => c.arc(mid, ry, rr - 0.1, 0, 7), 0.75);
+  em.shape('#2466ff', (c) => c.arc(mid, ry, rr - 0.08, 0, 7), 0.92);
   for (let i = 0; i < 24; i++) {
     const a = (i / 24) * Math.PI * 2;
     p.shape(light, 0.7, 0.8, (c) => {
@@ -279,67 +311,74 @@ function westFront() {
       c.lineTo(mid + x * rr - u, ry + y * rr - v);
       c.lineTo(mid + x * r0 - u, ry + y * r0 - v);
     });
-    const petalCol = ['#00e8ff', '#ff3898', '#ffbe55'][i % 3];
+    const petalCol = ['#00f0ff', '#ff3898', '#ffca55'][i % 3];
     p.shape(petalCol, 0.12, 0.2, (c) => c.arc(mid + Math.cos(a + 0.13) * 4.4, ry + Math.sin(a + 0.13) * 4.4, 0.42, 0, 7));
-    em.shape(petalCol, (c) => c.arc(mid + Math.cos(a + 0.13) * 4.4, ry + Math.sin(a + 0.13) * 4.4, 0.48, 0, 7), 1);
+    em.shape(petalCol, (c) => c.arc(mid + Math.cos(a + 0.13) * 4.4, ry + Math.sin(a + 0.13) * 4.4, 0.52, 0, 7), 1);
   }
   for (const r of [2.7, 0.8]) {
     disc(r + 0.1, light, 0.7, 0.8);
     disc(r - 0.1, r > 1 ? glass : '#ff3898', 0.1, 0.2);
   }
-  em.shape('#b84cff', (c) => c.arc(mid, ry, 2.55, 0, 7), 0.8);
-  em.shape('#ffbe55', (c) => c.arc(mid, ry, 0.85, 0, 7), 1);
+  em.shape('#c84cff', (c) => c.arc(mid, ry, 2.55, 0, 7), 0.94);
+  em.shape('#ffd058', (c) => c.arc(mid, ry, 0.90, 0, 7), 1);
   for (let i = 0; i < 12; i++) {
     const a = (i / 12) * Math.PI * 2;
     p.shape(light, 0.7, 0.8, (c) => c.ellipse(mid + Math.cos(a) * 1.7, ry + Math.sin(a) * 1.7, 0.95, 0.07, a, 0, 7));
-    em.shape('#000000', (c) => c.ellipse(mid + Math.cos(a) * 1.7, ry + Math.sin(a) * 1.7, 0.95, 0.09, a, 0, 7), 0.85);
+    em.shape('#000000', (c) => c.ellipse(mid + Math.cos(a) * 1.7, ry + Math.sin(a) * 1.7, 0.95, 0.09, a, 0, 7), 0.88);
   }
   for (const c of [centres[0], centres[2]]) {
     p.arch(c - 4.1, 25, 8.2, 11.6, 4.4, light, 0.7, 1, true);
     p.arch(c - 3.7, 25, 7.4, 11, 4.1, '#4a5468', 0.72, 0.5, true);
     for (const u of [-3.2, 0.3]) {
       p.arch(c + u, 25, 2.9, 7.4, 2.1, glass, 0.14, 0.15, true);
-      em.arch(c + u + 0.15, 25.15, 2.6, 7.1, 1.95, u < 0 ? '#00e8ff' : '#c850ff', true, 0.75);
+      em.arch(c + u + 0.15, 25.15, 2.6, 7.1, 1.95, u < 0 ? '#00eeff' : '#d250ff', true, 0.92);
+      em.rect(c + u + 0.4, 26.2, 2.1, 3.4, '#ffca55', 0.34);
     }
     p.shape(glass, 0.14, 0.15, (x) => x.arc(c, 33.4, 0.95, 0, 7));
-    em.shape('#ffbe55', (x) => x.arc(c, 33.4, 0.9, 0, 7), 0.9);
+    em.shape('#ffd05c', (x) => x.arc(c, 33.4, 0.94, 0, 7), 1);
   }
 
-  // Open arcade
+  // Open arcade with luminous electric-cyan & violet silhouette backlighting
   p.rect(0, 37.6, W, 0.45, light, 0.68, 1);
   p.rect(0, 38.05, W, 5.3, '#2c3342', 0.8, 0.2);
   for (let i = 0; i < 26; i++) {
     const x = (i * W) / 26;
     p.arch(x + 0.22, 38.05, W / 26 - 0.44, 5.0, 0.9, '#1a202c', 0.82, 0.1, true);
+    em.arch(x + 0.24, 38.12, W / 26 - 0.48, 4.85, 0.86, i % 2 === 0 ? '#00dcff' : '#8a4cff', true, 0.54);
     p.rect(x - 0.13, 38.05, 0.26, 4.4, light, 0.68, 1);
   }
   p.rect(0, 42.6, W, 0.7, '#586276', 0.7, 0.9);
   balustrade(0, 43.3, W);
 
-  // Belfries
+  // Belfries with dramatic golden-amber architectural interior glow & crisp cyan tower crowns
   for (const c of [centres[0], centres[2]]) {
     for (const u of [-4.2, 0.35]) {
       for (let i = 0; i < 4; i++) {
         p.arch(c + u + i * 0.32, shoulder + 2 + i * 0.2, 3.85 - i * 0.64, 17.6 - i * 0.7, 3.4 - i * 0.4, i % 2 ? '#434d60' : light, 0.7, 1 - i * 0.2, true);
       }
       p.arch(c + u + 1.05, shoulder + 2.8, 1.75, 14.7, 2, '#10141c', 0.65, 0, true);
-      em.gradRect(c + u + 1.15, shoulder + 3.2, 1.55, 13.0, '#ff8828', '#301040', 0.35);
-      for (let y = shoulder + 4; y < shoulder + 15; y += 1.1) p.rect(c + u + 1.05, y, 1.75, 0.3, '#2d3544', 0.65, 0.2);
+      em.gradRect(c + u + 1.12, shoulder + 3.0, 1.61, 13.6, '#ffa234', '#4a146e', 0.64);
+      for (let y = shoulder + 4; y < shoulder + 15; y += 1.1) {
+        p.rect(c + u + 1.05, y, 1.75, 0.3, '#2d3544', 0.65, 0.2);
+        em.rect(c + u + 1.05, y, 1.75, 0.28, '#000000', 0.76);
+      }
     }
     p.rect(c - 8.2, H - 4, 16.4, 0.5, light, 0.68, 1);
+    em.rect(c - 8.0, H - 4.05, 16.0, 0.32, '#00e4ff', 0.52);
     balustrade(c - 8.2, H - 1.6, 16.4);
   }
-  // Buttresses
+  // Buttresses with warm-gold architectural flood-uplighting rising up all 4 vertical piers
   for (const x of [0, W * 0.335 - 1.3, W * 0.665 - 1.3, W - 2.6]) {
     for (const [y0, y1] of [[0, 17.2], [24.4, 37.6], [shoulder, H - 4]]) {
       p.rect(x, y0, 2.6, y1 - y0, '#5a6478', 0.72, 1);
       p.rect(x + 2.6, y0, 0.12, y1 - y0, '#2c3342', 0.78, 0.3);
       for (let y = y0 + 0.6; y < y1; y += 0.6) p.rect(x, y, 2.6, 0.04, '#3c4456', 0.8, 0.8);
       p.arch(x + 0.7, y0 + (y1 - y0) * 0.45, 1.2, 3.4, 0.9, '#3e4758', 0.74, 0.5, true);
+      em.gradRect(x + 0.18, y0, 2.24, Math.min(11.5, (y1 - y0) * 0.72), '#ffb040', '#000000', 0.46);
     }
   }
   p.grain(10);
-  return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.65 }, 5);
+  return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.98 }, 5);
 }
 
 function stone() {
@@ -518,7 +557,7 @@ const WAVES = [[3, 1, 1], [-2, 5, 0.8], [7, -3, 0.5], [5, 8, 0.4], [-11, 4, 0.25
 export const PAINT: THREE.MeshStandardMaterialParameters = {
   color: 0xdcf6ff,
   emissive: 0x3ad2f0,
-  emissiveIntensity: 0.38,
+  emissiveIntensity: 0.46,
   roughness: 0.48,
   polygonOffset: true,
   polygonOffsetFactor: -2,
@@ -569,8 +608,27 @@ export function cityMaterials() {
     ...villageMaterials(),
   };
   const made: { [K in keyof typeof make]?: THREE.MeshStandardMaterial } = {};
+  const baseEmissive = new Map<THREE.MeshStandardMaterial, number>();
+  let emissiveScale = 1;
   /** Drawn when first asked for: no map needs them all */
-  const get = ((name: keyof typeof make) => (made[name] ??= make[name]())) as ((name: keyof typeof make) => THREE.MeshStandardMaterial) & { dispose(): void };
+  const get = ((name: keyof typeof make) => {
+    let mat = made[name];
+    if (!mat) {
+      mat = made[name] = make[name]();
+      if (mat.emissiveMap || name === 'paint') {
+        baseEmissive.set(mat, mat.emissiveIntensity);
+        if (emissiveScale !== 1) mat.emissiveIntensity = mat.emissiveIntensity * emissiveScale;
+      }
+    }
+    return mat;
+  }) as ((name: keyof typeof make) => THREE.MeshStandardMaterial) & {
+    setEmissiveScale(scale: number): void;
+    dispose(): void;
+  };
+  get.setEmissiveScale = (scale: number) => {
+    emissiveScale = scale;
+    for (const [mat, base] of baseEmissive) mat.emissiveIntensity = base * scale;
+  };
   get.dispose = () => {
     const textures = new Set<THREE.Texture>();
     for (const mat of Object.values(made)) {
@@ -582,6 +640,7 @@ export function cityMaterials() {
       if (mat.emissiveMap) textures.add(mat.emissiveMap);
       mat.dispose();
     }
+    baseEmissive.clear();
     for (const t of textures) t.dispose();
   };
   return get;

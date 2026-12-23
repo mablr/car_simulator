@@ -258,24 +258,30 @@ function packBackdrop(list?: BackdropBox[]) {
   const geom: number[][] = new Array(n);
   const c = new Array<number>(n);
   const r = new Array<number>(n);
+  const glow: number[] = [];
   for (let i = 0; i < n; i++) {
     const b = list[i];
     geom[i] = [b.x, b.y0, b.y1, b.z, b.w, b.d, b.a];
     c[i] = colorOf(b.c);
     r[i] = colorOf(b.r);
+    if (b.glow) glow.push(i);
   }
-  return { palette, geom: table(geom), c, r };
+  return { palette, geom: table(geom), c, r, ...(glow.length ? { glow } : {}) };
 }
 
 function unpackBackdrop(packed?: ReturnType<typeof packBackdrop>): BackdropBox[] | undefined {
   if (!packed || !packed.c.length) return undefined;
   const geom = rows(packed.geom);
   const palette = packed.palette;
+  const glowSet = packed.glow?.length ? new Set(packed.glow) : null;
   const n = geom.length;
   const out = new Array<BackdropBox>(n);
   for (let i = 0; i < n; i++) {
     const g = geom[i];
-    out[i] = { x: g[0], y0: g[1], y1: g[2], z: g[3], w: g[4], d: g[5], a: g[6], c: palette[packed.c[i]], r: palette[packed.r[i]] };
+    out[i] = {
+      x: g[0], y0: g[1], y1: g[2], z: g[3], w: g[4], d: g[5], a: g[6], c: palette[packed.c[i]], r: palette[packed.r[i]],
+      ...(glowSet?.has(i) ? { glow: true } : {}),
+    };
   }
   return out;
 }
@@ -309,6 +315,7 @@ export function encode(map: CityMap) {
     fence: lines(map.fence), hedge: lines(map.hedge),
     streets: { names: streets.map((s) => s.n), lines: lines(streets.map((s) => s.p)) },
     relief: packRelief(map.relief), horizon: packRelief(map.horizon),
+    ...(map.atmosphere ? { atmosphere: map.atmosphere } : {}),
     ...(map.backdrop?.length ? { backdrop: packBackdrop(map.backdrop) } : {}),
   };
 }
@@ -341,6 +348,7 @@ export function decode(f: ReturnType<typeof encode>): CityMap {
     fence: unline(f.fence), hedge: unline(f.hedge),
     streets: streets.map((p, i) => ({ n: f.streets.names[i], p })),
     relief: unpackRelief(f.relief), horizon: unpackRelief(f.horizon),
+    ...(f.atmosphere === 'night' || f.atmosphere === 'dusk' ? { atmosphere: f.atmosphere } : {}),
     ...(f.backdrop ? { backdrop: unpackBackdrop(f.backdrop) } : {}),
   };
 }
@@ -399,7 +407,9 @@ function complete(s: Sketch): CityMap {
   return {
     name: '', credit: '', labels: [], bounds: [x0, z0, x1, z1], edges: [], lowerEdges: [], bridges: [], trees: [], lamps: [], benches: [],
     bollards: [], fence: [], hedge: [], crossings: [], dashes: [], cars: [], hoardings: [], streets: [],
-    ...s, level: { lowerQuay: -5.5, water: -8, ...s.level }, surfaces, buildings,
+    ...s,
+    atmosphere: s.atmosphere === 'night' || s.atmosphere === 'dusk' ? s.atmosphere : undefined,
+    level: { lowerQuay: -5.5, water: -8, ...s.level }, surfaces, buildings,
   };
 }
 

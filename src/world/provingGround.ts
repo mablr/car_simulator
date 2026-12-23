@@ -1,9 +1,11 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Ground, GroundSample } from '../physics/ground';
 import { Obstacle, ObstacleSet } from '../physics/obstacles';
 import { clamp, smoothstep } from '../physics/util';
-import { enhanceRoadMaterial } from '../render/shaders';
+import { createGlowTexture, enhanceRoadMaterial } from '../render/shaders';
 import { drawn, lettering } from '../render/texture';
+import type { MapAtmosphere } from './cityGround';
 import { CHART, type Chart, type Loose, noiseTexture, tumble, type World, worldUv } from './kit';
 
 /**
@@ -131,6 +133,7 @@ function stripes(w: number, h: number) {
 
 export class ProvingGround implements World {
   readonly name = 'Test track';
+  readonly atmosphere: MapAtmosphere = 'night';
   readonly haze: World['haze'] = [350, 2600];
   readonly group = new THREE.Group();
   readonly ground = provingGround;
@@ -185,17 +188,26 @@ export class ProvingGround implements World {
   private readonly _local = new THREE.Vector3();
   private readonly _side = new THREE.Vector3();
   private conesDirty = true;
+  private paintMat!: THREE.MeshStandardMaterial;
+  private boundaryMat!: THREE.MeshStandardMaterial;
+  private railNeonMat?: THREE.MeshBasicMaterial;
+  private archNeonMat?: THREE.MeshBasicMaterial;
+  private archGlowMat?: THREE.MeshBasicMaterial;
+  private apexMat?: THREE.MeshBasicMaterial;
+  private pylonBandMat?: THREE.MeshBasicMaterial;
+  private pylonHaloMat?: THREE.MeshBasicMaterial;
+  private pylonPoolMat?: THREE.MeshBasicMaterial;
 
   constructor() {
-    const asphaltMap = noiseTexture([26, 29, 36], 20, 0.8, 1 / 7);
-    const asphalt = enhanceRoadMaterial(new THREE.MeshStandardMaterial({ map: asphaltMap, roughness: 0.6 }), {
-      wetness: 0.92,
-      puddleRoughness: 0.09,
-      dampRoughness: 0.62,
-      neonReflection: 0.85,
-      envMapIntensity: 1.15,
+    const asphaltMap = noiseTexture([18, 21, 28], 18, 0.8, 1 / 7);
+    const asphalt = enhanceRoadMaterial(new THREE.MeshStandardMaterial({ map: asphaltMap, roughness: 0.54 }), {
+      wetness: 1.08,
+      puddleRoughness: 0.075,
+      dampRoughness: 0.58,
+      neonReflection: 1.05,
+      envMapIntensity: 1.35,
     });
-    const grass = new THREE.MeshStandardMaterial({ map: noiseTexture([24, 44, 34], 32, 3, 1 / 16), roughness: 0.94 });
+    const grass = new THREE.MeshStandardMaterial({ map: noiseTexture([16, 30, 24], 24, 2.5, 1 / 16), roughness: 0.94 });
     const layer = (order: number) => ({ polygonOffset: true, polygonOffsetFactor: -order, polygonOffsetUnits: -order * 4 });
     const add = (geo: THREE.BufferGeometry, mat: THREE.Material) => {
       geo.computeBoundingBox();
@@ -212,7 +224,7 @@ export class ProvingGround implements World {
     add(worldUv(flat(120, 1600, 0, 600)), asphalt);
     add(worldUv(new THREE.CircleGeometry(PAD.r, 128).rotateX(-Math.PI / 2).translate(PAD.x, -0.004, PAD.z)), asphalt);
 
-    // Relief patches, tinted so they read sharply under night lighting
+    // Relief patches, tinted so they read sharply under midnight cyber lighting
     const patch = (zone: Zone, step: number, tint: number, emissive: number) => {
       const w = zone.x1 - zone.x0;
       const l = zone.z1 - zone.z0;
@@ -225,33 +237,35 @@ export class ProvingGround implements World {
           map: asphaltMap,
           color: tint,
           emissive,
-          emissiveIntensity: 0.4,
-          roughness: 0.55,
+          emissiveIntensity: 0.52,
+          roughness: 0.52,
           ...layer(1),
         }),
-        { wetness: 0.85, puddleRoughness: 0.12, dampRoughness: 0.62, neonReflection: 0.8 },
+        { wetness: 0.96, puddleRoughness: 0.09, dampRoughness: 0.58, neonReflection: 0.95 },
       );
       add(worldUv(geo), mat).castShadow = true;
     };
-    patch(WASHBOARD, 0.25, 0x7096b8, 0x0b2538);
-    patch(HUMPS, 0.25, 0xb07c5e, 0x2c1608);
-    patch(CREST, 1, 0x7682b8, 0x161838);
+    patch(WASHBOARD, 0.25, 0x6c96be, 0x0c344a);
+    patch(HUMPS, 0.25, 0xb87e5c, 0x3a1a08);
+    patch(CREST, 1, 0x7682c2, 0x1e1848);
 
     // Painted cyber lane markings (cyan-white) & iconic Cyberpunk 2077 yellow track boundary curbs
     const paint = new THREE.MeshStandardMaterial({
       color: 0xdaf6ff,
-      emissive: 0x00d8f0,
-      emissiveIntensity: 0.52,
-      roughness: 0.45,
+      emissive: 0x00e4ff,
+      emissiveIntensity: 0.64,
+      roughness: 0.42,
       ...layer(2),
     });
     const boundary = new THREE.MeshStandardMaterial({
       color: 0xfcee0a,
       emissive: 0xfcee0a,
-      emissiveIntensity: 0.85,
-      roughness: 0.4,
+      emissiveIntensity: 0.95,
+      roughness: 0.38,
       ...layer(2),
     });
+    this.paintMat = paint;
+    this.boundaryMat = boundary;
     for (const x of [-59.4, 59.4]) add(flat(0.32, 1596, x, 600), boundary);
     for (const x of [-5.5, 5.5]) add(flat(0.2, 1596, x, 600), paint);
     const dash = new THREE.InstancedMesh(flat(0.15, 3, 0, 0), paint, 178);
@@ -270,8 +284,11 @@ export class ProvingGround implements World {
     }
     add(new THREE.RingGeometry(PAD.r - 0.45, PAD.r - 0.1, 160).rotateX(-Math.PI / 2).translate(PAD.x, 0, PAD.z), boundary);
 
-    // Glowing cyber track marker pylons along straightaway & skidpad perimeter (2 lightweight InstancedMeshes, 0 shadows)
-    this.pylons();
+    // Midnight Cyber Arena infrastructure (all batched/instanced, 0 shadows, 0 obstacles blocking the track!)
+    this.perimeterRails();
+    const archLegs = this.cyberArches();
+    this.apexMarkers();
+    this.pylons(archLegs);
 
     // Glowing Night City distance & zone boards
     const post = new THREE.MeshStandardMaterial({ color: 0x1f2634, roughness: 0.36, metalness: 0.65 });
@@ -304,49 +321,476 @@ export class ProvingGround implements World {
     this.reset();
   }
 
-  /** Instanced glowing cyber marker pylons lining track boundaries & skidpad (0 shadows, 2 draw calls total) */
-  private pylons() {
-    const spots: { x: number; z: number; color: number }[] = [];
-    for (let z = -200; z <= 1400; z += 100) {
-      const col = z % 200 === 0 ? 0x00f0ff : 0xfcee0a;
-      spots.push({ x: -61.5, z, color: col }, { x: 61.5, z, color: col });
+  /** Glowing dual-tier cyan & hot-magenta perimeter cyber light-rails along straightaway & skidpad (2 draw calls, 0 shadows) */
+  private perimeterRails() {
+    const pos: number[] = [];
+    const col: number[] = [];
+    const idx: number[] = [];
+    const posts: { x: number; z: number; yaw: number }[] = [];
+
+    const pushQuad = (
+      x0: number, y0: number, z0: number,
+      x1: number, y1: number, z1: number,
+      x2: number, y2: number, z2: number,
+      x3: number, y3: number, z3: number,
+      r: number, g: number, b: number,
+    ) => {
+      const base = pos.length / 3;
+      pos.push(x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3);
+      col.push(r, g, b, r, g, b, r, g, b, r, g, b);
+      idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    };
+
+    const addBar = (
+      ax: number, az: number, bx: number, bz: number,
+      y0: number, y1: number, halfW: number,
+      r: number, g: number, b: number,
+    ) => {
+      const dx = bx - ax, dz = bz - az;
+      const len = Math.hypot(dx, dz);
+      if (len < 0.05) return;
+      const nx = (-dz / len) * halfW;
+      const nz = (dx / len) * halfW;
+      // Front face (+n), Back face (-n), Top face (+Y)
+      pushQuad(ax + nx, y0, az + nz, bx + nx, y0, bz + nz, bx + nx, y1, bz + nz, ax + nx, y1, az + nz, r, g, b);
+      pushQuad(bx - nx, y0, bz - nz, ax - nx, y0, az - nz, ax - nx, y1, az - nz, bx - nx, y1, bz - nz, r, g, b);
+      pushQuad(ax + nx, y1, az + nz, bx + nx, y1, bz + nz, bx - nx, y1, bz - nz, ax - nx, y1, az - nz, r, g, b);
+    };
+
+    const addRailRun = (ax: number, az: number, bx: number, bz: number, postStep: number) => {
+      // Upper electric cyan (#00f0ff) + lower hot magenta (#ff2a78)
+      addBar(ax, az, bx, bz, 0.80, 0.96, 0.06, 0, 240, 255);
+      addBar(ax, az, bx, bz, 0.36, 0.48, 0.05, 255, 42, 120);
+      const dx = bx - ax, dz = bz - az;
+      const len = Math.hypot(dx, dz);
+      const yaw = Math.atan2(dx, dz);
+      const n = Math.max(1, Math.round(len / postStep));
+      for (let i = 0; i <= n; i++) {
+        const t = i / n;
+        posts.push({ x: ax + dx * t, z: az + dz * t, yaw });
+      }
+    };
+
+    // Seamless Skidpad arc join point at x = 60.6 (leaving z in [-11.5, +91.5] completely open for Skidpad entry!)
+    const padR = PAD.r + 0.9;
+    const joinAngle = Math.acos((60.6 - PAD.x) / padR); // ~2.702 rad
+    const joinZSouth = PAD.z - padR * Math.sin(joinAngle);
+    const joinZNorth = PAD.z + padR * Math.sin(joinAngle);
+
+    addRailRun(-60.6, -200.6, -60.6, 1400.6, 20);
+    addRailRun(-60.6, -200.6, 60.6, -200.6, 20);
+    addRailRun(-60.6, 1400.6, 60.6, 1400.6, 20);
+    addRailRun(60.6, -200.6, 60.6, joinZSouth, 20);
+    addRailRun(60.6, joinZNorth, 60.6, 1400.6, 20);
+
+    // Curved Skidpad perimeter light-rail
+    const segs = 60;
+    for (let i = 0; i < segs; i++) {
+      const a0 = -joinAngle + (i / segs) * (joinAngle * 2);
+      const a1 = -joinAngle + ((i + 1) / segs) * (joinAngle * 2);
+      const x0 = PAD.x + Math.cos(a0) * padR, z0 = PAD.z + Math.sin(a0) * padR;
+      const x1 = PAD.x + Math.cos(a1) * padR, z1 = PAD.z + Math.sin(a1) * padR;
+      addBar(x0, z0, x1, z1, 0.80, 0.96, 0.06, 0, 240, 255);
+      addBar(x0, z0, x1, z1, 0.36, 0.48, 0.05, 255, 42, 120);
+      if (i % 2 === 0) posts.push({ x: x0, z: z0, yaw: Math.atan2(x1 - x0, z1 - z0) });
+    }
+
+    const railGeo = new THREE.BufferGeometry();
+    railGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pos), 3));
+    railGeo.setAttribute('color', new THREE.BufferAttribute(new Uint8Array(col), 3, true));
+    railGeo.setIndex(new THREE.BufferAttribute(pos.length / 3 > 65535 ? new Uint32Array(idx) : new Uint16Array(idx), 1));
+    railGeo.computeBoundingBox();
+    railGeo.computeBoundingSphere();
+    const railMat = new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false });
+    this.railNeonMat = railMat;
+    const railMesh = new THREE.Mesh(railGeo, railMat);
+    railMesh.castShadow = railMesh.receiveShadow = false;
+    railMesh.frustumCulled = true;
+    railMesh.matrixAutoUpdate = false;
+    railMesh.updateMatrix();
+    this.group.add(railMesh);
+
+    const postGeo = new THREE.BoxGeometry(0.18, 1.06, 0.14).translate(0, 0.53, 0);
+    const postMat = new THREE.MeshStandardMaterial({ color: 0x161d2b, roughness: 0.34, metalness: 0.76 });
+    const postMesh = new THREE.InstancedMesh(postGeo, postMat, posts.length);
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const p = new THREE.Vector3();
+    const one = new THREE.Vector3(1, 1, 1);
+    const up = new THREE.Vector3(0, 1, 0);
+    for (let i = 0; i < posts.length; i++) {
+      const s = posts[i];
+      postMesh.setMatrixAt(i, m.compose(p.set(s.x, 0, s.z), q.setFromAxisAngle(up, s.yaw), one));
+    }
+    postMesh.instanceMatrix.needsUpdate = true;
+    postMesh.computeBoundingBox();
+    postMesh.computeBoundingSphere();
+    postMesh.castShadow = postMesh.receiveShadow = false;
+    postMesh.frustumCulled = true;
+    postMesh.matrixAutoUpdate = false;
+    postMesh.updateMatrix();
+    this.group.add(postMesh);
+  }
+
+  /**
+   * 4 towering glowing holographic Cyber Speed Arches spanning the launch straight, mid-straight,
+   * high-speed trap, and Skidpad entrance (3 batched draw calls total, 0 shadows, 0 obstacles blocking the track).
+   */
+  private cyberArches(): { x: number; z: number; color: number }[] {
+    const specs = [
+      { x: 0, z: 32, yaw: 0, span: 36, height: 14.5, primary: 0x00f0ff, secondary: 0xff2a78 },
+      { x: 0, z: 185, yaw: 0, span: 36, height: 16.0, primary: 0xff2a78, secondary: 0x00f0ff },
+      { x: 0, z: 420, yaw: 0, span: 36, height: 17.5, primary: 0xfcee0a, secondary: 0x00f0ff },
+      { x: 64, z: 40, yaw: Math.PI / 2, span: 44, height: 15.5, primary: 0x00f0ff, secondary: 0xb44cff },
+    ];
+    const frameParts: THREE.BufferGeometry[] = [];
+    const neonParts: THREE.BufferGeometry[] = [];
+    const glowParts: THREE.BufferGeometry[] = [];
+    const legPools: { x: number; z: number; color: number }[] = [];
+    const tmpCol = new THREE.Color();
+
+    const stampColor = (geo: THREE.BufferGeometry, hex: number) => {
+      const g = geo.index ? geo.toNonIndexed() : geo;
+      if (geo.index) geo.dispose();
+      tmpCol.set(hex);
+      const r = Math.round(tmpCol.r * 255), gr = Math.round(tmpCol.g * 255), b = Math.round(tmpCol.b * 255);
+      const n = g.attributes.position.count;
+      const arr = new Uint8Array(n * 3);
+      for (let i = 0; i < n; i++) {
+        const o = i * 3;
+        arr[o] = r; arr[o + 1] = gr; arr[o + 2] = b;
+      }
+      g.setAttribute('color', new THREE.BufferAttribute(arr, 3, true));
+      return g;
+    };
+
+    const mArch = new THREE.Matrix4();
+    const pushBox = (
+      target: THREE.BufferGeometry[],
+      w: number, h: number, d: number,
+      lx: number, ly: number, lz: number,
+      rotZ = 0,
+      colorHex?: number,
+    ) => {
+      const raw = new THREE.BoxGeometry(w, h, d);
+      if (rotZ) raw.rotateZ(rotZ);
+      raw.translate(lx, ly, lz);
+      raw.applyMatrix4(mArch);
+      if (colorHex !== undefined) {
+        const colored = stampColor(raw, colorHex);
+        colored.deleteAttribute('normal');
+        colored.deleteAttribute('uv');
+        target.push(colored);
+      } else {
+        const nonIdx = raw.toNonIndexed();
+        raw.dispose();
+        target.push(nonIdx);
+      }
+    };
+
+    const pushGlowPlane = (w: number, h: number, lx: number, ly: number, lz: number, rotX: number, rotY: number, colorHex: number) => {
+      const raw = new THREE.PlaneGeometry(w, h);
+      if (rotX) raw.rotateX(rotX);
+      if (rotY) raw.rotateY(rotY);
+      raw.translate(lx, ly, lz);
+      raw.applyMatrix4(mArch);
+      const colored = stampColor(raw, colorHex);
+      colored.deleteAttribute('normal');
+      glowParts.push(colored);
+    };
+
+    for (let i = 0; i < specs.length; i++) {
+      const a = specs[i];
+      const half = a.span * 0.5;
+      const cant = 0.14; // sleek inward cyber-cant (~8 deg)
+      const legH = a.height - 1.3;
+      const topHalf = half - Math.sin(cant) * legH;
+      const beamSpan = topHalf * 2 + 2.4;
+      mArch.makeRotationY(a.yaw).setPosition(a.x, 0, a.z);
+
+      const cosY = Math.cos(a.yaw), sinY = Math.sin(a.yaw);
+      for (const side of [-1, 1]) {
+        legPools.push({ x: a.x + cosY * side * half, z: a.z - sinY * side * half, color: a.primary });
+        const legMidX = side * (half - Math.sin(cant) * (legH * 0.5));
+        const legRot = side * cant;
+        // Sculpted dark carbon-steel plinth & canted portal leg
+        pushBox(frameParts, 2.0, 1.6, 2.2, side * half, 0.8, 0, 0);
+        pushBox(frameParts, 1.15, legH, 1.55, legMidX, legH * 0.5, 0, legRot);
+        // Chamfered upper shoulder knuckle
+        pushBox(frameParts, 2.2, 2.1, 1.85, side * topHalf, a.height - 1.2, 0, 0);
+        // Inner primary neon energy tube racing up each canted leg
+        pushBox(neonParts, 0.22, legH - 0.8, 1.66, legMidX - side * 0.62, legH * 0.5, 0, legRot, a.primary);
+        // Outer secondary neon edge accent on each leg
+        pushBox(neonParts, 0.14, legH * 0.72, 1.62, legMidX + side * 0.60, legH * 0.56, 0, legRot, a.secondary);
+        // Volumetric additive glow halos wrapping both arch shoulders
+        pushGlowPlane(7.2, 7.2, side * topHalf, a.height - 1.2, 0, 0, 0, a.primary);
+        pushGlowPlane(6.4, 6.4, side * topHalf, a.height - 1.2, 0, 0, Math.PI / 2, a.secondary);
+      }
+
+      // Sleek overhead portal bridge gantry & aerodynamic center fin
+      pushBox(frameParts, beamSpan, 1.55, 1.65, 0, a.height - 0.65, 0, 0);
+      pushBox(frameParts, beamSpan * 0.54, 0.95, 1.15, 0, a.height + 0.55, 0, 0);
+
+      // Continuous overhead primary neon underside & front/back speed rails + secondary top crown bar
+      pushBox(neonParts, topHalf * 2 - 0.6, 0.24, 1.78, 0, a.height - 1.48, 0, 0, a.primary);
+      pushBox(neonParts, beamSpan + 0.3, 0.22, 1.78, 0, a.height + 0.14, 0, 0, a.secondary);
+      pushBox(neonParts, beamSpan * 0.56, 0.18, 1.24, 0, a.height + 1.06, 0, 0, a.primary);
+
+      // Twin holographic cyber speed chevrons flanking the overhead header beam (both front & back faces!)
+      for (const side of [-1, 1]) {
+        for (let k = 0; k < 3; k++) {
+          const cx = side * (3.2 + k * 2.5);
+          const colHex = k === 0 ? a.secondary : a.primary;
+          pushBox(neonParts, 1.35, 0.26, 1.84, cx, a.height - 0.65, 0, side * 0.58, colHex);
+        }
+      }
+
+      // Soft additive holographic glow curtain hugging the overhead gantry (0 shadows, zero post-processing fake bloom!)
+      pushGlowPlane(beamSpan * 1.12, 6.2, 0, a.height - 0.85, 0.95, 0, 0, a.primary);
+      pushGlowPlane(beamSpan * 1.12, 6.2, 0, a.height - 0.85, -0.95, 0, 0, a.primary);
+      pushGlowPlane(beamSpan * 0.98, 5.4, 0, a.height - 1.65, 0, -Math.PI / 2, 0, a.secondary);
+    }
+
+    const frameGeo = mergeGeometries(frameParts)!;
+    for (const g of frameParts) g.dispose();
+    frameGeo.computeBoundingBox();
+    frameGeo.computeBoundingSphere();
+    const frameMat = new THREE.MeshStandardMaterial({ color: 0x161d2b, metalness: 0.78, roughness: 0.28 });
+    const frameMesh = new THREE.Mesh(frameGeo, frameMat);
+    frameMesh.castShadow = frameMesh.receiveShadow = false;
+    frameMesh.frustumCulled = true;
+    frameMesh.matrixAutoUpdate = false;
+    frameMesh.updateMatrix();
+
+    const neonGeo = mergeGeometries(neonParts)!;
+    for (const g of neonParts) g.dispose();
+    neonGeo.computeBoundingBox();
+    neonGeo.computeBoundingSphere();
+    const neonMat = new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false });
+    this.archNeonMat = neonMat;
+    const neonMesh = new THREE.Mesh(neonGeo, neonMat);
+    neonMesh.castShadow = neonMesh.receiveShadow = false;
+    neonMesh.frustumCulled = true;
+    neonMesh.matrixAutoUpdate = false;
+    neonMesh.updateMatrix();
+
+    const glowGeo = mergeGeometries(glowParts)!;
+    for (const g of glowParts) g.dispose();
+    glowGeo.computeBoundingBox();
+    glowGeo.computeBoundingSphere();
+    const glowMat = new THREE.MeshBasicMaterial({
+      map: createGlowTexture(),
+      vertexColors: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      transparent: true,
+      opacity: 0.36,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+    });
+    this.archGlowMat = glowMat;
+    const glowMesh = new THREE.Mesh(glowGeo, glowMat);
+    glowMesh.castShadow = glowMesh.receiveShadow = false;
+    glowMesh.frustumCulled = true;
+    glowMesh.matrixAutoUpdate = false;
+    glowMesh.updateMatrix();
+
+    this.group.add(frameMesh, neonMesh, glowMesh);
+    return legPools;
+  }
+
+  /** Glowing cyber-yellow & cyan apex kerb markers along straight edges, Skidpad rings & test zones (1 draw call, 0 shadows) */
+  private apexMarkers() {
+    const marks: { x: number; z: number; yaw: number; color: number }[] = [];
+    for (let z = -180; z <= 1380; z += 24) {
+      const col = (Math.abs(z) / 24) % 2 === 0 ? 0xfcee0a : 0x00f0ff;
+      marks.push({ x: -58.2, z, yaw: 0, color: col });
+      if (z < -12 || z > 92) marks.push({ x: 58.2, z, yaw: 0, color: col });
+    }
+    // Skidpad outer apex kerbs
+    for (let i = 0; i < 36; i++) {
+      const a = (i / 36) * Math.PI * 2;
+      const x = PAD.x + Math.cos(a) * (PAD.r - 1.5);
+      const z = PAD.z + Math.sin(a) * (PAD.r - 1.5);
+      if (x < 60.5) continue;
+      marks.push({ x, z, yaw: -a, color: i % 2 === 0 ? 0xfcee0a : 0xff2a78 });
+    }
+    // Drift ring cardinal apex markers
+    for (const r of [30, 50, 80]) {
+      for (let i = 0; i < 8; i++) {
+        const a = (i / 8) * Math.PI * 2;
+        marks.push({ x: PAD.x + Math.cos(a) * r, z: PAD.z + Math.sin(a) * r, yaw: -a, color: i % 2 === 0 ? 0xfcee0a : 0x00f0ff });
+      }
+    }
+    // Test zone approach apex markers
+    for (const z of [WASHBOARD, HUMPS, CREST]) {
+      marks.push({ x: z.x0 - 0.9, z: z.z0 + 1.5, yaw: 0, color: 0xfcee0a });
+      marks.push({ x: z.x1 + 0.9, z: z.z0 + 1.5, yaw: 0, color: 0xfcee0a });
+    }
+
+    const geo = new THREE.PlaneGeometry(0.95, 2.8).rotateX(-Math.PI / 2);
+    const mat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      polygonOffset: true,
+      polygonOffsetFactor: -3,
+      polygonOffsetUnits: -12,
+      toneMapped: false,
+    });
+    this.apexMat = mat;
+    const mesh = new THREE.InstancedMesh(geo, mat, marks.length);
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const p = new THREE.Vector3();
+    const one = new THREE.Vector3(1, 1, 1);
+    const up = new THREE.Vector3(0, 1, 0);
+    const col = new THREE.Color();
+    for (let i = 0; i < marks.length; i++) {
+      const k = marks[i];
+      mesh.setMatrixAt(i, m.compose(p.set(k.x, 0.015, k.z), q.setFromAxisAngle(up, k.yaw), one));
+      mesh.setColorAt(i, col.set(k.color));
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    mesh.computeBoundingBox();
+    mesh.computeBoundingSphere();
+    mesh.castShadow = mesh.receiveShadow = false;
+    mesh.frustumCulled = true;
+    mesh.matrixAutoUpdate = false;
+    mesh.updateMatrix();
+    this.group.add(mesh);
+  }
+
+  /**
+   * Towering stadium neon flood-pylons with cantilevered luminaire booms, volumetric additive halos,
+   * and glowing wet-asphalt light pools lining the straightaway, Skidpad & Speed Arch legs (4 draw calls total, 0 shadows).
+   */
+  private pylons(archLegs: { x: number; z: number; color: number }[]) {
+    const spots: { x: number; z: number; yaw: number; color: number }[] = [];
+    for (let z = -200; z <= 1400; z += 80) {
+      const idx = Math.round((z + 200) / 80);
+      const col = idx % 3 === 0 ? 0x00f0ff : idx % 3 === 1 ? 0xff2a78 : 0xfcee0a;
+      // Local +X points inward toward the track centre
+      spots.push({ x: -61.8, z, yaw: 0, color: col });
+      if (z < -16 || z > 96) spots.push({ x: 61.8, z, yaw: Math.PI, color: col });
     }
     for (let i = 0; i < 24; i++) {
       const a = (i / 24) * Math.PI * 2;
-      const x = PAD.x + Math.cos(a) * (PAD.r + 2.5);
-      const z = PAD.z + Math.sin(a) * (PAD.r + 2.5);
+      const x = PAD.x + Math.cos(a) * (PAD.r + 2.6);
+      const z = PAD.z + Math.sin(a) * (PAD.r + 2.6);
       if (x < 62) continue;
-      spots.push({ x, z, color: i % 2 === 0 ? 0x00f0ff : 0xff2a78 });
+      // Local +X points radially inward toward (PAD.x, PAD.z)
+      spots.push({ x, z, yaw: Math.atan2(z - PAD.z, PAD.x - x), color: i % 3 === 0 ? 0x00f0ff : i % 3 === 1 ? 0xff2a78 : 0xfcee0a });
     }
-    const baseGeo = new THREE.BoxGeometry(0.32, 2.6, 0.32).translate(0, 1.3, 0);
-    const bandGeo = new THREE.BoxGeometry(0.36, 0.72, 0.36).translate(0, 2.25, 0);
-    const baseMat = new THREE.MeshStandardMaterial({ color: 0x1b2230, roughness: 0.35, metalness: 0.7 });
+
+    const mast = new THREE.BoxGeometry(0.42, 10.6, 0.42).toNonIndexed().translate(0, 5.3, 0);
+    const boom = new THREE.BoxGeometry(2.5, 0.34, 0.56).toNonIndexed().translate(1.15, 10.45, 0);
+    const head = new THREE.BoxGeometry(1.15, 0.24, 1.55).toNonIndexed().translate(2.05, 10.22, 0);
+    const baseGeo = mergeGeometries([mast, boom, head])!;
+    mast.dispose();
+    boom.dispose();
+    head.dispose();
+
+    const lampBar = new THREE.BoxGeometry(1.0, 0.16, 1.42).toNonIndexed().translate(2.05, 10.04, 0);
+    const mastStrip = new THREE.BoxGeometry(0.10, 7.8, 0.18).toNonIndexed().translate(0.24, 5.6, 0);
+    const bandGeo = mergeGeometries([lampBar, mastStrip])!;
+    lampBar.dispose();
+    mastStrip.dispose();
+
+    const h1 = new THREE.PlaneGeometry(6.2, 6.2).translate(2.05, 10.0, 0);
+    const h2 = new THREE.PlaneGeometry(6.2, 6.2).rotateY(Math.PI / 2).translate(2.05, 10.0, 0);
+    const h3 = new THREE.PlaneGeometry(5.6, 5.6).rotateX(-Math.PI / 2).translate(2.05, 10.0, 0);
+    const haloGeo = mergeGeometries([h1, h2, h3])!;
+    h1.dispose();
+    h2.dispose();
+    h3.dispose();
+
+    const poolGeo = new THREE.PlaneGeometry(16, 16).rotateX(-Math.PI / 2);
+
+    const baseMat = new THREE.MeshStandardMaterial({ color: 0x161d2b, roughness: 0.32, metalness: 0.78 });
     const bandMat = new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false });
+    const haloMat = new THREE.MeshBasicMaterial({
+      map: createGlowTexture(),
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      transparent: true,
+      opacity: 0.48,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+    });
+    const poolMat = new THREE.MeshBasicMaterial({
+      map: createGlowTexture(),
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      transparent: true,
+      opacity: 0.46,
+      polygonOffset: true,
+      polygonOffsetFactor: -4,
+      polygonOffsetUnits: -16,
+      toneMapped: false,
+    });
+    this.pylonBandMat = bandMat;
+    this.pylonHaloMat = haloMat;
+    this.pylonPoolMat = poolMat;
+
     const bases = new THREE.InstancedMesh(baseGeo, baseMat, spots.length);
     const bands = new THREE.InstancedMesh(bandGeo, bandMat, spots.length);
+    const halos = new THREE.InstancedMesh(haloGeo, haloMat, spots.length);
+    const pools = new THREE.InstancedMesh(poolGeo, poolMat, spots.length + archLegs.length);
+
     const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const p = new THREE.Vector3();
+    const s = new THREE.Vector3(1, 1, 1);
+    const up = new THREE.Vector3(0, 1, 0);
     const col = new THREE.Color();
     for (let i = 0; i < spots.length; i++) {
-      const s = spots[i];
-      m.makeTranslation(s.x, 0, s.z);
+      const sp = spots[i];
+      q.setFromAxisAngle(up, sp.yaw);
+      m.compose(p.set(sp.x, 0, sp.z), q, s);
       bases.setMatrixAt(i, m);
       bands.setMatrixAt(i, m);
-      bands.setColorAt(i, col.set(s.color));
+      halos.setMatrixAt(i, m);
+      bands.setColorAt(i, col.set(sp.color));
+      halos.setColorAt(i, col.multiplyScalar(0.85));
+
+      // Project glowing wet-asphalt pool inward beneath the cantilevered floodlight boom
+      const inX = Math.cos(sp.yaw), inZ = -Math.sin(sp.yaw);
+      m.makeTranslation(sp.x + inX * 3.4, 0.03, sp.z + inZ * 3.4);
+      pools.setMatrixAt(i, m);
+      pools.setColorAt(i, col.set(sp.color).multiplyScalar(0.82));
     }
-    bases.instanceMatrix.needsUpdate = true;
-    bands.instanceMatrix.needsUpdate = true;
-    if (bands.instanceColor) bands.instanceColor.needsUpdate = true;
-    bases.computeBoundingBox();
-    bases.computeBoundingSphere();
-    bands.computeBoundingBox();
-    bands.computeBoundingSphere();
-    bases.castShadow = bases.receiveShadow = false;
-    bands.castShadow = bands.receiveShadow = false;
-    bases.frustumCulled = bands.frustumCulled = true;
-    bases.matrixAutoUpdate = bands.matrixAutoUpdate = false;
-    bases.updateMatrix();
-    bands.updateMatrix();
-    this.group.add(bases, bands);
+    for (let i = 0; i < archLegs.length; i++) {
+      const leg = archLegs[i];
+      m.makeScale(0.75, 1, 0.75).setPosition(leg.x, 0.035, leg.z);
+      pools.setMatrixAt(spots.length + i, m);
+      pools.setColorAt(spots.length + i, col.set(leg.color).multiplyScalar(0.75));
+    }
+
+    for (const mesh of [bases, bands, halos, pools]) {
+      mesh.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+      mesh.computeBoundingBox();
+      mesh.computeBoundingSphere();
+      mesh.castShadow = mesh.receiveShadow = false;
+      mesh.frustumCulled = true;
+      mesh.matrixAutoUpdate = false;
+      mesh.updateMatrix();
+    }
+    this.group.add(bases, bands, halos, pools);
+  }
+
+  /** Live zero-allocation atmosphere intensity adjustment for Deep Night vs Neon Dusk. */
+  setAtmosphere(mode: MapAtmosphere) {
+    const night = mode === 'night';
+    this.paintMat.emissiveIntensity = night ? 0.64 : 0.46;
+    this.boundaryMat.emissiveIntensity = night ? 0.95 : 0.78;
+    if (this.railNeonMat) this.railNeonMat.color.setScalar(night ? 1 : 0.86);
+    if (this.archNeonMat) this.archNeonMat.color.setScalar(night ? 1 : 0.88);
+    if (this.archGlowMat) this.archGlowMat.opacity = night ? 0.36 : 0.22;
+    if (this.apexMat) this.apexMat.color.setScalar(night ? 1 : 0.86);
+    if (this.pylonBandMat) this.pylonBandMat.color.setScalar(night ? 1 : 0.88);
+    if (this.pylonHaloMat) this.pylonHaloMat.opacity = night ? 0.48 : 0.32;
+    if (this.pylonPoolMat) this.pylonPoolMat.opacity = night ? 0.46 : 0.26;
   }
 
   private sign(text: string, x: number, z: number, w: number, h: number, color: string, post: THREE.Material) {
@@ -541,6 +985,7 @@ export class ProvingGround implements World {
   }
 
   dispose() {
+    const glowSingleton = createGlowTexture();
     const geos = new Set<THREE.BufferGeometry>();
     const mats = new Set<THREE.Material>();
     const texs = new Set<THREE.Texture>();
@@ -553,7 +998,7 @@ export class ProvingGround implements World {
         if (!mat) continue;
         mats.add(mat);
         const std = mat as THREE.MeshStandardMaterial;
-        if (std.map) texs.add(std.map);
+        if (std.map && std.map !== glowSingleton) texs.add(std.map);
         if (std.emissiveMap) texs.add(std.emissiveMap);
         if (std.roughnessMap) texs.add(std.roughnessMap);
         if (std.bumpMap) texs.add(std.bumpMap);

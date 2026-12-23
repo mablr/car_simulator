@@ -295,7 +295,7 @@ function upper(wall: (p: Painter, rng: () => number) => void, seed: number) {
     }
   }
   p.grain(10);
-  return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.65 });
+  return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.74 });
 }
 
 /** Low storey under the eaves, with glowing cyber loft vents/windows */
@@ -380,40 +380,47 @@ function shops() {
     p.part = 0;
     // Glowing neon fascia frame & cyber typography bars
     p.rect(x + 0.06, 2.46, w - 0.12, 0.48, '#101624', 0.25, 0.98);
-    em.rect(x + 0.08, 2.48, w - 0.16, 0.44, signCol, 0.24);
-    em.rect(x + 0.08, 2.46, w - 0.16, 0.055, signCol, 1);
-    em.rect(x + 0.08, 2.89, w - 0.16, 0.045, signCol, 0.92);
+    em.rect(x + 0.08, 2.48, w - 0.16, 0.44, signCol, 0.26);
+    em.rect(x + 0.08, 2.46, w - 0.16, 0.06, signCol, 1);
+    em.rect(x + 0.08, 2.89, w - 0.16, 0.05, signCol, 0.94);
     // Crisp segmented cyber sign glyphs across the header
     for (let u = 0.22; u < w - 0.34; u += 0.16) {
       if (rng() < 0.84) {
         const gh = 0.14 + rng() * 0.14;
-        em.rect(x + u, 2.58 + (0.28 - gh) * 0.5, 0.10, gh, signCol, 0.96);
+        em.rect(x + u, 2.58 + (0.28 - gh) * 0.5, 0.10, gh, signCol, 0.98);
       }
     }
+    // Warm under-awning architectural downlight wash illuminating the quiosque counter front
+    em.gradRect(x + 0.08, 2.12, w - 0.16, 0.32, '#000000', i % 2 === 0 ? '#ffbd55' : signCol, 0.48);
     // Bright cyber storefront / quiosque counter windows
     const hasDoor = i % 2 === 1;
     if (hasDoor) {
       p.rect(x + 0.12, 0.06, 0.84, 2.22, '#162030', 0.06, 0.28);
-      em.gradRect(x + 0.14, 0.08, 0.8, 2.16, '#1a1228', intCol, 0.72);
-      em.rect(x + 0.12, 0.08, 0.04, 2.18, signCol, 0.88);
+      em.gradRect(x + 0.14, 0.08, 0.8, 2.16, '#140e22', intCol, 0.78);
+      em.rect(x + 0.12, 0.08, 0.045, 2.18, signCol, 0.92);
+      em.rect(x + 0.14, 1.10, 0.8, 0.05, '#000000', 0.85);
     }
     const wx = x + (hasDoor ? 1.06 : 0.14);
     const ww = hasDoor ? w - 1.18 : w - 0.28;
     p.rect(wx, 0.52, ww, 1.78, '#182436', 0.06, 0.26);
-    em.gradRect(wx + 0.03, 0.55, ww - 0.06, 1.72, '#1e162e', intCol, 0.88);
-    // Glowing horizontal awning/counter accent & hanging night-market lantern bars
-    em.rect(wx + 0.03, 2.18, ww - 0.06, 0.08, '#ffffff', 0.85);
-    em.rect(wx + 0.03, 0.55, ww - 0.06, 0.05, signCol, 0.82);
+    em.gradRect(wx + 0.03, 0.55, ww - 0.06, 1.72, '#161026', intCol, 0.92);
+    // Glowing horizontal awning/counter accent & warm interior light bar
+    em.rect(wx + 0.03, 2.18, ww - 0.06, 0.07, '#fff6e0', 0.88);
+    em.rect(wx + 0.03, 0.55, ww - 0.06, 0.055, signCol, 0.88);
+    // Crisp dark interior silhouettes & counter mullions so windows stay dimensional at midnight
+    em.rect(wx + ww * 0.5 - 0.022, 0.55, 0.044, 1.72, '#000000', 0.86);
     for (let k = 0; k < 4; k++) {
       const bx = wx + 0.12 + k * ((ww - 0.24) / 4);
-      const bh = 0.28 + rng() * 0.52;
-      em.rect(bx, 0.58, 0.16, bh, '#000000', 0.58);
+      const bh = 0.28 + rng() * 0.54;
+      em.rect(bx, 0.58, 0.16, bh, '#000000', 0.68);
     }
+    // Subtle lower neon kick-strip along the base plinth
+    em.rect(x + 0.10, 0.14, w - 0.20, 0.04, signCol, 0.52);
   }
   p.part = 0;
   p.rect(0, 0, p.width, 0.14, '#2a3140', 0.72, 0.9);
   p.grain(8);
-  return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.95 });
+  return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 2.08 });
 }
 
 /** Modern Copacabana high-rise / mid-rise villa blocks: sleek dark brutalist concrete + wide lit cyber-glass windows */
@@ -453,7 +460,7 @@ function villa() {
     }
   }
   p.grain(8);
-  return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.7 });
+  return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.8 });
 }
 
 function shed() {
@@ -489,20 +496,25 @@ function church() {
   p.arch(cx - 1, 2.6, 2, 5.5, 1.5, FRAME, 0.72, 0.92, true);
   p.arch(cx - 0.68, 2.9, 1.36, 4.85, 1.2, '#2d3342', 0.78, 0.4, true);
   p.arch(cx - 0.58, 3, 1.16, 4.65, 1.1, '#182438', 0.14, 0.15, true);
+  // Warm-gold architectural flood-uplighting along the lower stone plinth & flanking piers
+  em.gradRect(0.08, 0.65, 1.05, 4.4, '#ffab3c', '#000000', 0.48);
+  em.gradRect(width - 1.13, 0.65, 1.05, 4.4, '#ffab3c', '#000000', 0.48);
+  em.rect(0.15, height - 0.46, width - 0.3, 0.07, '#00e4ff', 0.45);
   // Glowing stained-glass lancet
-  em.arch(cx - 0.56, 3.02, 1.12, 4.6, 1.08, '#4690ff', true, 0.85);
-  em.arch(cx - 0.42, 3.2, 0.84, 3.8, 0.85, '#ffbe55', true, 0.65);
-  em.shape('#ff3898', (c) => c.arc(cx, 6.45, 0.32, 0, 7), 0.9);
+  em.arch(cx - 0.56, 3.02, 1.12, 4.6, 1.08, '#3886ff', true, 0.94);
+  em.arch(cx - 0.42, 3.2, 0.84, 3.8, 0.85, '#ffc85c', true, 0.78);
+  em.shape('#ff3898', (c) => c.arc(cx, 6.45, 0.34, 0, 7), 0.96);
+  em.shape('#00f0ff', (c) => c.arc(cx, 6.45, 0.16, 0, 7), 0.96);
   p.rect(cx - 0.05, 3, 0.1, 3.7, FRAME, 0.72, 0.7);
-  em.rect(cx - 0.05, 3, 0.1, 3.7, '#000000', 0.9);
+  em.rect(cx - 0.05, 3, 0.1, 3.7, '#000000', 0.92);
   for (let y = 3.5; y < 6.6; y += 0.55) {
     p.rect(cx - 0.58, y, 1.16, 0.035, '#1d222e', 0.55, 0.3);
-    em.rect(cx - 0.58, y, 1.16, 0.04, '#000000', 0.85);
+    em.rect(cx - 0.58, y, 1.16, 0.04, '#000000', 0.88);
   }
   p.rect(0, 0, width, 0.7, '#343c4a', 0.8, 0.95);
   p.rect(0, height - 0.4, width, 0.4, LEDGE, 0.72, 1);
   p.grain(12);
-  return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.55 });
+  return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.82 });
 }
 
 /** Neo-Gothic cyber civic hall in dark cut basalt with glowing cross-windows */
@@ -518,21 +530,29 @@ function hall(street: boolean) {
       const cx = (i + 0.5) * bay;
       const y = j * floor;
       if (street) {
+        // Warm-gold architectural uplighting rising along each pointed colonnade pier
+        em.gradRect(i * bay - 0.24, 0.08, 0.48, 3.2, '#ffae3c', '#000000', 0.58);
+        if (i === 0) em.gradRect(N * bay - 0.24, 0.08, 0.48, 3.2, '#ffae3c', '#000000', 0.58);
         for (let k = 0; k < 4; k++) {
           p.arch(cx - 1.05 + k * 0.1, 0, 2.1 - k * 0.2, 3.35 - k * 0.12, 1.15, k % 2 ? '#343c4c' : LEDGE, 0.7, 1 - k * 0.2, true);
         }
+        em.arch(cx - 0.95, 0.05, 1.9, 3.15, 1.05, '#ffaa38', true, 0.22);
         p.arch(cx - 0.66, 0, 1.32, 2.9, 0.95, i === 1 ? '#262028' : '#121b2a', i === 1 ? 0.5 : 0.1, 0.2, true);
-        if (i !== 1) em.arch(cx - 0.62, 0.1, 1.24, 2.75, 0.9, i % 2 ? '#ffbe55' : '#00e8ff', true, 0.75);
+        if (i !== 1) em.arch(cx - 0.62, 0.1, 1.24, 2.75, 0.9, i % 2 ? '#ffc25a' : '#00e8ff', true, 0.86);
+        else em.gradRect(cx - 0.56, 0.05, 1.12, 2.4, '#ff9e38', '#000000', 0.42);
         p.rect(cx - 0.03, 0, 0.06, 2.8, FRAME, 0.7, 0.5);
-        em.rect(cx - 0.035, 0, 0.07, 2.8, '#000000', 0.9);
+        em.rect(cx - 0.035, 0, 0.07, 2.8, '#000000', 0.92);
       } else {
+        // Subtle warm-gold pilaster uplighting between upper civic hall bays
+        em.gradRect(i * bay - 0.20, y + 0.45, 0.40, 2.8, '#ffaa3a', '#000000', 0.38);
+        if (i === 0) em.gradRect(N * bay - 0.20, y + 0.45, 0.40, 2.8, '#ffaa3a', '#000000', 0.38);
         p.rect(cx - 0.92, y + 0.7, 1.84, 2.75, FRAME, 0.7, 0.9);
         const lit = ((i + j) % 2) === 0;
         const col = pickWindowColor(rng, 'corporate');
         for (const u of [-0.72, 0.06]) {
           for (const [v, h] of [[0.85, 1.35], [2.32, 0.85]]) {
             p.rect(cx + u, y + v, 0.66, h, lit ? '#222d40' : pickRng(CYBER_GLASS, rng), 0.08, 0.15);
-            if (lit) em.glowWindow(cx + u + 0.02, y + v + 0.02, 0.62, h - 0.04, col, 2, rng, 0.9);
+            if (lit) em.glowWindow(cx + u + 0.02, y + v + 0.02, 0.62, h - 0.04, col, 2, rng, 0.96);
           }
         }
         p.rect(cx - 1.08, y + 3.42, 2.16, 0.16, LEDGE, 0.62, 1);
@@ -544,8 +564,9 @@ function hall(street: boolean) {
     p.rect(i * bay - 0.12, 0, 0.24, p.height, LEDGE, 0.68, 1);
   }
   p.rect(0, p.height - 0.2, p.width, 0.2, LEDGE, 0.65, 1);
+  em.rect(0, p.height - 0.24, p.width, 0.055, '#00e8ff', street ? 0.62 : 0.52);
   p.grain(10);
-  return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.6 });
+  return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.82 });
 }
 
 /** Slick rain-wet dark night roof tiles */

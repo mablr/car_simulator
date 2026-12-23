@@ -19,6 +19,8 @@ export interface Bridge {
   width: number;
 }
 
+export type MapAtmosphere = 'night' | 'dusk';
+
 export interface BackdropBox {
   x: number;
   y0: number;
@@ -32,11 +34,15 @@ export interface BackdropBox {
   c: string;
   /** Roof colour, #rrggbb */
   r: string;
+  /** Optional hero landmark / monument uplight glow hint */
+  glow?: boolean;
 }
 
 export interface CityMap {
   name: string;
   credit: string;
+  /** Optional default atmosphere hint ('night' = Deep Night Cyberpunk, 'dusk' = Neon Dusk) */
+  atmosphere?: MapAtmosphere;
   /** Places named on the minimap */
   labels: { x: number; z: number; text: string }[];
   level: { lowerQuay: number; water: number };

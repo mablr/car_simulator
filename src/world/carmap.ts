@@ -25,7 +25,7 @@ interface House {
   roof?: { shape?: string; height?: number; material?: string; color?: string };
 }
 interface Barrier { kind: string; line: Place[]; height?: number }
-interface BackdropInput { at: Place; w: number; d: number; h: number; yaw?: number; color?: string; roof?: string }
+interface BackdropInput { at: Place; w: number; d: number; h: number; yaw?: number; color?: string; roof?: string; glow?: boolean }
 export interface Carmap {
   format: 'carmap';
   version: number;
@@ -33,6 +33,7 @@ export interface Carmap {
   credit?: string;
   units?: 'degrees' | 'metres';
   look?: 'village' | 'city';
+  atmosphere?: 'night' | 'dusk';
   area: Box;
   start?: { at: Place; heading?: number };
   extras?: boolean;
@@ -119,6 +120,7 @@ export function problems(map: Carmap): string[] {
   if (map.credit !== undefined && typeof map.credit !== 'string') say('credit', 'must be text');
   oneOf(map.units, ['degrees', 'metres'], 'units');
   oneOf(map.look, ['village', 'city'], 'look');
+  oneOf(map.atmosphere, ['night', 'dusk'], 'atmosphere');
   if (box(map.area, 'area')) {
     if (degrees && !(isPlace([map.area[0], map.area[1]]) && isPlace([map.area[2], map.area[3]]))) say('area', 'is not in degrees; add "units": "metres" if it is in metres');
     else {
@@ -191,6 +193,7 @@ export function problems(map: Carmap): string[] {
     size(b.yaw, `${at}.yaw`, -360, 360);
     color(b.color, `${at}.color`);
     color(b.roof, `${at}.roof`);
+    if (b.glow !== undefined && typeof b.glow !== 'boolean') say(`${at}.glow`, 'must be true or false');
   });
   for (const key of ['relief', 'horizon'] as const) {
     const r = map[key];
@@ -1051,6 +1054,7 @@ export function build(source: Carmap, warn: (text: string) => void = () => {}): 
       backdrop.push({
         x: r2(bx), y0: r2(g - sink), y1: r2(g + b.h), z: r2(bz),
         w: r2(b.w), d: r2(b.d), a: r2(heading), c: wallColor, r: roofColor,
+        ...(b.glow ? { glow: true } : {}),
       });
     }
     if (!backdrop.length) backdrop = undefined;
@@ -1065,6 +1069,7 @@ export function build(source: Carmap, warn: (text: string) => void = () => {}): 
     surfaces, edges: [], lowerEdges: [], buildings, bridges: [], trees, lamps: source.lamps ? spots(source.lamps) : round(lamps) as Spot[],
     benches: spots(source.benches), bollards: spots(source.bollards), fence, hedge, crossings: round(crossings), dashes: round(dashes), cars: round(cars), hoardings: round(hoardings),
     streets: wheels.map((r) => ({ n: r.name, p: flatten(r.line) })), relief, horizon,
+    ...(source.atmosphere ? { atmosphere: source.atmosphere } : {}),
     ...(backdrop ? { backdrop } : {}),
   };
   const world = new CityGround(map);

@@ -28,28 +28,35 @@ describe('world optimizations & backdrop/horizon support', () => {
     };
     const bad: Carmap = {
       ...example(),
+      atmosphere: 'noon' as unknown as 'night',
       backdrop: [
-        { at: [500, 500], w: 0, d: 10, h: 500, color: 'red' },
+        { at: [500, 500], w: 0, d: 10, h: 500, color: 'red', glow: 'yes' as unknown as boolean },
       ],
     };
     const errs = problems(bad);
     expect(errs).toEqual(expect.arrayContaining([
+      expect.stringContaining('atmosphere'),
       expect.stringContaining('backdrop[0].w'),
       expect.stringContaining('backdrop[0].h'),
       expect.stringContaining('backdrop[0].color'),
+      expect.stringContaining('backdrop[0].glow'),
     ]));
 
     const src: Carmap = {
       ...example(),
+      atmosphere: 'dusk',
       relief: slope,
       backdrop: [
         { at: [500, 300], w: 12, d: 8, h: 10, yaw: 45, color: '#c87450', roof: '#8d7e70' },
-        { at: [-1200, 900], w: 24, d: 18, h: 40, yaw: 180, color: '#e8dcc8', roof: '#9a938a' },
+        { at: [-1200, 900], w: 24, d: 18, h: 40, yaw: 180, color: '#e8dcc8', roof: '#9a938a', glow: true },
       ],
     };
     expect(problems(src)).toEqual([]);
     const built = build(src);
+    expect(built.atmosphere).toBe('dusk');
     expect(built.backdrop).toHaveLength(2);
+    expect(built.backdrop![0].glow).toBeUndefined();
+    expect(built.backdrop![1].glow).toBe(true);
     // Base is sunk into slopes so boxes never float, while top preserves exact height
     expect(built.backdrop![0].y1 - built.backdrop![0].y0).toBeCloseTo(15, 1); // 10m + min(5, 5)
     expect(built.backdrop![1].y1 - built.backdrop![1].y0).toBeCloseTo(45, 1); // 40m + min(20, 5)
@@ -57,13 +64,16 @@ describe('world optimizations & backdrop/horizon support', () => {
     // Packed encode/decode round-trip
     const encoded = encode(built);
     const decoded = cityFrom(JSON.parse(JSON.stringify(encoded)));
+    expect(decoded.atmosphere).toBe('dusk');
     expect(decoded.backdrop).toHaveLength(2);
     expect(decoded.backdrop![0]).toMatchObject({ w: 12, d: 8, c: '#c87450', r: '#8d7e70' });
-    expect(decoded.backdrop![1]).toMatchObject({ w: 24, d: 18, c: '#e8dcc8', r: '#9a938a' });
+    expect(decoded.backdrop![0].glow).toBeUndefined();
+    expect(decoded.backdrop![1]).toMatchObject({ w: 24, d: 18, c: '#e8dcc8', r: '#9a938a', glow: true });
 
-    // Maps without backdrop omit the field cleanly
+    // Maps without backdrop or atmosphere omit both fields cleanly
     const plainEncoded = encode(build(example()));
     expect('backdrop' in plainEncoded).toBe(false);
+    expect('atmosphere' in plainEncoded).toBe(false);
   });
 
   it('tints sea-level horizon water blue while keeping land green and expanding horizon to 4 km', () => {
@@ -288,7 +298,7 @@ describe('world optimizations & backdrop/horizon support', () => {
       expect(mats('paint').emissiveIntensity).toBeGreaterThan(0.2);
       mats.dispose();
 
-      // 2) City build on Copacabana & Cite: verify neon strips, billboards, lamp halos, 0 shadow casters on neon/halos & clean dispose
+      // 2) City build on Copacabana & Cite: verify neon strips, billboards, lamp halos, wet-street lamp pools, knock-over fade, setAtmosphere & clean dispose
       const glowSingleton = createGlowTexture();
       let glowDisposed = false;
       const origGlowDispose = glowSingleton.dispose.bind(glowSingleton);
@@ -296,11 +306,15 @@ describe('world optimizations & backdrop/horizon support', () => {
 
       for (const mapName of ['copacabana.bin', 'cite.bin']) {
         const blob = new Blob([readFileSync(new URL(`../public/maps/${mapName}`, import.meta.url))]);
+        const parsed = await readCity(blob);
         const city = await City.open(blob, mapName);
 
         let neonStripMeshes = 0;
         let billboardMeshes = 0;
         let lampHaloMeshes = 0;
+        let lampPoolMesh: THREE.InstancedMesh | null = null;
+        let lampPoolMat: THREE.MeshBasicMaterial | null = null;
+        let lampPoolMeshes = 0;
         let parkedTrimPatched = 0;
         city.group.traverse((obj) => {
           const mesh = obj as THREE.Mesh;
@@ -313,7 +327,13 @@ describe('world optimizations & backdrop/horizon support', () => {
             expect(mesh.matrixAutoUpdate, `${mapName} neon/basic mesh must be static`).toBe(false);
             if (m.blending === THREE.AdditiveBlending && m.map === glowSingleton) {
               expect(m.depthWrite).toBe(false);
-              lampHaloMeshes++;
+              if (m.polygonOffset) {
+                lampPoolMeshes++;
+                lampPoolMesh = mesh as THREE.InstancedMesh;
+                lampPoolMat = m;
+              } else {
+                lampHaloMeshes++;
+              }
             } else if (m.vertexColors) {
               neonStripMeshes++;
             } else if (m.map) {
@@ -329,18 +349,71 @@ describe('world optimizations & backdrop/horizon support', () => {
         expect(billboardMeshes, `${mapName} holographic billboard chunks`).toBeGreaterThan(0);
         expect(billboardMeshes, `${mapName} billboard chunks stay coarse`).toBeLessThanOrEqual(16);
         expect(lampHaloMeshes, `${mapName} street lamp additive halo chunks`).toBeGreaterThan(0);
+        expect(lampPoolMeshes, `${mapName} ONE batched wet-street lamp light pool InstancedMesh`).toBe(1);
+        expect(lampPoolMesh!.count, `${mapName} pool instances match map.lamps`).toBe(parsed.lamps.length);
         expect(parkedTrimPatched, `${mapName} parked cars cyber rear-LED trim`).toBeGreaterThan(0);
+
+        // Live setAtmosphere switches pool/neon intensity cleanly
+        const nightPoolOpacity = lampPoolMat!.opacity;
+        city.setAtmosphere('dusk');
+        expect(lampPoolMat!.opacity).toBeLessThan(nightPoolOpacity);
+        city.setAtmosphere('night');
+        expect(lampPoolMat!.opacity).toBeCloseTo(nightPoolOpacity, 5);
+
+        // Knocking over a street lamp hides its ground light pool, and reset() restores it
+        const firstLampObs = city.obstacles.items.find((o) => o.breakForce === 60000);
+        expect(firstLampObs).toBeDefined();
+        firstLampObs!.broken = new THREE.Vector3(18, 0, 0);
+        const zeroRot = new THREE.Quaternion();
+        const zeroVel = new THREE.Vector3();
+        for (let step = 0; step < 30; step++) {
+          city.update(firstLampObs!.position, zeroRot, zeroVel, 0.05);
+        }
+        const mCheck = new THREE.Matrix4();
+        let hiddenPools = 0;
+        for (let idx = 0; idx < lampPoolMesh!.count; idx++) {
+          lampPoolMesh!.getMatrixAt(idx, mCheck);
+          if (mCheck.elements[0] === 0 && mCheck.elements[5] === 0 && mCheck.elements[10] === 0) hiddenPools++;
+        }
+        expect(hiddenPools, `${mapName} knocked-over lamp hides its ground light pool`).toBe(1);
+        city.reset();
+        hiddenPools = 0;
+        for (let idx = 0; idx < lampPoolMesh!.count; idx++) {
+          lampPoolMesh!.getMatrixAt(idx, mCheck);
+          if (mCheck.elements[0] === 0 && mCheck.elements[5] === 0 && mCheck.elements[10] === 0) hiddenPools++;
+        }
+        expect(hiddenPools, `${mapName} reset() restores knocked-over lamp ground light pool`).toBe(0);
 
         city.dispose();
         expect(glowDisposed, 'City.dispose() must not dispose shared createGlowTexture() singleton').toBe(false);
       }
-      glowSingleton.dispose = origGlowDispose;
 
-      // 3) ProvingGround Night City Cyber Test Track
+      // 2b) Custom .carmap with atmosphere hint & backdrop glow monument creates hero uplight halo
+      const customBuilt = build({
+        ...example(),
+        atmosphere: 'night',
+        backdrop: [{ at: [400, 400], w: 20, d: 20, h: 60, color: '#e8dcc8', glow: true }],
+      });
+      const customCity = await City.open(new Blob([JSON.stringify(encode(customBuilt))]), 'custom');
+      expect(customCity.atmosphere).toBe('night');
+      let monumentHalos = 0;
+      customCity.group.traverse((obj) => {
+        if (obj instanceof THREE.InstancedMesh && obj.material instanceof THREE.MeshBasicMaterial && obj.material.blending === THREE.AdditiveBlending && obj.material.map === glowSingleton && !obj.material.polygonOffset && obj.count === 1) {
+          monumentHalos++;
+        }
+      });
+      expect(monumentHalos).toBeGreaterThanOrEqual(1);
+      customCity.dispose();
+      expect(glowDisposed, 'Custom City.dispose() must not dispose shared createGlowTexture() singleton').toBe(false);
+
+      // 3) ProvingGround Midnight Cyber Arena Test Track
       const track = new ProvingGround();
+      expect(track.atmosphere).toBe('night');
       let wetTrackMeshes = 0;
       let glowingBoards = 0;
-      let pylonBands = 0;
+      let instancedBasicMeshes = 0;
+      let additiveGlowMeshes = 0;
+      let vertexColorNeonMeshes = 0;
       track.group.traverse((obj) => {
         const mesh = obj as THREE.Mesh;
         if (!mesh.isMesh) return;
@@ -348,18 +421,40 @@ describe('world optimizations & backdrop/horizon support', () => {
         for (const m of list) {
           if (m instanceof THREE.MeshStandardMaterial && m.customProgramCacheKey().includes('road-wet-')) wetTrackMeshes++;
           if (m instanceof THREE.MeshStandardMaterial && m.emissiveMap) glowingBoards++;
-          if (m instanceof THREE.MeshBasicMaterial && mesh instanceof THREE.InstancedMesh) {
-            expect(mesh.castShadow).toBe(false);
-            expect(mesh.frustumCulled).toBe(true);
-            expect(mesh.matrixAutoUpdate).toBe(false);
-            pylonBands++;
+          if (m instanceof THREE.MeshBasicMaterial) {
+            expect(mesh.castShadow, 'ProvingGround neon/glow mesh must not cast shadows').toBe(false);
+            expect(mesh.receiveShadow, 'ProvingGround neon/glow mesh must not receive shadows').toBe(false);
+            expect(mesh.frustumCulled, 'ProvingGround neon/glow mesh must be frustum culled').toBe(true);
+            expect(mesh.matrixAutoUpdate, 'ProvingGround neon/glow mesh must be static').toBe(false);
+            if (mesh instanceof THREE.InstancedMesh) instancedBasicMeshes++;
+            if (m.blending === THREE.AdditiveBlending && m.map === glowSingleton) {
+              expect(m.depthWrite).toBe(false);
+              additiveGlowMeshes++;
+            } else if (m.vertexColors) {
+              vertexColorNeonMeshes++;
+            }
           }
         }
       });
       expect(wetTrackMeshes).toBeGreaterThanOrEqual(5);
       expect(glowingBoards).toBeGreaterThanOrEqual(30);
-      expect(pylonBands).toBe(1);
+      // Instanced basic meshes: apex kerb stripes + pylon neon bands + pylon additive halos + pylon/arch wet light pools
+      expect(instancedBasicMeshes).toBe(4);
+      // Additive glow meshes: arch glow backing + pylon halos + pylon/arch ground light pools
+      expect(additiveGlowMeshes).toBe(3);
+      // Vertex-colored neon meshes: perimeter cyber light-rails + 4 cyber speed arches neon strips
+      expect(vertexColorNeonMeshes).toBe(2);
+      // Zero obstacles blocking the launch lane through the Cyber Speed Arches
+      const blockingLaunch = track.obstacles.items.filter(
+        (o) => Math.abs(o.position.x) < 8 && o.position.z > -5 && o.position.z < 500,
+      );
+      expect(blockingLaunch).toHaveLength(0);
+      // Live setAtmosphere works cleanly without throwing
+      track.setAtmosphere('dusk');
+      track.setAtmosphere('night');
       track.dispose();
+      expect(glowDisposed, 'ProvingGround.dispose() must not dispose shared createGlowTexture() singleton').toBe(false);
+      glowSingleton.dispose = origGlowDispose;
     } finally {
       (globalThis as Record<string, unknown>).document = prevDocument;
     }
