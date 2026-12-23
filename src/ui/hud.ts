@@ -17,6 +17,7 @@ const WIRE_COLORS = ['#00f0ff', '#fcee0a', '#ff2a6d'] as const;
 const EMPTY_GATES: readonly MinimapGateMarker[] = [];
 
 export type HudDriveMode = 'sport' | 'drift' | 'pro';
+export type HudAtmosphere = 'night' | 'dusk';
 
 export interface HudCarOption {
   readonly id: string;
@@ -131,11 +132,15 @@ export interface HudSetup {
   liveries?: readonly HudLiveryOption[];
   liveryId?: number;
   driveMode?: HudDriveMode;
+  atmosphere?: HudAtmosphere;
+  rainEnabled?: boolean;
   races?: readonly HudRaceRouteInfo[];
   radioEnabled?: boolean;
   onSwitchCar?(carId: string): void;
   onSetLivery?(liveryId: number): void;
   onSetDriveMode?(mode: HudDriveMode): void;
+  onSetAtmosphere?(mode: HudAtmosphere): void;
+  onSetRain?(on: boolean): void;
   onStartRace?(routeId: string): void;
   onStopRace?(): void;
   onToggleRadio?(): boolean;
@@ -219,6 +224,8 @@ export class Hud {
   private carId: string;
   private liveryId: number;
   private driveMode: HudDriveMode;
+  private atmosphere: HudAtmosphere;
+  private rainEnabled: boolean;
   private radioEnabled: boolean;
   private readonly driver: Driver;
   private readonly touch: Touch;
@@ -290,6 +297,9 @@ export class Hud {
   private readonly carBtns: HTMLElement[];
   private readonly liveryBtns: HTMLElement[];
   private readonly driveModeBtns: HTMLElement[];
+  private readonly atmosphereBtns: HTMLElement[];
+  private readonly elRainToggle: HTMLButtonElement;
+  private readonly elRainState: HTMLElement;
   private readonly lamps: { tc: LampNode; esc: LampNode; abs: LampNode; hb: LampNode };
   private readonly paneEls: Record<Pane, HTMLElement>;
   private readonly paneTabs: Record<Pane, HTMLElement>;
@@ -370,6 +380,8 @@ export class Hud {
     this.carId = setup.carId ?? 'alpine';
     this.liveryId = setup.liveryId ?? 0;
     this.driveMode = setup.driveMode ?? 'sport';
+    this.atmosphere = setup.atmosphere ?? 'night';
+    this.rainEnabled = setup.rainEnabled ?? this.atmosphere === 'night';
     this.radioEnabled = setup.radioEnabled ?? false;
     this.raceRoutes = setup.races ?? [];
     this.onStartRace = setup.onStartRace;
@@ -464,6 +476,19 @@ export class Hud {
               </button>`).join('')}
           </div>
         </section>
+        <section>
+          <h2>Atmosphere ${key('KeyN')}</h2>
+          <div class="atmo-stack">
+            <div class="choice">
+              <button type="button" data-atmosphere="night" aria-pressed="${this.atmosphere === 'night'}">Midnight</button>
+              <button type="button" data-atmosphere="dusk" aria-pressed="${this.atmosphere === 'dusk'}">Neon Dusk</button>
+            </div>
+            <button type="button" id="rain-toggle" class="rain-pill" aria-pressed="${this.rainEnabled}">
+              <span class="rain-label"><i class="rain-dot" aria-hidden="true"></i>Cyber Rain</span>
+              <b id="rain-state">${this.rainEnabled ? 'ON' : 'OFF'}</b>
+            </button>
+          </div>
+        </section>
       </div>
 
       <div class="pane glass" id="races" hidden>
@@ -510,10 +535,10 @@ export class Hud {
         <div id="maps-problem" role="alert" hidden><p></p><button type="button" id="problem-copy" class="soft">Copy for your AI agent</button></div>
         <details id="maps-ai">
           <summary>Create a map with AI</summary>
-          <p>Name a place. Paste the instructions into an AI agent that can browse and run code, then add the file it makes.</p>
-          <label>Place <input id="ai-place" type="text" maxlength="120" placeholder="Town, area or address" autocomplete="off" /></label>
-          <button type="button" id="ai-copy" class="solid">Copy instructions</button>
-          <a href="./make-a-map.md" target="_blank" rel="noopener">Read them first</a>
+          <p class="ai-lead">Build any real city as a <b>Night City .carmap</b> with 4 km neon skylines, coastal horizons &amp; <code>backdrop</code> hills. Name a place, paste the prompt into a coding AI agent, then add the file it builds.</p>
+          <label>Target sector <input id="ai-place" type="text" maxlength="120" placeholder="e.g. Tokyo Shibuya, Monaco, Rio" autocomplete="off" /></label>
+          <button type="button" id="ai-copy" class="solid">Copy AI prompt</button>
+          <a href="./make-a-map.md" target="_blank" rel="noopener">Preview prompt spec</a>
         </details>
       </div>
 
@@ -549,6 +574,7 @@ export class Hud {
           <h2 class="for-keys">Cyberdeck</h2>
           <dl class="keys for-keys">
             <dt>Garage &amp; liveries</dt><dd>${key('KeyG')}</dd>
+            <dt>Night / Dusk mode</dt><dd>${key('KeyN')}</dd>
             <dt>Street races</dt><dd>${key('KeyR')}</dd>
             <dt>Night FM radio</dt><dd>${key('KeyM')}</dd>
             <dt>Large map, teleport</dt><dd>${key('KeyV')}</dd>
@@ -644,6 +670,9 @@ export class Hud {
     this.carBtns = [...this.root.querySelectorAll<HTMLElement>('[data-car]')];
     this.liveryBtns = [...this.root.querySelectorAll<HTMLElement>('[data-livery]')];
     this.driveModeBtns = [...this.root.querySelectorAll<HTMLElement>('[data-drive-mode]')];
+    this.atmosphereBtns = [...this.root.querySelectorAll<HTMLElement>('[data-atmosphere]')];
+    this.elRainToggle = this.el<HTMLButtonElement>('rain-toggle');
+    this.elRainState = this.el<HTMLElement>('rain-state');
 
     const makeLamp = (id: string): LampNode => ({ el: this.el<HTMLElement>(id), lastClass: '\0', lastText: '' });
     this.lamps = { tc: makeLamp('l-tc'), esc: makeLamp('l-esc'), abs: makeLamp('l-abs'), hb: makeLamp('l-hb') };
@@ -758,6 +787,15 @@ export class Hud {
         setup.onSetDriveMode?.(mode);
       });
     }
+    for (const b of this.atmosphereBtns) {
+      b.addEventListener('click', () => {
+        const mode = b.dataset.atmosphere as HudAtmosphere;
+        setup.onSetAtmosphere?.(mode);
+      });
+    }
+    this.elRainToggle.addEventListener('click', () => {
+      setup.onSetRain?.(!this.rainEnabled);
+    });
 
     touch.onProblem = (text) => this.toast(text, 4);
     touch.onChange = () => this.driven || this.hint();
@@ -846,6 +884,21 @@ export class Hud {
       const b = this.driveModeBtns[i];
       b.setAttribute('aria-pressed', String(b.dataset.driveMode === mode));
     }
+  }
+
+  setAtmosphere(mode: HudAtmosphere) {
+    this.atmosphere = mode;
+    for (let i = 0; i < this.atmosphereBtns.length; i++) {
+      const b = this.atmosphereBtns[i];
+      b.setAttribute('aria-pressed', String(b.dataset.atmosphere === mode));
+    }
+  }
+
+  setRain(on: boolean) {
+    if (on === this.rainEnabled) return;
+    this.rainEnabled = on;
+    this.elRainToggle.setAttribute('aria-pressed', String(on));
+    this.elRainState.textContent = on ? 'ON' : 'OFF';
   }
 
   toggleRadio() {
@@ -1396,7 +1449,7 @@ export class Hud {
     const n = this.el<HTMLElement>('toast');
     n.textContent = this.touch.shown
       ? this.touch.hint
-      : 'WASD / Arrows to drive · Shift: Nitro · Space: Handbrake · G: Garage · R: Races · M: Radio';
+      : 'WASD / Arrows · Shift: Nitro · G: Garage · R: Races · N: Night/Dusk';
     n.classList.add('show');
     this.toastTimer = Infinity;
   }

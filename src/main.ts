@@ -10,9 +10,10 @@ import { createGroundSample } from './physics/ground';
 import { type DriveMode, Vehicle } from './physics/vehicle';
 import { CameraRig } from './render/cameras';
 import { CAR_LIVERIES, CarModel } from './render/carModel';
+import { CyberRain } from './render/cyberRain';
 import { CyberSky } from './render/cyberSky';
 import { Debris, ForceArrows, LightTrails, NitroFlames, Shreds, SkidMarks, SpeedLines, Steam } from './render/effects';
-import { setupLighting } from './render/lighting';
+import { type AtmosphereMode, setupLighting } from './render/lighting';
 import { Hud, type HudRaceRouteInfo, NAMES, type Option } from './ui/hud';
 import { Touch } from './ui/touch';
 import type { Pose } from './world/landing';
@@ -64,11 +65,21 @@ const world = await openMap(mapId, (name) => {
 });
 await say('Starting the engine');
 
-// --- Sky, sun, aerial perspective, reflections & living Night City skyline
+// --- Sky, moonlight/twilight rig, aerial perspective, reflections & living Night City skyline
+const ATMO_STORE = 'car-simulator-atmosphere';
+let savedAtmosphere: AtmosphereMode | null = null;
+try {
+  const raw = localStorage.getItem(ATMO_STORE);
+  if (raw === 'night' || raw === 'dusk') savedAtmosphere = raw;
+} catch { /* private window */ }
+let activeAtmosphere: AtmosphereMode = savedAtmosphere ?? world.atmosphere ?? 'night';
+let activeRainEnabled = activeAtmosphere === 'night';
+
 const lighting = setupLighting(renderer, scene, {
   shadowReach: world.shadowReach,
   haze: world.haze,
   handheld,
+  mode: activeAtmosphere,
 });
 let shadowHold = 0;
 
@@ -78,6 +89,11 @@ const ground = wrapGroundWithRamps(world.ground, stuntRamps);
 const races = new RaceManager(mapId, ground);
 const score = new ScoreSystem();
 const cyberSky = new CyberSky();
+cyberSky.setAtmosphere(activeAtmosphere);
+world.setAtmosphere?.(activeAtmosphere);
+const cyberRain = new CyberRain();
+cyberRain.setEnabled(activeRainEnabled);
+cyberRain.setIntensity(activeRainEnabled ? (activeAtmosphere === 'night' ? 1.0 : 0.72) : 0);
 
 // --- Car, visual model, and zero-alloc FX pools
 const initialEntry = getCarEntry(activeCarId);
@@ -88,6 +104,7 @@ toStart();
 
 let model = new CarModel(car, activeCarId);
 model.setLivery(activeLiveryId);
+model.setAtmosphere(activeAtmosphere);
 
 const skids = new SkidMarks();
 const arrows = new ForceArrows();
@@ -116,6 +133,7 @@ scene.add(
   nitroFlames.mesh,
   lightTrails.mesh,
   speedLines.mesh,
+  cyberRain.mesh,
 );
 
 const rig = new CameraRig(canvas);
@@ -130,7 +148,7 @@ const options: Option[] = [
   { label: 'Automatic gearbox', key: 'KeyX', get: () => driver.automatic, set: (on) => { driver.automatic = on; } },
   { label: 'Traction and stability', key: 'KeyT', get: () => car.tcEnabled, set: (on) => { car.tcEnabled = on; } },
   { label: 'ABS', key: 'KeyB', get: () => car.absEnabled, set: (on) => { car.absEnabled = on; } },
-  { label: 'Sound', key: 'KeyN', get: () => !audio.muted, set: (on) => { if (on === audio.muted) audio.toggle(); } },
+  { label: 'Sound', key: 'KeyU', get: () => !audio.muted, set: (on) => { if (on === audio.muted) audio.toggle(); } },
   { label: 'Tyre force arrows', key: 'KeyF', get: () => arrows.group.visible, set: (on) => { arrows.group.visible = on; } },
 ];
 
@@ -179,6 +197,7 @@ const driver = new Driver(car, touch, (code) => {
   switch (code) {
     case 'KeyC': hud.nextCamera(); break;
     case 'KeyG': hud.toggle('garage'); break;
+    case 'KeyN': setAtmosphere(activeAtmosphere === 'night' ? 'dusk' : 'night'); break;
     case 'KeyR': hud.toggle('races'); break;
     case 'KeyM': hud.toggleRadio(); break;
     case 'KeyI': hud.toggle('telemetry'); break;
@@ -215,6 +234,7 @@ function switchCar(nextId: CarId) {
 
   model = new CarModel(car, nextId);
   model.setLivery(activeLiveryId);
+  model.setAtmosphere(activeAtmosphere);
   scene.add(model.root, model.loose);
   model.update(0, 0);
   renderer.compile(scene, rig.camera);
@@ -246,6 +266,37 @@ function setDriveMode(mode: DriveMode) {
   car.setDriveMode(mode);
   hud.setDriveMode(mode);
   hud.toast(`Drive mode: ${mode.toUpperCase()}`);
+}
+
+function applyRain(on: boolean) {
+  activeRainEnabled = on;
+  cyberRain.setEnabled(on);
+  cyberRain.setIntensity(on ? (activeAtmosphere === 'night' ? 1.0 : 0.72) : 0);
+  hud.setRain(on);
+}
+
+function setAtmosphere(mode: AtmosphereMode, announce = true) {
+  if (mode === activeAtmosphere) return;
+  activeAtmosphere = mode;
+  lighting.setMode(mode);
+  model.setAtmosphere(mode);
+  cyberSky.setAtmosphere(mode);
+  world.setAtmosphere?.(mode);
+  applyRain(mode === 'night');
+  hud.setAtmosphere(mode);
+  try {
+    localStorage.setItem(ATMO_STORE, mode);
+  } catch { /* private window */ }
+  if (announce) {
+    hud.toast(mode === 'night' ? 'ATMOSPHERE // MIDNIGHT' : 'ATMOSPHERE // NEON DUSK');
+  }
+}
+
+function setRain(on: boolean, announce = true) {
+  applyRain(on);
+  if (announce) {
+    hud.toast(on ? 'CYBER RAIN // ON' : 'CYBER RAIN // OFF');
+  }
 }
 
 function startRace(routeId: string) {
@@ -293,6 +344,8 @@ const hud = new Hud({
   })),
   liveryId: activeLiveryId,
   driveMode: activeDriveMode,
+  atmosphere: activeAtmosphere,
+  rainEnabled: activeRainEnabled,
   races: buildRaceSummaries(),
   radioEnabled: radio.enabled,
   onRepair: repair,
@@ -301,6 +354,8 @@ const hud = new Hud({
   onSwitchCar: (id) => switchCar(id as CarId),
   onSetLivery: setLivery,
   onSetDriveMode: setDriveMode,
+  onSetAtmosphere: (mode) => setAtmosphere(mode),
+  onSetRain: (on) => setRain(on),
   onStartRace: startRace,
   onStopRace: stopRace,
   onToggleRadio: () => {
@@ -449,6 +504,7 @@ function updateLighting(dt = 0) {
 model.update(0, 0);
 rig.update(car, 0);
 cyberSky.update(0, car.position.x, car.position.z);
+cyberRain.update(0, rig.camera.position, car.velocity);
 updateLighting(0);
 const hiddenDuringCompile: THREE.Object3D[] = [];
 scene.traverse((obj) => {
@@ -499,6 +555,7 @@ function frame(now: number) {
   if (radio.enabled) radio.setIntensity(Math.min(car.speed / 70, 1), car.boosting);
   rig.update(car, dt);
   speedLines.update(car, rig.camera, dt);
+  cyberRain.update(dt, rig.camera.position, car.velocity);
   cyberSky.update(dt, car.position.x, car.position.z);
   updateLighting(dt);
   hud.update(dt);
@@ -520,9 +577,12 @@ if (import.meta.env.DEV) {
       get car() { return car; },
       get model() { return model; },
       get carId() { return activeCarId; },
+      get atmosphere() { return activeAtmosphere; },
+      get rainEnabled() { return activeRainEnabled; },
       hud,
       driver,
       rig,
+      lighting,
       tick,
       world,
       renderer,
@@ -531,12 +591,15 @@ if (import.meta.env.DEV) {
       switchCar,
       setLivery,
       setDriveMode,
+      setAtmosphere,
+      setRain,
       startRace,
       stopRace,
       races,
       score,
       stuntRamps,
       cyberSky,
+      cyberRain,
       nitroFlames,
       lightTrails,
       speedLines,
