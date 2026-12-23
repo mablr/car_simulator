@@ -203,7 +203,53 @@ function scan(rings: Rings, x0: number, z0: number, columns: number, lines: numb
   }
 }
 
-/** Streets, pavements, kerbs and humped bridges, looked up in a fine grid. */
+/** Vertical snap margin below a rooftop deck within which `sampleAt()` catches a landing car, m */
+export const ROOF_SNAP_MARGIN = 1.35;
+const ROOF_CELL = 32;
+const INV_ROOF_CELL = 1 / ROOF_CELL;
+
+interface RoofPatch {
+  readonly minX: number;
+  readonly maxX: number;
+  readonly minZ: number;
+  readonly maxZ: number;
+  readonly minY: number;
+  readonly maxY: number;
+  readonly flat: boolean;
+  /** Plane height y = ax * x + az * z + c (for flat roofs ax = az = 0, c = roofY) */
+  readonly ax: number;
+  readonly az: number;
+  readonly c: number;
+  readonly nx: number;
+  readonly ny: number;
+  readonly nz: number;
+  /** Flat 2D [x0, z0, x1, z1, ...] rings; ring 0 is outer boundary, rings 1+ are courtyard holes */
+  readonly rings: Float64Array[];
+}
+
+/** Zero-allocation even-odd point-in-rings test over flat 2D [x0, z0, ...] rings (respects courtyard holes). */
+export function pointInRings(x: number, z: number, rings: readonly (readonly number[] | Float64Array)[]): boolean {
+  let inside = false;
+  for (let ri = 0; ri < rings.length; ri++) {
+    const ring = rings[ri];
+    const len = ring.length;
+    if (len < 6) continue;
+    let jx = ring[len - 2];
+    let jz = ring[len - 1];
+    for (let i = 0; i < len; i += 2) {
+      const ix = ring[i];
+      const iz = ring[i + 1];
+      if ((iz > z) !== (jz > z) && x < ((jx - ix) * (z - iz)) / (jz - iz) + ix) {
+        inside = !inside;
+      }
+      jx = ix;
+      jz = iz;
+    }
+  }
+  return inside;
+}
+
+/** Streets, pavements, kerbs, humped bridges and landable building rooftops, looked up in fine spatial grids. */
 export class CityGround implements Ground {
   private readonly columns: number;
   private readonly lines: number;
@@ -213,8 +259,15 @@ export class CityGround implements Ground {
   readonly terrain?: Terrain;
   readonly horizon?: Terrain;
   private readonly spans: { x: number; z: number; dx: number; dz: number; length: number; half: number; rise: number; minX: number; maxX: number; minZ: number; maxZ: number }[];
+  private readonly roofs: RoofPatch[] = [];
+  private readonly roofCols: number = 0;
+  private readonly roofRows: number = 0;
+  private readonly roofX0: number = 0;
+  private readonly roofZ0: number = 0;
+  private readonly roofOffsets: Int32Array = new Int32Array(0);
+  private readonly roofIndices: Int32Array = new Int32Array(0);
 
-  constructor(private readonly map: Pick<CityMap, 'bounds' | 'surfaces' | 'bridges' | 'level' | 'relief' | 'horizon'>) {
+  constructor(private readonly map: Pick<CityMap, 'bounds' | 'surfaces' | 'bridges' | 'level' | 'relief' | 'horizon'> & { buildings?: Building[] }) {
     const [x0, z0, x1, z1] = map.bounds;
     this.x0 = x0;
     this.z0 = z0;
@@ -248,6 +301,183 @@ export class CityGround implements Ground {
         minZ: Math.min(b.a[1], b.b[1]) - pad, maxZ: Math.max(b.a[1], b.b[1]) + pad,
       };
     });
+
+    if (map.buildings?.length) {
+      const built = this.buildRoofIndex(map.buildings);
+      this.roofs = built.roofs;
+      this.roofCols = built.cols;
+      this.roofRows = built.rows;
+      this.roofX0 = built.x0;
+      this.roofZ0 = built.z0;
+      this.roofOffsets = built.offsets;
+      this.roofIndices = built.indices;
+    }
+  }
+
+  /** Build a zero-alloc flat CSR spatial hash grid over all solid/flat and gently-sloped building roofs. */
+  private buildRoofIndex(buildings: Building[]) {
+    const roofs: RoofPatch[] = [];
+    let gMinX = Infinity;
+    let gMaxX = -Infinity;
+    let gMinZ = Infinity;
+    let gMaxZ = -Infinity;
+
+    const pushFlat = (rings: Float64Array[], roofY: number, minX: number, maxX: number, minZ: number, maxZ: number) => {
+      if (maxX - minX < 2.2 || maxZ - minZ < 2.2) return;
+      roofs.push({
+        minX, maxX, minZ, maxZ,
+        minY: roofY, maxY: roofY,
+        flat: true,
+        ax: 0, az: 0, c: roofY,
+        nx: 0, ny: 1, nz: 0,
+        rings,
+      });
+      if (minX < gMinX) gMinX = minX;
+      if (maxX > gMaxX) gMaxX = maxX;
+      if (minZ < gMinZ) gMinZ = minZ;
+      if (maxZ > gMaxZ) gMaxZ = maxZ;
+    };
+
+    for (let bi = 0; bi < buildings.length; bi++) {
+      const b = buildings[bi];
+      if (b.s === 'wall') continue;
+      // Include ground-standing buildings AND solid elevated tower/podium tiers (e.g. Copacabana Palace upper wings)
+      if (!b.solid && b.y1 - b.y0 < 1.8) continue;
+
+      if (b.r.length > 0) {
+        for (let fi = 0; fi < b.r.length; fi++) {
+          const face = b.r[fi];
+          const outer = face[0];
+          if (!outer || outer.length < 9) continue;
+          let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+          let minY = Infinity, maxY = -Infinity;
+          const rings: Float64Array[] = new Array(face.length);
+          for (let ri = 0; ri < face.length; ri++) {
+            const src = face[ri];
+            const nPts = (src.length / 3) | 0;
+            const flat = new Float64Array(nPts * 2);
+            for (let k = 0; k < nPts; k++) {
+              const rx = src[k * 3];
+              const ry = src[k * 3 + 1];
+              const rz = src[k * 3 + 2];
+              flat[k * 2] = rx;
+              flat[k * 2 + 1] = rz;
+              if (ri === 0) {
+                if (rx < minX) minX = rx;
+                if (rx > maxX) maxX = rx;
+                if (rz < minZ) minZ = rz;
+                if (rz > maxZ) maxZ = rz;
+              }
+              if (ry < minY) minY = ry;
+              if (ry > maxY) maxY = ry;
+            }
+            rings[ri] = flat;
+          }
+          if (maxX - minX < 2.2 || maxZ - minZ < 2.2) continue;
+
+          if (maxY - minY <= 0.45) {
+            pushFlat(rings, maxY, minX, maxX, minZ, maxZ);
+          } else {
+            // Fit plane to gently-sloped roof face (e.g. coastal villas) so landing cars never fall through
+            const nPts = (outer.length / 3) | 0;
+            const ox = outer[0], oy = outer[1], oz = outer[2];
+            let bestArea = 0, bnx = 0, bny = 1, bnz = 0;
+            for (let k = 1; k < nPts - 1; k++) {
+              const ux = outer[k * 3] - ox, uy = outer[k * 3 + 1] - oy, uz = outer[k * 3 + 2] - oz;
+              const vx = outer[(k + 1) * 3] - ox, vy = outer[(k + 1) * 3 + 1] - oy, vz = outer[(k + 1) * 3 + 2] - oz;
+              const nx = uy * vz - uz * vy;
+              const ny = uz * vx - ux * vz;
+              const nz = ux * vy - uy * vx;
+              const areaSq = nx * nx + ny * ny + nz * nz;
+              if (areaSq > bestArea) {
+                bestArea = areaSq;
+                bnx = nx; bny = ny; bnz = nz;
+              }
+            }
+            if (bestArea < 1e-4) continue;
+            const invLen = (bny < 0 ? -1 : 1) / Math.sqrt(bestArea);
+            bnx *= invLen; bny *= invLen; bnz *= invLen;
+            if (bny < 0.72) continue; // skip near-vertical gables / steep mansard aprons
+            const ax = -bnx / bny;
+            const az = -bnz / bny;
+            const c = oy - ax * ox - az * oz;
+            roofs.push({
+              minX, maxX, minZ, maxZ,
+              minY, maxY,
+              flat: false,
+              ax, az, c,
+              nx: bnx, ny: bny, nz: bnz,
+              rings,
+            });
+            if (minX < gMinX) gMinX = minX;
+            if (maxX > gMaxX) gMaxX = maxX;
+            if (minZ < gMinZ) gMinZ = minZ;
+            if (maxZ > gMaxZ) gMaxZ = maxZ;
+          }
+        }
+      } else if (b.solid && b.y1 - b.y0 >= 2 && b.p.length > 0 && b.p[0].length >= 6) {
+        let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+        const rings = b.p.map((src, ri) => {
+          const flat = Float64Array.from(src);
+          if (ri === 0) {
+            for (let k = 0; k < flat.length; k += 2) {
+              const rx = flat[k], rz = flat[k + 1];
+              if (rx < minX) minX = rx;
+              if (rx > maxX) maxX = rx;
+              if (rz < minZ) minZ = rz;
+              if (rz > maxZ) maxZ = rz;
+            }
+          }
+          return flat;
+        });
+        pushFlat(rings, b.y1, minX, maxX, minZ, maxZ);
+      }
+    }
+
+    if (!roofs.length) {
+      return { roofs, cols: 0, rows: 0, x0: 0, z0: 0, offsets: new Int32Array(0), indices: new Int32Array(0) };
+    }
+
+    const x0 = Math.floor(gMinX * INV_ROOF_CELL) * ROOF_CELL;
+    const z0 = Math.floor(gMinZ * INV_ROOF_CELL) * ROOF_CELL;
+    const cols = Math.max(1, Math.floor((gMaxX - x0) * INV_ROOF_CELL) + 1);
+    const rows = Math.max(1, Math.floor((gMaxZ - z0) * INV_ROOF_CELL) + 1);
+    const cellCount = cols * rows;
+    const counts = new Int32Array(cellCount);
+
+    for (let i = 0; i < roofs.length; i++) {
+      const r = roofs[i];
+      const c0 = Math.max(0, Math.floor((r.minX - x0) * INV_ROOF_CELL));
+      const c1 = Math.min(cols - 1, Math.floor((r.maxX - x0) * INV_ROOF_CELL));
+      const r0 = Math.max(0, Math.floor((r.minZ - z0) * INV_ROOF_CELL));
+      const r1 = Math.min(rows - 1, Math.floor((r.maxZ - z0) * INV_ROOF_CELL));
+      for (let rr = r0; rr <= r1; rr++) {
+        const base = rr * cols;
+        for (let cc = c0; cc <= c1; cc++) counts[base + cc]++;
+      }
+    }
+
+    const offsets = new Int32Array(cellCount + 1);
+    for (let i = 0; i < cellCount; i++) offsets[i + 1] = offsets[i] + counts[i];
+    const indices = new Int32Array(offsets[cellCount]);
+    counts.fill(0);
+
+    for (let i = 0; i < roofs.length; i++) {
+      const r = roofs[i];
+      const c0 = Math.max(0, Math.floor((r.minX - x0) * INV_ROOF_CELL));
+      const c1 = Math.min(cols - 1, Math.floor((r.maxX - x0) * INV_ROOF_CELL));
+      const r0 = Math.max(0, Math.floor((r.minZ - z0) * INV_ROOF_CELL));
+      const r1 = Math.min(rows - 1, Math.floor((r.maxZ - z0) * INV_ROOF_CELL));
+      for (let rr = r0; rr <= r1; rr++) {
+        const base = rr * cols;
+        for (let cc = c0; cc <= c1; cc++) {
+          const cell = base + cc;
+          indices[offsets[cell] + counts[cell]++] = i;
+        }
+      }
+    }
+
+    return { roofs, cols, rows, x0, z0, offsets, indices };
   }
 
   /** Cells that fell between two polygons take the kind of a neighbour; optionally fill remaining 0s with FIELD in one sweep. */
@@ -465,6 +695,60 @@ export class CityGround implements Ground {
       height: totalH, normal: new Vector3(nnx * invLen, invLen, nnz * invLen), grip, drag, kind: name,
       kerb: { height: own, slope: kerbSlope },
     };
+  }
+
+  /**
+   * Altitude-aware ground sampling supporting solid landable building rooftops (100% zero-alloc with `out`).
+   * When `(x, z)` lies inside a solid/flat building roof polygon and `y >= roofY - 1.35`, returns that rooftop;
+   * otherwise falls back identically to `sample(x, z, out)`.
+   */
+  sampleAt(x: number, y: number, z: number, out?: GroundSample): GroundSample {
+    const cols = this.roofCols;
+    if (cols > 0) {
+      const c = Math.floor((x - this.roofX0) * INV_ROOF_CELL);
+      const r = Math.floor((z - this.roofZ0) * INV_ROOF_CELL);
+      if (c >= 0 && r >= 0 && c < cols && r < this.roofRows) {
+        const cell = r * cols + c;
+        const start = this.roofOffsets[cell];
+        const end = this.roofOffsets[cell + 1];
+        if (start < end) {
+          const roofs = this.roofs;
+          const indices = this.roofIndices;
+          let bestPatch: RoofPatch | null = null;
+          let bestY = -Infinity;
+          for (let i = start; i < end; i++) {
+            const p = roofs[indices[i]];
+            if (x < p.minX || x > p.maxX || z < p.minZ || z > p.maxZ) continue;
+            if (y < p.minY - ROOF_SNAP_MARGIN) continue;
+            if (!pointInRings(x, z, p.rings)) continue;
+            const ry = p.flat ? p.c : clamp(p.ax * x + p.az * z + p.c, p.minY, p.maxY);
+            if (y >= ry - ROOF_SNAP_MARGIN && ry > bestY) {
+              bestY = ry;
+              bestPatch = p;
+            }
+          }
+          if (bestPatch !== null) {
+            if (out) {
+              out.height = bestY;
+              out.normal.set(bestPatch.nx, bestPatch.ny, bestPatch.nz);
+              out.grip = 0.95;
+              out.drag = 1.05;
+              out.kind = 'asphalt';
+              out.kerb = undefined;
+              return out;
+            }
+            return {
+              height: bestY,
+              normal: new Vector3(bestPatch.nx, bestPatch.ny, bestPatch.nz),
+              grip: 0.95,
+              drag: 1.05,
+              kind: 'asphalt',
+            };
+          }
+        }
+      }
+    }
+    return this.sample(x, z, out);
   }
 }
 

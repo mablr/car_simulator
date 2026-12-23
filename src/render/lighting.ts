@@ -759,6 +759,7 @@ export function setupLighting(
   const sunTexel = (2 * shadowReach) / shadowRes;
   const camAhead = new THREE.Vector3();
   const snapTarget = new THREE.Vector3();
+  const skyCenter = new THREE.Vector3();
   const prevShadowTarget = new THREE.Vector3(NaN, NaN, NaN);
   const prevShadowCarPos = new THREE.Vector3(NaN, NaN, NaN);
   const prevShadowCarRot = new THREE.Quaternion(0, 0, 0, 1);
@@ -854,7 +855,15 @@ export function setupLighting(
       Math.round(middle.z / sunTexel) * sunTexel,
     ).applyQuaternion(sunTurn);
 
-    sky.position.copy(camera ? camera.position : carPos);
+    if (camera) {
+      if (camera.parent && typeof camera.getWorldPosition === 'function') {
+        sky.position.copy(camera.getWorldPosition(skyCenter));
+      } else {
+        sky.position.copy(camera.position);
+      }
+    } else {
+      sky.position.copy(carPos);
+    }
 
     framesSinceShadow++;
     if (dt > 0) timeSinceShadow += dt;

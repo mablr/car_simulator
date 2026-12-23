@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { enhanceRoadMaterial, enhanceWaterMaterial } from '../render/shaders';
+import { enhanceCitySkirtMaterial, enhanceRoadMaterial, enhanceWaterMaterial } from '../render/shaders';
 import { drawn } from '../render/texture';
 import { noiseTexture } from './kit';
 import { IRON, Painter } from './painter';
@@ -389,47 +389,167 @@ function stone() {
   return p.material();
 }
 
-/** Rain-slicked dark wet night slate roof */
+/** Rain-slicked nocturnal French slate roof with lead flashing seams, wetness variation & attic skylights */
 function slate() {
   const rng = makeRng(612);
-  const p = new Painter(2, 2, 256);
-  p.rect(0, 0, 2, 2, '#1f2532', 0.36, 0.4);
-  for (let k = 0; k < 16; k++) {
-    for (let i = 0; i < 9; i++) {
-      const v = 42 + rng() * 18;
-      p.rect(i * 0.25 - (k % 2) * 0.125, k * 0.125 + 0.012, 0.24, 0.113, `rgb(${v} ${v + 6} ${v + 16})`, 0.26 + rng() * 0.18, 0.7);
+  const W = 6, H = 6;
+  const p = new Painter(W, H, 85);
+  const em = new EmissivePainter(W, H, 42, 256);
+  p.rect(0, 0, W, H, '#1b2130', 0.34, 0.35);
+  const rows = 24;
+  const cols = 16;
+  const rh = H / rows;
+  const cw = W / cols;
+  for (let k = 0; k < rows; k++) {
+    const off = (k % 2) * cw * 0.5;
+    for (let i = -1; i <= cols; i++) {
+      const wet = rng();
+      const v = 36 + rng() * 22;
+      const r = wet < 0.32 ? 0.16 + rng() * 0.08 : 0.28 + rng() * 0.16;
+      p.rect(i * cw + off + 0.01, k * rh + 0.012, cw - 0.02, rh - 0.018, `rgb(${v} ${v + 6} ${v + 18})`, r, 0.65 + rng() * 0.12);
     }
   }
-  return p.material({ metalness: 0.22 }, 2);
-}
-
-/** Dark industrial wet standing-seam metal roof with subtle specular glint */
-function zinc() {
-  const rng = makeRng(613);
-  const p = new Painter(4, 4, 128);
-  p.rect(0, 0, 4, 4, '#363f4e', 0.34, 0.5);
-  for (let i = 0; i < 7; i++) {
-    const v = 54 + rng() * 14;
-    p.rect((i * 4) / 7, 0, 4 / 7, 4, `rgb(${v} ${v + 6} ${v + 15})`, 0.28 + rng() * 0.12, 0.5);
-    p.rect((i * 4) / 7, 0, 0.05, 4, '#566278', 0.25, 1);
-    p.rect((i * 4) / 7 + 0.05, 0, 0.03, 4, '#242b38', 0.42, 0.4);
+  // Subtle zinc lead-flashing rib bands every 3 m so pitched mansards read crisply from 150 m altitude
+  for (const fx of [0, 3]) {
+    p.rect(fx, 0, 0.08, H, '#485468', 0.22, 0.92);
+    p.rect(fx + 0.08, 0, 0.04, H, '#171c28', 0.48, 0.35);
+  }
+  // Occasional tasteful mansard attic skylight window panes (subtle warm/cyan glow from above)
+  for (const [sx, sy, col] of [[1.15, 2.2, '#ffb852'], [4.25, 4.4, '#18dcff']] as const) {
+    p.rect(sx - 0.08, sy - 0.08, 0.78, 0.66, '#394356', 0.30, 0.92);
+    p.rect(sx, sy, 0.62, 0.50, '#132034', 0.08, 0.25);
+    em.rect(sx + 0.03, sy + 0.03, 0.56, 0.44, col, 0.72);
+    em.rect(sx + 0.29, sy + 0.03, 0.04, 0.44, '#000000', 0.85);
+    em.rect(sx + 0.03, sy + 0.23, 0.56, 0.035, '#000000', 0.85);
   }
   p.grain(8);
-  return p.material({ metalness: 0.42 }, 2);
+  return p.material({ metalness: 0.26, emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 0.78 }, 2.2);
 }
 
-/** Dark rain-wet clay/charcoal tiles */
+/** High-altitude Night City flat/standing-seam architectural roof deck (12x12 m macro tile):
+ * concrete/zinc deck modules, border parapet ribs, dark HVAC/vent silhouettes, wet puddles & penthouse skylights. */
+function zinc() {
+  const rng = makeRng(613);
+  const W = 12, H = 12;
+  const p = new Painter(W, H, 42);
+  const em = new EmissivePainter(W, H, 22, 256);
+  p.rect(0, 0, W, H, '#283040', 0.42, 0.45);
+
+  // Standing-seam zinc / architectural roof deck panels (2 m bays x 3 m slabs) with nocturnal wet variation
+  for (let row = 0; row < 4; row++) {
+    for (let col = 0; col < 6; col++) {
+      const x = col * 2;
+      const y = row * 3;
+      const wet = rng() < 0.35;
+      const v = 42 + rng() * 18 - (wet ? 8 : 0);
+      const rough = wet ? 0.14 + rng() * 0.08 : 0.34 + rng() * 0.18;
+      p.rect(x + 0.05, y + 0.05, 1.9, 2.9, `rgb(${v} ${v + 6} ${v + 16})`, rough, 0.52);
+      // Standing-seam rib highlight + shadow trough
+      p.rect(x, y, 0.06, 3, '#525f76', 0.24, 0.95);
+      p.rect(x + 0.06, y, 0.04, 3, '#1a202c', 0.55, 0.32);
+    }
+    p.rect(0, row * 3, W, 0.07, '#1b2230', 0.62, 0.28);
+    p.rect(0, row * 3 + 0.07, W, 0.04, '#4b576d', 0.28, 0.82);
+  }
+
+  // Subtle architectural border parapet & drainage gutter channel across the macro tile
+  p.rect(0, 0, W, 0.28, '#4a556a', 0.48, 0.92);
+  p.rect(0, 0.28, W, 0.10, '#161b26', 0.65, 0.25);
+  p.rect(0, 0, 0.26, H, '#465166', 0.48, 0.90);
+
+  // Dark rooftop HVAC mechanical silhouettes, louvered chillers & twin circular exhaust vents
+  const drawHvac = (hx: number, hy: number, hw: number, hh: number) => {
+    p.rect(hx + 0.12, hy - 0.10, hw, hh, '#121620', 0.72, 0.22); // crisp drop shadow
+    p.rect(hx, hy, hw, hh, '#2f3848', 0.38, 0.96);
+    p.rect(hx + 0.10, hy + 0.10, hw - 0.20, hh - 0.20, '#222938', 0.44, 0.85);
+    for (let u = hx + 0.22; u < hx + hw - 0.22; u += 0.24) {
+      p.rect(u, hy + 0.16, 0.09, hh - 0.32, '#141924', 0.60, 0.55);
+    }
+  };
+  drawHvac(1.2, 1.4, 2.2, 1.4);
+  drawHvac(7.4, 7.6, 2.4, 1.5);
+  // Twin circular exhaust fan ducts
+  for (const [vx, vy] of [[4.6, 2.1], [5.5, 2.1], [2.4, 8.6]] as const) {
+    p.shape('#3b4558', 0.34, 0.95, (c) => c.arc(vx, vy, 0.38, 0, Math.PI * 2));
+    p.shape('#151a24', 0.52, 0.35, (c) => c.arc(vx, vy, 0.24, 0, Math.PI * 2));
+  }
+  // Conduit pipe run connecting mechanical pods
+  p.rect(3.4, 2.0, 1.0, 0.12, '#4c586e', 0.28, 0.88);
+  p.rect(6.2, 4.2, 0.12, 3.4, '#4c586e', 0.28, 0.88);
+
+  // Tasteful glowing penthouse skylight squares (warm amber & electric cyan with dark mullions)
+  const skylights: readonly [number, number, number, number, string][] = [
+    [6.6, 1.6, 1.8, 1.2, '#ffb852'],
+    [1.6, 5.2, 1.5, 1.3, '#18e2ff'],
+    [8.8, 4.6, 1.6, 1.1, '#ffca68'],
+  ];
+  for (const [sx, sy, sw, sh, col] of skylights) {
+    p.rect(sx - 0.12, sy - 0.12, sw + 0.24, sh + 0.24, '#48546a', 0.36, 0.95);
+    p.rect(sx, sy, sw, sh, '#121d30', 0.08, 0.28);
+    em.rect(sx + 0.05, sy + 0.05, sw - 0.10, sh - 0.10, col, 0.82);
+    // Dark structural skylight mullions
+    em.rect(sx + sw * 0.5 - 0.03, sy, 0.06, sh, '#000000', 0.88);
+    em.rect(sx, sy + sh * 0.5 - 0.03, sw, 0.06, '#000000', 0.88);
+  }
+
+  p.grain(8);
+  return p.material({ metalness: 0.38, emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 0.92 }, 2.4);
+}
+
+/** Dark rain-wet nocturnal clay/charcoal tiles with subtle ridge variation & attic skylight glint */
 function tiles() {
   const rng = makeRng(614);
-  const p = new Painter(2, 2, 256);
-  p.rect(0, 0, 2, 2, '#282228', 0.52, 0.4);
-  for (let k = 0; k < 16; k++) {
-    for (let i = 0; i < 12; i++) {
+  const W = 4, H = 4;
+  const p = new Painter(W, H, 128);
+  const em = new EmissivePainter(W, H, 48, 256);
+  p.rect(0, 0, W, H, '#241e26', 0.48, 0.38);
+  for (let k = 0; k < 24; k++) {
+    for (let i = 0; i < 16; i++) {
       const v = rng();
-      p.rect((i * 2) / 11 - (k % 2) * 0.09, k * 0.125 + 0.012, 0.17, 0.113, `rgb(${54 + v * 22} ${42 + v * 16} ${44 + v * 14})`, 0.42 + v * 0.16, 0.7);
+      const wet = rng() < 0.30;
+      p.rect(
+        (i * W) / 15 - (k % 2) * 0.13,
+        (k * H) / 24 + 0.012,
+        0.24,
+        H / 24 - 0.018,
+        `rgb(${52 + v * 26} ${38 + v * 18} ${42 + v * 16})`,
+        wet ? 0.20 + v * 0.10 : 0.38 + v * 0.16,
+        0.7,
+      );
     }
   }
-  return p.material({ metalness: 0.1 }, 2);
+  // Subtle warm loft skylight square
+  p.rect(1.55, 1.65, 0.72, 0.56, '#363e4e', 0.34, 0.92);
+  p.rect(1.63, 1.72, 0.56, 0.42, '#141e30', 0.08, 0.25);
+  em.rect(1.66, 1.75, 0.50, 0.36, '#ffb24c', 0.66);
+  em.rect(1.89, 1.75, 0.04, 0.36, '#000000', 0.86);
+  p.grain(8);
+  return p.material({ metalness: 0.14, emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 0.72 }, 2.2);
+}
+
+/** Batched 3D rooftop mechanical penthouse / AC chiller / stairwell bulkhead architectural material */
+function rooftop() {
+  const rng = makeRng(619);
+  const W = 4, H = 4;
+  const p = new Painter(W, H, 128);
+  const em = new EmissivePainter(W, H, 48, 256);
+  cyberConcrete(p, 0.5, 1.0, 56, rng);
+  // Crisp louvered industrial chiller vents & dark mechanical maintenance bays
+  for (const lx of [0.35, 2.25]) {
+    p.rect(lx, 0.45, 1.35, 1.45, '#1d2432', 0.42, 0.38);
+    for (let ly = 0.58; ly < 1.82; ly += 0.14) {
+      p.rect(lx + 0.08, ly, 1.19, 0.055, '#3b465b', 0.36, 0.78);
+    }
+  }
+  // Glowing cyber penthouse clerestory vent / access-hatch accent strip
+  p.rect(0.35, 2.55, 3.3, 0.42, '#141e2e', 0.12, 0.25);
+  em.rect(0.42, 2.60, 1.45, 0.30, '#ffb44a', 0.78);
+  em.rect(2.10, 2.60, 1.48, 0.30, '#00e8ff', 0.78);
+  for (let mx = 0.75; mx < 3.5; mx += 0.36) em.rect(mx, 2.60, 0.045, 0.30, '#000000', 0.85);
+  // Cap parapet trim at top
+  p.rect(0, 3.72, W, 0.28, '#546078', 0.36, 0.98);
+  p.grain(8);
+  return p.material({ metalness: 0.32, emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.05 }, 2.2);
 }
 
 /** Rain-wet obsidian-granite street setts */
@@ -586,9 +706,10 @@ export function cityMaterials() {
     gothic: () => gothic(),
     'west-front': () => westFront(),
     stone: () => scaled(stone(), 4),
-    slate: () => scaled(slate(), 2),
-    zinc: () => scaled(zinc(), 4),
-    tiles: () => scaled(tiles(), 2),
+    slate: () => scaled(slate(), 6),
+    zinc: () => scaled(zinc(), 12),
+    tiles: () => scaled(tiles(), 4),
+    rooftop: () => scaled(rooftop(), 4),
     rail: () => rail(false),
     fence: () => rail(true),
     asphalt: () => enhanceRoadMaterial(ground([26, 29, 36], 15, 0.8, 5, 0.6), { wetness: 0.95, puddleRoughness: 0.09, dampRoughness: 0.62, neonReflection: 0.85, envMapIntensity: 1.15 }),
@@ -599,7 +720,7 @@ export function cityMaterials() {
     park: () => ground([64, 64, 70], 18, 2.2, 9, 0.9),
     grass: () => ground([24, 46, 34], 28, 3, 12, 0.92),
     lower: cobbles,
-    backdrop: () => ground([44, 48, 58], 16, 1, 9, 0.78),
+    backdrop: () => enhanceCitySkirtMaterial(ground([44, 48, 58], 16, 1, 9, 0.78)),
     base: () => new THREE.MeshStandardMaterial({ color: 0x262b36, roughness: 0.92 }),
     leaves: () => leaves(),
     water: () => enhanceWaterMaterial(new THREE.MeshStandardMaterial({ color: 0x0b1a2d, roughness: 0.11, metalness: 0.05, normalMap: ripples(), normalScale: new THREE.Vector2(0.35, 0.35), envMapIntensity: 1.8 })),

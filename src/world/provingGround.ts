@@ -3,7 +3,7 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Ground, GroundSample } from '../physics/ground';
 import { Obstacle, ObstacleSet } from '../physics/obstacles';
 import { clamp, smoothstep } from '../physics/util';
-import { createGlowTexture, enhanceRoadMaterial } from '../render/shaders';
+import { createGlowTexture, enhanceRoadMaterial, SHARED_NIGHT_UNIFORM } from '../render/shaders';
 import { drawn, lettering } from '../render/texture';
 import type { MapAtmosphere } from './cityGround';
 import { CHART, type Chart, type Loose, noiseTexture, tumble, type World, worldUv } from './kit';
@@ -54,7 +54,10 @@ function groundHeight(x: number, z: number) {
   return 0.018 * rough * clamp(off / 3, 0, 1);
 }
 
-export const provingGround: Ground & { sample(x: number, z: number, out?: GroundSample): GroundSample } = {
+export const provingGround: Ground & {
+  sample(x: number, z: number, out?: GroundSample): GroundSample;
+  sampleAt(x: number, y: number, z: number, out?: GroundSample): GroundSample;
+} = {
   sample(x, z, out): GroundSample {
     const e = 0.05;
     const h = groundHeight(x, z);
@@ -78,6 +81,9 @@ export const provingGround: Ground & { sample(x: number, z: number, out?: Ground
       drag: grass ? 5 : 1,
       kind: grass ? 'grass' : 'asphalt',
     };
+  },
+  sampleAt(x, _y, z, out): GroundSample {
+    return this.sample(x, z, out);
   },
 };
 
@@ -134,7 +140,7 @@ function stripes(w: number, h: number) {
 export class ProvingGround implements World {
   readonly name = 'Test track';
   readonly atmosphere: MapAtmosphere = 'night';
-  readonly haze: World['haze'] = [350, 2600];
+  readonly haze: World['haze'] = [420, 3400];
   readonly group = new THREE.Group();
   readonly ground = provingGround;
   readonly start = { x: 0, z: 0, heading: 0 };
@@ -207,7 +213,72 @@ export class ProvingGround implements World {
       neonReflection: 1.05,
       envMapIntensity: 1.35,
     });
-    const grass = new THREE.MeshStandardMaterial({ map: noiseTexture([16, 30, 24], 24, 2.5, 1 / 16), roughness: 0.94 });
+    const grass = new THREE.MeshStandardMaterial({ map: noiseTexture([14, 24, 26], 20, 2.2, 1 / 16), roughness: 0.92 });
+    // Infinite Tron Cyber Arena floor: procedural fwidth-antialiased neon grid fading smoothly into midnight horizon
+    grass.onBeforeCompile = (shader) => {
+      shader.uniforms.uGridNight = SHARED_NIGHT_UNIFORM;
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nvarying vec3 vGridWorldPos;\n')
+        .replace('#include <project_vertex>', '#include <project_vertex>\nvGridWorldPos = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;\n');
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', '#include <common>\nuniform float uGridNight;\nvarying vec3 vGridWorldPos;\n')
+        .replace(
+          '#include <color_fragment>',
+          /* glsl */ `
+#include <color_fragment>
+{
+	float gNight = clamp( uGridNight, 0.0, 1.0 );
+	vec2 gp = vGridWorldPos.xz;
+	float gDist = length( gp - vec2( 40.0, 420.0 ) );
+	float gFarDark = smoothstep( 180.0, 1400.0, gDist );
+	vec3 cyberFloor = mix( vec3( 0.016, 0.022, 0.044 ), vec3( 0.008, 0.012, 0.026 ), gNight );
+	diffuseColor.rgb = mix( diffuseColor.rgb * mix( 0.90, 0.68, gNight ), cyberFloor, gFarDark * 0.85 );
+}
+`,
+        )
+        .replace(
+          '#include <opaque_fragment>',
+          /* glsl */ `
+{
+	float gNight = clamp( uGridNight, 0.0, 1.0 );
+	vec2 gp = vGridWorldPos.xz;
+	// Fade out cleanly under the main tarmac footprint while glowing across the infinite cyber arena skirt
+	float dxStr = max( max( -62.0 - gp.x, gp.x - 62.0 ), 0.0 );
+	float dzStr = max( max( -202.0 - gp.y, gp.y - 1402.0 ), 0.0 );
+	float offTrack = min( length( vec2( dxStr, dzStr ) ), max( 0.0, length( gp - vec2( 170.0, 40.0 ) ) - 122.0 ) );
+	float trackClear = smoothstep( 4.0, 26.0, offTrack );
+	float camDist = length( vGridWorldPos - cameraPosition );
+	float horizonFade = 1.0 - smoothstep( 1600.0, 4600.0, camDist );
+	if ( trackClear > 0.005 && horizonFade > 0.005 ) {
+		// Major 48 m electric-cyan grid + finer 12 m sub-grid with derivative antialiasing (zero moire at 200 m!)
+		vec2 pMaj = gp / 48.0;
+		vec2 fwMaj = max( fwidth( pMaj ), vec2( 0.002 ) );
+		vec2 dMaj = abs( fract( pMaj - 0.5 ) - 0.5 ) / fwMaj;
+		float lineMaj = ( 1.0 - min( min( dMaj.x, dMaj.y ), 1.0 ) ) * ( 1.0 - smoothstep( 0.14, 0.45, max( fwMaj.x, fwMaj.y ) ) );
+
+		vec2 pSub = gp / 12.0;
+		vec2 fwSub = max( fwidth( pSub ), vec2( 0.002 ) );
+		vec2 dSub = abs( fract( pSub - 0.5 ) - 0.5 ) / fwSub;
+		float lineSub = ( 1.0 - min( min( dSub.x, dSub.y ), 1.0 ) ) * ( 1.0 - smoothstep( 0.10, 0.36, max( fwSub.x, fwSub.y ) ) );
+
+		// Subtle hot-magenta intersection pulses on alternating major nodes
+		vec2 majCell = floor( pMaj + 0.5 );
+		float nodeHit = max( 0.0, 1.0 - length( fract( pMaj + 0.5 ) - 0.5 ) * 14.0 );
+		float nodeAlt = step( 0.5, fract( ( majCell.x + majCell.y ) * 0.5 ) );
+		vec3 nodeCol = mix( vec3( 0.0, 0.92, 1.0 ), vec3( 1.0, 0.14, 0.48 ), nodeAlt );
+
+		vec3 gridGlow =
+			vec3( 0.00, 0.86, 1.00 ) * lineMaj * 0.48 +
+			vec3( 0.06, 0.46, 0.72 ) * lineSub * 0.18 +
+			nodeCol * nodeHit * 0.55;
+		outgoingLight += gridGlow * trackClear * horizonFade * mix( 0.48, 1.0, gNight );
+	}
+}
+#include <opaque_fragment>
+`,
+        );
+    };
+    grass.customProgramCacheKey = () => 'proving-cyber-grid-v1';
     const layer = (order: number) => ({ polygonOffset: true, polygonOffsetFactor: -order, polygonOffsetUnits: -order * 4 });
     const add = (geo: THREE.BufferGeometry, mat: THREE.Material) => {
       geo.computeBoundingBox();
@@ -220,7 +291,7 @@ export class ProvingGround implements World {
       return m;
     };
 
-    add(worldUv(flat(9000, 9000, 0, 600)).translate(0, -0.03, 0), grass);
+    add(worldUv(flat(12000, 12000, 0, 600)).translate(0, -0.03, 0), grass);
     add(worldUv(flat(120, 1600, 0, 600)), asphalt);
     add(worldUv(new THREE.CircleGeometry(PAD.r, 128).rotateX(-Math.PI / 2).translate(PAD.x, -0.004, PAD.z)), asphalt);
 

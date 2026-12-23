@@ -4,7 +4,7 @@ import { Obstacle, ObstacleSet } from '../physics/obstacles';
 import { createGlowTexture, DEFAULT_SUN_DIRECTION, enhanceBackdropMaterial } from '../render/shaders';
 import { drawn } from '../render/texture';
 import { readCity } from './cityFile';
-import { type BackdropBox, BREAK, type Bridge, type Building, CityGround, type CityMap, cityWalls, isShrub, KERB, type MapAtmosphere, pairs, PARAPET, solidBox } from './cityGround';
+import { type BackdropBox, BREAK, type Bridge, type Building, CityGround, type CityMap, cityWalls, isShrub, KERB, type MapAtmosphere, pairs, PARAPET, pointInRings, solidBox } from './cityGround';
 import { BAY, cityMaterials, type CityMaterial, FLOOR, GROUND_FLOOR, LANCET, type Materials, PAINT, VARIANTS, WEST_FRONT } from './cityMaterials';
 import { CHART, type Chart, type World } from './kit';
 
@@ -220,14 +220,14 @@ class Part {
   }
 }
 
-/** Materials that never cast directional shadows (flat ground surfaces, railings, hedges, thin eave trims). */
+/** Materials that never cast directional shadows (flat ground surfaces, railings, hedges, thin eave trims, rooftop HVAC pods). */
 const NO_CAST_SHADOW_MATERIALS = new Set<CityMaterial>([
   'asphalt', 'sett', 'fan', 'walk', 'plaza', 'park', 'grass', 'lower', 'backdrop', 'base', 'kerb', 'field', 'stream', 'paint',
-  'rail', 'hedge', 'wood', 'fence',
+  'rail', 'hedge', 'wood', 'fence', 'rooftop',
 ]);
 
-/** Dark underside / ornamental trim materials that do not benefit from shadow-map PCF lookups. */
-const NO_RECEIVE_SHADOW_MATERIALS = new Set<CityMaterial>(['wood']);
+/** Dark underside / ornamental trim / high-altitude rooftop HVAC materials that skip shadow-map PCF lookups. */
+const NO_RECEIVE_SHADOW_MATERIALS = new Set<CityMaterial>(['wood', 'rooftop']);
 
 interface SpatialCluster {
   cx: number;
@@ -539,7 +539,12 @@ export class Mesher {
   }
 
   /** The hills themselves, except where `hidden` holds all over a triangle */
-  hills(terrain: Terrain, hidden: (x: number, z: number) => boolean, hideBox?: [number, number, number, number]) {
+  hills(
+    terrain: Terrain,
+    hidden: (x: number, z: number) => boolean,
+    hideBox?: [number, number, number, number],
+    coastalSeam?: { bounds: [number, number, number, number]; horizon: Terrain },
+  ) {
     const { x0, z0, step, columns, h } = terrain;
     const { tints, palette } = terrain.relief;
     const colors = palette.map((c) => new THREE.Color(c));
@@ -551,6 +556,37 @@ export class Mesher {
     const hb3 = hideBox ? hideBox[3] : 0;
     // Moonlit dark-slate granite cliff colour (#4e5666) for steep horizon morro cliffs
     const cliffR = 78, cliffG = 86, cliffB = 102;
+    // Ocean-blue tint matching horizon ocean palette (#1f5378) to eliminate green sea-level border strips outside `bounds`
+    const oceanColor = new THREE.Color(0x1f5378);
+    let hCols = 0, hRows = 0, hX0 = 0, hZ0 = 0, hInvStep = 0;
+    let hBluePalette: Uint8Array | null = null;
+    let hTints: number[] | null = null;
+    let cb0 = 0, cb1 = 0, cb2 = 0, cb3 = 0;
+    if (coastalSeam && !isHorizon) {
+      const hor = coastalSeam.horizon;
+      hCols = hor.columns;
+      hRows = hor.rows;
+      hX0 = hor.x0;
+      hZ0 = hor.z0;
+      hInvStep = 1 / hor.step;
+      hTints = hor.relief.tints;
+      hBluePalette = new Uint8Array(hor.relief.palette.length);
+      const tmp = new THREE.Color();
+      for (let pi = 0; pi < hor.relief.palette.length; pi++) {
+        tmp.set(hor.relief.palette[pi]);
+        hBluePalette[pi] = tmp.b - Math.max(tmp.r, tmp.g * 0.85) > 0.04 ? 1 : 0;
+      }
+      [cb0, cb1, cb2, cb3] = coastalSeam.bounds;
+    }
+    const isSeaBorderVert = (vx: number, vz: number, vy: number, c: THREE.Color): boolean => {
+      if (!hBluePalette || !hTints || vy > 0.14) return false;
+      // Preserve sandy beach corners (red-dominant sand tint); only re-tint non-sand sea-level border strip outside bounds
+      if (vx > cb0 + 3 && vx < cb2 - 3 && vz > cb1 + 3 && vz < cb3 - 3) return false;
+      if (c.r - c.b > 0.14) return false;
+      const hi = Math.max(0, Math.min(hCols - 1, Math.round((vx - hX0) * hInvStep)));
+      const hj = Math.max(0, Math.min(hRows - 1, Math.round((vz - hZ0) * hInvStep)));
+      return hBluePalette[hTints[hj * hCols + hi]] === 1;
+    };
 
     terrain.forEachTriangle((i0, j0, i1, j1, i2, j2, n) => {
       const a = x0 + i0 * step, b = z0 + j0 * step;
@@ -614,11 +650,20 @@ export class Mesher {
       let known = corners.get(part);
       if (!known) corners.set(part, (known = new Map()));
       let v0 = known.get(k0);
-      if (v0 === undefined) known.set(k0, (v0 = this.layGrid(part, i0, j0, terrain, colors[tints[k0]])));
+      if (v0 === undefined) {
+        const c0 = colors[tints[k0]];
+        known.set(k0, (v0 = this.layGrid(part, i0, j0, terrain, isSeaBorderVert(a, b, h0, c0) ? oceanColor : c0)));
+      }
       let v1 = known.get(k1);
-      if (v1 === undefined) known.set(k1, (v1 = this.layGrid(part, i1, j1, terrain, colors[tints[k1]])));
+      if (v1 === undefined) {
+        const c1 = colors[tints[k1]];
+        known.set(k1, (v1 = this.layGrid(part, i1, j1, terrain, isSeaBorderVert(c, d, h1, c1) ? oceanColor : c1)));
+      }
       let v2 = known.get(k2);
-      if (v2 === undefined) known.set(k2, (v2 = this.layGrid(part, i2, j2, terrain, colors[tints[k2]])));
+      if (v2 === undefined) {
+        const c2 = colors[tints[k2]];
+        known.set(k2, (v2 = this.layGrid(part, i2, j2, terrain, isSeaBorderVert(e, f, h2, c2) ? oceanColor : c2)));
+      }
       part.tri(v0, v1, v2);
     });
   }
@@ -909,10 +954,10 @@ const INV_GROVE = 1 / GROVE;
 const GROVE_NEAR_SQ = 160 * 160;
 /** Exact AABB distance beyond which thin tree trunks are sub-pixel and hidden */
 const GROVE_TRUNK_SQ = 280 * 280;
-/** Exact AABB distance beyond which far foliage crowns are hidden (covered by distant forest terrain) */
-const GROVE_FAR_SQ = 650 * 650;
-/** Exact AABB distance within which parked cars are rendered */
-const CAR_VIS_SQ = 380 * 380;
+/** Base exact AABB distance beyond which far foliage crowns are hidden on ground (smoothly expands to 1100 m in flight) */
+const GROVE_FAR_BASE = 650;
+/** Base exact AABB distance within which parked cars are rendered on ground (smoothly expands to 540 m in flight) */
+const CAR_VIS_BASE = 380;
 /** Exact AABB distance within which parked car paint shells cast crisp directional shadows (> 72 m reach + 40 m lookahead) */
 const CAR_SHADOW_SQ = 165 * 165;
 /** Exact AABB distance from sun-shifted shadow focus within which solid building/bridge chunks cast shadows */
@@ -1061,6 +1106,8 @@ interface PropChunk {
   minZ: number;
   maxZ: number;
   meshMaxDistSq: number[];
+  /** True for glowing boulevard lanterns & halos that smoothly expand visibility radius when flying high (> 25 m) */
+  meshAltExpand: boolean[];
   meshes: THREE.InstancedMesh[];
   fragile: Fallen[];
 }
@@ -1558,7 +1605,10 @@ export class City implements World {
   private readonly falling = new Set<Fallen>();
   private readonly carChunks: CarChunk[] = [];
   private readonly streetIndex: StreetIndex;
+  private readonly rooftopBeacons: { x: number; y: number; z: number; hex: number }[] = [];
+  private readonly rooftopHelipads: { cx: number; cz: number; y: number; half: number; hex: number }[] = [];
   private lastLodX = NaN;
+  private lastLodY = NaN;
   private lastLodZ = NaN;
 
   // Reusable zero-GC scratch objects for update()
@@ -1578,7 +1628,7 @@ export class City implements World {
     this.atmosphere = map.atmosphere;
     this.ground = new CityGround(map);
     this.start = map.start;
-    this.haze = map.horizon ? [1500, 7500] : [180, 1250];
+    this.haze = map.horizon ? [1500, 7500] : [260, 1950];
     this.chart = cityChart(map);
     this.streetIndex = new StreetIndex(map.streets);
     this.materials = cityMaterials();
@@ -1592,6 +1642,7 @@ export class City implements World {
       if (isVillage(b)) addVillageBuilding(m, b, this.ground);
       else addBuilding(m, b as Building & { s: CityStyle }, x > x0 && x < x1 && z > z0 && z < z1, this.ground.terrain);
     }
+    this.addRooftopArchitecture(m);
     this.westFront(m);
     for (const line of map.hedge) this.hedge(m, line);
     this.markings(m);
@@ -1599,16 +1650,20 @@ export class City implements World {
     addBridges(map.bridges, map.level.water, materials('stone'), this.group, this.shadowChunks);
 
     if (!map.relief) {
+      // Expanded 11x11 km water plane with proportional normalMap repeat so wave scale stays 1:1 from 0 to 250 m altitude
       this.water = materials('water');
-      const riverGeo = new THREE.PlaneGeometry(3400, 3400).rotateX(-Math.PI / 2).translate(0, map.level.water, 0);
+      const riverGeo = new THREE.PlaneGeometry(11000, 11000).rotateX(-Math.PI / 2).translate(0, map.level.water, 0);
       riverGeo.computeBoundingBox();
       riverGeo.computeBoundingSphere();
       const river = new THREE.Mesh(riverGeo, this.water);
-      this.water.normalMap!.repeat.set(180, 180);
+      this.water.normalMap!.repeat.set(582, 582);
       river.receiveShadow = true;
       river.matrixAutoUpdate = false;
       river.updateMatrix();
       this.group.add(river);
+      if (!map.horizon) this.addFlatCitySkirt(materials('backdrop'));
+    } else if (map.horizon) {
+      this.addHorizonOceanSkirt(materials('stream'));
     }
 
     if (map.backdrop?.length) this.buildBackdrop(map.backdrop);
@@ -1620,15 +1675,350 @@ export class City implements World {
     this.parked();
 
     // Initialize LOD and distance culling around start pose so frame 1 is already optimal
-    this.updateLOD(map.start.x, map.start.z);
+    this.updateLOD(map.start.x, 0, map.start.z);
+  }
+
+  /**
+   * Batched 3D rooftop mechanical penthouses, louvered AC chillers, aviation beacon masts & helipad deck sites
+   * on wide flat-roofed solid towers (merged into zero-shadow `'rooftop'` Mesher chunks -> 0-1 draw call, 0 shadow tris).
+   */
+  private addRooftopArchitecture(m: Mesher) {
+    const { map } = this;
+    if (!map.buildings.length) return;
+    const pentTint = new THREE.Color(0xc2cce0);
+    const chillerTint = new THREE.Color(0x98a4bc);
+    const mastTint = new THREE.Color(0x6c7890);
+
+    interface HelipadCandidate {
+      cx: number;
+      cz: number;
+      y: number;
+      half: number;
+      score: number;
+      hex: number;
+    }
+    const helipadCandidates: HelipadCandidate[] = [];
+    const { start, labels } = map;
+
+    const boxFitsInside = (
+      px: number, pz: number, hw: number, hd: number, cosH: number, sinH: number,
+      rings: readonly Float64Array[],
+    ): boolean => {
+      if (!pointInRings(px, pz, rings)) return false;
+      for (const sx of [-1, 1]) {
+        for (const sz of [-1, 1]) {
+          const cx = px + cosH * sx * hw + sinH * sz * hd;
+          const cz = pz - sinH * sx * hw + cosH * sz * hd;
+          if (!pointInRings(cx, cz, rings)) return false;
+        }
+      }
+      return true;
+    };
+
+    const probeFracs: readonly [number, number][] = [
+      [0.5, 0.5],
+      [0.32, 0.34],
+      [0.68, 0.34],
+      [0.32, 0.66],
+      [0.68, 0.66],
+    ];
+
+    let beaconCount = 0;
+
+    for (let bi = 0; bi < map.buildings.length; bi++) {
+      const b = map.buildings[bi];
+      if (!b.solid || b.s === 'gothic' || b.s === 'church' || b.s === 'wall' || b.s === 'shed') continue;
+      const h = b.y1 - b.y0;
+      if (h <= 20 || !b.r.length) continue;
+
+      // Pick the widest flat roof face on this building
+      let bestFace: number[][] | null = null;
+      let bestSpan = 0;
+      let fMinX = 0, fMaxX = 0, fMinZ = 0, fMaxZ = 0, roofY = b.y1;
+      for (let fi = 0; fi < b.r.length; fi++) {
+        const face = b.r[fi];
+        const outer = face[0];
+        if (!outer || outer.length < 9) continue;
+        let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+        let minY = Infinity, maxY = -Infinity;
+        for (let k = 0; k < outer.length; k += 3) {
+          const rx = outer[k], ry = outer[k + 1], rz = outer[k + 2];
+          if (rx < minX) minX = rx;
+          if (rx > maxX) maxX = rx;
+          if (rz < minZ) minZ = rz;
+          if (rz > maxZ) maxZ = rz;
+          if (ry < minY) minY = ry;
+          if (ry > maxY) maxY = ry;
+        }
+        if (maxY - minY > 0.45) continue;
+        const span = Math.min(maxX - minX, maxZ - minZ);
+        if (span > bestSpan) {
+          bestSpan = span;
+          bestFace = face;
+          fMinX = minX; fMaxX = maxX; fMinZ = minZ; fMaxZ = maxZ;
+          roofY = maxY;
+        }
+      }
+      if (!bestFace || bestSpan < 10) continue;
+
+      const rng = randomFrom(fMinX * 2.7 + fMinZ * 5.3 + bi * 0.41);
+      const keepProb = h > 38 ? 0.72 : 0.48;
+      if (rng() > keepProb) continue;
+
+      // Extract flat 2D rings (including courtyard holes) for strict inside-roof verification
+      const rings2d: Float64Array[] = new Array(bestFace.length);
+      for (let ri = 0; ri < bestFace.length; ri++) {
+        const src = bestFace[ri];
+        const nPts = (src.length / 3) | 0;
+        const arr = new Float64Array(nPts * 2);
+        for (let k = 0; k < nPts; k++) {
+          arr[k * 2] = src[k * 3];
+          arr[k * 2 + 1] = src[k * 3 + 2];
+        }
+        rings2d[ri] = arr;
+      }
+
+      // Align mechanical penthouse with the roof's longest outer edge for crisp architecture
+      const r0 = rings2d[0];
+      let longestSq = 0;
+      let heading = 0;
+      for (let k = 0; k < r0.length; k += 2) {
+        const nk = k + 2 < r0.length ? k + 2 : 0;
+        const edx = r0[nk] - r0[k];
+        const edz = r0[nk + 1] - r0[k + 1];
+        const l2 = edx * edx + edz * edz;
+        if (l2 > longestSq) {
+          longestSq = l2;
+          heading = Math.atan2(edx, edz);
+        }
+      }
+      const cosH = Math.cos(heading);
+      const sinH = Math.sin(heading);
+
+      const spanX = fMaxX - fMinX;
+      const spanZ = fMaxZ - fMinZ;
+      const pw = Math.min(6.2, Math.max(2.8, bestSpan * 0.24));
+      const pd = Math.min(5.0, Math.max(2.4, bestSpan * 0.20));
+      const ph = 2.0 + rng() * 1.45;
+      const margin = 1.25;
+
+      // On very wide towers (>= 18 m), offset penthouse slightly to one wing so open roof deck stays landable!
+      const startProbe = bestSpan >= 18 ? 1 : 0;
+      let px = 0, pz = 0, placed = false;
+      for (let pi = 0; pi < probeFracs.length; pi++) {
+        const [fx, fz] = probeFracs[(pi + startProbe) % probeFracs.length];
+        const tx = fMinX + spanX * fx;
+        const tz = fMinZ + spanZ * fz;
+        if (boxFitsInside(tx, tz, pw * 0.5 + margin, pd * 0.5 + margin, cosH, sinH, rings2d)) {
+          px = tx;
+          pz = tz;
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) continue;
+
+      // 1) Crisp rooftop mechanical penthouse / elevator bulkhead
+      m.box('rooftop', px, roofY - 0.15, pz, pw, ph + 0.15, pd, heading, pentTint);
+
+      // 2) Companion louvered AC chiller pod tucked alongside penthouse on spacious towers
+      if (bestSpan >= 14) {
+        const cw = Math.min(3.2, pw * 0.62);
+        const cd = Math.min(2.6, pd * 0.58);
+        const ch = 1.15 + rng() * 0.55;
+        const off = (pw + cw) * 0.5 + 0.85;
+        for (const side of [1, -1]) {
+          const cx = px + cosH * side * off;
+          const cz = pz - sinH * side * off;
+          if (boxFitsInside(cx, cz, cw * 0.5 + 0.9, cd * 0.5 + 0.9, cosH, sinH, rings2d)) {
+            m.box('rooftop', cx, roofY - 0.1, cz, cw, ch + 0.1, cd, heading, chillerTint);
+            break;
+          }
+        }
+      }
+
+      // 3) Subtle glowing crimson-red / cyber-cyan aviation obstruction beacon atop the tallest skyscrapers (> 38 m)
+      if (h > 38 && beaconCount < 240 && (h > 50 || rng() < 0.36)) {
+        const mastH = 2.0 + rng() * 1.4;
+        const bx = px + cosH * (pw * 0.25);
+        const bz = pz - sinH * (pw * 0.25);
+        m.box('rooftop', bx, roofY + ph - 0.1, bz, 0.18, mastH + 0.1, 0.18, heading, mastTint);
+        const hex = rng() < 0.72 ? 0xff1e38 : 0x00f4ff; // authentic aviation crimson + occasional cyber-cyan spire
+        this.rooftopBeacons.push({ x: bx, y: roofY + ph + mastH, z: bz, hex });
+        beaconCount++;
+      }
+
+      // 4) Collect open rooftop helipad landing zone candidates on iconic wide towers (>= 20 m span)
+      if (bestSpan >= 20) {
+        const padHalf = 4.6;
+        for (let pi = probeFracs.length - 1; pi >= 0; pi--) {
+          const [fx, fz] = probeFracs[pi];
+          const hx = fMinX + spanX * fx;
+          const hz = fMinZ + spanZ * fz;
+          // Ensure pad does not overlap our mechanical penthouse
+          if (Math.hypot(hx - px, hz - pz) < padHalf + Math.max(pw, pd) * 0.5 + 1.4) continue;
+          if (!boxFitsInside(hx, hz, padHalf + 1.0, padHalf + 1.0, 1, 0, rings2d)) continue;
+          const dStart = Math.hypot(hx - start.x, hz - start.z);
+          let labelScore = 0;
+          for (let li = 0; li < labels.length; li++) {
+            const dl = Math.hypot(hx - labels[li].x, hz - labels[li].z);
+            if (dl < 160) labelScore = Math.max(labelScore, (1 - dl / 160) * 65);
+          }
+          helipadCandidates.push({
+            cx: hx,
+            cz: hz,
+            y: roofY + 0.06,
+            half: padHalf,
+            score: bestSpan + Math.min(h, 60) * 0.6 + labelScore + (dStart < 550 ? (1 - dStart / 550) * 55 : 0),
+            hex: helipadCandidates.length % 3 === 0 ? 0xfcee0a : 0x00f4ff,
+          });
+          break;
+        }
+      }
+    }
+
+    // Keep up to 14 well-spaced glowing rooftop cyber-helipads (min 90 m apart, rendered in stripChunks -> 0 draw calls)
+    helipadCandidates.sort((a, b) => b.score - a.score);
+    const minPadSepSq = 90 * 90;
+    for (let i = 0; i < helipadCandidates.length && this.rooftopHelipads.length < 14; i++) {
+      const c = helipadCandidates[i];
+      let ok = true;
+      for (let j = 0; j < this.rooftopHelipads.length; j++) {
+        const o = this.rooftopHelipads[j];
+        const dx = c.cx - o.cx, dz = c.cz - o.cz;
+        if (dx * dx + dz * dz < minPadSepSq) { ok = false; break; }
+      }
+      if (ok) this.rooftopHelipads.push({ cx: c.cx, cz: c.cz, y: c.y, half: c.half, hex: c.hex });
+    }
+  }
+
+  /**
+   * Single low-poly circular outer nocturnal city-glow skirt ring for flat maps without horizon terrain
+   * (e.g. Paris Île de la Cité), eliminating sharp square world borders from 180-250 m altitude (1 draw call, 0 shadows).
+   */
+  private addFlatCitySkirt(mat: THREE.Material) {
+    let backdropExtent = 0;
+    for (let i = 0; i < this.map.surfaces.length; i++) {
+      const s = this.map.surfaces[i];
+      if (s.k !== 'backdrop') continue;
+      for (let ri = 0; ri < s.p.length; ri++) {
+        const ring = s.p[ri];
+        for (let k = 0; k < ring.length; k += 2) {
+          const ax = Math.abs(ring[k]);
+          const az = Math.abs(ring[k + 1]);
+          if (ax > backdropExtent) backdropExtent = ax;
+          if (az > backdropExtent) backdropExtent = az;
+        }
+      }
+    }
+    const [x0, z0, x1, z1] = this.map.bounds;
+    const boundR = Math.max(Math.hypot(x0, z0), Math.hypot(x1, z0), Math.hypot(x0, z1), Math.hypot(x1, z1));
+    const innerR = backdropExtent >= 1200 ? Math.max(1200, backdropExtent - 45) : Math.max(1200, boundR + 180);
+    const outerR = 5600;
+    const ringGeo = new THREE.RingGeometry(innerR, outerR, 64).rotateX(-Math.PI / 2).translate(0, -0.06, 0);
+    // World-space UVs so the noise map matches `backdrop` seamlessly across the boundary
+    const pos = ringGeo.attributes.position;
+    const uv = new Float32Array(pos.count * 2);
+    for (let i = 0; i < pos.count; i++) {
+      uv[i * 2] = pos.getX(i);
+      uv[i * 2 + 1] = -pos.getZ(i);
+    }
+    ringGeo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    ringGeo.computeBoundingBox();
+    ringGeo.computeBoundingSphere();
+    const skirt = new THREE.Mesh(ringGeo, mat);
+    skirt.castShadow = false;
+    skirt.receiveShadow = false;
+    skirt.frustumCulled = true;
+    skirt.matrixAutoUpdate = false;
+    skirt.updateMatrix();
+    this.group.add(skirt);
+  }
+
+  /**
+   * Single 8-triangle hollow outer ocean ring extending from the horizon terrain boundary (~5 km) out to 9.6 km
+   * at y = -0.15 m so flying 250 m above Copacabana has unbroken Atlantic Ocean out to the midnight sky with
+   * zero z-fighting against Copacabana Beach sand (1 draw call, 0 shadows).
+   */
+  private addHorizonOceanSkirt(mat: THREE.Material) {
+    const hor = this.ground.horizon;
+    if (!hor) return;
+    // Detect coastal ocean perimeter vertices (blue-dominant palette entries) & compute exact waterline elevation
+    const { heights, tints, palette } = hor.relief;
+    const isBlue = new Uint8Array(palette.length);
+    const tmpCol = new THREE.Color();
+    for (let pi = 0; pi < palette.length; pi++) {
+      tmpCol.set(palette[pi]);
+      isBlue[pi] = tmpCol.b - Math.max(tmpCol.r, tmpCol.g * 0.85) > 0.04 ? 1 : 0;
+    }
+    const seaHeights: number[] = [];
+    const cols = hor.columns;
+    const rows = hor.rows;
+    const check = (k: number) => {
+      if (isBlue[tints[k]] === 1 && heights[k] <= 1.0) seaHeights.push(heights[k]);
+    };
+    for (let i = 0; i < cols; i++) {
+      check(i);
+      check((rows - 1) * cols + i);
+    }
+    for (let j = 1; j < rows - 1; j++) {
+      check(j * cols);
+      check(j * cols + cols - 1);
+    }
+    if (seaHeights.length < 20) return;
+    seaHeights.sort((a, b) => a - b);
+    const oceanY = seaHeights[seaHeights.length >> 1];
+
+    const ix0 = hor.x0 + 25;
+    const iz0 = hor.z0 + 25;
+    const ix1 = hor.x1 - 25;
+    const iz1 = hor.z1 - 25;
+    const ox0 = hor.x0 - 4600;
+    const oz0 = hor.z0 - 4600;
+    const ox1 = hor.x1 + 4600;
+    const oz1 = hor.z1 + 4600;
+    const y = oceanY - 0.12;
+
+    // 8 vertices (4 outer + 4 inner), 8 CCW upward-facing triangles forming a hollow square ring
+    const positions = new Float32Array([
+      ox0, y, oz0,  ox1, y, oz0,  ox1, y, oz1,  ox0, y, oz1,
+      ix0, y, iz0,  ix1, y, iz0,  ix1, y, iz1,  ix0, y, iz1,
+    ]);
+    const normals = new Float32Array(8 * 3);
+    const uvs = new Float32Array(8 * 2);
+    for (let i = 0; i < 8; i++) {
+      normals[i * 3 + 1] = 1;
+      uvs[i * 2] = positions[i * 3];
+      uvs[i * 2 + 1] = -positions[i * 3 + 2];
+    }
+    const indices = new Uint16Array([
+      0, 4, 5,  0, 5, 1,
+      1, 5, 6,  1, 6, 2,
+      2, 6, 7,  2, 7, 3,
+      3, 7, 4,  3, 4, 0,
+    ]);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    geo.setIndex(new THREE.BufferAttribute(indices, 1));
+    geo.computeBoundingBox();
+    geo.computeBoundingSphere();
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.castShadow = false;
+    mesh.receiveShadow = false;
+    mesh.frustumCulled = true;
+    mesh.matrixAutoUpdate = false;
+    mesh.updateMatrix();
+    this.group.add(mesh);
   }
 
   private surfaces(m: Mesher) {
     const { map, ground } = this;
     const { terrain, horizon } = ground;
     if (terrain) {
-      // Leave out what streets hide
-      m.hills(terrain, (x, z) => ground.paved(x, z));
+      // Leave out what streets hide; on coastal maps re-tint sea-level relief border strips outside `bounds` to ocean blue
+      m.hills(terrain, (x, z) => ground.paved(x, z), undefined, horizon ? { bounds: map.bounds, horizon } : undefined);
       if (horizon) m.hills(horizon, (x, z) => terrain.covers(x, z), [terrain.x0, terrain.z0, terrain.x1, terrain.z1]);
     }
     const levels: Partial<Record<CityMap['surfaces'][number]['k'], number>> = { asphalt: 0, sett: 0, base: -0.06, backdrop: 0.05, lower: map.level.lowerQuay };
@@ -2306,6 +2696,49 @@ export class City implements World {
       pushStripQuad(sch, pt(uPlus, oTip, y0), pt(uMinus, oTip, y0), pt(uMinus, oTip, y1), pt(uPlus, oTip, y1), r255, g255, b255);
     }
 
+    // 5) Glowing crimson-red & cyan aviation obstruction beacon caps on tallest skyscrapers (> 38 m, 0 extra draw calls)
+    for (let i = 0; i < this.rooftopBeacons.length; i++) {
+      const bc = this.rooftopBeacons[i];
+      tmpCol.set(bc.hex);
+      const r255 = Math.round(tmpCol.r * 255), g255 = Math.round(tmpCol.g * 255), b255 = Math.round(tmpCol.b * 255);
+      const sch = getStripChunk(bc.x, bc.z);
+      const hs = 0.24;
+      const y0 = bc.y;
+      const y1 = bc.y + 0.44;
+      const x0 = bc.x - hs, x1 = bc.x + hs, z0 = bc.z - hs, z1 = bc.z + hs;
+      // 4 outward side faces + top cap (all CCW outward/upward)
+      pushStripQuad(sch, [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], r255, g255, b255);
+      pushStripQuad(sch, [x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1], r255, g255, b255);
+      pushStripQuad(sch, [x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0], r255, g255, b255);
+      pushStripQuad(sch, [x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], r255, g255, b255);
+      pushStripQuad(sch, [x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0], r255, g255, b255);
+    }
+
+    // 6) Crisp glowing rooftop cyber-helipad landing zone frames & H markings on flagship wide towers (0 extra draw calls)
+    for (let i = 0; i < this.rooftopHelipads.length; i++) {
+      const pad = this.rooftopHelipads[i];
+      tmpCol.set(pad.hex);
+      const r255 = Math.round(tmpCol.r * 255), g255 = Math.round(tmpCol.g * 255), b255 = Math.round(tmpCol.b * 255);
+      const sch = getStripChunk(pad.cx, pad.cz);
+      const pushFlatRect = (x0: number, z0: number, x1: number, z1: number) => {
+        pushStripQuad(sch, [x0, pad.y, z1], [x1, pad.y, z1], [x1, pad.y, z0], [x0, pad.y, z0], r255, g255, b255);
+      };
+      const h = pad.half;
+      const bw = 0.28;
+      // Outer glowing perimeter border
+      pushFlatRect(pad.cx - h, pad.cz - h, pad.cx + h, pad.cz - h + bw);
+      pushFlatRect(pad.cx - h, pad.cz + h - bw, pad.cx + h, pad.cz + h);
+      pushFlatRect(pad.cx - h, pad.cz - h + bw, pad.cx - h + bw, pad.cz + h - bw);
+      pushFlatRect(pad.cx + h - bw, pad.cz - h + bw, pad.cx + h, pad.cz + h - bw);
+      // Center H landing emblem
+      const hx = h * 0.36;
+      const hz = h * 0.44;
+      const hb = 0.24;
+      pushFlatRect(pad.cx - hx - hb, pad.cz - hz, pad.cx - hx + hb, pad.cz + hz);
+      pushFlatRect(pad.cx + hx - hb, pad.cz - hz, pad.cx + hx + hb, pad.cz + hz);
+      pushFlatRect(pad.cx - hx + hb, pad.cz - hb, pad.cx + hx - hb, pad.cz + hb);
+    }
+
     // Finalize chunked neon rooftop edge trim meshes
     if (stripChunks.size) {
       const stripMat = new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false });
@@ -2563,6 +2996,7 @@ export class City implements World {
       receiveShadow?: boolean,
       colorFn?: (x: number, z: number, index: number, out: THREE.Color) => void,
       maxDistOverride?: number,
+      altExpand?: boolean,
     ];
     const tmpColor = new THREE.Color();
 
@@ -2592,6 +3026,7 @@ export class City implements World {
         const d = part[5] ?? maxDist;
         return d * d;
       });
+      const meshAltExpand = geometries.map((part) => !!part[6]);
       for (const list of chunks.values()) {
         const meshes = geometries.map(([g, mat]) => new THREE.InstancedMesh(g, mat, list.length));
         const chunkFragile: Fallen[] = [];
@@ -2626,7 +3061,7 @@ export class City implements World {
           finalizeInstanced(mesh, 4);
           this.group.add(mesh);
         }
-        this.propChunks.push({ minX: minX - 2, maxX: maxX + 2, minZ: minZ - 2, maxZ: maxZ + 2, meshMaxDistSq, meshes, fragile: chunkFragile });
+        this.propChunks.push({ minX: minX - 2, maxX: maxX + 2, minZ: minZ - 2, maxZ: maxZ + 2, meshMaxDistSq, meshAltExpand, meshes, fragile: chunkFragile });
       }
     };
     const post = (radius: number, height: number, breakForce: number) => (x: number, y: number, z: number) =>
@@ -2675,10 +3110,10 @@ export class City implements World {
 
     place(
       [
-        // Thin dark lamp poles: no shadows, culled beyond 360 m while lanterns & halos glow down the boulevard to 650 m
-        [mergeGeometries([lamp, cap])!, iron, false, false, undefined, 360],
-        [lathe([[0.15, 3.42], [0.23, 3.95]], 6, true), lantern, false, false, (x, z, i, out) => lampColor(x, z, i, out, false), 650],
-        [createLampHaloGeometry(), haloMat, false, false, (x, z, i, out) => lampColor(x, z, i, out, true), 650],
+        // Thin dark lamp poles: no shadows, culled beyond 360 m while lanterns & halos glow down the boulevard (650 m ground -> 1150 m in flight!)
+        [mergeGeometries([lamp, cap])!, iron, false, false, undefined, 360, false],
+        [lathe([[0.15, 3.42], [0.23, 3.95]], 6, true), lantern, false, false, (x, z, i, out) => lampColor(x, z, i, out, false), 650, true],
+        [createLampHaloGeometry(), haloMat, false, false, (x, z, i, out) => lampColor(x, z, i, out, true), 650, true],
       ],
       map.lamps,
       post(0.16, 3.6, BREAK.lamp),
@@ -2775,6 +3210,7 @@ export class City implements World {
           minZ: minZ - 2,
           maxZ: maxZ + 2,
           meshMaxDistSq: [hoardingMaxSq],
+          meshAltExpand: [false],
           meshes: [hoarding],
           fragile: [],
         });
@@ -2881,11 +3317,22 @@ export class City implements World {
     }
   }
 
-  private updateLOD(px: number, pz: number) {
+  private updateLOD(px: number, agl: number, pz: number) {
     this.lastLodX = px;
+    this.lastLodY = agl;
     this.lastLodZ = pz;
 
-    // Gate solid building/bridge shadow casting to chunks physically able to cast into the 72 m shadow frustum
+    // Smoothly expand distant far foliage & glowing street-lantern tapestry when flying above 25 m AGL
+    // (0 change on ground <= 25 m, strictly horizontal 2D distance everywhere so climbing straight up never pops objects underneath!)
+    const altT = agl > 25 ? Math.min(1, (agl - 25) / 140) : 0;
+    const groveFarDist = GROVE_FAR_BASE + 450 * altT;
+    const groveFarSq = groveFarDist * groveFarDist;
+    const lampAltDist = GROVE_FAR_BASE + 500 * altT;
+    const lampAltSq = lampAltDist * lampAltDist;
+    const carVisDist = CAR_VIS_BASE + 160 * altT;
+    const carVisSq = carVisDist * carVisDist;
+
+    // Gate solid building/bridge shadow casting to chunks physically able to cast into the 72 m shadow frustum (strictly 2D XZ)
     const sx = px + DEFAULT_SUN_DIRECTION.x * 75;
     const sz = pz + DEFAULT_SUN_DIRECTION.z * 75;
     for (let i = 0; i < this.shadowChunks.length; i++) {
@@ -2899,10 +3346,10 @@ export class City implements World {
       if (g.far) {
         const isNear = d2 < GROVE_NEAR_SQ;
         g.near.visible = isNear;
-        g.far.visible = !isNear && d2 < GROVE_FAR_SQ;
+        g.far.visible = !isNear && d2 < groveFarSq;
         g.trunk.visible = d2 < GROVE_TRUNK_SQ;
       } else {
-        g.near.visible = d2 < GROVE_FAR_SQ;
+        g.near.visible = d2 < groveFarSq;
         g.trunk.visible = d2 < GROVE_TRUNK_SQ;
       }
     }
@@ -2912,13 +3359,17 @@ export class City implements World {
       const d2 = distSqAABB(px, pz, ch.minX, ch.maxX, ch.minZ, ch.maxZ);
       const meshes = ch.meshes;
       const dists = ch.meshMaxDistSq;
-      for (let mi = 0; mi < meshes.length; mi++) meshes[mi].visible = d2 < dists[mi];
+      const expand = ch.meshAltExpand;
+      for (let mi = 0; mi < meshes.length; mi++) {
+        const limitSq = altT > 0 && expand[mi] ? lampAltSq : dists[mi];
+        meshes[mi].visible = d2 < limitSq;
+      }
     }
 
     for (let i = 0; i < this.carChunks.length; i++) {
       const ch = this.carChunks[i];
       const d2 = distSqAABB(px, pz, ch.minX, ch.maxX, ch.minZ, ch.maxZ);
-      const vis = ch.awakened || d2 < CAR_VIS_SQ;
+      const vis = ch.awakened || d2 < carVisSq;
       const meshes = ch.meshes;
       for (let mi = 0; mi < meshes.length; mi++) meshes[mi].visible = vis;
       // Only parked cars close to the 72 m shadow frustum cast shadows
@@ -2933,8 +3384,11 @@ export class City implements World {
       drift.y = (drift.y + dt * 0.02) % 1;
     }
     const px = carPos.x, pz = carPos.z;
+    const baseY = this.ground.terrain ? this.ground.hump(px, pz) : 0;
+    const agl = carPos.y > baseY ? carPos.y - baseY : 0;
     const ldx = px - this.lastLodX, ldz = pz - this.lastLodZ;
-    if (!(ldx * ldx + ldz * ldz < 4)) this.updateLOD(px, pz);
+    const ldy = agl - this.lastLodY;
+    if (!(ldx * ldx + ldz * ldz < 4 && ldy * ldy < 16)) this.updateLOD(px, agl, pz);
 
     for (let ci = 0; ci < this.carChunks.length; ci++) {
       const ch = this.carChunks[ci];
@@ -3014,6 +3468,7 @@ export class City implements World {
     this.obstacles.reset();
     this.falling.clear();
     this.lastLodX = NaN;
+    this.lastLodY = NaN;
     this.lastLodZ = NaN;
     for (let i = 0; i < this.fragile.length; i++) {
       const f = this.fragile[i];

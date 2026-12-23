@@ -40,12 +40,12 @@ function makeLane(headingDeg: number, altMin: number, altMax: number, speedMin: 
   };
 }
 
-/** 4 criss-crossing elevated Night City sky-highways (95 m–260 m altitude). */
+/** 4 criss-crossing elevated Night City sky-highways (78 m–248 m altitude, right through the aerial flight envelope). */
 const LANES: readonly TrafficLane[] = [
-  makeLane(42, 98, 134, 34, 48),     // Beachfront NE corridor
-  makeLane(-138, 136, 174, 36, 52),  // Skyline SW return corridor
-  makeLane(-48, 178, 218, 40, 56),   // Cross-city Arasaka NW express
-  makeLane(128, 220, 258, 44, 62),   // High corporate SE orbital lane
+  makeLane(42, 78, 114, 34, 48),     // Low beachfront NE Spinner corridor (fly right beside them!)
+  makeLane(-138, 118, 156, 36, 52),  // Mid skyline SW return corridor
+  makeLane(-48, 162, 204, 40, 56),   // Cross-city Arasaka NW express
+  makeLane(128, 210, 248, 44, 62),   // High corporate SE orbital lane
 ];
 
 /** Deterministic hash in [0, 1) for reproducible skyline layouts. */
@@ -118,53 +118,77 @@ function pushBox(
 
 /**
  * Sleek dark angular Cyberpunk AV / Spinner fuselage geometry (+Z forward, ~11 m long × 5.4 m wide).
- * Low triangle count (~64 tris) with metallic armor & subtle cyan cockpit canopy tint.
+ * Crisp up-close silhouette (~144 tris) with sloped teardrop canopy, armored side sponsons,
+ * twin rear thruster shroud nozzles, dorsal telemetry spine & ventral VTOL hover-pod bezels.
  */
 function buildAvHullGeometry(): THREE.BufferGeometry {
   const pos: number[] = [];
   const col: number[] = [];
 
-  // Core armored fuselage hull
-  pushBox(pos, col, 0, 0.05, -0.2, 1.32, 0.62, 4.1, 0.16, 0.21, 0.34, 0.08, 0.11, 0.18);
+  // Core armored fuselage hull & recessed dark underbelly keel
+  pushBox(pos, col, 0, 0.04, -0.25, 1.32, 0.56, 4.05, 0.16, 0.22, 0.35, 0.08, 0.11, 0.19);
+  pushBox(pos, col, 0, -0.54, -0.15, 0.96, 0.14, 3.6, 0.07, 0.10, 0.16, 0.05, 0.07, 0.12);
 
   // Tapered stealth nose wedge (+Z)
-  const ny0 = -0.48;
-  const ny1 = 0.42;
-  const nzBase = 3.9;
+  const ny0 = -0.46;
+  const ny1 = 0.44;
+  const nzBase = 3.8;
   const nzTip = 5.95;
   // Upper hood slope
-  pushQuad(pos, col, -1.25, 0.62, nzBase, 1.25, 0.62, nzBase, 0.55, 0.12, nzTip, -0.55, 0.12, nzTip, 0.18, 0.24, 0.38);
+  pushQuad(pos, col, -1.24, 0.60, nzBase, 1.24, 0.60, nzBase, 0.56, 0.10, nzTip, -0.56, 0.10, nzTip, 0.18, 0.25, 0.40);
   // Lower chin slope
-  pushQuad(pos, col, -0.55, -0.24, nzTip, 0.55, -0.24, nzTip, 1.25, ny0, nzBase, -1.25, ny0, nzBase, 0.06, 0.08, 0.13);
-  // Nose cap
-  pushQuad(pos, col, -0.55, -0.24, nzTip, 0.55, -0.24, nzTip, 0.55, 0.12, nzTip, -0.55, 0.12, nzTip, 0.11, 0.15, 0.24);
+  pushQuad(pos, col, -0.56, -0.24, nzTip, 0.56, -0.24, nzTip, 1.24, ny0, nzBase, -1.24, ny0, nzBase, 0.06, 0.08, 0.14);
+  // Nose bumper cap
+  pushQuad(pos, col, -0.56, -0.24, nzTip, 0.56, -0.24, nzTip, 0.56, 0.10, nzTip, -0.56, 0.10, nzTip, 0.12, 0.17, 0.28);
   // Nose side cheeks
-  pushQuad(pos, col, 1.25, ny0, nzBase, 0.55, -0.24, nzTip, 0.55, 0.12, nzTip, 1.25, ny1, nzBase, 0.09, 0.12, 0.20);
-  pushQuad(pos, col, -0.55, -0.24, nzTip, -1.25, ny0, nzBase, -1.25, ny1, nzBase, -0.55, 0.12, nzTip, 0.09, 0.12, 0.20);
+  pushQuad(pos, col, 1.24, ny0, nzBase, 0.56, -0.24, nzTip, 0.56, 0.10, nzTip, 1.24, ny1, nzBase, 0.09, 0.13, 0.22);
+  pushQuad(pos, col, -0.56, -0.24, nzTip, -1.24, ny0, nzBase, -1.24, ny1, nzBase, -0.56, 0.10, nzTip, 0.09, 0.13, 0.22);
 
-  // Angled cockpit canopy with subtle cyan-glass specular tint
-  pushBox(pos, col, 0, 0.88, 0.85, 0.96, 0.34, 2.05, 0.16, 0.44, 0.62, 0.12, 0.36, 0.52);
+  // Sloped teardrop armored cyber-glass canopy (crisp windshield + roof + fastback spine, never boxy up close!)
+  const czFront = 3.35;
+  const czMid = 1.65;
+  const czBack = -1.65;
+  const cyBase = 0.58;
+  const cyTop = 1.24;
+  // Sloped front windshield glass (+Z)
+  pushQuad(pos, col, -1.04, cyBase, czFront, 1.04, cyBase, czFront, 0.78, cyTop, czMid, -0.78, cyTop, czMid, 0.14, 0.48, 0.72);
+  // Sleek armored roof crown
+  pushQuad(pos, col, -0.78, cyTop, czMid, 0.78, cyTop, czMid, 0.62, 1.08, czBack, -0.62, 1.08, czBack, 0.15, 0.23, 0.36);
+  // Sloped rear fastback deck louver
+  pushQuad(pos, col, -0.62, 1.08, czBack, 0.62, 1.08, czBack, 1.02, cyBase, -4.15, -1.02, cyBase, -4.15, 0.12, 0.17, 0.28);
+  // Side cockpit glazing flanks
+  pushQuad(pos, col, 1.04, cyBase, czFront, 1.02, cyBase, czBack, 0.62, 1.08, czBack, 0.78, cyTop, czMid, 0.11, 0.38, 0.58);
+  pushQuad(pos, col, -1.02, cyBase, czBack, -1.04, cyBase, czFront, -0.78, cyTop, czMid, -0.62, 1.08, czBack, 0.11, 0.38, 0.58);
+  // Dorsal cyber telemetry spine running down rear fastback
+  pushBox(pos, col, 0, 0.96, -2.65, 0.16, 0.20, 1.45, 0.20, 0.28, 0.44, 0.10, 0.15, 0.24);
 
-  // Twin outboard VTOL thruster nacelles + swept connecting wings
+  // Twin outboard VTOL thruster nacelles, swept intake sponsons, ventral hover bezels & rear thruster shrouds
   for (const s of [-1, 1]) {
-    pushBox(pos, col, s * 2.25, -0.08, -0.65, 0.56, 0.46, 3.15, 0.15, 0.20, 0.32, 0.08, 0.10, 0.17);
-    pushBox(pos, col, s * 1.65, -0.05, -0.6, 0.55, 0.18, 2.1, 0.13, 0.18, 0.29, 0.08, 0.10, 0.16);
-    // Splayed dorsal cyber tail fin
+    // Outboard armored VTOL nacelle + beveled front intake cowling
+    pushBox(pos, col, s * 2.28, -0.06, -0.65, 0.52, 0.42, 3.05, 0.16, 0.22, 0.35, 0.08, 0.11, 0.18);
+    pushBox(pos, col, s * 2.28, -0.06, 2.65, 0.44, 0.32, 0.45, 0.11, 0.16, 0.26, 0.06, 0.09, 0.15);
+    // Ventral hover-pod ring bezel under each nacelle
+    pushBox(pos, col, s * 2.28, -0.52, -0.55, 0.46, 0.09, 1.75, 0.12, 0.18, 0.30, 0.09, 0.20, 0.34);
+    // Swept connecting wing stub & shoulder armor rib
+    pushBox(pos, col, s * 1.62, -0.02, -0.55, 0.56, 0.16, 2.25, 0.14, 0.20, 0.32, 0.08, 0.11, 0.18);
+    // Sculpted rear cruise engine nozzle shroud
+    pushBox(pos, col, s * 1.05, 0.02, -4.42, 0.44, 0.36, 0.42, 0.13, 0.18, 0.29, 0.07, 0.10, 0.17);
+    // Splayed dorsal cyber tail stabilizer fin (double-sided)
     pushQuad(
       pos, col,
       s * 1.45, 0.55, -2.0,
       s * 1.45, 0.55, -4.75,
-      s * 2.05, 1.55, -5.05,
-      s * 1.85, 1.38, -3.1,
-      0.14, 0.19, 0.32,
+      s * 2.08, 1.56, -5.05,
+      s * 1.86, 1.38, -3.05,
+      0.15, 0.21, 0.35,
     );
     pushQuad(
       pos, col,
-      s * 1.85, 1.38, -3.1,
-      s * 2.05, 1.55, -5.05,
+      s * 1.86, 1.38, -3.05,
+      s * 2.08, 1.56, -5.05,
       s * 1.45, 0.55, -4.75,
       s * 1.45, 0.55, -2.0,
-      0.11, 0.15, 0.25,
+      0.11, 0.16, 0.27,
     );
   }
 
@@ -240,33 +264,41 @@ function buildAvGlowGeometry(): THREE.BufferGeometry {
   const col: number[] = [];
 
   for (const s of [-1, 1]) {
-    // Twin bright electric-cyan headlight flares at nose (linear RGB for vivid sRGB cyan)
-    pushFlareCross(pos, uv, col, s * 1.15, -0.05, 5.5, 2.2, 1.9, 0.03, 0.88, 1.0);
+    // Crisp hot inner headlight lens + soft outer atmospheric cyan bloom (sharp up close AND visible from Avenida Atlântica!)
+    pushFlareCross(pos, uv, col, s * 0.92, -0.06, 5.72, 0.95, 0.72, 0.32, 0.96, 1.0);
+    pushFlareCross(pos, uv, col, s * 0.92, -0.06, 5.65, 1.95, 1.55, 0.02, 0.58, 0.85);
 
-    // Subtle cyan VTOL hover pad glow under each nacelle (seen looking up from street!)
+    // Subtle cyan VTOL hover pad glow under each nacelle (aligned tightly to ventral hover bezel)
     pushGlowQuad(
       pos, uv, col,
-      s * 2.25 - 1.6, -0.68, -2.2, 0.01, 0.44, 0.78, 0, 0,
-      s * 2.25 + 1.6, -0.68, -2.2, 0.01, 0.44, 0.78, 1, 0,
-      s * 2.25 + 1.6, -0.68, 1.2, 0.01, 0.44, 0.78, 1, 1,
-      s * 2.25 - 1.6, -0.68, 1.2, 0.01, 0.44, 0.78, 0, 1,
+      s * 2.28 - 1.25, -0.64, -2.15, 0.01, 0.48, 0.84, 0, 0,
+      s * 2.28 + 1.25, -0.64, -2.15, 0.01, 0.48, 0.84, 1, 0,
+      s * 2.28 + 1.25, -0.64, 1.05, 0.01, 0.48, 0.84, 1, 1,
+      s * 2.28 - 1.25, -0.64, 1.05, 0.01, 0.48, 0.84, 0, 1,
     );
 
-    // Twin hot crimson-magenta rear engine nozzle flares
-    const ex = s * 1.15;
+    // Crisp aviation wingtip navigation lights (port crimson-red, starboard electric-cyan)
+    const navR = s < 0 ? 1.0 : 0.05;
+    const navG = s < 0 ? 0.08 : 0.95;
+    const navB = s < 0 ? 0.16 : 0.92;
+    pushFlareCross(pos, uv, col, s * 2.86, 0.04, -1.05, 0.55, 0.55, navR, navG, navB);
+
+    // Twin hot crimson-magenta rear engine nozzles (tight hot core + soft bloom)
+    const ex = s * 1.05;
     const ey = 0.02;
-    const ez = -4.6;
-    pushFlareCross(pos, uv, col, ex, ey, ez, 2.3, 2.1, 1.0, 0.025, 0.16);
+    const ez = -4.68;
+    pushFlareCross(pos, uv, col, ex, ey, ez, 1.05, 0.92, 1.0, 0.18, 0.24);
+    pushFlareCross(pos, uv, col, ex, ey, ez, 2.05, 1.78, 0.85, 0.02, 0.15);
 
-    // Elongated crossed crimson-magenta rear thruster contrail streaks (z = -4.2 to -36.0)
-    const zNear = -4.2;
-    const zFar = -36.0;
-    const wNear = 1.55;
-    const wFar = 0.72;
-    const r0 = 1.0; const g0 = 0.02; const b0 = 0.15;
-    const r1 = 0.36; const g1 = 0.006; const b1 = 0.14;
+    // Sleek crossed crimson-magenta rear thruster contrail streaks (z = -4.35 to -34.0)
+    const zNear = -4.35;
+    const zFar = -34.0;
+    const wNear = 1.08;
+    const wFar = 0.46;
+    const r0 = 1.0; const g0 = 0.025; const b0 = 0.16;
+    const r1 = 0.34; const g1 = 0.006; const b1 = 0.14;
 
-    // Horizontal ribbon (visible from street below!)
+    // Horizontal ribbon (visible from street below & from above!)
     pushGlowQuad(
       pos, uv, col,
       ex - wNear, ey, zNear, r0, g0, b0, 0, 0.38,
@@ -277,10 +309,10 @@ function buildAvGlowGeometry(): THREE.BufferGeometry {
     // Vertical ribbon (visible from side & distant horizon!)
     pushGlowQuad(
       pos, uv, col,
-      ex, ey - wNear * 0.85, zNear, r0, g0, b0, 0, 0.38,
-      ex, ey + wNear * 0.85, zNear, r0, g0, b0, 1, 0.38,
-      ex, ey + wFar * 0.85, zFar, r1, g1, b1, 1, 1.0,
-      ex, ey - wFar * 0.85, zFar, r1, g1, b1, 0, 1.0,
+      ex, ey - wNear * 0.82, zNear, r0, g0, b0, 0, 0.38,
+      ex, ey + wNear * 0.82, zNear, r0, g0, b0, 1, 0.38,
+      ex, ey + wFar * 0.82, zFar, r1, g1, b1, 1, 1.0,
+      ex, ey - wFar * 0.82, zFar, r1, g1, b1, 0, 1.0,
     );
   }
 

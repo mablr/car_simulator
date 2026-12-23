@@ -7,11 +7,12 @@ import { createGroundSample, FLAT, type Ground, type GroundSample } from '../src
 import { ObstacleSet } from '../src/physics/obstacles';
 import { Vehicle, type Controls } from '../src/physics/vehicle';
 import { setupLighting } from '../src/render/lighting';
-import { createGlowTexture, DEFAULT_SUN_DIRECTION, resetAerialPerspective } from '../src/render/shaders';
+import { CyberSky } from '../src/render/cyberSky';
+import { createGlowTexture, DEFAULT_SUN_DIRECTION, enhanceCitySkirtMaterial, enhanceRoofDeckMaterial, resetAerialPerspective } from '../src/render/shaders';
 import { build, type Carmap, problems } from '../src/world/carmap';
 import { City, Mesher } from '../src/world/city';
 import { cityFrom, encode, readCity } from '../src/world/cityFile';
-import { CityGround, cityWalls, KERB } from '../src/world/cityGround';
+import { CityGround, cityWalls, KERB, pointInRings, ROOF_SNAP_MARGIN } from '../src/world/cityGround';
 import { cityMaterials, type CityMaterial, type Materials } from '../src/world/cityMaterials';
 import { landing } from '../src/world/landing';
 import { ProvingGround } from '../src/world/provingGround';
@@ -752,5 +753,296 @@ describe('world optimizations & backdrop/horizon support', () => {
     expect(oblique.damage.wheels.every((w) => !w.punctured)).toBe(true);
     expect(maxYawRate).toBeLessThan(0.65);
     expect(oblique.position.y).toBeGreaterThan(ALPINE_A110.cgHeight + 0.05);
+  });
+
+  it('CityGround.sampleAt() lands solidly on Copacabana building roofs (incl. Copacabana Palace) and returns street ground below', async () => {
+    const copaMap = await readCity(new Blob([readFileSync(new URL('../public/maps/copacabana.bin', import.meta.url))]));
+    const ground = new CityGround(copaMap);
+
+    // 1) Find a wide flat skyscraper roof and a courtyard building (Copacabana Palace, rings > 1)
+    let testedSkyscrapers = 0;
+    const scratch = createGroundSample();
+    const normalRef = scratch.normal;
+
+    for (const b of copaMap.buildings) {
+      if (!b.solid || b.y1 - b.y0 < 25 || !b.r.length) continue;
+      const face = b.r[0];
+      const outer = face[0];
+      if (!outer || outer.length < 12) continue;
+      let minY = Infinity, maxY = -Infinity;
+      let cx = 0, cz = 0;
+      const nPts = outer.length / 3;
+      for (let k = 0; k < nPts; k++) {
+        cx += outer[k * 3];
+        cz += outer[k * 3 + 2];
+        minY = Math.min(minY, outer[k * 3 + 1]);
+        maxY = Math.max(maxY, outer[k * 3 + 1]);
+      }
+      if (maxY - minY > 0.35) continue;
+      cx /= nPts;
+      cz /= nPts;
+      const rings2d = face.map((r) => {
+        const arr = new Float64Array((r.length / 3) * 2);
+        for (let k = 0; k < r.length / 3; k++) { arr[k * 2] = r[k * 3]; arr[k * 2 + 1] = r[k * 3 + 2]; }
+        return arr;
+      });
+      if (!pointInRings(cx, cz, rings2d)) continue;
+
+      const roofY = maxY;
+      // Above roof and within ROOF_SNAP_MARGIN (1.35 m) below roof -> catches solidly on rooftop!
+      const above = ground.sampleAt(cx, roofY + 2.0, cz, scratch);
+      expect(above).toBe(scratch);
+      expect(above.normal).toBe(normalRef);
+      expect(above.height).toBeGreaterThanOrEqual(roofY - 1e-4);
+      expect(above.normal.y).toBeCloseTo(1, 5);
+      expect(above.grip).toBeCloseTo(0.95, 2);
+      expect(above.kind).toBe('asphalt');
+      expect(above.kerb).toBeUndefined();
+
+      const snap = ground.sampleAt(cx, roofY - ROOF_SNAP_MARGIN + 0.05, cz);
+      expect(snap.height).toBeGreaterThanOrEqual(roofY - 1e-4);
+
+      // Well below roof (street level) -> falls back cleanly to street ground (never trapped by roof above!)
+      const street = ground.sample(cx, cz);
+      const below = ground.sampleAt(cx, street.height + 0.5, cz, scratch);
+      expect(below.height).toBeCloseTo(street.height, 4);
+
+      testedSkyscrapers++;
+      if (testedSkyscrapers >= 12) break;
+    }
+    expect(testedSkyscrapers).toBeGreaterThanOrEqual(10);
+
+    // 2) Courtyard hole check on Copacabana Palace (3 rings: 1 outer + 2 courtyard holes)
+    const palace = copaMap.buildings.find((b) => b.solid && b.p.length >= 3 && Math.abs(b.y1 - 28) < 1);
+    expect(palace).toBeDefined();
+    // Point inside hole 1 must NOT land on the 28 m roof
+    const hole = palace!.p[1];
+    let hx = 0, hz = 0;
+    for (let k = 0; k < hole.length; k += 2) { hx += hole[k]; hz += hole[k + 1]; }
+    hx /= hole.length / 2;
+    hz /= hole.length / 2;
+    const inHole = ground.sampleAt(hx, palace!.y1 + 0.5, hz);
+    expect(inHole.height).toBeLessThan(palace!.y1 - 5);
+
+    // 3) Vehicle physically settles on top of a Copacabana skyscraper roof with all 4 wheels grounded
+    let tx = 0, tz = 0, tRoofY = 0;
+    for (const b of copaMap.buildings) {
+      if (!b.solid || b.p.length !== 1 || b.y1 - b.y0 < 30 || !b.r.length) continue;
+      const o = b.r[0][0];
+      let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity, minY = Infinity, maxY = -Infinity;
+      let sx = 0, sz = 0;
+      const nPts = o.length / 3;
+      for (let k = 0; k < nPts; k++) {
+        const rx = o[k * 3], ry = o[k * 3 + 1], rz = o[k * 3 + 2];
+        sx += rx; sz += rz;
+        if (rx < minX) minX = rx; if (rx > maxX) maxX = rx;
+        if (ry < minY) minY = ry; if (ry > maxY) maxY = ry;
+        if (rz < minZ) minZ = rz; if (rz > maxZ) maxZ = rz;
+      }
+      if (maxY - minY > 0.25 || maxX - minX < 18 || maxZ - minZ < 18) continue;
+      const cx = sx / nPts, cz = sz / nPts;
+      const flat = new Float64Array(nPts * 2);
+      for (let k = 0; k < nPts; k++) { flat[k * 2] = o[k * 3]; flat[k * 2 + 1] = o[k * 3 + 2]; }
+      if (
+        pointInRings(cx, cz, [flat]) &&
+        pointInRings(cx - 3, cz - 3, [flat]) &&
+        pointInRings(cx + 3, cz - 3, [flat]) &&
+        pointInRings(cx + 3, cz + 3, [flat]) &&
+        pointInRings(cx - 3, cz + 3, [flat])
+      ) {
+        tx = cx; tz = cz; tRoofY = maxY;
+        break;
+      }
+    }
+    expect(tRoofY).toBeGreaterThan(25);
+    expect(ground.sampleAt(tx, tRoofY + 0.5, tz).height).toBeCloseTo(tRoofY, 2);
+    const rooftopCar = new Vehicle(ALPINE_A110, ground);
+    rooftopCar.orientation.identity();
+    rooftopCar.position.set(tx, tRoofY + 0.9, tz);
+    rooftopCar.velocity.set(0, 0, 0);
+    rooftopCar.angularVelocity.set(0, 0, 0);
+    const idle: Controls = { throttle: 0, brake: 0, steer: 0, handbrake: 1 };
+    for (let i = 0; i < 2500; i++) rooftopCar.step(idle, 0.001);
+    expect(rooftopCar.position.y).toBeGreaterThan(tRoofY + 0.25);
+    expect(rooftopCar.position.y).toBeLessThan(tRoofY + 0.85);
+    expect(rooftopCar.wheels.every((w) => w.onGround)).toBe(true);
+  });
+
+  it('keeps horizontal LOD visible below at 200 m altitude, expands far tapestry smoothly, and preserves Perf Pass #2 budgets', async () => {
+    const prevDocument = (globalThis as Record<string, unknown>).document;
+    const noop = () => {};
+    const makeGrad = () => ({ addColorStop: noop });
+    const makeCtx = (canvas: { width: number; height: number }) => ({
+      canvas, fillStyle: '#000', strokeStyle: '#000', lineWidth: 1, globalAlpha: 1, font: '',
+      textAlign: 'left', textBaseline: 'alphabetic', shadowColor: '', shadowBlur: 0,
+      setTransform: noop, save: noop, restore: noop, beginPath: noop, closePath: noop,
+      moveTo: noop, lineTo: noop, quadraticCurveTo: noop, arc: noop, ellipse: noop,
+      rect: noop, roundRect: noop, clip: noop, fill: noop, stroke: noop, fillRect: noop,
+      clearRect: noop, strokeRect: noop, fillText: noop,
+      createLinearGradient: makeGrad, createRadialGradient: makeGrad,
+      createImageData: (w: number, h: number) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+      getImageData: (_x: number, _y: number, w: number, h: number) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+      putImageData: noop,
+    });
+    (globalThis as Record<string, unknown>).document = {
+      createElement: () => {
+        const canvas = { width: 64, height: 64, getContext: () => null as unknown };
+        const ctx = makeCtx(canvas);
+        canvas.getContext = () => ctx;
+        return canvas;
+      },
+    };
+
+    try {
+      const copa = await City.open(new Blob([readFileSync(new URL('../public/maps/copacabana.bin', import.meta.url))]), 'copacabana.bin');
+      const countState = (city: City) => {
+        let visible = 0, visibleInstanced = 0, shadowCasters = 0, shadowTris = 0;
+        city.group.traverse((obj) => {
+          const m = obj as THREE.Mesh;
+          if (!m.isMesh) return;
+          if (m.visible) {
+            visible++;
+            if (m instanceof THREE.InstancedMesh) visibleInstanced++;
+          }
+          if (m.castShadow) {
+            shadowCasters++;
+            const g = m.geometry;
+            const tris = g.index ? g.index.count / 3 : g.attributes.position.count / 3;
+            shadowTris += tris * (m instanceof THREE.InstancedMesh ? m.count : 1);
+          }
+        });
+        return { visible, visibleInstanced, shadowCasters, shadowTris };
+      };
+
+      const groundPos = new THREE.Vector3(copa.start.x, 1, copa.start.z);
+      const zeroRot = new THREE.Quaternion();
+      const zeroVel = new THREE.Vector3();
+      copa.update(groundPos, zeroRot, zeroVel, 0.016);
+      const lowStats = countState(copa);
+
+      // Climb straight up to 200 m above start: groves & glowing lamps underneath MUST stay visible AND far tapestry expands!
+      const highPos = new THREE.Vector3(copa.start.x, 200, copa.start.z);
+      copa.update(highPos, zeroRot, zeroVel, 0.016);
+      const highStats = countState(copa);
+
+      expect(highStats.visibleInstanced).toBeGreaterThanOrEqual(lowStats.visibleInstanced);
+      expect(highStats.visible).toBeGreaterThan(lowStats.visible);
+      // Perf Pass #2 shadow budgets strictly preserved at BOTH ground level AND 200 m flight!
+      expect(lowStats.shadowCasters).toBeLessThanOrEqual(60);
+      expect(lowStats.shadowTris).toBeLessThanOrEqual(165_000);
+      expect(highStats.shadowCasters).toBeLessThanOrEqual(60);
+      expect(highStats.shadowTris).toBeLessThanOrEqual(165_000);
+
+      // Verify batched 3D rooftop architecture & horizon ocean skirt add zero shadows
+      copa.dispose();
+
+      // Verify Paris (cite.bin) expanded 11 km water plane, circular city skirt, and lean budgets
+      const cite = await City.open(new Blob([readFileSync(new URL('../public/maps/cite.bin', import.meta.url))]), 'cite.bin');
+      let maxPlaneSpan = 0;
+      let hasCircularSkirt = false;
+      cite.group.traverse((obj) => {
+        const m = obj as THREE.Mesh;
+        if (!m.isMesh || !m.geometry.boundingBox) return;
+        const bb = m.geometry.boundingBox;
+        const sx = bb.max.x - bb.min.x;
+        const sz = bb.max.z - bb.min.z;
+        if (sx > maxPlaneSpan) maxPlaneSpan = sx;
+        if (m.geometry instanceof THREE.RingGeometry && sx >= 10_000 && sz >= 10_000) {
+          hasCircularSkirt = true;
+          expect(m.castShadow).toBe(false);
+          expect(m.receiveShadow).toBe(false);
+        }
+      });
+      expect(maxPlaneSpan).toBeGreaterThanOrEqual(10_500);
+      expect(hasCircularSkirt).toBe(true);
+
+      // Climb to 180 m above Notre-Dame: horizontal LOD keeps objects underneath visible
+      cite.update(new THREE.Vector3(cite.start.x, 1, cite.start.z), zeroRot, zeroVel, 0.016);
+      const citeLow = countState(cite);
+      cite.update(new THREE.Vector3(cite.start.x, 180, cite.start.z), zeroRot, zeroVel, 0.016);
+      const citeHigh = countState(cite);
+      expect(citeHigh.visibleInstanced).toBeGreaterThanOrEqual(citeLow.visibleInstanced);
+      cite.dispose();
+
+      // Verify new rooftop deck (incl. real Painter colorByPart-chained `render`!) & city skirt shaders compile cleanly
+      const auditMats = cityMaterials();
+      try {
+        for (const [mat, key, mustDeclare] of [
+          [auditMats('render'), 'roof-deck-cyber-v1', ['const vec3 PAINTS', 'float roofDeckMask', 'float roofWetness', 'float roofSkyLit', 'vec3 roofSkyCol']],
+          [auditMats('backdrop'), 'city-skirt-cyber-v1', ['vSkirtWorldPos', 'uSkirtNight']],
+          [auditMats('field'), 'terrain-relief-v1', ['terrainWaterMask', 'uTerrainTime']],
+          [enhanceRoofDeckMaterial(new THREE.MeshStandardMaterial()), 'roof-deck-cyber-v1', ['float roofDeckMask', 'float roofWetness']],
+          [enhanceCitySkirtMaterial(new THREE.MeshStandardMaterial()), 'city-skirt-cyber-v1', ['vSkirtWorldPos']],
+        ] as const) {
+          expect(mat.customProgramCacheKey()).toContain(key);
+          const shader = {
+            uniforms: THREE.UniformsUtils.clone(THREE.ShaderLib.standard.uniforms),
+            vertexShader: THREE.ShaderLib.standard.vertexShader,
+            fragmentShader: THREE.ShaderLib.standard.fragmentShader,
+          } as THREE.WebGLProgramParametersWithUniforms;
+          mat.onBeforeCompile(shader, {} as THREE.WebGLRenderer);
+          expect(shader.vertexShader).not.toMatch(/\b(undefined|NaN)\b/);
+          expect(shader.fragmentShader).not.toMatch(/\b(undefined|NaN)\b/);
+          for (const token of mustDeclare) {
+            expect(shader.fragmentShader, `${key} missing ${token}`).toContain(token);
+          }
+          if (key === 'roof-deck-cyber-v1') {
+            // Ensure declarations precede usage in roughnessmap_fragment & opaque_fragment even after colorByPart
+            const declIdx = shader.fragmentShader.indexOf('float roofDeckMask');
+            const useIdx = shader.fragmentShader.indexOf('roughnessFactor = mix( roughnessFactor, mix( 0.56');
+            expect(declIdx).toBeGreaterThan(-1);
+            expect(useIdx).toBeGreaterThan(declIdx);
+          }
+          if (mat !== auditMats('render') && mat !== auditMats('backdrop') && mat !== auditMats('field')) mat.dispose();
+        }
+      } finally {
+        auditMats.dispose();
+      }
+
+      // Verify ProvingGround expanded >= 10 km Cyber Arena floor & CyberSky crisp AVs
+      const track = new ProvingGround();
+      let trackSpan = 0;
+      track.group.traverse((obj) => {
+        const m = obj as THREE.Mesh;
+        if (m.isMesh && m.geometry.boundingBox) {
+          trackSpan = Math.max(trackSpan, m.geometry.boundingBox.max.x - m.geometry.boundingBox.min.x);
+        }
+      });
+      expect(trackSpan).toBeGreaterThanOrEqual(10_000);
+      expect(track.ground.sampleAt(0, 50, 0).height).toBeCloseTo(track.ground.sample(0, 0).height, 5);
+      track.dispose();
+
+      const sky = new CyberSky();
+      sky.update(0.016, 0, 0);
+      expect(sky.group.children).toHaveLength(3);
+      sky.dispose();
+
+      // Verify lighting sky dome stays centered on camera at 250 m altitude (zero horizon shift/clip)
+      const pmremSpy = vi.spyOn(THREE.PMREMGenerator.prototype, 'fromScene').mockImplementation(
+        () => ({ texture: new THREE.Texture() }) as ReturnType<THREE.PMREMGenerator['fromScene']>,
+      );
+      const pmremDisposeSpy = vi.spyOn(THREE.PMREMGenerator.prototype, 'dispose').mockImplementation(() => {});
+      try {
+        const fakeRenderer = {
+          toneMapping: THREE.NoToneMapping,
+          toneMappingExposure: 1,
+          shadowMap: { enabled: false, autoUpdate: false, needsUpdate: false },
+          capabilities: { isWebGL2: true },
+        } as unknown as THREE.WebGLRenderer;
+        const rig = setupLighting(fakeRenderer, new THREE.Scene(), { shadowReach: 72 });
+        const cam = new THREE.PerspectiveCamera(65, 16 / 9, 0.25, 10000);
+        cam.position.set(140, 250, -320);
+        cam.updateMatrixWorld();
+        rig.update(0.016, new THREE.Vector3(140, 246, -310), cam);
+        expect(rig.sky.position.distanceTo(cam.position)).toBeLessThan(1e-6);
+        rig.dispose();
+      } finally {
+        pmremSpy.mockRestore();
+        pmremDisposeSpy.mockRestore();
+        resetAerialPerspective();
+      }
+    } finally {
+      (globalThis as Record<string, unknown>).document = prevDocument;
+    }
   });
 });

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { enhanceRoadMaterial, enhanceTerrainMaterial, enhanceWaterMaterial } from '../render/shaders';
+import { enhanceRoadMaterial, enhanceRoofDeckMaterial, enhanceTerrainMaterial, enhanceWaterMaterial } from '../render/shaders';
 import { noiseTexture } from './kit';
 import { IRON, Painter } from './painter';
 
@@ -569,24 +569,38 @@ function hall(street: boolean) {
   return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.82 });
 }
 
-/** Slick rain-wet dark night roof tiles */
+/** Slick rain-wet nocturnal coastal terracotta barrel tiles with subtle ridge flashing & skylight accents */
 function canal() {
   const rng = makeRng(601);
-  const p = new Painter(1.6, 1.6, 256);
-  p.rect(0, 0, 1.6, 1.6, '#26242c', 0.52, 0.05);
-  for (let k = 0; k < 4; k++) {
-    for (let i = 0; i < 8; i++) {
-      const [x, y, v] = [i * 0.2, k * 0.4, 62 + rng() * 22];
-      for (let s = 0; s < 6; s++) {
-        const lit = Math.sin(((s + 0.5) / 6) * Math.PI);
+  const W = 4.8, H = 4.8;
+  const p = new Painter(W, H, 100);
+  const em = new EmissivePainter(W, H, 32, 256);
+  p.rect(0, 0, W, H, '#242028', 0.48, 0.08);
+  const rows = 12;
+  const cols = 20;
+  const rh = H / rows;
+  const cw = W / cols;
+  for (let k = 0; k < rows; k++) {
+    for (let i = 0; i < cols; i++) {
+      const wet = rng() < 0.34;
+      const [x, y, v] = [i * cw, k * rh, 58 + rng() * 26 - (wet ? 8 : 0)];
+      for (let s = 0; s < 5; s++) {
+        const lit = Math.sin(((s + 0.5) / 5) * Math.PI);
         const c = v * (0.68 + 0.34 * lit);
-        p.rect(x + 0.02 + s * 0.026, y + 0.03, 0.027, 0.37, `rgb(${c + 6} ${c} ${c + 5})`, 0.38 + (1 - lit) * 0.2, 0.25 + 0.7 * lit);
+        const r = wet ? 0.18 + (1 - lit) * 0.10 : 0.34 + (1 - lit) * 0.18;
+        p.rect(x + 0.015 + s * (cw * 0.175), y + 0.03, cw * 0.18, rh - 0.03, `rgb(${c + 10} ${c - 2} ${c + 2})`, r, 0.25 + 0.7 * lit);
       }
-      p.rect(x + 0.02, y, 0.16, 0.035, '#1a1820', 0.6, 0.1);
+      p.rect(x + 0.015, y, cw - 0.03, 0.038, '#17151e', 0.62, 0.1);
     }
   }
-  p.grain(16);
-  return p.material({ metalness: 0.12 }, 3);
+  // Subtle dark lead-flashing expansion rib & small warm coastal roof skylight
+  p.rect(2.34, 0, 0.10, H, '#3c4454', 0.26, 0.90);
+  p.rect(0.95, 2.55, 0.88, 0.66, '#363e50', 0.34, 0.92);
+  p.rect(1.04, 2.63, 0.70, 0.50, '#131d2e', 0.08, 0.24);
+  em.rect(1.08, 2.67, 0.62, 0.42, '#ffb854', 0.68);
+  em.rect(1.37, 2.67, 0.04, 0.42, '#000000', 0.86);
+  p.grain(12);
+  return p.material({ metalness: 0.16, emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 0.72 }, 2.6);
 }
 
 /** Wet dark obsidian-basalt fan setts (ready for enhanceRoadMaterial) */
@@ -636,13 +650,13 @@ export function villageMaterials() {
     'rubble-attic': () => attic((p, rng) => rubble(p, 0, rng), 202),
     'rubble-ground': () => ground((p, rng) => rubble(p, 0, rng), 203),
     villa,
-    render: () => per(plain(4, render), 4),
+    render: () => enhanceRoofDeckMaterial(per(plain(4, render), 4)),
     rubble: () => per(plain(4, rubble), 4),
     shed: () => per(shed(), 4),
     church,
     'hall-upper': () => hall(false),
     'hall-ground': () => hall(true),
-    canal: () => per(canal(), 1.6),
+    canal: () => per(canal(), 4.8),
     fan: () => enhanceRoadMaterial(per(fan(), 3), { wetness: 0.82, puddleRoughness: 0.12, dampRoughness: 0.65, neonReflection: 0.72, envMapIntensity: 1.05 }),
     wood: () => new THREE.MeshStandardMaterial({ color: 0x2a262c, roughness: 0.78 }),
     field: () => enhanceTerrainMaterial(new THREE.MeshStandardMaterial({ map: noiseTexture([136, 154, 148], 42, 1, 1 / 7), roughness: 0.94, vertexColors: true, polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 12 })),
