@@ -211,12 +211,16 @@ export class Parts {
   /** The car sweeps loose parts aside, through whichever side is nearest. */
   private keepOutOfCar(body: Obstacle) {
     const { car } = this;
-    if (body.position.distanceToSquared(car.position) > 7) return;
+    const b = car.spec.body;
+    const reachSq = b ? 10 : 7;
+    if (body.position.distanceToSquared(car.position) > reachSq) return;
     _keepInvQ.copy(car.orientation).conjugate();
     _keepP.subVectors(body.position, car.position).applyQuaternion(_keepInvQ);
-    const long = _keepP.z > 0 ? 2.15 - car.bodywork.maxNoseCrush() : 1.9 - car.bodywork.maxTailCrush();
-    const dx = 0.85 - Math.abs(_keepP.x);
-    const dy = 0.5 - Math.abs(_keepP.y);
+    const frontLen = (b ? 2.15 * b.scaleZFront : 2.15) - car.bodywork.maxNoseCrush();
+    const rearLen = (b ? 1.9 * b.scaleZRear : 1.9) - car.bodywork.maxTailCrush();
+    const long = _keepP.z > 0 ? frontLen : rearLen;
+    const dx = (b ? 0.85 * b.scaleX : 0.85) - Math.abs(_keepP.x);
+    const dy = (b ? 0.5 * b.scaleY : 0.5) - Math.abs(_keepP.y);
     const dz = long - Math.abs(_keepP.z);
     let depth = dx;
     let axis = 0;

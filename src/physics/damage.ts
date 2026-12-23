@@ -41,6 +41,14 @@ export class Damage {
     return this.engine * (1 - 0.75 * smoothstep(112, 135, this.temperature));
   }
 
+  /** True when the car cannot meaningfully propel itself (dead engine or lost wheel). */
+  get immobilised() {
+    if (this.engine <= 0) return true;
+    const wheels = this.wheels;
+    for (let i = 0; i < wheels.length; i++) if (wheels[i].lost) return true;
+    return false;
+  }
+
   update(load: number, dt: number) {
     if (this.seen !== this.body.version) {
       this.seen = this.body.version;

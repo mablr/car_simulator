@@ -1,5 +1,5 @@
 import { Quaternion, Vector3 } from 'three';
-import { Abs, StabilityControl, TractionControl } from './assists';
+import { Abs, StabilityControl, TractionControl, type DriveMode } from './assists';
 import { Bodywork, CONTACT_STIFFNESS, CORE_STIFFNESS, type CrushNode } from './bodywork';
 import type { AxleSpec, CarSpec } from './carSpec';
 import { Damage } from './damage';
@@ -8,7 +8,9 @@ import { createGroundSample, type Ground, type GroundSample } from './ground';
 import { ObstacleSet, type Obstacle } from './obstacles';
 import { Parts } from './parts';
 import { Tire } from './tire';
-import { clamp, G, smoothstep } from './util';
+import { clamp, G, RPM, smoothstep } from './util';
+
+export type { DriveMode };
 
 export interface Controls {
   throttle: number; // 0..1
@@ -16,6 +18,8 @@ export interface Controls {
   /** Road-wheel angle request, -1 (right) .. 1 (left) */
   steer: number;
   handbrake: number; // 0..1
+  /** Nitro / Cyber-Boost request, 0..1 (optional for backwards compatibility) */
+  nitro?: number;
 }
 
 export class Wheel {
@@ -94,6 +98,26 @@ export class Vehicle {
   absEnabled = true;
   /** Traction and stability control */
   tcEnabled = true;
+  private _driveMode: DriveMode = 'sport';
+
+  /** Nitro / Cyber-Boost reserve, 0..1 */
+  nitro = 1;
+  /** True while Nitro Overdrive is actively firing */
+  boosting = false;
+  /** Exhaust backfire flame pulse, 0..1 */
+  backfire = 0;
+  /** Turbo blow-off valve flutter pulse, 0..1 */
+  bovPulse = 0;
+  /** Per-wheel brake disc heat glow, 0..1 [FL, FR, RL, RR] */
+  readonly brakeHeat = new Float32Array(4);
+  /** Signed horizontal slip angle between velocity and nose, rad */
+  driftAngle = 0;
+  /** Smooth normalized drift intensity, 0..1 */
+  driftIntensity = 0;
+  /** Continuous time all 4 wheels have been off the ground, s */
+  airborneTime = 0;
+  /** Decaying vertical touchdown speed pulse from the last jump landing, m/s */
+  lastLandingImpact = 0;
 
   readonly bodywork: Bodywork;
   readonly damage: Damage;
@@ -103,6 +127,14 @@ export class Vehicle {
    * `frameG` is the peak since a listener last set it to 0; `point` is where, in the world.
    */
   readonly crash = { speed: 0, peakG: 0, frameG: 0, point: new Vector3() };
+  private readonly isAwd: boolean;
+  private wasBoosting = false;
+  private prevGear = 1;
+  private recentThrottle = 0;
+  private recentBoost = 0;
+  private backfireCooldown = 0;
+  private wasAirborne = false;
+  private airPeakFallSpeed = 0;
   private pulse = 0;
   private eventPeak = 0;
   private entrySpeed = 0;
@@ -168,7 +200,8 @@ export class Vehicle {
       (i) => new Wheel(i, i < 2 ? front : rear, i < 2 ? frontCorner : rearCorner, spec.cgHeight),
     );
     this.tires = this.wheels.map((w) => w.tire);
-    this.bodywork = new Bodywork(spec.cgHeight);
+    this.isAwd = spec.drivetrain.drive === 'awd';
+    this.bodywork = new Bodywork(spec.cgHeight, spec.body);
     this.damage = new Damage(
       this.bodywork,
       this.wheels.map((w) => new Vector3(w.side * w.axle.halfTrack, w.hubY, w.axle.z)),
@@ -185,6 +218,30 @@ export class Vehicle {
 
   get speed() {
     return this.velocity.length();
+  }
+
+  get driveMode(): DriveMode {
+    return this._driveMode;
+  }
+
+  set driveMode(mode: DriveMode) {
+    this._driveMode = mode;
+    if (mode === 'pro') {
+      this.tcEnabled = false;
+      this.absEnabled = false;
+    } else {
+      this.tcEnabled = true;
+      this.absEnabled = true;
+    }
+  }
+
+  setDriveMode(mode: DriveMode) {
+    this.driveMode = mode;
+  }
+
+  /** Refill Nitro / Cyber-Boost reserve by `amount` (clamped to 0..1). */
+  addNitro(amount: number) {
+    this.nitro = clamp(this.nitro + amount, 0, 1);
   }
 
   /** Signed speed along the car's nose */
@@ -264,6 +321,22 @@ export class Vehicle {
     this.nearby.length = 0;
     this.drivetrain.reset();
     this.tc.factor = this.esc.throttle = 1;
+    this.nitro = 1;
+    this.boosting = false;
+    this.wasBoosting = false;
+    this.backfire = 0;
+    this.bovPulse = 0;
+    this.brakeHeat[0] = this.brakeHeat[1] = this.brakeHeat[2] = this.brakeHeat[3] = 0;
+    this.driftAngle = 0;
+    this.driftIntensity = 0;
+    this.airborneTime = 0;
+    this.lastLandingImpact = 0;
+    this.prevGear = 1;
+    this.recentThrottle = 0;
+    this.recentBoost = 0;
+    this.backfireCooldown = 0;
+    this.wasAirborne = false;
+    this.airPeakFallSpeed = 0;
   }
 
   /** Advance by a frame's worth of time in fixed 1 ms steps. */
@@ -328,6 +401,7 @@ export class Vehicle {
     const px = pos.x;
     const py = pos.y;
     const pz = pos.z;
+    let groundedCount = 0;
 
     for (let index = 0; index < 4; index++) {
       const wheel = wheels[index];
@@ -404,6 +478,7 @@ export class Vehicle {
       }
       wheel.load = load;
       wheel.onGround = load > 0;
+      if (load > 0) groundedCount++;
       wheel.surface = g.kind;
 
       const drop = clearance < axle.tire.radius ? clearance : axle.tire.radius;
@@ -506,6 +581,70 @@ export class Vehicle {
       torqueZ += nz * align;
     }
 
+    // --- Airtime, landing impact, drift telemetry & drift-mode yaw stabilization
+    if (this.lastLandingImpact > 0) {
+      this.lastLandingImpact *= Math.exp(-dt / 0.12);
+      if (this.lastLandingImpact < 0.05) this.lastLandingImpact = 0;
+    }
+    if (groundedCount === 0) {
+      this.airborneTime += dt;
+      const fall = -vel.y;
+      if (fall > this.airPeakFallSpeed) this.airPeakFallSpeed = fall;
+      this.wasAirborne = true;
+    } else {
+      if (this.wasAirborne) {
+        if (this.airborneTime > 0.12 && this.airPeakFallSpeed > 1.2) {
+          this.lastLandingImpact = this.airPeakFallSpeed;
+        }
+        this.wasAirborne = false;
+        this.airPeakFallSpeed = 0;
+      }
+      this.airborneTime = 0;
+    }
+
+    const horizSpeed = Math.sqrt(vbx * vbx + vbz * vbz);
+    const rawDriftAngle = horizSpeed > 2.5 && vbz > 1 ? Math.atan2(vbx, vbz) * smoothstep(2.5, 6, horizSpeed) : 0;
+    this.driftAngle = rawDriftAngle;
+    const absDrift = rawDriftAngle < 0 ? -rawDriftAngle : rawDriftAngle;
+    const targetDrift = groundedCount > 0 ? smoothstep(0.07, 0.38, absDrift) * smoothstep(4.5, 11, horizSpeed) : 0;
+    this.driftIntensity += (targetDrift - this.driftIntensity) * (1 - Math.exp(-dt / 0.05));
+    if (this.driftIntensity < 1e-4) this.driftIntensity = 0;
+
+    if (this._driveMode === 'drift' && this.tcEnabled && groundedCount >= 2 && vbz > 5 && absDrift > 0.16) {
+      const slipDir = vbx > 0 ? -1 : 1;
+      const spinIntoDrift = slipDir * angY;
+      const overAngle = smoothstep(0.24, 0.72, absDrift);
+      if (overAngle > 0 && spinIntoDrift > 0.3) {
+        torqueY -= slipDir * (spinIntoDrift - 0.3) * overAngle * this.yawInertia * 3.8;
+      }
+      if (absDrift > 0.75) {
+        torqueY -= slipDir * (absDrift - 0.75) * this.yawInertia * 5.5;
+      }
+    }
+
+    // --- Nitro Overdrive
+    const nitroReq = controls.nitro ?? 0;
+    const canBoost =
+      nitroReq > 0.1 &&
+      this.nitro > (this.boosting ? 0.005 : 0.02) &&
+      vbz > -2 &&
+      !this.damage.immobilised;
+    this.boosting = canBoost;
+    if (canBoost) {
+      const nextNitro = this.nitro - 0.28 * dt;
+      this.nitro = nextNitro > 0 ? nextNitro : 0;
+      if (!this.wasBoosting && this.backfire < 0.95) this.backfire = 0.95;
+      const maxBoostSpeed = spec.topSpeed ? spec.topSpeed * 1.18 : 110;
+      const speedScale = clamp((maxBoostSpeed - vbz) / 14, 0, 1);
+      const groundFactor = groundedCount > 0 ? 0.65 + 0.35 * (groundedCount * 0.25) : 0.35;
+      forceZ += spec.mass * 4.2 * speedScale * groundFactor;
+    } else {
+      const nextNitro = this.nitro + 0.045 * dt;
+      this.nitro = nextNitro < 1 ? nextNitro : 1;
+    }
+    this.wasBoosting = canBoost;
+    this.drivetrain.engine.overdrive = canBoost ? 1.45 : 1;
+
     // --- Brakes, engine and drivetrain
     const braking = controls.brake > 0.02;
     const absVbz = vbz < 0 ? -vbz : vbz;
@@ -519,25 +658,31 @@ export class Vehicle {
     pack[3] = Math.atan2(vbx, absVbz);
     pack[4] = (wheels[0].steerAngle + wheels[1].steerAngle) * 0.5;
     pack[5] = spec.front.z - spec.rear.z;
-    this.esc.updatePacked(this.tcEnabled, pack);
+    this.esc.updatePacked(this.tcEnabled, pack, this._driveMode);
 
     const brakeTorque = this._brakeTorque;
     const before = this._before;
     const ws = this.wheelSpeeds;
+    const brakeHeat = this.brakeHeat;
     for (let i = 0; i < 4; i++) {
       const dmg = this.damage.wheels[i];
       const axle = wheels[i].axle;
-      brakeTorque[i] =
-        (dmg.lost ? 40 : dmg.rub) +
-        this.esc.brakes[i] +
+      const driverBrake =
         controls.brake * axle.brakeTorque * this.abs.pressure[i] +
         controls.handbrake * axle.handbrakeTorque;
+      brakeTorque[i] = (dmg.lost ? 40 : dmg.rub) + this.esc.brakes[i] + driverBrake;
+      const wAbs = ws[i] < 0 ? -ws[i] : ws[i];
+      const heatIn = (driverBrake * wAbs) / (axle.brakeTorque * 85);
+      const cool = (0.06 + 0.008 * absVbz) * brakeHeat[i];
+      brakeHeat[i] = clamp(brakeHeat[i] + (0.85 * heatIn - cool) * dt, 0, 1);
       before[i] = ws[i];
     }
     const engineSpeedBefore = this.drivetrain.engine.omega;
-    const governor = spec.topSpeed ? clamp((spec.topSpeed + 1 - vbz) / 1.5, 0, 1) : 1;
-    this.tc.updatePacked(this.tcEnabled, this.tires, pack);
-    const throttle = controls.throttle * governor * this.esc.throttle * this.tc.factor;
+    const topLimit = spec.topSpeed ? spec.topSpeed * (canBoost ? 1.18 : 1) : 0;
+    const governor = topLimit > 0 ? clamp((topLimit + 1 - vbz) / 1.5, 0, 1) : 1;
+    this.tc.updatePacked(this.tcEnabled, this.tires, pack, this._driveMode, this.isAwd);
+    const throttleReq = canBoost && controls.throttle < 0.92 ? 0.92 : controls.throttle;
+    const throttle = throttleReq * governor * this.esc.throttle * this.tc.factor;
     pack[0] = this.drivetrain.engine.charge;
     pack[1] = dt;
     this.damage.updatePacked(pack);
@@ -545,6 +690,49 @@ export class Vehicle {
     pack[0] = throttle;
     pack[1] = dt;
     this.drivetrain.updatePacked(pack, ws, this.wheelInertias, roadTorque, brakeTorque);
+
+    // --- Exhaust backfire & turbo blow-off valve telemetry
+    if (this.backfire > 0) {
+      this.backfire *= Math.exp(-dt / 0.09);
+      if (this.backfire < 1e-4) this.backfire = 0;
+    }
+    if (this.bovPulse > 0) {
+      this.bovPulse *= Math.exp(-dt / 0.14);
+      if (this.bovPulse < 1e-4) this.bovPulse = 0;
+    }
+    if (this.backfireCooldown > 0) this.backfireCooldown -= dt;
+
+    const curGear = this.drivetrain.gear;
+    const rpm = this.drivetrain.engine.omega * RPM;
+    const curBoost = this.drivetrain.engine.boost;
+    if (curGear > this.prevGear && this.prevGear >= 1 && rpm > spec.engine.redlineRpm * 0.6) {
+      if (this.backfire < 0.9) this.backfire = 0.9;
+      if (spec.engine.turbo && this.recentBoost > 0.65) {
+        const bp = clamp((this.recentBoost - 0.45) * 1.6, 0.35, 0.9);
+        if (this.bovPulse < bp) this.bovPulse = bp;
+      }
+    } else if (curGear < this.prevGear && curGear >= 1 && rpm > spec.engine.redlineRpm * 0.56) {
+      if (this.backfire < 0.72) this.backfire = 0.72;
+    }
+
+    if (this.recentThrottle > 0.6 && controls.throttle < 0.16) {
+      if (rpm > 4500 && this.backfireCooldown <= 0) {
+        if (this.backfire < 0.88) this.backfire = 0.88;
+        this.backfireCooldown = 0.28;
+      }
+      if (spec.engine.turbo && this.recentBoost > 0.58) {
+        const bp = clamp((this.recentBoost - 0.4) * 1.65, 0.4, 1);
+        if (this.bovPulse < bp) this.bovPulse = bp;
+        this.recentBoost = 0;
+      }
+      this.recentThrottle = controls.throttle;
+    } else {
+      const decayedT = this.recentThrottle - 3.5 * dt;
+      this.recentThrottle = controls.throttle > decayedT ? controls.throttle : (decayedT > 0 ? decayedT : 0);
+    }
+    const decayedB = this.recentBoost - 2.5 * dt;
+    this.recentBoost = curBoost > decayedB ? curBoost : (decayedB > 0 ? decayedB : 0);
+    this.prevGear = curGear;
 
     // Spinning up parts pushes back on the body: wheels pitch it, the crankshaft rocks it.
     const invDt = 1 / dt;
@@ -878,7 +1066,8 @@ export class Vehicle {
     const dt = this._pack[3];
     if (this.sinceSearch-- <= 0) {
       this.sinceSearch = 20;
-      this.obstacles.nearInto(this.position.x, this.position.z, 4, this.nearby);
+      const searchRange = this.spec.body ? 4.8 : 4;
+      this.obstacles.nearInto(this.position.x, this.position.z, searchRange, this.nearby);
     }
 
     const { bodywork, position } = this;
@@ -1148,6 +1337,12 @@ export class Vehicle {
     this.crash.frameG = 0;
     this.sinceContact = 1;
     this.sinceSearch = 0;
+    this.brakeHeat[0] = this.brakeHeat[1] = this.brakeHeat[2] = this.brakeHeat[3] = 0;
+    this.backfire = 0;
+    this.bovPulse = 0;
+    this.lastLandingImpact = 0;
+    this.boosting = false;
+    this.wasBoosting = false;
 
     const normal = this._colNormal;
     const away = this._hub;

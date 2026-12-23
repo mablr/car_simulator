@@ -65,12 +65,25 @@ export interface AxleSpec {
   handbrakeTorque: number;
 }
 
+export interface BodySpec {
+  scaleX: number;
+  scaleY: number;
+  scaleZFront: number;
+  scaleZRear: number;
+  /** Minimum underside height above road, m */
+  floorY: number;
+  /** Crush strength multiplier relative to the aluminium A110 */
+  strengthScale: number;
+}
+
 export interface CarSpec {
   /** Kerb mass plus driver */
   mass: number;
   cgHeight: number;
   /** Sprung-body inertia about pitch (x), yaw (y), roll (z) */
   inertia: { x: number; y: number; z: number };
+  /** Optional crush-shell dimensions (defaults to Alpine A110 when omitted) */
+  body?: BodySpec;
   front: AxleSpec;
   rear: AxleSpec;
   steering: { maxAngle: number };
@@ -101,6 +114,12 @@ export interface CarSpec {
     transverse?: boolean;
   };
   drivetrain: {
+    /** Driven axles: rear-wheel drive (default) or torque-splitting all-wheel drive */
+    drive?: 'rwd' | 'awd';
+    /** Share of axle torque routed to the front axle when `drive === 'awd'` (default 0.4) */
+    frontSplit?: number;
+    /** Center differential preload torque when `drive === 'awd'`, Nm */
+    centerPreload?: number;
     gears: number[];
     reverse: number;
     finalDrive: number;
@@ -243,3 +262,190 @@ export const ALPINE_A110: CarSpec = {
     lsdRampCoast: 0.06,
   },
 };
+
+/**
+ * Lamborghini Urus Performante Cyber-SUV (2077), 666 PS / 850 Nm 4.0L Twin-Turbo V8, AWD.
+ *
+ * 2,150 kg kerb+driver, 3.00 m wheelbase, wide muscular track, 23" staggered performance tyres,
+ * 8-speed lightning dual-clutch/ZF transmission, 38/62 rear-biased Torsen AWD, compliant long-travel
+ * suspension built to devour Copacabana kerbs and cyber stunt-ramp landings.
+ */
+export const URUS_2077: CarSpec = {
+  mass: 2150,
+  cgHeight: 0.63,
+  inertia: { x: 3400, y: 3750, z: 860 },
+  body: {
+    scaleX: 1.13,
+    scaleY: 1.3,
+    scaleZFront: 1.14,
+    scaleZRear: 1.24,
+    floorY: 0.33,
+    strengthScale: 1.65,
+  },
+  front: {
+    z: 1.52,
+    halfTrack: 0.86,
+    unsprungMass: 48,
+    wheelInertia: 1.75,
+    suspension: {
+      springRate: 48000,
+      bumpSlow: 3400,
+      bumpFast: 1350,
+      reboundSlow: 5200,
+      reboundFast: 2100,
+      kneeVelocity: 0.14,
+      antiRollRate: 32000,
+      bumpTravel: 0.135,
+      droopTravel: 0.125,
+      rollCentreHeight: 0.13,
+      antiPitch: 0.1,
+      camber: -1.1 * deg,
+      camberGain: -0.45,
+    },
+    tire: {
+      radius: 0.372,
+      rimRadius: 0.292,
+      width: 0.285,
+      verticalStiffness: 285000,
+      verticalDamping: 650,
+      muX: 1.32,
+      muY: 1.12,
+      nominalLoad: 5200,
+      loadSensitivity: 0.08,
+      peakSlipX: 0.11,
+      peakSlipY: 0.145,
+      shape: 1.42,
+      relaxationX: 0.22,
+      relaxationY: 0.42,
+      rollingResistance: 0.013,
+      pneumaticTrail: 0.036,
+    },
+    brakeTorque: 4200,
+    handbrakeTorque: 0,
+  },
+  rear: {
+    z: -1.48,
+    halfTrack: 0.87,
+    unsprungMass: 50,
+    wheelInertia: 1.95,
+    suspension: {
+      springRate: 52000,
+      bumpSlow: 3700,
+      bumpFast: 1450,
+      reboundSlow: 5600,
+      reboundFast: 2300,
+      kneeVelocity: 0.14,
+      antiRollRate: 22000,
+      bumpTravel: 0.135,
+      droopTravel: 0.125,
+      rollCentreHeight: 0.16,
+      antiPitch: -0.1,
+      camber: -1.5 * deg,
+      camberGain: -0.4,
+    },
+    tire: {
+      radius: 0.376,
+      rimRadius: 0.292,
+      width: 0.325,
+      verticalStiffness: 300000,
+      verticalDamping: 650,
+      muX: 1.35,
+      muY: 1.16,
+      nominalLoad: 5350,
+      loadSensitivity: 0.075,
+      peakSlipX: 0.11,
+      peakSlipY: 0.14,
+      shape: 1.42,
+      relaxationX: 0.22,
+      relaxationY: 0.44,
+      rollingResistance: 0.013,
+      pneumaticTrail: 0.038,
+    },
+    brakeTorque: 3000,
+    handbrakeTorque: 3800,
+  },
+  steering: { maxAngle: 35 * deg },
+  topSpeed: 85,
+  aero: { dragArea: 0.94, liftAreaFront: -0.06, liftAreaRear: -0.12, height: 0.72 },
+  engine: {
+    torqueCurve: [
+      [0, 260],
+      [800, 420],
+      [1400, 680],
+      [1800, 850],
+      [4500, 850],
+      [5500, 850],
+      [6000, 780],
+      [6500, 710],
+      [6800, 650],
+      [7400, 380],
+    ],
+    idleRpm: 800,
+    redlineRpm: 6800,
+    limiterRpm: 7000,
+    inertia: 0.24,
+    frictionBase: 32,
+    frictionPerRpm: 0.011,
+    response: 0.045,
+    turbo: { offBoost: 0.72, lag: 0.16 },
+    transverse: false,
+  },
+  drivetrain: {
+    drive: 'awd',
+    frontSplit: 0.38,
+    centerPreload: 55,
+    gears: [4.45, 2.95, 2.1, 1.62, 1.28, 1.02, 0.84, 0.68],
+    reverse: -3.5,
+    finalDrive: 3.25,
+    efficiency: 0.9,
+    clutchCapacity: 1350,
+    shiftTime: 0.08,
+    dualClutch: true,
+    lsdPreload: 65,
+    lsdRampPower: 0.28,
+    lsdRampCoast: 0.14,
+  },
+};
+
+export type CarId = 'alpine' | 'urus';
+
+export interface CarCatalogEntry {
+  id: CarId;
+  name: string;
+  subtitle: string;
+  spec: CarSpec;
+  drivetrain: string;
+  power: string;
+  weight: string;
+  audioProfile: 'alpine' | 'v8';
+}
+
+export const CAR_CATALOG: readonly CarCatalogEntry[] = [
+  {
+    id: 'alpine',
+    name: 'Alpine A110-2077',
+    subtitle: 'Mid-Engine Drift Coupe',
+    spec: ALPINE_A110,
+    drivetrain: 'RWD',
+    power: '252 PS',
+    weight: '1,103 kg',
+    audioProfile: 'alpine',
+  },
+  {
+    id: 'urus',
+    name: 'Lamborghini Urus-2077',
+    subtitle: 'Twin-Turbo V8 Cyber-SUV',
+    spec: URUS_2077,
+    drivetrain: 'AWD',
+    power: '666 PS',
+    weight: '2,150 kg',
+    audioProfile: 'v8',
+  },
+];
+
+export function getCarEntry(id: CarId): CarCatalogEntry {
+  for (let i = 0; i < CAR_CATALOG.length; i++) {
+    if (CAR_CATALOG[i].id === id) return CAR_CATALOG[i];
+  }
+  return CAR_CATALOG[0];
+}

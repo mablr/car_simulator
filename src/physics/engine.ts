@@ -14,6 +14,8 @@ export class Engine {
   limiting = false;
   /** Share of combustion torque available: 1 healthy, 0 dead (set by damage) */
   health = 1;
+  /** Crank torque multiplier from Nitro Overdrive (1 = normal, >1 = boosting) */
+  overdrive = 1;
 
   private readonly curveRpm: Float64Array;
   private readonly curveTorque: Float64Array;
@@ -67,7 +69,7 @@ export class Engine {
     // The butterfly valve chokes less at low rpm, so small openings give more torque there.
     const load = 1 - Math.pow(1 - clamp(throttle, 0, 1), 1 + 0.8 * clamp(1 - rpm * this.invRedline, 0, 1));
     const friction = this.frictionTorque(rpm);
-    const gross = this.fullThrottleTorque(rpm) + friction;
+    const gross = this.fullThrottleTorque(rpm) * this.overdrive + friction;
 
     // Idle valve: feed in friction torque plus a proportional correction.
     const health = this.health > 0.1 ? this.health : 0.1;
@@ -104,7 +106,7 @@ export class Engine {
 
     const load = 1 - Math.pow(1 - clamp(throttle, 0, 1), 1 + 0.8 * clamp(1 - rpm * this.invRedline, 0, 1));
     const friction = s.frictionBase + s.frictionPerRpm * (rpm > 0 ? rpm : 0);
-    const gross = this.fullThrottleTorque(rpm) + friction;
+    const gross = this.fullThrottleTorque(rpm) * this.overdrive + friction;
 
     const health = this.health > 0.1 ? this.health : 0.1;
     const idle = clamp((friction + (s.idleRpm - rpm) * 0.5) / (gross * health), 0, 1);

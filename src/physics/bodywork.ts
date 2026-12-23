@@ -1,4 +1,5 @@
 import { Vector3 } from 'three';
+import type { BodySpec } from './carSpec';
 
 /** A point on the body surface that can be pushed in for good. Car axes, relative to the CG. */
 export interface CrushNode {
@@ -47,15 +48,36 @@ export class Bodywork {
   maxZ = 0;
   private boundsVersion = -1;
 
-  constructor(cgHeight: number) {
+  constructor(cgHeight: number, body?: BodySpec) {
+    const sx = body ? body.scaleX : 1;
+    const sy = body ? body.scaleY : 1;
+    const szF = body ? body.scaleZFront : 1;
+    const szR = body ? body.scaleZRear : 1;
+    const floorY = body ? body.floorY : 0;
+    const str = body ? body.strengthScale : 1;
+    const noseThresh = 1.9 * szF;
+    const tailThresh = -1.6 * szR;
+    const widthThresh = 0.45 * sx;
+
     const add = (x: number, y: number, z: number, strength: number, hardening: number, solidAt: number, underside = false, core = false) => {
-      const node: CrushNode = { rest: new Vector3(x, y - cgHeight, z), offset: new Vector3(), strength, hardening, solidAt, underside, core };
+      const px = body ? x * sx : x;
+      const py = body ? Math.max(y * sy, floorY) : y;
+      const pz = body ? z * (z >= 0 ? szF : szR) : z;
+      const node: CrushNode = {
+        rest: new Vector3(px, py - cgHeight, pz),
+        offset: new Vector3(),
+        strength: body ? strength * str : strength,
+        hardening: body ? hardening * str : hardening,
+        solidAt,
+        underside,
+        core,
+      };
       this.nodes.push(node);
       if (underside) this.undersideNodes.push(node);
       if (!core) {
         this.shellNodes.push(node);
-        if (z > 1.9 && Math.abs(x) < 0.45) this.noseNodes.push(node);
-        if (z < -1.6 && Math.abs(x) < 0.45) this.tailNodes.push(node);
+        if (pz > noseThresh && Math.abs(px) < widthThresh) this.noseNodes.push(node);
+        if (pz < tailThresh && Math.abs(px) < widthThresh) this.tailNodes.push(node);
       }
     };
 
