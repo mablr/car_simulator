@@ -10,17 +10,21 @@ type VillageBuilding = Building & { s: VillageStyle };
 const STYLES = new Set<string>(['village', 'shop', 'rubble', 'villa', 'shed', 'church', 'hall', 'wall'] satisfies VillageStyle[]);
 export const isVillage = (b: Building): b is VillageBuilding => STYLES.has(b.s);
 
-const RENDERS = ['#efe4cc', '#e6d3ae', '#dcc096', '#e8c9ad', '#d9a585', '#f1ece0', '#cfc3ae', '#e2b98f', '#c9ad8a', '#eadbc0'];
+/** Cool-neutral Night City architectural tint multipliers so dark brutalist render keeps subtle block-to-block variation. */
+const RENDERS = ['#ced8e8', '#c0ccde', '#d8dde6', '#c2d2e0', '#d2c9dc', '#c6d0dc', '#d4d0cc', '#bcc8da', '#cad4de', '#d6dae4'];
 const COVER: Record<Roof, CityMaterial> = { canal: 'canal', slate: 'slate', metal: 'zinc', gravel: 'render' };
 const WHITE = new THREE.Color(1, 1, 1);
-const CLAY = new THREE.Color(0xb5694a);
-const STONE = new THREE.Color(0xd8ccb4);
+const CLAY = new THREE.Color(0x5a4c50);
+const STONE = new THREE.Color(0x7c8698);
+const CYBER_WALL_NEUTRAL = new THREE.Color(0xc4d0e2);
+const CYBER_ROOF_NEUTRAL = new THREE.Color(0x6e788a);
 
 /** A house on a slope: its doors follow the street, its windows line up under the eaves. */
 export function addVillageBuilding(m: Mesher, b: VillageBuilding, ground: CityGround) {
   const random = randomFrom(b.p[0][0] * 3.1 + b.p[0][1]);
   const tint = new THREE.Color(b.c ?? (b.s === 'rubble' || b.s === 'church' || b.s === 'wall' || b.s === 'hall' ? '#ffffff' : RENDERS[Math.floor(random() * RENDERS.length)]));
-  const roofColor = b.rc ? new THREE.Color(b.rc) : WHITE;
+  if (b.c) tint.lerp(CYBER_WALL_NEUTRAL, 0.58);
+  const roofColor = b.rc ? new THREE.Color(b.rc).lerp(CYBER_ROOF_NEUTRAL, 0.55) : WHITE;
   const paint = Math.floor(random() * PAINTS.length);
   const bare: CityMaterial = b.s === 'rubble' || b.s === 'church' || b.s === 'wall' ? 'rubble' : b.s === 'shed' ? 'shed' : b.s === 'hall' ? 'stone' : 'render';
   const stone = b.s === 'rubble';

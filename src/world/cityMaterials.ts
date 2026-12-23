@@ -1,9 +1,9 @@
 import * as THREE from 'three';
-import { enhanceWaterMaterial } from '../render/shaders';
+import { enhanceRoadMaterial, enhanceWaterMaterial } from '../render/shaders';
 import { drawn } from '../render/texture';
 import { noiseTexture } from './kit';
-import { ashlar, GLASS, IRON, Painter, pick, sash } from './painter';
-import { villageMaterials } from './villageMaterials';
+import { IRON, Painter } from './painter';
+import { CYBER_GLASS, cyberConcrete, cyberSash, EmissivePainter, makeRng, pickRng, pickWindowColor, villageMaterials } from './villageMaterials';
 
 /** Everything here is drawn at start-up; no image files are used. */
 export const BAY = 2.6;
@@ -14,170 +14,264 @@ export const VARIANTS = 4;
 export const LANCET = { width: 4, height: 9 };
 
 function railing(p: Painter, x: number, y: number, w: number, h: number) {
-  p.rect(x, y + h - 0.05, w, 0.05, IRON, 0.5, 1);
-  p.rect(x, y + 0.03, w, 0.04, IRON, 0.5, 1);
-  for (let u = 0.03; u < w; u += 0.11) p.rect(x + u, y, 0.03, h, IRON, 0.5, 1);
-  for (let u = 0.03; u < w - 0.1; u += 0.22) p.shape(IRON, 0.5, 1, (c) => c.arc(x + u + 0.11, y + h * 0.5, 0.075, 0, 7));
+  p.rect(x, y + h - 0.05, w, 0.05, '#2b3444', 0.36, 1);
+  p.rect(x, y + 0.03, w, 0.04, '#2b3444', 0.36, 1);
+  for (let u = 0.03; u < w; u += 0.12) p.rect(x + u, y, 0.028, h, IRON, 0.38, 1);
+  for (let u = 0.03; u < w - 0.1; u += 0.24) p.shape('#242b38', 0.4, 1, (c) => c.arc(x + u + 0.12, y + h * 0.5, 0.07, 0, 7));
 }
 
 function upper(style: 'haussmann' | 'old' | 'civic') {
+  const rng = makeRng(style === 'haussmann' ? 1001 : style === 'old' ? 2002 : 3003);
   const p = new Painter(BAY * VARIANTS, FLOOR * VARIANTS);
-  if (style === 'old') p.rect(0, 0, p.width, p.height, '#ece6d8', 0.95, 0.7);
-  else ashlar(p, FLOOR / 9, 0.9);
+  const em = new EmissivePainter(BAY * VARIANTS, FLOOR * VARIANTS);
+  if (style === 'old') {
+    cyberConcrete(p, FLOOR / 6, 1.3, 76, rng);
+  } else if (style === 'civic') {
+    cyberConcrete(p, FLOOR / 8, 1.15, 84, rng);
+  } else {
+    cyberConcrete(p, FLOOR / 9, 0.95, 78, rng);
+  }
   for (let j = 0; j < VARIANTS; j++) {
     for (let i = 0; i < VARIANTS; i++) {
       const cx = (i + 0.5) * BAY;
       const y = j * FLOOR;
+      // ~50% balanced Night City lit pattern across all 16 bay/floor cells
+      const lit = ((i * 5 + j * 3 + (style === 'old' ? 2 : style === 'civic' ? 1 : 0)) % 11) < 6;
       if (style === 'haussmann') {
-        p.rect(cx - 0.79, y + 0.32, 1.58, 2.5, '#f6efe0', 0.9, 0.85);
-        p.rect(cx - 0.9, y + 2.72, 1.8, 0.14, '#f8f2e4', 0.9, 1);
-        p.rect(cx - 0.9, y + 2.66, 1.8, 0.06, '#b8ae99', 0.9, 0.5);
-        sash(p, cx - 0.6, y + 0.32, 1.2, 2.25, 4);
-        railing(p, cx - 0.68, y + 0.32, 1.36, 0.85);
-        p.rect(0 + i * BAY, y, BAY, 0.1, '#faf4e6', 0.9, 0.95);
+        p.rect(cx - 0.82, y + 0.3, 1.64, 2.54, '#545e72', 0.62, 0.86);
+        p.rect(cx - 0.92, y + 2.74, 1.84, 0.14, '#626e84', 0.52, 1);
+        p.rect(cx - 0.92, y + 2.68, 1.84, 0.06, '#232a36', 0.82, 0.45);
+        cyberSash(p, em, cx - 0.64, y + 0.34, 1.28, 2.26, 4, lit, rng, 'residential', '#252d3c');
+        railing(p, cx - 0.7, y + 0.34, 1.4, 0.84);
+        p.rect(i * BAY, y, BAY, 0.11, '#5d687e', 0.58, 0.95);
+        // Subtle architectural accent light bar under select penthouse sills
+        if (j === VARIANTS - 1 && i % 2 === 0) {
+          em.rect(cx - 0.88, y + 2.86, 1.76, 0.045, i === 0 ? '#00e8ff' : '#ff3898', 0.72);
+        }
       } else if (style === 'old') {
-        const w = 1.05;
-        const shut = Math.random() < 0.14;
-        p.rect(cx - w / 2 - 0.1, y + 0.7, w + 0.2, 1.95, '#f4efe3', 0.92, 0.85);
-        sash(p, cx - w / 2, y + 0.75, w, 1.8, 3);
-        railing(p, cx - w / 2, y + 0.75, w, 0.45);
-        const paint = pick(['#e6e5df', '#d9dad6', '#cfd2cf', '#e6e5df']);
+        const w = 1.1;
+        const shut = !lit && rng() < 0.14;
+        p.rect(cx - w / 2 - 0.11, y + 0.68, w + 0.22, 1.98, '#525b6e', 0.68, 0.85);
+        cyberSash(p, em, cx - w / 2, y + 0.74, w, 1.82, 3, !shut && lit, rng, 'residential', '#262e3d');
+        railing(p, cx - w / 2, y + 0.74, w, 0.45);
+        const shutterCol = pickRng(['#364052', '#2f3848', '#3c4354', '#2c3645'], rng);
         for (const side of [-1, 1]) {
-          const sx = shut ? cx + (side < 0 ? -w / 2 : 0) : cx + side * (w / 2 + 0.27) - 0.26;
-          p.rect(sx, y + 0.73, 0.52, 1.84, paint, 0.75, 0.95);
-          for (let k = 0.08; k < 1.75; k += 0.07) p.rect(sx + 0.06, y + 0.73 + k, 0.4, 0.02, '#a8a9a3', 0.8, 0.75);
+          const sx = shut ? cx + (side < 0 ? -w / 2 : 0) : cx + side * (w / 2 + 0.28) - 0.26;
+          p.rect(sx, y + 0.72, 0.52, 1.86, shutterCol, 0.48, 0.95);
+          for (let k = 0.08; k < 1.76; k += 0.075) p.rect(sx + 0.06, y + 0.72 + k, 0.4, 0.02, '#1f2532', 0.65, 0.72);
         }
       } else {
-        p.rect(cx - 0.95, y + 0.4, 1.9, 2.35, '#f7f0e0', 0.9, 0.9);
-        sash(p, cx - 0.65, y + 0.45, 1.3, 2.1, 4);
-        p.rect(cx - 1.05, y + 2.66, 2.1, 0.18, '#fbf5e7', 0.9, 1);
-        p.rect(cx - 1.05, y + 2.6, 2.1, 0.06, '#aca28d', 0.9, 0.45);
-        p.rect(cx - 1.0, y + 0.3, 2.0, 0.12, '#fbf5e7', 0.9, 1);
+        // Sleek corporate/hotel cyber-monolith facade (e.g. Copacabana Palace & landmarks)
+        p.rect(cx - 0.96, y + 0.38, 1.92, 2.38, '#5a6478', 0.56, 0.9);
+        cyberSash(p, em, cx - 0.7, y + 0.44, 1.4, 2.12, 4, lit, rng, 'corporate', '#273142');
+        p.rect(cx - 1.06, y + 2.68, 2.12, 0.18, '#69758c', 0.48, 1);
+        p.rect(cx - 1.06, y + 2.62, 2.12, 0.06, '#232a36', 0.82, 0.42);
+        p.rect(cx - 1.02, y + 0.28, 2.04, 0.12, '#647086', 0.52, 1);
+        if (i === 1 && j % 2 === 0) {
+          em.rect(cx - 0.98, y + 2.82, 1.96, 0.04, '#00e8ff', 0.6);
+        }
       }
     }
   }
-  p.grain(14);
-  return p.material();
+  p.grain(10);
+  return p.material({
+    emissive: 0xffffff,
+    emissiveMap: em.texture(),
+    emissiveIntensity: style === 'civic' ? 1.85 : 1.72,
+  });
 }
 
 function street(style: 'shops' | 'old' | 'civic') {
+  const rng = makeRng(style === 'shops' ? 4010 : style === 'old' ? 4020 : 4030);
   const p = new Painter(BAY * VARIANTS, GROUND_FLOOR);
-  ashlar(p, GROUND_FLOOR / 10, 1.1, '#bfb49d');
-  const paints = ['#1f2c3a', '#5b1e22', '#22372c', '#1b1c1e', '#6b4a2a', '#2f5560', '#e4dfd2'];
+  const em = new EmissivePainter(BAY * VARIANTS, GROUND_FLOOR);
+  cyberConcrete(p, GROUND_FLOOR / 10, 1.1, 74, rng);
+  const claddings = ['#232c3d', '#342236', '#1e323c', '#252936', '#2c253a', '#1d3438'];
+  const signColors = ['#00f0ff', '#ff2a78', '#fcee0a', '#ff741a'];
+  const interiorColors = ['#ffbe55', '#00e8ff', '#ff4ca6', '#ffd27a'];
   for (let i = 0; i < VARIANTS; i++) {
     const x = i * BAY;
     const cx = x + BAY / 2;
     if (style === 'shops') {
-      const paint = paints[(i * 3 + 1) % paints.length];
-      p.rect(x + 0.12, 0, BAY - 0.24, 3.55, paint, 0.45, 0.95);
-      p.rect(x + 0.12, 2.95, BAY - 0.24, 0.6, paint, 0.45, 1);
-      p.rect(x + 0.4, 3.18, BAY - 1.0 - Math.random() * 0.5, 0.14, paint === '#e4dfd2' ? '#6b1f1f' : '#d9c896', 0.5, 1);
+      const clad = claddings[(i * 3 + 1) % claddings.length];
+      const signCol = signColors[i % signColors.length];
+      const intCol = interiorColors[i % interiorColors.length];
+      p.rect(x + 0.1, 0, BAY - 0.2, 3.6, clad, 0.34, 0.95);
+      p.rect(x + 0.1, 2.94, BAY - 0.2, 0.66, '#141a28', 0.26, 1);
+      // Glowing Cyberpunk neon storefront sign fascia
+      em.rect(x + 0.14, 2.98, BAY - 0.28, 0.56, signCol, 0.24);
+      em.rect(x + 0.14, 2.96, BAY - 0.28, 0.06, signCol, 1);
+      em.rect(x + 0.14, 3.50, BAY - 0.28, 0.045, signCol, 0.9);
+      for (let u = 0.26; u < BAY - 0.34; u += 0.16) {
+        if (rng() < 0.82) {
+          const gh = 0.16 + rng() * 0.18;
+          em.rect(x + u, 3.08 + (0.34 - gh) * 0.5, 0.10, gh, signCol, 0.98);
+        }
+      }
       const door = i === 2;
-      p.rect(x + 0.32, door ? 0.05 : 0.65, BAY - 0.64, door ? 2.75 : 2.15, pick(GLASS), 0.06, 0.3);
-      for (const u of door ? [0.9, 1.7] : [0.95, 1.6]) p.rect(x + u, 0.3, 0.05, 2.5, paint, 0.45, 0.8);
-      if (!door) for (let k = 0; k < 6; k++) p.rect(x + 0.4 + k * 0.3, 0.68, 0.16, 0.3 + Math.random() * 0.7, pick(['#8a7a5c', '#a05a42', '#c9c2ae', '#59685a']), 0.3, 0.3);
-      p.rect(x + 0.12, 3.55, BAY - 0.24, 0.1, '#f4eddc', 0.9, 1);
+      const wy = door ? 0.06 : 0.62;
+      const wh = door ? 2.74 : 2.18;
+      p.rect(x + 0.28, wy, BAY - 0.56, wh, '#142030', 0.06, 0.28);
+      em.gradRect(x + 0.30, wy + 0.04, BAY - 0.60, wh - 0.08, '#1a1428', intCol, 0.88);
+      em.rect(x + 0.30, wy + wh - 0.12, BAY - 0.60, 0.08, '#ffffff', 0.82);
+      em.rect(x + 0.30, wy + 0.04, 0.045, wh - 0.08, signCol, 0.85);
+      em.rect(x + BAY - 0.345, wy + 0.04, 0.045, wh - 0.08, signCol, 0.85);
+      for (const u of door ? [0.9, 1.7] : [0.95, 1.6]) {
+        p.rect(x + u, 0.28, 0.05, 2.52, '#222a3a', 0.36, 0.8);
+        em.rect(x + u, 0.28, 0.05, 2.52, '#000000', 0.88);
+      }
+      if (!door) {
+        for (let k = 0; k < 5; k++) {
+          em.rect(x + 0.42 + k * 0.36, 0.66, 0.18, 0.35 + rng() * 0.65, '#000000', 0.52);
+        }
+      }
+      p.rect(x + 0.1, 3.6, BAY - 0.2, 0.1, '#58647a', 0.52, 1);
     } else if (style === 'old') {
       if (i === 1) {
-        p.arch(cx - 0.85, 0, 1.7, 3.3, 0.45, '#f5eedd', 0.9, 0.9);
-        p.arch(cx - 0.68, 0, 1.36, 3.1, 0.4, pick(['#24392f', '#2b2420', '#5a2023']), 0.4, 0.35);
-        p.rect(cx - 0.02, 0, 0.04, 2.9, '#0f1312', 0.6, 0.1);
-        for (const u of [-0.52, 0.16]) for (const v of [0.35, 1.55]) p.rect(cx + u, v, 0.36, 0.9, 'rgb(255 255 255 / 0.08)', 0.4, 0.55);
+        p.arch(cx - 0.85, 0, 1.7, 3.3, 0.45, '#545e72', 0.65, 0.9);
+        p.arch(cx - 0.68, 0, 1.36, 3.1, 0.4, '#242d3d', 0.38, 0.35);
+        p.rect(cx - 0.02, 0, 0.04, 2.9, '#12161f', 0.55, 0.1);
+        for (const u of [-0.52, 0.16]) {
+          for (const v of [0.35, 1.55]) {
+            p.rect(cx + u, v, 0.36, 0.9, '#2e3a4d', 0.35, 0.55);
+          }
+        }
+        // Subtle cyber security light over entry arch
+        em.rect(cx - 0.48, 3.16, 0.96, 0.07, '#00e8ff', 0.92);
       } else {
-        p.rect(cx - 0.72, 0.95, 1.44, 2.1, '#f5eedd', 0.9, 0.9);
-        sash(p, cx - 0.58, 1.05, 1.16, 1.9, 3);
-        for (let u = -0.5; u < 0.55; u += 0.14) p.rect(cx + u, 1.05, 0.03, 1.9, IRON, 0.5, 1);
+        const lit = i !== 0;
+        p.rect(cx - 0.74, 0.92, 1.48, 2.14, '#545e72', 0.65, 0.9);
+        cyberSash(p, em, cx - 0.6, 1.02, 1.2, 1.92, 3, lit, rng, 'residential', '#252d3c');
+        for (let u = -0.5; u < 0.55; u += 0.15) p.rect(cx + u, 1.02, 0.028, 1.92, IRON, 0.36, 1);
       }
     } else {
-      p.arch(cx - 1.0, 0.5, 2.0, 3.3, 1.0, '#f8f1e1', 0.9, 1);
-      p.arch(cx - 0.78, 0.55, 1.56, 3.0, 0.78, '#e7e6df', 0.6, 0.35);
-      for (const u of [-0.7, 0.05]) p.rect(cx + u, 0.6, 0.65, 1.95, pick(GLASS), 0.08, 0.2);
-      p.arch(cx - 0.68, 2.65, 1.36, 0.78, 0.68, pick(GLASS), 0.08, 0.2);
-      p.rect(cx - 0.03, 2.65, 0.06, 0.75, '#e7e6df', 0.6, 0.35);
+      p.arch(cx - 1.0, 0.48, 2.0, 3.32, 1.0, '#5a6478', 0.62, 1);
+      p.arch(cx - 0.78, 0.54, 1.56, 3.02, 0.78, '#364054', 0.45, 0.35);
+      const lit = i !== 2;
+      const col = pickWindowColor(rng, 'corporate');
+      for (const u of [-0.7, 0.05]) {
+        p.rect(cx + u, 0.6, 0.65, 1.95, lit ? '#1e2c42' : pickRng(CYBER_GLASS, rng), 0.06, 0.2);
+        if (lit) em.glowWindow(cx + u + 0.02, 0.62, 0.61, 1.9, col, 3, rng, 0.9);
+      }
+      p.arch(cx - 0.68, 2.65, 1.36, 0.78, 0.68, lit ? '#1e2c42' : pickRng(CYBER_GLASS, rng), 0.06, 0.2);
+      if (lit) em.arch(cx - 0.64, 2.67, 1.28, 0.74, 0.64, col, false, 0.85);
+      p.rect(cx - 0.03, 2.65, 0.06, 0.75, '#364054', 0.45, 0.35);
+      em.rect(cx - 0.035, 2.65, 0.07, 0.75, '#000000', 0.9);
     }
   }
-  p.rect(0, 0, p.width, style === 'shops' ? 0.12 : 0.45, '#b9b2a2', 0.95, 0.95);
-  p.rect(0, GROUND_FLOOR - 0.22, p.width, 0.22, '#fbf5e8', 0.9, 1);
-  p.rect(0, GROUND_FLOOR - 0.27, p.width, 0.05, '#aaa18d', 0.9, 0.5);
-  p.grain(14);
-  return p.material();
+  p.rect(0, 0, p.width, style === 'shops' ? 0.12 : 0.45, '#363f50', 0.72, 0.95);
+  p.rect(0, GROUND_FLOOR - 0.22, p.width, 0.22, '#626e84', 0.55, 1);
+  p.rect(0, GROUND_FLOOR - 0.27, p.width, 0.05, '#232a36', 0.82, 0.45);
+  p.grain(10);
+  return p.material({
+    emissive: 0xffffff,
+    emissiveMap: em.texture(),
+    emissiveIntensity: style === 'shops' ? 2.05 : 1.65,
+  });
 }
 
 function gothic() {
+  const rng = makeRng(501);
   const { width, height } = LANCET;
   const p = new Painter(width, height, 160);
-  ashlar(p, 0.36, 0.8, '#c4b99f');
+  const em = new EmissivePainter(width, height, 64, 512);
+  cyberConcrete(p, 0.36, 0.8, 76, rng);
   const cx = width / 2;
-  p.arch(cx - 1.25, 1.1, 2.5, 7.1, 2.1, '#fbf4e4', 0.9, 1, true);
-  p.arch(cx - 1.05, 1.2, 2.1, 6.75, 1.9, '#8d8370', 0.9, 0.4, true);
-  p.arch(cx - 0.92, 1.3, 1.84, 6.5, 1.75, '#252b36', 0.15, 0.2, true);
-  for (const u of [-0.48, 0.04]) p.arch(cx + u - 0.36, 1.3, 0.8, 4.9, 0.7, '#2d3340', 0.15, 0.25, true);
-  for (const u of [-0.94, -0.05, 0.84]) p.rect(cx + u, 1.3, 0.1, 4.6, '#d9cfba', 0.9, 0.8);
-  p.shape('#d9cfba', 0.9, 0.8, (c) => { c.arc(cx, 6.45, 0.52, 0, 7); });
-  p.shape('#2a2f45', 0.15, 0.25, (c) => { c.arc(cx, 6.45, 0.4, 0, 7); });
-  for (let a = 0; a < 6; a++) p.shape('#d9cfba', 0.9, 0.8, (c) => c.arc(cx + Math.cos(a * 1.047) * 0.3, 6.45 + Math.sin(a * 1.047) * 0.3, 0.06, 0, 7));
-  p.rect(0, 0.75, width, 0.16, '#fbf4e4', 0.9, 1);
-  p.rect(0, height - 0.45, width, 0.45, '#f6efdf', 0.9, 0.95);
-  for (let u = 0.1; u < width; u += 0.4) p.arch(u, height - 0.4, 0.24, 0.3, 0.12, '#a0967f', 0.9, 0.35, true);
-  p.rect(0, 0, 0.35, height, '#f4ecdb', 0.9, 1);
-  p.rect(0.35, 0, 0.05, height, '#a79c86', 0.9, 0.4);
-  p.grain(16);
-  return p.material();
+  p.arch(cx - 1.25, 1.1, 2.5, 7.1, 2.1, '#60697d', 0.68, 1, true);
+  p.arch(cx - 1.05, 1.2, 2.1, 6.75, 1.9, '#363e4e', 0.78, 0.4, true);
+  p.arch(cx - 0.92, 1.3, 1.84, 6.5, 1.75, '#162238', 0.1, 0.2, true);
+  // Luminous nocturnal gothic stained glass
+  em.arch(cx - 0.88, 1.34, 1.76, 6.42, 1.7, '#2c78ff', true, 0.72);
+  for (const u of [-0.48, 0.04]) {
+    p.arch(cx + u - 0.36, 1.3, 0.8, 4.9, 0.7, '#1b2640', 0.1, 0.25, true);
+    em.arch(cx + u - 0.34, 1.36, 0.76, 4.78, 0.66, u < 0 ? '#00d8ff' : '#c848ff', true, 0.82);
+    em.rect(cx + u - 0.28, 2.1, 0.64, 2.6, '#ffbe55', 0.42);
+  }
+  for (const u of [-0.94, -0.05, 0.84]) {
+    p.rect(cx + u, 1.3, 0.1, 4.6, '#50596c', 0.72, 0.8);
+    em.rect(cx + u, 1.3, 0.1, 4.6, '#000000', 0.92);
+  }
+  p.shape('#545e72', 0.7, 0.8, (c) => { c.arc(cx, 6.45, 0.52, 0, 7); });
+  p.shape('#1a223a', 0.1, 0.25, (c) => { c.arc(cx, 6.45, 0.4, 0, 7); });
+  em.shape('#ff3898', (c) => { c.arc(cx, 6.45, 0.38, 0, 7); }, 0.95);
+  em.shape('#00f0ff', (c) => { c.arc(cx, 6.45, 0.20, 0, 7); }, 0.95);
+  for (let a = 0; a < 6; a++) {
+    p.shape('#545e72', 0.72, 0.8, (c) => c.arc(cx + Math.cos(a * 1.047) * 0.3, 6.45 + Math.sin(a * 1.047) * 0.3, 0.06, 0, 7));
+  }
+  p.rect(0, 0.75, width, 0.16, '#626c80', 0.66, 1);
+  p.rect(0, height - 0.45, width, 0.45, '#5b6578', 0.66, 0.95);
+  for (let u = 0.1; u < width; u += 0.4) p.arch(u, height - 0.4, 0.24, 0.3, 0.12, '#343c4c', 0.76, 0.35, true);
+  p.rect(0, 0, 0.35, height, '#586276', 0.68, 1);
+  p.rect(0.35, 0, 0.05, height, '#2d3442', 0.78, 0.4);
+  p.grain(12);
+  return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.55 });
 }
 
 export const WEST_FRONT = { width: 43, height: 69, shoulder: 45 };
 
-/** The cathedral's west front: portals, gallery of kings, rose window and the two belfries */
+/** The cathedral's west front in Night City gothic basalt with a luminous stained-glass rose window */
 function westFront() {
+  const rng = makeRng(502);
   const { width: W, height: H, shoulder } = WEST_FRONT;
   const p = new Painter(W, H, 36);
-  ashlar(p, 0.6, 1.4, '#cbbfa6');
-  const [light, dark, glass] = ['#fbf3e2', '#7f7563', '#20242e'];
+  const em = new EmissivePainter(W, H, 12, 512);
+  cyberConcrete(p, 0.6, 1.4, 78, rng);
+  const [light, dark, glass] = ['#636d82', '#303746', '#141c2c'];
   const mid = W / 2;
   const centres = [W * 0.19, mid, W * 0.81];
 
-  // Portals, each a nest of pointed arches around a pair of doors
+  // Portals
   centres.forEach((c, k) => {
     const [w, h] = k === 1 ? [10.6, 15.6] : [8.8, 14.2];
     for (let i = 0; i < 7; i++) {
       const s = 1 - i * 0.075;
-      p.arch(c - (w * s) / 2, 0, w * s, h - i * 0.75, (h - 6.4) * s, i % 2 ? '#a89c84' : light, 0.9, 1 - i * 0.12, true);
+      p.arch(c - (w * s) / 2, 0, w * s, h - i * 0.75, (h - 6.4) * s, i % 2 ? '#3d4658' : light, 0.7, 1 - i * 0.12, true);
     }
     const iw = w * 0.5;
-    p.arch(c - iw / 2, 5.6, iw, h * 0.32, h * 0.26, '#c9bda4', 0.9, 0.3, true);
-    for (let i = 0; i < 7; i++) p.rect(c - iw * 0.4 + (i * iw * 0.8) / 7, 5.8, iw * 0.07, 1.1, dark, 0.9, 0.25);
-    p.rect(c - iw / 2, 0, iw, 5.4, '#4a2f22', 0.6, 0.1);
-    p.rect(c - 0.22, 0, 0.44, 5.5, light, 0.9, 0.6);
-    for (const u of [-0.25, 0.25]) p.shape('#1c1a19', 0.5, 0.2, (x) => { for (let y = 1; y < 5; y += 1.3) x.rect(c + u * iw - iw * 0.18, y, iw * 0.36, 0.1); });
-    for (const s of [-1, 1]) for (let i = 0; i < 4; i++) p.rect(c + s * (iw / 2 + 0.35 + i * 0.5) - 0.15, 2.4, 0.3, 2.9, dark, 0.9, 0.35);
+    p.arch(c - iw / 2, 5.6, iw, h * 0.32, h * 0.26, '#4c566a', 0.72, 0.3, true);
+    for (let i = 0; i < 7; i++) p.rect(c - iw * 0.4 + (i * iw * 0.8) / 7, 5.8, iw * 0.07, 1.1, dark, 0.78, 0.25);
+    p.rect(c - iw / 2, 0, iw, 5.4, '#241e26', 0.55, 0.1);
+    p.rect(c - 0.22, 0, 0.44, 5.5, light, 0.7, 0.6);
+    // Warm architectural uplight inside cathedral portals
+    em.gradRect(c - iw * 0.45, 0.2, iw * 0.9, 5.0, '#ff9c38', '#000000', 0.45);
+    for (const u of [-0.25, 0.25]) {
+      p.shape('#14171f', 0.45, 0.2, (x) => {
+        for (let y = 1; y < 5; y += 1.3) x.rect(c + u * iw - iw * 0.18, y, iw * 0.36, 0.1);
+      });
+    }
+    for (const s of [-1, 1]) {
+      for (let i = 0; i < 4; i++) p.rect(c + s * (iw / 2 + 0.35 + i * 0.5) - 0.15, 2.4, 0.3, 2.9, dark, 0.78, 0.35);
+    }
   });
 
   // Gallery of kings
-  p.rect(0, 17.2, W, 0.5, light, 0.9, 1);
+  p.rect(0, 17.2, W, 0.5, light, 0.68, 1);
+  em.rect(0.8, 17.7, W - 1.6, 0.3, '#00d8ff', 0.35);
   const kings = 28;
   for (let i = 0; i < kings; i++) {
     const x = 1 + (i * (W - 2)) / kings;
-    p.arch(x + 0.12, 17.9, 1.22, 4.3, 0.6, dark, 0.95, 0.2);
-    p.rect(x + 0.45, 18, 0.56, 2.9, '#d8ccb3', 0.9, 0.7);
-    p.shape('#d8ccb3', 0.9, 0.75, (c) => c.arc(x + 0.73, 21.15, 0.26, 0, 7));
+    p.arch(x + 0.12, 17.9, 1.22, 4.3, 0.6, dark, 0.8, 0.2);
+    p.rect(x + 0.45, 18, 0.56, 2.9, '#555f74', 0.72, 0.7);
+    p.shape('#555f74', 0.72, 0.75, (c) => c.arc(x + 0.73, 21.15, 0.26, 0, 7));
   }
   const balustrade = (x: number, y: number, w: number) => {
-    p.rect(x, y, w, 0.3, light, 0.9, 1);
-    p.rect(x, y + 0.3, w, 1.0, dark, 0.95, 0.3);
-    for (let u = 0.1; u < w; u += 0.55) p.rect(x + u, y + 0.3, 0.2, 1.0, light, 0.9, 0.9);
-    p.rect(x, y + 1.3, w, 0.25, light, 0.9, 1);
+    p.rect(x, y, w, 0.3, light, 0.68, 1);
+    p.rect(x, y + 0.3, w, 1.0, dark, 0.8, 0.3);
+    for (let u = 0.1; u < w; u += 0.55) p.rect(x + u, y + 0.3, 0.2, 1.0, light, 0.68, 0.9);
+    p.rect(x, y + 1.3, w, 0.25, light, 0.68, 1);
   };
   balustrade(0, 22.8, W);
 
-  // Rose window and the twin lights either side
+  // Iconic glowing rose window & twin cyber-stained-glass lancets
   const [ry, rr] = [31, 5.2];
   const disc = (r: number, color: string, rough: number, relief: number) => p.shape(color, rough, relief, (c) => c.arc(mid, ry, r, 0, 7));
-  p.arch(mid - 6.4, 25, 12.8, 12.2, 6.1, '#e9dec6', 0.9, 0.85);
-  disc(rr + 0.5, light, 0.9, 1);
-  disc(rr, glass, 0.12, 0.2);
+  p.arch(mid - 6.4, 25, 12.8, 12.2, 6.1, '#586276', 0.7, 0.85);
+  disc(rr + 0.5, light, 0.68, 1);
+  disc(rr, glass, 0.1, 0.2);
+  em.shape('#2860ff', (c) => c.arc(mid, ry, rr - 0.1, 0, 7), 0.75);
   for (let i = 0; i < 24; i++) {
     const a = (i / 24) * Math.PI * 2;
-    p.shape(light, 0.9, 0.8, (c) => {
+    p.shape(light, 0.7, 0.8, (c) => {
       const [x, y, u, v] = [Math.cos(a), Math.sin(a), -Math.sin(a) * 0.09, Math.cos(a) * 0.09];
       const r0 = i % 2 ? 2.7 : 0.8;
       c.moveTo(mid + x * r0 + u, ry + y * r0 + v);
@@ -185,155 +279,181 @@ function westFront() {
       c.lineTo(mid + x * rr - u, ry + y * rr - v);
       c.lineTo(mid + x * r0 - u, ry + y * r0 - v);
     });
-    p.shape(['#34507f', '#5b2d4d', '#2f4a63'][i % 3], 0.12, 0.2, (c) => c.arc(mid + Math.cos(a + 0.13) * 4.5, ry + Math.sin(a + 0.13) * 4.5, 0.36, 0, 7));
+    const petalCol = ['#00e8ff', '#ff3898', '#ffbe55'][i % 3];
+    p.shape(petalCol, 0.12, 0.2, (c) => c.arc(mid + Math.cos(a + 0.13) * 4.4, ry + Math.sin(a + 0.13) * 4.4, 0.42, 0, 7));
+    em.shape(petalCol, (c) => c.arc(mid + Math.cos(a + 0.13) * 4.4, ry + Math.sin(a + 0.13) * 4.4, 0.48, 0, 7), 1);
   }
   for (const r of [2.7, 0.8]) {
-    disc(r + 0.1, light, 0.9, 0.8);
-    disc(r - 0.1, r > 1 ? glass : '#5b2d4d', 0.12, 0.2);
+    disc(r + 0.1, light, 0.7, 0.8);
+    disc(r - 0.1, r > 1 ? glass : '#ff3898', 0.1, 0.2);
   }
+  em.shape('#b84cff', (c) => c.arc(mid, ry, 2.55, 0, 7), 0.8);
+  em.shape('#ffbe55', (c) => c.arc(mid, ry, 0.85, 0, 7), 1);
   for (let i = 0; i < 12; i++) {
     const a = (i / 12) * Math.PI * 2;
-    p.shape(light, 0.9, 0.8, (c) => c.ellipse(mid + Math.cos(a) * 1.7, ry + Math.sin(a) * 1.7, 0.95, 0.07, a, 0, 7));
+    p.shape(light, 0.7, 0.8, (c) => c.ellipse(mid + Math.cos(a) * 1.7, ry + Math.sin(a) * 1.7, 0.95, 0.07, a, 0, 7));
+    em.shape('#000000', (c) => c.ellipse(mid + Math.cos(a) * 1.7, ry + Math.sin(a) * 1.7, 0.95, 0.09, a, 0, 7), 0.85);
   }
   for (const c of [centres[0], centres[2]]) {
-    p.arch(c - 4.1, 25, 8.2, 11.6, 4.4, light, 0.9, 1, true);
-    p.arch(c - 3.7, 25, 7.4, 11, 4.1, '#c3b79e', 0.9, 0.5, true);
-    for (const u of [-3.2, 0.3]) p.arch(c + u, 25, 2.9, 7.4, 2.1, glass, 0.2, 0.15, true);
-    p.shape(glass, 0.2, 0.15, (x) => x.arc(c, 33.4, 0.95, 0, 7));
+    p.arch(c - 4.1, 25, 8.2, 11.6, 4.4, light, 0.7, 1, true);
+    p.arch(c - 3.7, 25, 7.4, 11, 4.1, '#4a5468', 0.72, 0.5, true);
+    for (const u of [-3.2, 0.3]) {
+      p.arch(c + u, 25, 2.9, 7.4, 2.1, glass, 0.14, 0.15, true);
+      em.arch(c + u + 0.15, 25.15, 2.6, 7.1, 1.95, u < 0 ? '#00e8ff' : '#c850ff', true, 0.75);
+    }
+    p.shape(glass, 0.14, 0.15, (x) => x.arc(c, 33.4, 0.95, 0, 7));
+    em.shape('#ffbe55', (x) => x.arc(c, 33.4, 0.9, 0, 7), 0.9);
   }
 
-  // Open arcade below the towers
-  p.rect(0, 37.6, W, 0.45, light, 0.9, 1);
-  p.rect(0, 38.05, W, 5.3, '#6f6757', 0.95, 0.2);
+  // Open arcade
+  p.rect(0, 37.6, W, 0.45, light, 0.68, 1);
+  p.rect(0, 38.05, W, 5.3, '#2c3342', 0.8, 0.2);
   for (let i = 0; i < 26; i++) {
     const x = (i * W) / 26;
-    p.arch(x + 0.22, 38.05, W / 26 - 0.44, 5.0, 0.9, '#3c3a38', 0.95, 0.1, true);
-    p.rect(x - 0.13, 38.05, 0.26, 4.4, light, 0.9, 1);
+    p.arch(x + 0.22, 38.05, W / 26 - 0.44, 5.0, 0.9, '#1a202c', 0.82, 0.1, true);
+    p.rect(x - 0.13, 38.05, 0.26, 4.4, light, 0.68, 1);
   }
-  p.rect(0, 42.6, W, 0.7, '#eadfc8', 0.9, 0.9);
+  p.rect(0, 42.6, W, 0.7, '#586276', 0.7, 0.9);
   balustrade(0, 43.3, W);
 
   // Belfries
   for (const c of [centres[0], centres[2]]) {
     for (const u of [-4.2, 0.35]) {
-      for (let i = 0; i < 4; i++) p.arch(c + u + i * 0.32, shoulder + 2 + i * 0.2, 3.85 - i * 0.64, 17.6 - i * 0.7, 3.4 - i * 0.4, i % 2 ? '#b3a78e' : light, 0.9, 1 - i * 0.2, true);
-      p.arch(c + u + 1.05, shoulder + 2.8, 1.75, 14.7, 2, '#17181c', 0.8, 0, true);
-      for (let y = shoulder + 4; y < shoulder + 15; y += 1.1) p.rect(c + u + 1.05, y, 1.75, 0.3, '#3d4144', 0.8, 0.2);
+      for (let i = 0; i < 4; i++) {
+        p.arch(c + u + i * 0.32, shoulder + 2 + i * 0.2, 3.85 - i * 0.64, 17.6 - i * 0.7, 3.4 - i * 0.4, i % 2 ? '#434d60' : light, 0.7, 1 - i * 0.2, true);
+      }
+      p.arch(c + u + 1.05, shoulder + 2.8, 1.75, 14.7, 2, '#10141c', 0.65, 0, true);
+      em.gradRect(c + u + 1.15, shoulder + 3.2, 1.55, 13.0, '#ff8828', '#301040', 0.35);
+      for (let y = shoulder + 4; y < shoulder + 15; y += 1.1) p.rect(c + u + 1.05, y, 1.75, 0.3, '#2d3544', 0.65, 0.2);
     }
-    p.rect(c - 8.2, H - 4, 16.4, 0.5, light, 0.9, 1);
+    p.rect(c - 8.2, H - 4, 16.4, 0.5, light, 0.68, 1);
     balustrade(c - 8.2, H - 1.6, 16.4);
   }
-  // Buttresses run the full height
+  // Buttresses
   for (const x of [0, W * 0.335 - 1.3, W * 0.665 - 1.3, W - 2.6]) {
     for (const [y0, y1] of [[0, 17.2], [24.4, 37.6], [shoulder, H - 4]]) {
-      p.rect(x, y0, 2.6, y1 - y0, '#f1e8d5', 0.92, 1);
-      p.rect(x + 2.6, y0, 0.12, y1 - y0, '#9c917b', 0.92, 0.3);
-      for (let y = y0 + 0.6; y < y1; y += 0.6) p.rect(x, y, 2.6, 0.04, '#cbbfa6', 0.95, 0.8);
-      p.arch(x + 0.7, y0 + (y1 - y0) * 0.45, 1.2, 3.4, 0.9, '#a2977f', 0.9, 0.5, true);
+      p.rect(x, y0, 2.6, y1 - y0, '#5a6478', 0.72, 1);
+      p.rect(x + 2.6, y0, 0.12, y1 - y0, '#2c3342', 0.78, 0.3);
+      for (let y = y0 + 0.6; y < y1; y += 0.6) p.rect(x, y, 2.6, 0.04, '#3c4456', 0.8, 0.8);
+      p.arch(x + 0.7, y0 + (y1 - y0) * 0.45, 1.2, 3.4, 0.9, '#3e4758', 0.74, 0.5, true);
     }
   }
-  p.grain(12);
-  return p.material({}, 5);
+  p.grain(10);
+  return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.65 }, 5);
 }
 
 function stone() {
+  const rng = makeRng(611);
   const p = new Painter(4, 4, 170);
-  ashlar(p, 0.5, 1.2, '#bdb39d');
-  p.grain(18);
+  cyberConcrete(p, 0.5, 1.2, 74, rng);
+  p.grain(14);
   return p.material();
 }
 
+/** Rain-slicked dark wet night slate roof */
 function slate() {
+  const rng = makeRng(612);
   const p = new Painter(2, 2, 256);
-  p.rect(0, 0, 2, 2, '#5c636b', 0.55, 0.4);
+  p.rect(0, 0, 2, 2, '#1f2532', 0.36, 0.4);
   for (let k = 0; k < 16; k++) {
     for (let i = 0; i < 9; i++) {
-      const v = 92 + Math.random() * 26;
-      p.rect(i * 0.25 - (k % 2) * 0.125, k * 0.125 + 0.012, 0.24, 0.113, `rgb(${v} ${v + 6} ${v + 14})`, 0.42 + Math.random() * 0.2, 0.7);
+      const v = 42 + rng() * 18;
+      p.rect(i * 0.25 - (k % 2) * 0.125, k * 0.125 + 0.012, 0.24, 0.113, `rgb(${v} ${v + 6} ${v + 16})`, 0.26 + rng() * 0.18, 0.7);
     }
   }
-  return p.material({}, 2);
+  return p.material({ metalness: 0.22 }, 2);
 }
 
+/** Dark industrial wet standing-seam metal roof with subtle specular glint */
 function zinc() {
+  const rng = makeRng(613);
   const p = new Painter(4, 4, 128);
-  p.rect(0, 0, 4, 4, '#a3abb1', 0.45, 0.5);
+  p.rect(0, 0, 4, 4, '#363f4e', 0.34, 0.5);
   for (let i = 0; i < 7; i++) {
-    const v = 158 + Math.random() * 16;
-    p.rect((i * 4) / 7, 0, 4 / 7, 4, `rgb(${v} ${v + 6} ${v + 11})`, 0.4, 0.5);
-    p.rect((i * 4) / 7, 0, 0.05, 4, '#c2c9ce', 0.4, 1);
-    p.rect((i * 4) / 7 + 0.05, 0, 0.03, 4, '#7b838a', 0.5, 0.4);
+    const v = 54 + rng() * 14;
+    p.rect((i * 4) / 7, 0, 4 / 7, 4, `rgb(${v} ${v + 6} ${v + 15})`, 0.28 + rng() * 0.12, 0.5);
+    p.rect((i * 4) / 7, 0, 0.05, 4, '#566278', 0.25, 1);
+    p.rect((i * 4) / 7 + 0.05, 0, 0.03, 4, '#242b38', 0.42, 0.4);
   }
-  p.grain(10);
-  return p.material({ metalness: 0.15 }, 2);
+  p.grain(8);
+  return p.material({ metalness: 0.42 }, 2);
 }
 
+/** Dark rain-wet clay/charcoal tiles */
 function tiles() {
+  const rng = makeRng(614);
   const p = new Painter(2, 2, 256);
-  p.rect(0, 0, 2, 2, '#6d4a38', 0.95, 0.4);
+  p.rect(0, 0, 2, 2, '#282228', 0.52, 0.4);
   for (let k = 0; k < 16; k++) {
     for (let i = 0; i < 12; i++) {
-      const v = Math.random();
-      p.rect((i * 2) / 11 - (k % 2) * 0.09, k * 0.125 + 0.012, 0.17, 0.113, `rgb(${122 + v * 40} ${84 + v * 26} ${66 + v * 18})`, 0.95, 0.7);
+      const v = rng();
+      p.rect((i * 2) / 11 - (k % 2) * 0.09, k * 0.125 + 0.012, 0.17, 0.113, `rgb(${54 + v * 22} ${42 + v * 16} ${44 + v * 14})`, 0.42 + v * 0.16, 0.7);
     }
   }
-  return p.material({}, 2);
+  return p.material({ metalness: 0.1 }, 2);
 }
 
-/** Paris "queen's" setts: rows of roughly square granite blocks */
+/** Rain-wet obsidian-granite street setts */
 function setts() {
+  const rng = makeRng(615);
   const p = new Painter(2.4, 2.4, 256);
-  p.rect(0, 0, 2.4, 2.4, '#4d4a45', 0.95, 0.2);
+  p.rect(0, 0, 2.4, 2.4, '#1b1f28', 0.52, 0.2);
   for (let k = 0; k < 16; k++) {
-    let x = -Math.random() * 0.1;
+    let x = -rng() * 0.1;
     const first = x;
     while (x < 2.4) {
-      const w = 0.13 + Math.random() * 0.07;
-      const v = 98 + Math.random() * 42;
+      const w = 0.13 + rng() * 0.07;
+      const v = 42 + rng() * 26;
       const y = k * 0.15 + 0.012;
-      const block = (at: number) => p.shape(`rgb(${v + 5} ${v} ${v - 7})`, 0.75, 0.6 + Math.random() * 0.25, (c) => c.roundRect(at, y, w - 0.018, 0.128, 0.03));
+      const block = (at: number) =>
+        p.shape(`rgb(${v} ${v + 4} ${v + 12})`, 0.42, 0.6 + rng() * 0.25, (c) => c.roundRect(at, y, w - 0.018, 0.128, 0.03));
       block(x);
       if (x < 0 || x === first) block(x + 2.4);
       x += w;
     }
   }
-  p.grain(26);
+  p.grain(18);
   return p.material({ vertexColors: false }, 4);
 }
 
-/** Pavement slabs */
-function slabs(w: number, h: number, tone: number, warm: number) {
+/** Wet dark cyber-granite promenade slabs (Calçadão & plazas) */
+function slabs(w: number, h: number, tone: number, cool: number) {
+  const rng = makeRng(616);
   const p = new Painter(w * 4, h * 4, 200);
-  p.rect(0, 0, w * 4, h * 4, '#77736b', 0.95, 0.3);
+  p.rect(0, 0, w * 4, h * 4, '#161a24', 0.62, 0.28);
   for (let k = 0; k < 4; k++) {
     for (let i = -1; i < 4; i++) {
-      const v = tone + Math.random() * 14;
-      p.rect((i + (k % 2) * 0.5) * w + 0.006, k * h + 0.006, w - 0.012, h - 0.012, `rgb(${v + warm} ${v} ${v - warm * 1.4})`, 0.88, 0.7);
+      // Subtle alternating light/dark mosaic stone rhythm reminiscent of Copacabana's iconic Calçadão!
+      const alt = ((i + k) & 1) === 0 ? 10 : -3;
+      const v = tone + alt + rng() * 8;
+      p.rect((i + (k % 2) * 0.5) * w + 0.008, k * h + 0.008, w - 0.016, h - 0.016, `rgb(${v} ${v + 3} ${v + cool})`, 0.58, 0.72);
     }
   }
-  p.grain(22);
-  return p.material({ vertexColors: false }, 1);
+  p.grain(12);
+  return p.material({ vertexColors: false }, 1.2);
 }
 
+/** Lush nocturnal coastal foliage & palms (deep matte leaves so moonlight never frosts crowns white) */
 function leaves() {
+  const rng = makeRng(617);
   const map = drawn(256, 256, (ctx) => {
     for (let i = 0; i < 230; i++) {
-      const a = Math.random() * 7;
-      const r = Math.sqrt(Math.random()) * 108;
-      const v = Math.random();
-      ctx.fillStyle = `rgb(${72 + v * 58} ${104 + v * 58} ${38 + v * 30})`;
+      const a = rng() * 7;
+      const r = Math.sqrt(rng()) * 108;
+      const v = rng();
+      ctx.fillStyle = `rgb(${18 + v * 20} ${44 + v * 30} ${28 + v * 20})`;
       ctx.beginPath();
-      ctx.ellipse(128 + Math.cos(a) * r, 128 + Math.sin(a) * r, 13, 7, Math.random() * 3.2, 0, 7);
+      ctx.ellipse(128 + Math.cos(a) * r, 128 + Math.sin(a) * r, 13, 7, rng() * 3.2, 0, 7);
       ctx.fill();
     }
   }, 1);
-  return new THREE.MeshStandardMaterial({ map, alphaTest: 0.5, roughness: 0.9 });
+  return new THREE.MeshStandardMaterial({ map, alphaTest: 0.5, roughness: 0.92, envMapIntensity: 0.4 });
 }
 
-/** Balcony railing with see-through gaps; u and v in metres */
+/** Cyber gunmetal balcony railing & security fence; u and v in metres */
 function rail(spikes: boolean) {
   const map = drawn(256, 256, (ctx) => {
-    ctx.fillStyle = ctx.strokeStyle = IRON;
+    ctx.fillStyle = ctx.strokeStyle = '#252d3c';
     ctx.fillRect(0, 10, 256, 14);
     ctx.fillRect(0, 226, 256, 12);
     for (let i = 0; i < 8; i++) ctx.fillRect(i * 32 + 12, spikes ? 0 : 10, 8, 246);
@@ -346,16 +466,17 @@ function rail(spikes: boolean) {
     }
   }, 1);
   map.wrapS = THREE.RepeatWrapping;
-  return new THREE.MeshStandardMaterial({ map, transparent: true, alphaTest: 0.03, depthWrite: false, roughness: 0.5, metalness: 0.3, side: THREE.DoubleSide });
+  return new THREE.MeshStandardMaterial({ map, transparent: true, alphaTest: 0.03, depthWrite: false, roughness: 0.35, metalness: 0.58, side: THREE.DoubleSide });
 }
 
 function ripples() {
+  const rng = makeRng(618);
   const size = 256;
   const mask = size - 1;
   const heights = new Float32Array(size * size);
   const k = (2 * Math.PI) / size;
   for (const [a, b, s] of WAVES) {
-    const phase = Math.random() * 6;
+    const phase = rng() * 6;
     for (let y = 0, idx = 0; y < size; y++) {
       const yb = y * b * k + phase;
       const ak = a * k;
@@ -393,21 +514,29 @@ function ripples() {
 // Whole numbers of waves per tile, so it repeats without a seam
 const WAVES = [[3, 1, 1], [-2, 5, 0.8], [7, -3, 0.5], [5, 8, 0.4], [-11, 4, 0.25], [13, 9, 0.2], [-8, -15, 0.18]];
 
-/** Road markings, drawn just in front of the road */
-export const PAINT = { color: 0xdcdbd4, roughness: 0.75, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -8 };
+/** Crisp high-contrast cyber-white/pale-cyan road markings readable at night */
+export const PAINT: THREE.MeshStandardMaterialParameters = {
+  color: 0xdcf6ff,
+  emissive: 0x3ad2f0,
+  emissiveIntensity: 0.38,
+  roughness: 0.48,
+  polygonOffset: true,
+  polygonOffsetFactor: -2,
+  polygonOffsetUnits: -8,
+};
 
 export function cityMaterials() {
-  const ground = (base: [number, number, number], spread: number, blotch: number, size: number) =>
-    new THREE.MeshStandardMaterial({ map: noiseTexture(base, spread, blotch, 1 / size), roughness: 0.95 });
+  const ground = (base: [number, number, number], spread: number, blotch: number, size: number, roughness = 0.82) =>
+    new THREE.MeshStandardMaterial({ map: noiseTexture(base, spread, blotch, 1 / size), roughness });
   const scaled = (m: THREE.MeshStandardMaterial, w: number, h = w) => {
-    for (const t of [m.map, m.roughnessMap, m.bumpMap]) t?.repeat.set(1 / w, 1 / h);
+    for (const t of [m.map, m.roughnessMap, m.bumpMap, m.emissiveMap]) t?.repeat.set(1 / w, 1 / h);
     return m;
   };
   const tinted = (m: THREE.MeshStandardMaterial, color: number) => {
     m.color.set(color);
     return m;
   };
-  const cobbles = () => tinted(scaled(setts(), 2.4), 0xb8b4ae);
+  const cobbles = () => enhanceRoadMaterial(tinted(scaled(setts(), 2.4), 0x7c8698), { wetness: 0.85, puddleRoughness: 0.11, dampRoughness: 0.64, neonReflection: 0.75, envMapIntensity: 1.08 });
   const make = {
     'haussmann-upper': () => upper('haussmann'),
     'old-upper': () => upper('old'),
@@ -423,20 +552,20 @@ export function cityMaterials() {
     tiles: () => scaled(tiles(), 2),
     rail: () => rail(false),
     fence: () => rail(true),
-    asphalt: () => ground([74, 73, 73], 20, 0.8, 5),
+    asphalt: () => enhanceRoadMaterial(ground([26, 29, 36], 15, 0.8, 5, 0.6), { wetness: 0.95, puddleRoughness: 0.09, dampRoughness: 0.62, neonReflection: 0.85, envMapIntensity: 1.15 }),
     sett: cobbles,
-    kerb: () => ground([150, 146, 138], 26, 1, 3),
-    walk: () => ground([106, 103, 98], 18, 0.5, 6),
-    plaza: () => scaled(slabs(1.1, 0.7, 150, 8), 4.4, 2.8),
-    park: () => ground([196, 180, 146], 26, 2.5, 9),
-    grass: () => ground([88, 112, 54], 40, 3, 12),
+    kerb: () => ground([62, 68, 80], 18, 1, 3, 0.74),
+    walk: () => enhanceRoadMaterial(ground([28, 32, 42], 14, 0.6, 6, 0.72), { wetness: 0.65, puddleRoughness: 0.16, dampRoughness: 0.72, neonReflection: 0.45, envMapIntensity: 0.95 }),
+    plaza: () => enhanceRoadMaterial(scaled(slabs(1.1, 0.7, 34, 8), 4.4, 2.8), { wetness: 0.72, puddleRoughness: 0.14, dampRoughness: 0.68, neonReflection: 0.55, envMapIntensity: 1.05 }),
+    park: () => ground([64, 64, 70], 18, 2.2, 9, 0.9),
+    grass: () => ground([24, 46, 34], 28, 3, 12, 0.92),
     lower: cobbles,
-    backdrop: () => ground([120, 118, 113], 20, 1, 9),
-    base: () => new THREE.MeshStandardMaterial({ color: 0x6b6862, roughness: 1 }),
+    backdrop: () => ground([44, 48, 58], 16, 1, 9, 0.78),
+    base: () => new THREE.MeshStandardMaterial({ color: 0x262b36, roughness: 0.92 }),
     leaves: () => leaves(),
-    water: () => enhanceWaterMaterial(new THREE.MeshStandardMaterial({ color: 0x3f4a37, roughness: 0.12, metalness: 0, normalMap: ripples(), normalScale: new THREE.Vector2(0.35, 0.35), envMapIntensity: 1.6 })),
+    water: () => enhanceWaterMaterial(new THREE.MeshStandardMaterial({ color: 0x0b1a2d, roughness: 0.11, metalness: 0.05, normalMap: ripples(), normalScale: new THREE.Vector2(0.35, 0.35), envMapIntensity: 1.8 })),
     paint: () => new THREE.MeshStandardMaterial(PAINT),
-    hedge: () => ground([70, 92, 48], 60, 2, 3),
+    hedge: () => ground([26, 52, 38], 45, 2, 3, 0.86),
     ...villageMaterials(),
   };
   const made: { [K in keyof typeof make]?: THREE.MeshStandardMaterial } = {};
@@ -450,6 +579,7 @@ export function cityMaterials() {
       if (mat.roughnessMap) textures.add(mat.roughnessMap);
       if (mat.bumpMap) textures.add(mat.bumpMap);
       if (mat.normalMap) textures.add(mat.normalMap);
+      if (mat.emissiveMap) textures.add(mat.emissiveMap);
       mat.dispose();
     }
     for (const t of textures) t.dispose();

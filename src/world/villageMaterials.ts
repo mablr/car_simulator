@@ -1,37 +1,239 @@
 import * as THREE from 'three';
-import { enhanceTerrainMaterial, enhanceWaterMaterial } from '../render/shaders';
+import { enhanceRoadMaterial, enhanceTerrainMaterial, enhanceWaterMaterial } from '../render/shaders';
 import { noiseTexture } from './kit';
-import { ashlar, GLASS, IRON, Painter, pick, sash } from './painter';
+import { IRON, Painter } from './painter';
 
-/** Village fronts: tinted render or bare rubble, louvred shutters, stone frames. */
+/** Village fronts: Night City brutalist neo-concrete & basalt stonework with glowing emissive windows & neon shops. */
 export const V = { bay: 2.7, floor: 2.8, ground: 3, attic: 1.5, variants: 4, church: { width: 5, height: 10 }, hall: { bay: 2.9, floor: 4 } };
 
-const FRAME = '#d3c8b0';
+const FRAME = '#495264';
+const LEDGE = '#5b6578';
+const SHADOW_LINE = '#212734';
 const { bay: B, floor: F, ground: G, variants: N } = V;
 
-/** Render, light enough to take any colour */
-function render(p: Painter) {
-  p.part = 1;
-  p.rect(0, 0, p.width, p.height, '#efece6', 0.96, 0.7);
-  for (let i = 0; i < p.width * p.height * 2.2; i++) {
-    const v = 226 + Math.random() * 22;
-    const [x, y] = [Math.random() * p.width, Math.random() * p.height];
-    p.shape(`rgb(${v} ${v - 1} ${v - 4} / 0.35)`, 0.96, 0.68 + Math.random() * 0.05, (c) => c.ellipse(x, y, 0.2 + Math.random() * 0.5, 0.1 + Math.random() * 0.4, Math.random() * 3, 0, 7));
+/** Fast deterministic PRNG so Night City textures are balanced and repeatable on every load. */
+export function makeRng(seed: number): () => number {
+  let s = (Math.abs(Math.floor(seed)) % 2147483646) + 1;
+  return () => ((s = (s * 48271) % 2147483647) - 1) / 2147483646;
+}
+
+export function pickRng<T>(list: readonly T[], rng: () => number): T {
+  return list[Math.floor(rng() * list.length)];
+}
+
+export const CYBER_GLASS = ['#101826', '#142032', '#0d1522', '#172538'] as const;
+
+export const CYBER_SIGN_COLORS = ['#00f0ff', '#ff2a78', '#fcee0a', '#ff741a', '#b84cff', '#1dff9e'] as const;
+
+export function pickWindowColor(rng: () => number, kind: 'residential' | 'corporate' | 'market' = 'residential'): string {
+  const r = rng();
+  if (kind === 'corporate') {
+    if (r < 0.34) return pickRng(['#cfe8ff', '#b2dbff', '#dff0ff'], rng);
+    if (r < 0.64) return pickRng(['#00e8ff', '#28d8ff', '#16c8f5'], rng);
+    if (r < 0.84) return pickRng(['#ffbe55', '#ffa93a'], rng);
+    if (r < 0.95) return pickRng(['#ff3898', '#c64dff'], rng);
+    return '#2cff9c';
+  }
+  if (kind === 'market') {
+    if (r < 0.30) return '#00f0ff';
+    if (r < 0.58) return '#ff3898';
+    if (r < 0.82) return '#ffbe55';
+    if (r < 0.94) return '#fcee0a';
+    return '#2cff9c';
+  }
+  if (r < 0.38) return pickRng(['#ffbe55', '#ffa83a', '#ffd075'], rng);
+  if (r < 0.62) return pickRng(['#cfe8ff', '#a8d4ff'], rng);
+  if (r < 0.82) return pickRng(['#00e8ff', '#2ad8ff'], rng);
+  if (r < 0.94) return pickRng(['#ff3898', '#ff4cb0'], rng);
+  return '#2cff9c';
+}
+
+/** Companion emissive canvas sharing the exact world-metre (y-up) coordinate space of `Painter`. */
+export class EmissivePainter {
+  readonly ctx: CanvasRenderingContext2D;
+  constructor(readonly width: number, readonly height: number, scale = 52, maxDim = 512) {
+    const c = document.createElement('canvas');
+    c.width = Math.min(maxDim, THREE.MathUtils.ceilPowerOfTwo(Math.max(64, width * scale)));
+    c.height = Math.min(maxDim, THREE.MathUtils.ceilPowerOfTwo(Math.max(64, height * scale)));
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.setTransform(c.width / width, 0, 0, -c.height / height, 0, c.height);
+    this.ctx = ctx;
+  }
+
+  rect(x: number, y: number, w: number, h: number, color: string, alpha = 1) {
+    const c = this.ctx;
+    if (alpha < 1) c.globalAlpha = alpha;
+    c.fillStyle = color;
+    c.fillRect(x, y, w, h);
+    if (alpha < 1) c.globalAlpha = 1;
+  }
+
+  gradRect(x: number, y: number, w: number, h: number, bottomColor: string, topColor: string, alpha = 1) {
+    const c = this.ctx;
+    const g = c.createLinearGradient(x, y, x, y + h);
+    g.addColorStop(0, bottomColor);
+    g.addColorStop(1, topColor);
+    if (alpha < 1) c.globalAlpha = alpha;
+    c.fillStyle = g;
+    c.fillRect(x, y, w, h);
+    if (alpha < 1) c.globalAlpha = 1;
+  }
+
+  shape(color: string, path: (ctx: CanvasRenderingContext2D) => void, alpha = 1) {
+    const c = this.ctx;
+    if (alpha < 1) c.globalAlpha = alpha;
+    c.fillStyle = color;
+    c.beginPath();
+    path(c);
+    c.fill();
+    if (alpha < 1) c.globalAlpha = 1;
+  }
+
+  arch(x: number, y: number, w: number, h: number, rise: number, color: string, pointed = false, alpha = 1) {
+    this.shape(color, (c) => {
+      c.moveTo(x, y);
+      c.lineTo(x + w, y);
+      c.lineTo(x + w, y + h - rise);
+      if (pointed) {
+        c.quadraticCurveTo(x + w, y + h - rise * 0.35, x + w / 2, y + h);
+        c.quadraticCurveTo(x, y + h - rise * 0.35, x, y + h - rise);
+      } else {
+        c.ellipse(x + w / 2, y + h - rise, w / 2, rise, 0, 0, Math.PI);
+      }
+    }, alpha);
+  }
+
+  /** Draws a lived-in glowing Cyberpunk apartment/office window with interior depth, blinds & mullions. */
+  glowWindow(x: number, y: number, w: number, h: number, color: string, panes: number, rng: () => number, intensity = 1) {
+    // Subtle outer spill onto the window reveal/sill
+    this.rect(x - 0.05, y - 0.05, w + 0.1, h + 0.1, color, 0.2 * intensity);
+    // Interior lighting gradient: brighter near ceiling lamp or lower desk glow
+    const topLit = rng() < 0.65;
+    const dim = '#1a1426';
+    this.gradRect(x, y, w, h, topLit ? dim : color, topLit ? color : dim, 0.92 * intensity);
+    this.rect(x, y + h * (topLit ? 0.35 : 0.06), w, h * 0.56, color, 0.72 * intensity);
+    // Occasional interior silhouette (curtain / server rack / room divider)
+    if (rng() < 0.42) {
+      const sw = w * (0.22 + rng() * 0.22);
+      const sx = rng() < 0.5 ? x : x + w - sw;
+      this.rect(sx, y, sw, h * (0.5 + rng() * 0.45), '#000000', 0.65);
+    }
+    // Occasional horizontal cyber-blinds across upper glass
+    if (rng() < 0.36) {
+      const drop = h * (0.28 + rng() * 0.34);
+      for (let by = y + h - drop; by < y + h - 0.03; by += 0.08) {
+        this.rect(x, by, w, 0.032, '#000000', 0.55);
+      }
+    }
+    // Crisp dark structural mullions & central transom bar
+    this.rect(x + w * 0.5 - 0.025, y, 0.05, h, '#000000', 0.85);
+    for (let k = 1; k < panes; k++) {
+      this.rect(x, y + (h * k) / panes - 0.018, w, 0.036, '#000000', 0.82);
+    }
+  }
+
+  texture() {
+    const t = new THREE.CanvasTexture(this.ctx.canvas);
+    t.colorSpace = THREE.SRGBColorSpace;
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.anisotropy = 8;
+    return t;
   }
 }
 
-/** Field stones of all sizes in lime mortar */
-function rubble(p: Painter, tone = 0) {
+/** Sleek dark brutalist neo-concrete architectural panelling with subtle rain streaks & expansion joints. */
+export function cyberConcrete(p: Painter, course: number, block: number, baseL = 74, rng = makeRng(17)) {
+  const joint = `rgb(${Math.max(20, baseL - 28)} ${Math.max(24, baseL - 24)} ${Math.max(32, baseL - 16)})`;
+  const hi = `rgb(${baseL + 16} ${baseL + 20} ${baseL + 30})`;
+  p.rect(0, 0, p.width, p.height, `rgb(${baseL} ${baseL + 5} ${baseL + 15})`, 0.72, 0.7);
+  for (let y = 0, k = 0; y < p.height; y += course, k++) {
+    for (let x = (k % 2) * block * 0.5; x < p.width; x += block) {
+      const v = baseL - 6 + rng() * 14;
+      p.rect(x, y, block, course, `rgb(${v} ${v + 5} ${v + 15})`, 0.68 + rng() * 0.14, 0.68 + rng() * 0.08);
+      p.rect(x, y, 0.016, course, joint, 0.85, 0.5);
+    }
+    p.rect(0, y, p.width, 0.018, joint, 0.85, 0.48);
+    if (k % 3 === 0) p.rect(0, y + 0.018, p.width, 0.016, hi, 0.52, 0.82);
+  }
+  // Subtle vertical rain-weathering streaks
+  const streaks = Math.round(p.width * 2.5);
+  for (let i = 0; i < streaks; i++) {
+    const sx = rng() * p.width;
+    const sy = rng() * p.height * 0.7;
+    const sh = 0.6 + rng() * (p.height * 0.45);
+    p.rect(sx, sy, 0.04 + rng() * 0.08, sh, 'rgb(16 20 30 / 0.18)', 0.46, 0.62);
+  }
+}
+
+/** Cyber-glass sash window with optional glowing emissive interior. */
+export function cyberSash(
+  p: Painter,
+  em: EmissivePainter,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  panes: number,
+  lit: boolean,
+  rng: () => number,
+  kind: 'residential' | 'corporate' | 'market' = 'residential',
+  frame = '#2b3342',
+) {
+  p.rect(x, y, w, h, frame, 0.36, 0.42);
+  const gap = 0.048;
+  const leaf = (w - gap * 3) / 2;
+  const glass = pickRng(CYBER_GLASS, rng);
+  const litColor = lit ? pickWindowColor(rng, kind) : '';
+  for (const side of [0, 1]) {
+    const lx = x + gap + side * (leaf + gap);
+    p.rect(lx, y + gap, leaf, h - gap * 2, lit ? '#222b3d' : glass, 0.06, 0.18);
+    if (!lit && rng() < 0.35) {
+      // Subtle cool metallic blind/reflection inside dark glass
+      p.rect(lx, y + h * 0.55, leaf, h * 0.4, '#1b273b', 0.12, 0.2);
+    }
+    for (let k = 1; k < panes; k++) p.rect(lx, y + (h * k) / panes, leaf, 0.032, frame, 0.4, 0.38);
+  }
+  if (lit) {
+    em.glowWindow(x + gap, y + gap, w - gap * 2, h - gap * 2, litColor, panes, rng);
+  }
+}
+
+/** Neo-concrete tinted render (part=1 accepts cool Night City building tints cleanly). */
+function render(p: Painter, rng = makeRng(41)) {
+  p.part = 1;
+  p.rect(0, 0, p.width, p.height, '#525b6e', 0.72, 0.7);
+  // Subtle concrete architectural form-tie panels & rain staining
+  for (let y = 0; y < p.height; y += 1.4) {
+    p.rect(0, y, p.width, 0.022, '#3a4252', 0.82, 0.52);
+  }
+  for (let x = 0; x < p.width; x += 2.7) {
+    p.rect(x, 0, 0.02, p.height, '#3c4454', 0.82, 0.54);
+  }
+  for (let i = 0; i < p.width * p.height * 1.6; i++) {
+    const v = 74 + rng() * 20;
+    const [x, y] = [rng() * p.width, rng() * p.height];
+    p.shape(`rgb(${v} ${v + 5} ${v + 15} / 0.28)`, 0.76, 0.68 + rng() * 0.05, (c) =>
+      c.ellipse(x, y, 0.2 + rng() * 0.5, 0.1 + rng() * 0.4, rng() * 3, 0, 7));
+  }
+  for (let i = 0; i < Math.round(p.width * 2); i++) {
+    p.rect(rng() * p.width, rng() * p.height * 0.6, 0.05 + rng() * 0.07, 0.8 + rng() * 1.8, 'rgb(18 22 34 / 0.2)', 0.48, 0.62);
+  }
+}
+
+/** Wet dark Rio granite & basalt stonework for hillside walls & retaining embankments (high night legibility). */
+function rubble(p: Painter, tone = 0, rng = makeRng(73 + tone)) {
   p.part = 0;
-  p.rect(0, 0, p.width, p.height, '#c2b08f', 0.97, 0.45);
+  p.rect(0, 0, p.width, p.height, '#262b35', 0.84, 0.35);
   for (let y = 0; y < p.height - 0.02; ) {
-    const h = Math.min(0.13 + Math.random() * 0.13, p.height - y);
-    for (let x = -Math.random() * 0.2; x < p.width; ) {
-      const w = 0.16 + Math.random() * 0.3;
-      const v = 128 + tone + Math.random() * 52;
-      const warm = pick([4, 12, 22, 30]);
-      const j = () => (Math.random() - 0.5) * 0.045;
-      p.shape(`rgb(${v + warm} ${v} ${v - warm * 1.1})`, 0.93, 0.62 + Math.random() * 0.3, (c) => {
+    const h = Math.min(0.14 + rng() * 0.12, p.height - y);
+    for (let x = -rng() * 0.2; x < p.width; ) {
+      const w = 0.17 + rng() * 0.28;
+      const v = 64 + tone + rng() * 28;
+      const cool = pickRng([4, 8, 12, 16], rng);
+      const j = () => (rng() - 0.5) * 0.04;
+      p.shape(`rgb(${v} ${v + cool * 0.5} ${v + cool})`, 0.58 + rng() * 0.22, 0.62 + rng() * 0.3, (c) => {
         c.moveTo(x + 0.03 + j(), y + 0.015);
         c.quadraticCurveTo(x + w / 2, y + j() * 0.6, x + w - 0.035 + j(), y + 0.02);
         c.quadraticCurveTo(x + w + 0.01, y + h / 2, x + w - 0.03 + j(), y + h - 0.02);
@@ -46,234 +248,341 @@ function rubble(p: Painter, tone = 0) {
 
 function louvres(p: Painter, x: number, y: number, w: number, h: number) {
   p.part = 2;
-  p.rect(x, y, w, h, '#f4f4f4', 0.7, 0.95);
-  for (let k = 0.09; k < h - 0.08; k += 0.065) if (Math.abs(k - h / 2) > 0.06) p.rect(x + 0.05, y + k, w - 0.1, 0.022, '#a6a6a6', 0.8, 0.75);
+  p.rect(x, y, w, h, '#465062', 0.42, 0.92);
+  for (let k = 0.09; k < h - 0.08; k += 0.065) {
+    if (Math.abs(k - h / 2) > 0.06) p.rect(x + 0.05, y + k, w - 0.1, 0.022, '#282f3c', 0.55, 0.72);
+  }
   p.part = 0;
-  p.rect(x - 0.01, y, 0.015, h, '#5a554c', 0.9, 0.6);
+  p.rect(x - 0.01, y, 0.016, h, '#1a1f29', 0.75, 0.55);
 }
 
 function stoneFrame(p: Painter, x: number, y: number, w: number, h: number) {
   p.part = 0;
-  p.rect(x - 0.13, y - 0.04, w + 0.26, h + 0.2, FRAME, 0.93, 0.85);
-  p.rect(x - 0.2, y - 0.13, w + 0.4, 0.11, '#ddd3bd', 0.9, 1);
-  p.rect(x - 0.2, y - 0.16, w + 0.4, 0.03, '#8d8472', 0.95, 0.5);
+  p.rect(x - 0.13, y - 0.04, w + 0.26, h + 0.2, FRAME, 0.66, 0.85);
+  p.rect(x - 0.2, y - 0.13, w + 0.4, 0.11, LEDGE, 0.56, 1);
+  p.rect(x - 0.2, y - 0.16, w + 0.4, 0.03, SHADOW_LINE, 0.85, 0.45);
 }
 
-function windowAt(p: Painter, cx: number, y: number, w: number, h: number, shut: number, bars = false) {
+function windowAt(p: Painter, em: EmissivePainter, cx: number, y: number, w: number, h: number, rng: () => number, lit: boolean, bars = false) {
   stoneFrame(p, cx - w / 2, y, w, h);
-  if (shut < 0.12) {
+  if (!lit && rng() < 0.12) {
     for (const s of [0, 1]) louvres(p, cx - w / 2 + (s * w) / 2, y, w / 2, h);
     return;
   }
-  sash(p, cx - w / 2, y, w, h, 3, pick(['#efeee8', '#efeee8', '#8a6a4c']));
-  if (bars) for (let u = 0.1; u < w; u += 0.13) p.rect(cx - w / 2 + u, y, 0.025, h, IRON, 0.5, 1);
-  else for (const s of [-1, 1]) louvres(p, cx + s * (w / 2 + 0.1 + w / 4) - w / 4, y - 0.02, w / 2, h + 0.04);
-  if (!bars && shut > 0.75) {
+  cyberSash(p, em, cx - w / 2, y, w, h, 3, lit, rng, 'residential', '#2c3444');
+  if (bars) {
+    for (let u = 0.1; u < w; u += 0.13) p.rect(cx - w / 2 + u, y, 0.025, h, IRON, 0.35, 1);
+  } else {
+    for (const s of [-1, 1]) louvres(p, cx + s * (w / 2 + 0.1 + w / 4) - w / 4, y - 0.02, w / 2, h + 0.04);
+  }
+  if (!bars && rng() > 0.72) {
     p.part = 0;
-    p.rect(cx - w / 2, y + 0.42, w, 0.035, IRON, 0.5, 1);
-    for (let u = 0.04; u < w; u += 0.12) p.rect(cx - w / 2 + u, y, 0.02, 0.42, IRON, 0.5, 1);
+    p.rect(cx - w / 2, y + 0.42, w, 0.035, IRON, 0.38, 1);
+    for (let u = 0.04; u < w; u += 0.12) p.rect(cx - w / 2 + u, y, 0.02, 0.42, IRON, 0.38, 1);
   }
 }
 
-function upper(wall: (p: Painter) => void) {
+function upper(wall: (p: Painter, rng: () => number) => void, seed: number) {
+  const rng = makeRng(seed);
   const p = new Painter(B * N, F * N);
-  wall(p);
-  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) windowAt(p, (i + 0.5) * B, j * F + 0.72, 0.94, 1.55, Math.random());
-  p.grain(12);
-  return p.material();
+  const em = new EmissivePainter(B * N, F * N);
+  wall(p, rng);
+  // Balanced ~50% lit window mask across the 4x4 variant grid
+  for (let j = 0; j < N; j++) {
+    for (let i = 0; i < N; i++) {
+      const lit = ((i * 5 + j * 3 + seed) % 11) < 6 && rng() < 0.88;
+      windowAt(p, em, (i + 0.5) * B, j * F + 0.72, 0.96, 1.56, rng, lit);
+    }
+  }
+  p.grain(10);
+  return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.65 });
 }
 
-/** The low storey under the eaves, with small square openings */
-function attic(wall: (p: Painter) => void) {
+/** Low storey under the eaves, with glowing cyber loft vents/windows */
+function attic(wall: (p: Painter, rng: () => number) => void, seed: number) {
+  const rng = makeRng(seed);
   const p = new Painter(B * N, V.attic);
-  wall(p);
+  const em = new EmissivePainter(B * N, V.attic);
+  wall(p, rng);
   for (let i = 0; i < N; i++) {
-    stoneFrame(p, (i + 0.5) * B - 0.28, 0.5, 0.56, 0.56);
-    p.rect((i + 0.5) * B - 0.28, 0.5, 0.56, 0.56, pick(GLASS), 0.12, 0.2);
-    p.rect((i + 0.5) * B - 0.02, 0.5, 0.04, 0.56, '#d8d6ce', 0.6, 0.4);
+    const cx = (i + 0.5) * B;
+    stoneFrame(p, cx - 0.3, 0.48, 0.6, 0.56);
+    const lit = i % 2 === 0;
+    p.rect(cx - 0.3, 0.48, 0.6, 0.56, lit ? '#202a3c' : pickRng(CYBER_GLASS, rng), 0.08, 0.2);
+    p.rect(cx - 0.02, 0.48, 0.04, 0.56, '#364054', 0.45, 0.4);
+    if (lit) em.glowWindow(cx - 0.28, 0.5, 0.56, 0.52, pickWindowColor(rng, 'residential'), 1, rng, 0.85);
   }
-  p.grain(12);
-  return p.material();
+  p.grain(10);
+  return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.5 });
 }
 
 const boards = (p: Painter, x: number, y: number, w: number, h: number, size: number) => {
-  for (let u = 0; u < w - 0.01; u += size) p.rect(x + u, y, 0.018, h, '#8d8d8d', 0.7, 0.3);
+  for (let u = 0; u < w - 0.01; u += size) p.rect(x + u, y, 0.018, h, '#28303e', 0.5, 0.35);
 };
 
-function ground(wall: (p: Painter) => void) {
+function ground(wall: (p: Painter, rng: () => number) => void, seed: number) {
+  const rng = makeRng(seed);
   const p = new Painter(B * N, G);
-  wall(p);
+  const em = new EmissivePainter(B * N, G);
+  wall(p, rng);
   p.part = 0;
-  p.rect(0, 0, p.width, 0.38, '#a79f8f', 0.96, 0.8);
+  p.rect(0, 0, p.width, 0.38, '#363e4d', 0.78, 0.8);
   const at = (i: number) => (i + 0.5) * B;
-  // An arched carriage door, a house door, a garage and a barred window
-  p.arch(at(0) - 1.12, 0, 2.24, 2.85, 0.95, '#cbbfa5', 0.93, 0.95);
-  for (let a = 0.2; a < 3; a += 0.36) p.rect(at(0) + Math.cos(a) * 1.04 - 0.01, 1.9 + Math.sin(a) * 0.88, 0.02, 0.12, '#8f856f', 0.95, 0.5);
+  // Cyber garage shutter, illuminated security doorway, roller bay and glowing barred window
+  p.arch(at(0) - 1.12, 0, 2.24, 2.85, 0.95, FRAME, 0.72, 0.95);
   p.part = 2;
-  p.arch(at(0) - 0.9, 0, 1.8, 2.6, 0.75, '#e6e6e6', 0.7, 0.3);
+  p.arch(at(0) - 0.9, 0, 1.8, 2.6, 0.75, '#424b5c', 0.45, 0.35);
   boards(p, at(0) - 0.9, 0, 1.8, 2.1, 0.18);
   p.part = 0;
-  p.rect(at(0) - 0.015, 0, 0.03, 2.55, '#1a1613', 0.8, 0.05);
+  p.rect(at(0) - 0.015, 0, 0.03, 2.55, '#12161e', 0.65, 0.08);
+  // Subtle neon security strip over garage door
+  em.rect(at(0) - 0.7, 2.56, 1.4, 0.06, '#00e8ff', 0.85);
+
   stoneFrame(p, at(1) - 0.48, 0.02, 0.96, 2.35);
   p.part = 2;
-  p.rect(at(1) - 0.46, 0, 0.92, 2.02, '#ececec', 0.6, 0.35);
-  for (const y of [0.25, 1.1]) p.rect(at(1) - 0.32, y, 0.64, 0.65, '#cfcfcf', 0.6, 0.5);
+  p.rect(at(1) - 0.46, 0, 0.92, 2.02, '#3d4658', 0.42, 0.38);
+  for (const y of [0.25, 1.1]) p.rect(at(1) - 0.32, y, 0.64, 0.65, '#303848', 0.48, 0.5);
   p.part = 0;
-  p.rect(at(1) - 0.42, 2.06, 0.84, 0.26, pick(GLASS), 0.1, 0.25);
-  p.rect(at(1) + 0.3, 1.0, 0.05, 0.05, '#c9b26a', 0.3, 0.8);
-  p.rect(at(2) - 1.2, 0, 2.4, 2.35, FRAME, 0.93, 0.85);
+  p.rect(at(1) - 0.42, 2.06, 0.84, 0.26, '#182436', 0.08, 0.25);
+  em.rect(at(1) - 0.4, 2.08, 0.8, 0.22, '#ffbe55', 0.95);
+  em.rect(at(1) + 0.32, 1.0, 0.08, 0.14, '#00f0ff', 0.9); // cyber keypad glow
+
+  p.rect(at(2) - 1.2, 0, 2.4, 2.35, FRAME, 0.72, 0.85);
   p.part = 2;
-  p.rect(at(2) - 1.08, 0, 2.16, 2.18, '#e9e9e9', 0.65, 0.35);
-  boards(p, at(2) - 1.08, 0, 2.16, 2.18, 0.15);
-  windowAt(p, at(3), 0.95, 0.86, 1.25, 0.5, true);
+  p.rect(at(2) - 1.08, 0, 2.16, 2.18, '#444e60', 0.42, 0.38);
+  boards(p, at(2) - 1.08, 0, 2.16, 2.18, 0.16);
+  em.rect(at(2) - 0.95, 2.22, 1.9, 0.05, '#ff3898', 0.8);
+
+  windowAt(p, em, at(3), 0.95, 0.88, 1.26, rng, true, true);
   p.part = 0;
-  p.rect(at(3) + 0.72, 1.0, 0.3, 0.42, '#cfcdc4', 0.6, 0.95); // meter box
-  p.grain(12);
-  return p.material();
-}
-
-function shops() {
-  const p = new Painter(B * N, G + 0.3);
-  render(p);
-  for (let i = 0; i < N; i++) {
-    const x = i * B + 0.1;
-    const w = B - 0.2;
-    p.part = 2;
-    p.rect(x, 0, w, 2.95, '#e2e2e2', 0.5, 0.9);
-    p.rect(x, 2.4, w, 0.55, '#f6f6f6', 0.45, 1);
-    p.part = 0;
-    const ink = pick(['#2b2b2b', '#f3f1ea', '#6d1f22', '#d6b65a']);
-    for (let u = 0.35; u < w - 0.5; u += 0.17) if (Math.random() < 0.82) p.rect(x + u, 2.56, 0.1, 0.12 + Math.random() * 0.12, ink, 0.5, 1);
-    if (i % 2) p.rect(x + 0.12, 0.05, 0.85, 2.2, pick(GLASS), 0.06, 0.3);
-    p.rect(x + (i % 2 ? 1.08 : 0.14), 0.5, i % 2 ? w - 1.2 : w - 0.28, 1.78, pick(GLASS), 0.06, 0.3);
-    for (let k = 0; k < 5; k++) p.rect(x + (i % 2 ? 1.15 : 0.25) + k * (i % 2 ? 0.24 : 0.4), 0.53, 0.14, 0.2 + Math.random() * 0.6, pick(['#b98b5a', '#c9c2ae', '#8a3f3a', '#6f8a6a', '#e4dcc8']), 0.4, 0.3);
-  }
-  p.rect(0, 0, p.width, 0.14, '#8f897d', 0.95, 0.9);
+  p.rect(at(3) + 0.72, 1.0, 0.3, 0.42, '#2e3646', 0.45, 0.95);
+  em.rect(at(3) + 0.76, 1.32, 0.09, 0.05, '#2cff9c', 0.9); // status LED
   p.grain(10);
-  return p.material();
+  return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.55 });
 }
 
-/** Houses since the war: smooth render, wide windows with roller shutters */
+/** Cyber night-market storefronts & Copacabana beachfront quiosques! */
+function shops() {
+  const rng = makeRng(2077);
+  const p = new Painter(B * N, G + 0.3);
+  const em = new EmissivePainter(B * N, G + 0.3);
+  render(p, rng);
+  const signColors = ['#00f0ff', '#ff2a78', '#fcee0a', '#ff741a'];
+  const interiorColors = ['#ffbe55', '#00e8ff', '#ff4aa0', '#ffd078'];
+  for (let i = 0; i < N; i++) {
+    const x = i * B + 0.08;
+    const w = B - 0.16;
+    const signCol = signColors[i % signColors.length];
+    const intCol = interiorColors[i % interiorColors.length];
+    p.part = 2;
+    p.rect(x, 0, w, 3.0, '#363f50', 0.35, 0.9);
+    p.rect(x, 2.42, w, 0.58, '#232a38', 0.3, 1);
+    p.part = 0;
+    // Glowing neon fascia frame & cyber typography bars
+    p.rect(x + 0.06, 2.46, w - 0.12, 0.48, '#101624', 0.25, 0.98);
+    em.rect(x + 0.08, 2.48, w - 0.16, 0.44, signCol, 0.24);
+    em.rect(x + 0.08, 2.46, w - 0.16, 0.055, signCol, 1);
+    em.rect(x + 0.08, 2.89, w - 0.16, 0.045, signCol, 0.92);
+    // Crisp segmented cyber sign glyphs across the header
+    for (let u = 0.22; u < w - 0.34; u += 0.16) {
+      if (rng() < 0.84) {
+        const gh = 0.14 + rng() * 0.14;
+        em.rect(x + u, 2.58 + (0.28 - gh) * 0.5, 0.10, gh, signCol, 0.96);
+      }
+    }
+    // Bright cyber storefront / quiosque counter windows
+    const hasDoor = i % 2 === 1;
+    if (hasDoor) {
+      p.rect(x + 0.12, 0.06, 0.84, 2.22, '#162030', 0.06, 0.28);
+      em.gradRect(x + 0.14, 0.08, 0.8, 2.16, '#1a1228', intCol, 0.72);
+      em.rect(x + 0.12, 0.08, 0.04, 2.18, signCol, 0.88);
+    }
+    const wx = x + (hasDoor ? 1.06 : 0.14);
+    const ww = hasDoor ? w - 1.18 : w - 0.28;
+    p.rect(wx, 0.52, ww, 1.78, '#182436', 0.06, 0.26);
+    em.gradRect(wx + 0.03, 0.55, ww - 0.06, 1.72, '#1e162e', intCol, 0.88);
+    // Glowing horizontal awning/counter accent & hanging night-market lantern bars
+    em.rect(wx + 0.03, 2.18, ww - 0.06, 0.08, '#ffffff', 0.85);
+    em.rect(wx + 0.03, 0.55, ww - 0.06, 0.05, signCol, 0.82);
+    for (let k = 0; k < 4; k++) {
+      const bx = wx + 0.12 + k * ((ww - 0.24) / 4);
+      const bh = 0.28 + rng() * 0.52;
+      em.rect(bx, 0.58, 0.16, bh, '#000000', 0.58);
+    }
+  }
+  p.part = 0;
+  p.rect(0, 0, p.width, 0.14, '#2a3140', 0.72, 0.9);
+  p.grain(8);
+  return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.95 });
+}
+
+/** Modern Copacabana high-rise / mid-rise villa blocks: sleek dark brutalist concrete + wide lit cyber-glass windows */
 function villa() {
+  const rng = makeRng(909);
   const p = new Painter(3.2 * N, F * 2);
-  render(p);
+  const em = new EmissivePainter(3.2 * N, F * 2);
+  render(p, rng);
+  // Sleek horizontal concrete floor bands
+  p.part = 0;
+  for (let j = 0; j < 2; j++) {
+    p.rect(0, j * F, p.width, 0.14, '#3d4658', 0.55, 0.92);
+    p.rect(0, j * F + 0.14, p.width, 0.03, '#58647a', 0.4, 0.98);
+  }
   for (let j = 0; j < 2; j++) {
     for (let i = 0; i < N; i++) {
       const cx = (i + 0.5) * 3.2;
       const y = j * F;
       const door = (i + j) % 4 === 2;
-      const [w, h, sill] = door ? [1.9, 2.15, 0.06] : [1.3, 1.2, 0.95];
+      const [w, h, sill] = door ? [2.05, 2.15, 0.14] : [1.65, 1.32, 0.92];
       p.part = 0;
-      p.rect(cx - w / 2 - 0.06, y + sill - 0.07, w + 0.12, 0.07, '#e4e0d6', 0.9, 1);
-      sash(p, cx - w / 2, y + sill, w, h, 1, '#f5f5f2');
+      p.rect(cx - w / 2 - 0.08, y + sill - 0.08, w + 0.16, 0.08, LEDGE, 0.52, 1);
+      const lit = ((i * 3 + j * 5) % 4) !== 1; // ~50-60% glowing apartments
+      cyberSash(p, em, cx - w / 2, y + sill, w, h, 2, lit, rng, 'residential', '#252e3e');
+      // Sleek dark metallic roller-shutter housing at top of window
       p.part = 2;
-      const down = Math.random() < 0.35 ? 0.4 + Math.random() * 0.5 : 0.14;
-      p.rect(cx - w / 2, y + sill + h * (1 - down), w, h * down, '#f7f7f7', 0.6, 0.5);
-      for (let k = h * (1 - down); k < h; k += 0.055) p.rect(cx - w / 2, y + sill + k, w, 0.012, '#bdbdbd', 0.7, 0.35);
+      const down = lit ? 0.12 : rng() < 0.45 ? 0.38 + rng() * 0.35 : 0.14;
+      p.rect(cx - w / 2, y + sill + h * (1 - down), w, h * down, '#3e485c', 0.4, 0.58);
+      for (let k = h * (1 - down); k < h; k += 0.055) p.rect(cx - w / 2, y + sill + k, w, 0.014, '#232a36', 0.5, 0.38);
+      if (lit && down > 0.1) em.rect(cx - w / 2, y + sill + h * (1 - down), w, h * down, '#000000', 0.92);
+      // Subtle cyber balcony rail on wide door bays
+      if (door) {
+        p.part = 0;
+        p.rect(cx - w / 2 - 0.05, y + sill + 0.82, w + 0.1, 0.04, '#5a667c', 0.32, 1);
+        for (let u = -w / 2; u <= w / 2; u += 0.24) p.rect(cx + u, y + sill, 0.025, 0.82, '#222836', 0.4, 0.95);
+      }
     }
   }
-  p.grain(9);
-  return p.material();
+  p.grain(8);
+  return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.7 });
 }
 
 function shed() {
   const p = new Painter(4, 4, 128);
+  const em = new EmissivePainter(4, 4, 64, 256);
   p.part = 1;
-  p.rect(0, 0, 4, 4, '#dfe1e2', 0.55, 0.6);
+  p.rect(0, 0, 4, 4, '#414b5c', 0.36, 0.6);
   for (let x = 0; x < 4; x += 0.25) {
-    p.rect(x, 0, 0.1, 4, '#f3f4f4', 0.5, 0.9);
-    p.rect(x + 0.1, 0, 0.025, 4, '#a9adaf', 0.6, 0.3);
+    p.rect(x, 0, 0.1, 4, '#525d70', 0.32, 0.9);
+    p.rect(x + 0.1, 0, 0.028, 4, '#252c38', 0.48, 0.3);
   }
+  p.part = 0;
+  p.rect(0, 3.25, 4, 0.32, '#162030', 0.1, 0.2);
+  em.rect(0.15, 3.28, 3.7, 0.24, '#00e8ff', 0.7);
   p.grain(6);
-  return p.material({ metalness: 0.1 });
+  return p.material({ metalness: 0.4, emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.3 });
 }
 
 function church() {
+  const rng = makeRng(314);
   const { width, height } = V.church;
   const p = new Painter(width, height, 130);
-  rubble(p, -6);
+  const em = new EmissivePainter(width, height, 64, 512);
+  rubble(p, -4, rng);
   const cx = width / 2;
   const cut = (x: number, y: number, w: number, h: number) => {
-    for (let v = 0; v < h; v += 0.42) p.rect(x - (Math.round(v / 0.42) % 2) * 0.16, y + v, w + (Math.round(v / 0.42) % 2) * 0.32, 0.4, `rgb(${198 + Math.random() * 18} ${184 + Math.random() * 12} ${158 + Math.random() * 10})`, 0.92, 0.9);
+    for (let v = 0; v < h; v += 0.42) {
+      const s = 68 + rng() * 14;
+      p.rect(x - (Math.round(v / 0.42) % 2) * 0.16, y + v, w + (Math.round(v / 0.42) % 2) * 0.32, 0.4, `rgb(${s} ${s + 5} ${s + 14})`, 0.74, 0.9);
+    }
   };
   cut(cx - 0.95, 2.6, 1.9, 4.6);
-  p.arch(cx - 1, 2.6, 2, 5.5, 1.5, '#d2c5aa', 0.92, 0.92, true);
-  p.arch(cx - 0.68, 2.9, 1.36, 4.85, 1.2, '#8c8069', 0.92, 0.4, true);
-  p.arch(cx - 0.58, 3, 1.16, 4.65, 1.1, '#252932', 0.2, 0.15, true);
-  p.rect(cx - 0.05, 3, 0.1, 3.7, '#cdc0a5', 0.92, 0.7);
-  for (let y = 3.5; y < 6.6; y += 0.55) p.rect(cx - 0.58, y, 1.16, 0.03, '#4b4a48', 0.6, 0.3);
-  p.rect(0, 0, width, 0.7, '#a2967f', 0.95, 0.95);
-  p.rect(0, height - 0.4, width, 0.4, '#cbbd9f', 0.92, 1);
-  p.grain(14);
-  return p.material();
+  p.arch(cx - 1, 2.6, 2, 5.5, 1.5, FRAME, 0.72, 0.92, true);
+  p.arch(cx - 0.68, 2.9, 1.36, 4.85, 1.2, '#2d3342', 0.78, 0.4, true);
+  p.arch(cx - 0.58, 3, 1.16, 4.65, 1.1, '#182438', 0.14, 0.15, true);
+  // Glowing stained-glass lancet
+  em.arch(cx - 0.56, 3.02, 1.12, 4.6, 1.08, '#4690ff', true, 0.85);
+  em.arch(cx - 0.42, 3.2, 0.84, 3.8, 0.85, '#ffbe55', true, 0.65);
+  em.shape('#ff3898', (c) => c.arc(cx, 6.45, 0.32, 0, 7), 0.9);
+  p.rect(cx - 0.05, 3, 0.1, 3.7, FRAME, 0.72, 0.7);
+  em.rect(cx - 0.05, 3, 0.1, 3.7, '#000000', 0.9);
+  for (let y = 3.5; y < 6.6; y += 0.55) {
+    p.rect(cx - 0.58, y, 1.16, 0.035, '#1d222e', 0.55, 0.3);
+    em.rect(cx - 0.58, y, 1.16, 0.04, '#000000', 0.85);
+  }
+  p.rect(0, 0, width, 0.7, '#343c4a', 0.8, 0.95);
+  p.rect(0, height - 0.4, width, 0.4, LEDGE, 0.72, 1);
+  p.grain(12);
+  return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.55 });
 }
 
-/** Neo-Gothic town hall in pale cut stone: cross windows under drip moulds, pointed doors below */
+/** Neo-Gothic cyber civic hall in dark cut basalt with glowing cross-windows */
 function hall(street: boolean) {
+  const rng = makeRng(street ? 511 : 512);
   const { bay, floor } = V.hall;
   const p = new Painter(bay * N, street ? floor : floor * 2, 100);
+  const em = new EmissivePainter(bay * N, street ? floor : floor * 2);
   p.part = 0;
-  ashlar(p, 0.36, 0.85, '#c3b697');
+  cyberConcrete(p, 0.36, 0.85, 70, rng);
   for (let i = 0; i < N; i++) {
     for (let j = 0; j < (street ? 1 : 2); j++) {
       const cx = (i + 0.5) * bay;
       const y = j * floor;
       if (street) {
-        for (let k = 0; k < 4; k++) p.arch(cx - 1.05 + k * 0.1, 0, 2.1 - k * 0.2, 3.35 - k * 0.12, 1.15, k % 2 ? '#a99c80' : '#f1e8d2', 0.9, 1 - k * 0.2, true);
-        p.arch(cx - 0.66, 0, 1.32, 2.9, 0.95, i === 1 ? '#4a3425' : '#2a3036', i === 1 ? 0.7 : 0.12, 0.2, true);
-        p.rect(cx - 0.03, 0, 0.06, 2.8, '#cbbfa3', 0.9, 0.5);
+        for (let k = 0; k < 4; k++) {
+          p.arch(cx - 1.05 + k * 0.1, 0, 2.1 - k * 0.2, 3.35 - k * 0.12, 1.15, k % 2 ? '#343c4c' : LEDGE, 0.7, 1 - k * 0.2, true);
+        }
+        p.arch(cx - 0.66, 0, 1.32, 2.9, 0.95, i === 1 ? '#262028' : '#121b2a', i === 1 ? 0.5 : 0.1, 0.2, true);
+        if (i !== 1) em.arch(cx - 0.62, 0.1, 1.24, 2.75, 0.9, i % 2 ? '#ffbe55' : '#00e8ff', true, 0.75);
+        p.rect(cx - 0.03, 0, 0.06, 2.8, FRAME, 0.7, 0.5);
+        em.rect(cx - 0.035, 0, 0.07, 2.8, '#000000', 0.9);
       } else {
-        p.rect(cx - 0.92, y + 0.7, 1.84, 2.75, '#f3ead5', 0.9, 0.9);
-        for (const u of [-0.72, 0.06]) for (const [v, h] of [[0.85, 1.35], [2.32, 0.85]]) p.rect(cx + u, y + v, 0.66, h, pick(GLASS), 0.1, 0.15);
-        p.rect(cx - 1.08, y + 3.42, 2.16, 0.16, '#f9f1de', 0.9, 1);
-        p.rect(cx - 1.08, y + 3.36, 2.16, 0.06, '#8f856d', 0.9, 0.3);
-        for (const s of [-1.08, 0.94]) p.rect(cx + s, y + 2.95, 0.14, 0.5, '#f9f1de', 0.9, 1);
-        p.rect(cx - 1, y + 0.55, 2, 0.15, '#f9f1de', 0.9, 1);
-        for (let u = -0.8; u < 0.8; u += 0.4) p.arch(cx + u + 0.03, y + 0.05, 0.3, 0.42, 0.18, '#aea186', 0.9, 0.45, true);
+        p.rect(cx - 0.92, y + 0.7, 1.84, 2.75, FRAME, 0.7, 0.9);
+        const lit = ((i + j) % 2) === 0;
+        const col = pickWindowColor(rng, 'corporate');
+        for (const u of [-0.72, 0.06]) {
+          for (const [v, h] of [[0.85, 1.35], [2.32, 0.85]]) {
+            p.rect(cx + u, y + v, 0.66, h, lit ? '#222d40' : pickRng(CYBER_GLASS, rng), 0.08, 0.15);
+            if (lit) em.glowWindow(cx + u + 0.02, y + v + 0.02, 0.62, h - 0.04, col, 2, rng, 0.9);
+          }
+        }
+        p.rect(cx - 1.08, y + 3.42, 2.16, 0.16, LEDGE, 0.62, 1);
+        p.rect(cx - 1.08, y + 3.36, 2.16, 0.06, SHADOW_LINE, 0.8, 0.3);
+        for (const s of [-1.08, 0.94]) p.rect(cx + s, y + 2.95, 0.14, 0.5, LEDGE, 0.62, 1);
+        p.rect(cx - 1, y + 0.55, 2, 0.15, LEDGE, 0.62, 1);
       }
     }
-    p.rect(i * bay - 0.12, 0, 0.24, p.height, '#f4ebd6', 0.9, 1);
+    p.rect(i * bay - 0.12, 0, 0.24, p.height, LEDGE, 0.68, 1);
   }
-  p.rect(0, p.height - 0.2, p.width, 0.2, '#f7efdc', 0.9, 1);
-  p.grain(12);
-  return p.material();
+  p.rect(0, p.height - 0.2, p.width, 0.2, LEDGE, 0.65, 1);
+  p.grain(10);
+  return p.material({ emissive: 0xffffff, emissiveMap: em.texture(), emissiveIntensity: 1.6 });
 }
 
-/** Half-round clay tiles, light enough to take the roof's own colour */
+/** Slick rain-wet dark night roof tiles */
 function canal() {
-  const p = new Painter(1.6, 1.6, 300);
-  p.rect(0, 0, 1.6, 1.6, '#7d6a5e', 0.95, 0.05);
+  const rng = makeRng(601);
+  const p = new Painter(1.6, 1.6, 256);
+  p.rect(0, 0, 1.6, 1.6, '#26242c', 0.52, 0.05);
   for (let k = 0; k < 4; k++) {
     for (let i = 0; i < 8; i++) {
-      const [x, y, v] = [i * 0.2, k * 0.4, 196 + Math.random() * 52];
+      const [x, y, v] = [i * 0.2, k * 0.4, 62 + rng() * 22];
       for (let s = 0; s < 6; s++) {
         const lit = Math.sin(((s + 0.5) / 6) * Math.PI);
-        const c = v * (0.72 + 0.28 * lit);
-        p.rect(x + 0.02 + s * 0.026, y + 0.03, 0.027, 0.37, `rgb(${c} ${c * 0.93} ${c * 0.88})`, 0.93, 0.25 + 0.7 * lit);
+        const c = v * (0.68 + 0.34 * lit);
+        p.rect(x + 0.02 + s * 0.026, y + 0.03, 0.027, 0.37, `rgb(${c + 6} ${c} ${c + 5})`, 0.38 + (1 - lit) * 0.2, 0.25 + 0.7 * lit);
       }
-      p.rect(x + 0.02, y, 0.16, 0.035, '#5b4a40', 0.95, 0.1);
+      p.rect(x + 0.02, y, 0.16, 0.035, '#1a1820', 0.6, 0.1);
     }
   }
-  p.grain(26);
-  return p.material({}, 3);
+  p.grain(16);
+  return p.material({ metalness: 0.12 }, 3);
 }
 
-/** Setts laid in overlapping fans */
+/** Wet dark obsidian-basalt fan setts (ready for enhanceRoadMaterial) */
 function fan() {
   const p = new Painter(3, 3, 230);
-  p.rect(0, 0, 3, 3, '#4c4a47', 0.95, 0.2);
+  p.rect(0, 0, 3, 3, '#1a1e26', 0.52, 0.2);
   for (let row = 5; row >= -2; row--) {
     for (let col = -1; col <= 2; col++) {
       const [cx, cy] = [(col + (row & 1 ? 0.5 : 0)) * 1.5, row * 0.75];
-      p.shape('#4c4a47', 0.95, 0.2, (c) => c.arc(cx, cy, 1.06, 0, Math.PI));
+      p.shape('#1a1e26', 0.52, 0.2, (c) => c.arc(cx, cy, 1.06, 0, Math.PI));
       for (let r = 1; r > 0.1; r -= 0.125) {
         const n = Math.max(2, Math.round((Math.PI * r) / 0.125));
         for (let i = 0; i < n; i++) {
-          // The same stone wherever the pattern repeats
           const seed = Math.sin(((row + 8) % 4) * 91.7 + ((col + 4) % 2) * 37.3 + r * 611 + i * 12.9) * 43758.5;
-          const v = 104 + (seed - Math.floor(seed)) * 46;
-          const [a0, a1] = [(i / n) * Math.PI + 0.02 / r, ((i + 1) / n) * Math.PI - 0.0];
-          p.shape(`rgb(${v + 4} ${v} ${v - 5})`, 0.8, 0.6 + (v - 104) / 160, (c) => {
+          const v = 42 + (seed - Math.floor(seed)) * 28;
+          const [a0, a1] = [(i / n) * Math.PI + 0.02 / r, ((i + 1) / n) * Math.PI];
+          p.shape(`rgb(${v} ${v + 4} ${v + 12})`, 0.42, 0.6 + (v - 42) / 100, (c) => {
             c.arc(cx, cy, r, a0, a1);
             c.arc(cx, cy, r - 0.107, a1, a0, true);
           });
@@ -281,30 +590,30 @@ function fan() {
       }
     }
   }
-  p.grain(22);
+  p.grain(16);
   return p.material({ vertexColors: false }, 4);
 }
 
 function plain(size: number, draw: (p: Painter) => void) {
   const p = new Painter(size, size, 200);
   draw(p);
-  p.grain(12);
+  p.grain(10);
   return p.material();
 }
 
 export function villageMaterials() {
   const per = (m: THREE.MeshStandardMaterial, size: number) => {
-    for (const t of [m.map, m.roughnessMap, m.bumpMap]) t?.repeat.set(1 / size, 1 / size);
+    for (const t of [m.map, m.roughnessMap, m.bumpMap, m.emissiveMap]) t?.repeat.set(1 / size, 1 / size);
     return m;
   };
   return {
-    'village-upper': () => upper(render),
-    'village-attic': () => attic(render),
-    'village-ground': () => ground(render),
+    'village-upper': () => upper(render, 101),
+    'village-attic': () => attic(render, 102),
+    'village-ground': () => ground(render, 103),
     'village-shops': shops,
-    'rubble-upper': () => upper(rubble),
-    'rubble-attic': () => attic(rubble),
-    'rubble-ground': () => ground(rubble),
+    'rubble-upper': () => upper((p, rng) => rubble(p, 0, rng), 201),
+    'rubble-attic': () => attic((p, rng) => rubble(p, 0, rng), 202),
+    'rubble-ground': () => ground((p, rng) => rubble(p, 0, rng), 203),
     villa,
     render: () => per(plain(4, render), 4),
     rubble: () => per(plain(4, rubble), 4),
@@ -313,9 +622,9 @@ export function villageMaterials() {
     'hall-upper': () => hall(false),
     'hall-ground': () => hall(true),
     canal: () => per(canal(), 1.6),
-    fan: () => per(fan(), 3),
-    wood: () => new THREE.MeshStandardMaterial({ color: 0x5a4231, roughness: 0.9 }),
-    field: () => enhanceTerrainMaterial(new THREE.MeshStandardMaterial({ map: noiseTexture([232, 234, 226], 46, 1, 1 / 7), roughness: 1, vertexColors: true, polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 12 })),
-    stream: () => enhanceWaterMaterial(new THREE.MeshStandardMaterial({ color: 0x3a4436, roughness: 0.15, envMapIntensity: 1.3 })),
+    fan: () => enhanceRoadMaterial(per(fan(), 3), { wetness: 0.82, puddleRoughness: 0.12, dampRoughness: 0.65, neonReflection: 0.72, envMapIntensity: 1.05 }),
+    wood: () => new THREE.MeshStandardMaterial({ color: 0x2a262c, roughness: 0.78 }),
+    field: () => enhanceTerrainMaterial(new THREE.MeshStandardMaterial({ map: noiseTexture([136, 154, 148], 42, 1, 1 / 7), roughness: 0.94, vertexColors: true, polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 12 })),
+    stream: () => enhanceWaterMaterial(new THREE.MeshStandardMaterial({ color: 0x0c1d30, roughness: 0.12, envMapIntensity: 1.7 })),
   };
 }

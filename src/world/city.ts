@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { Obstacle, ObstacleSet } from '../physics/obstacles';
-import { enhanceBackdropMaterial } from '../render/shaders';
+import { createGlowTexture, enhanceBackdropMaterial } from '../render/shaders';
+import { drawn } from '../render/texture';
 import { readCity } from './cityFile';
 import { type BackdropBox, BREAK, type Bridge, type Building, CityGround, type CityMap, cityWalls, isShrub, KERB, pairs, PARAPET, solidBox } from './cityGround';
 import { BAY, cityMaterials, type CityMaterial, FLOOR, GROUND_FLOOR, LANCET, type Materials, PAINT, VARIANTS, WEST_FRONT } from './cityMaterials';
@@ -23,6 +24,9 @@ const HORIZON_CHUNK = 1200;
 const INV_HORIZON_CHUNK = 1 / HORIZON_CHUNK;
 /** Coarse chunk side for distant 3D backdrop scenery boxes, m (1–4 draw calls total) */
 const BACKDROP_CHUNK = 2400;
+/** Coarse chunk side for Night City neon rooftop strips & holographic billboards, m */
+const NEON_CHUNK = 640;
+const INV_NEON_CHUNK = 1 / NEON_CHUNK;
 
 function larger<T extends Float32Array | Int8Array | Uint8Array | Uint32Array>(old: T): T {
   const next = new (old.constructor as new (n: number) => T)(old.length * 2);
@@ -403,8 +407,8 @@ export class Mesher {
     const hb1 = hideBox ? hideBox[1] : 0;
     const hb2 = hideBox ? hideBox[2] : 0;
     const hb3 = hideBox ? hideBox[3] : 0;
-    // Granite rock face colour (#7e796f) for steep horizon morro cliffs
-    const cliffR = 126, cliffG = 121, cliffB = 111;
+    // Moonlit dark-slate granite cliff colour (#4e5666) for steep horizon morro cliffs
+    const cliffR = 78, cliffG = 86, cliffB = 102;
 
     terrain.forEachTriangle((i0, j0, i1, j1, i2, j2, n) => {
       const a = x0 + i0 * step, b = z0 + j0 * step;
@@ -516,13 +520,14 @@ export class Mesher {
 }
 
 const WHITE = new THREE.Color(1, 1, 1);
-const QUAY = new THREE.Color(0.86, 0.79, 0.66);
+const QUAY = new THREE.Color(0x6e788a);
 type CityStyle = 'haussmann' | 'old' | 'civic' | 'gothic';
+/** Sleek cool-neutral Night City architectural tint multipliers preserving subtle building-to-building tone variation */
 const TINTS: Record<CityStyle, number[]> = {
-  haussmann: [0xfff4df, 0xf7ead2, 0xefe0c4, 0xfffaf0, 0xe9dcc6],
-  old: [0xffffff, 0xf6efe0, 0xeadfca, 0xf4e6cf, 0xe6e2d8, 0xf0dcc0],
-  civic: [0xf6e6c6, 0xeedcb8],
-  gothic: [0xe6d9bd, 0xe0d2b4],
+  haussmann: [0xd8e2f0, 0xcad6e8, 0xe0e4ee, 0xc8d8e6, 0xd4d0e2],
+  old: [0xdce2ec, 0xccd4e2, 0xd4d0dc, 0xc6d0de, 0xd8dce4, 0xc8d4e0],
+  civic: [0xdce6f4, 0xcfdce8],
+  gothic: [0xc8d0de, 0xbec8d8],
 };
 
 /** Repeatable per-building randomness, so the city looks the same every time */
@@ -531,14 +536,14 @@ export function randomFrom(seed: number) {
   return () => (s = (s * 48271) % 2147483647) / 2147483647;
 }
 
-const _lerpCream = new THREE.Color(0xfff6e6);
-const _clayColor = new THREE.Color(0xb5694a);
-const _gothicRoofColor = new THREE.Color(0xc3cbc4);
+const _lerpCyber = new THREE.Color(0xc4d0e4);
+const _clayColor = new THREE.Color(0x5a4c50);
+const _gothicRoofColor = new THREE.Color(0x687684);
 
 function addBuilding(m: Mesher, b: Building & { s: CityStyle }, detailed: boolean, terrain?: Terrain) {
   const random = randomFrom(b.p[0][0] * 3.1 + b.p[0][1]);
   const tint = new THREE.Color(b.c && /^(#|[a-z]+$)/i.test(b.c) ? b.c : TINTS[b.s][Math.floor(random() * TINTS[b.s].length)]);
-  if (b.c) tint.lerp(_lerpCream, 0.5);
+  if (b.c) tint.lerp(_lerpCyber, 0.62);
   const blank = tint.clone().multiplyScalar(0.82);
   let top = b.y1;
   for (let fi = 0; fi < b.r.length; fi++) {
@@ -695,7 +700,7 @@ function addBridge(b: Bridge, water: number, material: THREE.Material, group: TH
 
 /** Upward part of a normal below which a slope is a wall */
 const WALL = 0.62;
-const ROCK = new THREE.Color(0xc4b49a);
+const ROCK = new THREE.Color(0x8892a4);
 
 /** Side of the squares trees are drawn in, m (160 m cuts draw calls 3x vs 90 m while keeping tight culling) */
 const GROVE = 160;
@@ -795,12 +800,12 @@ function parkedCar() {
   const pillars = [-1, 1].flatMap((s) => [box(0.05, 0.5, 0.09, s * 0.77, 1.17, -0.62), box(0.05, 0.5, 0.2, s * 0.76, 1.15, -1.55)]);
   const wheels = [-1, 1].flatMap((s) => [-1.25, 1.27].map((z) => new THREE.CylinderGeometry(0.31, 0.31, 0.2, 8).toNonIndexed().rotateZ(Math.PI / 2).translate(s * 0.79, 0.31, z)));
   const dark = mergeGeometries([...wheels, box(1.7, 0.16, 3.7, 0, 0.27, 0), box(1.2, 0.14, 0.06, 0, 0.5, 2.0)])!;
-  const lights = mergeGeometries([-1, 1].map((s) => box(0.34, 0.12, 0.08, s * 0.62, 0.72, 1.95)))!;
-  const rear = mergeGeometries([-1, 1].map((s) => box(0.2, 0.26, 0.06, s * 0.74, 0.8, -2.0)))!;
+  const lights = mergeGeometries([-1, 1].map((s) => box(0.38, 0.09, 0.08, s * 0.62, 0.72, 1.96)))!;
+  const rear = box(1.56, 0.085, 0.06, 0, 0.78, -2.01);
   const out = {
     paint: mergeGeometries([body, roof, ...pillars])!,
     glass: mergeGeometries([cabin])!,
-    trim: mergeGeometries([colorGeo(dark, 0x17181a), colorGeo(lights, 0xe8ecee), colorGeo(rear, 0x8a1512)])!,
+    trim: mergeGeometries([colorGeo(dark, 0x16181e), colorGeo(lights, 0x22c8e8), colorGeo(rear, 0xff1638)])!,
   };
   for (const g of Object.values(out)) {
     g.computeBoundingBox();
@@ -936,6 +941,338 @@ function finalizeInstanced(mesh: THREE.InstancedMesh, inflateRadius = 0) {
   mesh.updateMatrix();
 }
 
+/** Curated Night City neon palette for rooftop edge trim & vertical corner accents */
+const NEON_STRIP_PALETTE = [
+  0x00f0ff, // electric cyan
+  0x00f0ff,
+  0x00f0ff,
+  0xff2a78, // hot magenta
+  0xff2a78,
+  0xfcee0a, // cyber yellow
+  0xfcee0a,
+  0xa84cff, // electric violet
+  0xff6a1a, // neon orange
+];
+
+/** 3-quad volumetric star centered on the lamp lantern (y = 3.68 m) for zero-CPU fake-bloom halos */
+function createLampHaloGeometry() {
+  const q1 = new THREE.PlaneGeometry(3.4, 3.4).translate(0, 3.68, 0);
+  const q2 = new THREE.PlaneGeometry(3.4, 3.4).rotateY(Math.PI / 2).translate(0, 3.68, 0);
+  const q3 = new THREE.PlaneGeometry(2.8, 2.8).rotateX(-Math.PI / 2).translate(0, 3.68, 0);
+  const merged = mergeGeometries([q1, q2, q3])!;
+  q1.dispose();
+  q2.dispose();
+  q3.dispose();
+  return merged;
+}
+
+/**
+ * Procedural 1024x512 Cyberpunk 2077 holographic billboard atlas: 8 crisp 512x128 vector panels
+ * (2 columns x 4 rows) with scanlines, chamfered tech borders, vertical katakana accents & zero clip-art.
+ */
+function createBillboardAtlas() {
+  const tex = drawn(1024, 512, (ctx) => {
+    // Dark gunmetal background fills the 6px border around every cell (also sampled for steel stanchion legs)
+    ctx.fillStyle = '#1a212e';
+    ctx.fillRect(0, 0, 1024, 512);
+
+    interface PanelSpec {
+      title: string;
+      sub: string;
+      kana: string;
+      bg0: string;
+      bg1: string;
+      primary: string;
+      accent: string;
+      glyph: (c: CanvasRenderingContext2D, x: number, y: number) => void;
+    }
+
+    const panels: PanelSpec[] = [
+      {
+        title: 'COPA // 2077',
+        sub: 'RIO SECTOR 04  •  ATLÂNTICA LINK',
+        kana: 'コパ',
+        bg0: '#041224',
+        bg1: '#0a2542',
+        primary: '#00f0ff',
+        accent: '#fcee0a',
+        glyph: (c, x, y) => {
+          // Stylized Calçadão wave ribbons in neon cyan + yellow
+          c.strokeStyle = '#00f0ff';
+          c.lineWidth = 4;
+          for (let row = 0; row < 3; row++) {
+            c.beginPath();
+            for (let t = 0; t <= 64; t += 4) {
+              const wy = y + 34 + row * 16 + Math.sin(t * 0.16 + row * 0.9) * 7;
+              if (t === 0) c.moveTo(x + 22 + t, wy);
+              else c.lineTo(x + 22 + t, wy);
+            }
+            c.stroke();
+          }
+          c.fillStyle = '#fcee0a';
+          c.fillRect(x + 22, y + 84, 64, 6);
+        },
+      },
+      {
+        title: 'NEO-RIO',
+        sub: 'COASTAL MEGAGRID  •  LIVE 24/7',
+        kana: 'リオ',
+        bg0: '#1c061b',
+        bg1: '#300b2d',
+        primary: '#ff2a78',
+        accent: '#00f0ff',
+        glyph: (c, x, y) => {
+          // Geometric Sugarloaf neon triangle peaks
+          c.strokeStyle = '#ff2a78';
+          c.lineWidth = 3.5;
+          c.beginPath();
+          c.moveTo(x + 20, y + 88);
+          c.lineTo(x + 48, y + 32);
+          c.lineTo(x + 74, y + 88);
+          c.closePath();
+          c.stroke();
+          c.strokeStyle = '#00f0ff';
+          c.beginPath();
+          c.moveTo(x + 54, y + 88);
+          c.lineTo(x + 72, y + 48);
+          c.lineTo(x + 92, y + 88);
+          c.closePath();
+          c.stroke();
+        },
+      },
+      {
+        title: 'KIRO-OPTICS',
+        sub: 'MK.IX CYBERWARE  •  PRECISION VISION',
+        kana: '光学',
+        bg0: '#051522',
+        bg1: '#0a2b3d',
+        primary: '#18f4ff',
+        accent: '#e8fcff',
+        glyph: (c, x, y) => {
+          const cx = x + 56, cy = y + 60;
+          c.strokeStyle = '#18f4ff';
+          c.lineWidth = 3.5;
+          c.beginPath();
+          c.arc(cx, cy, 28, 0, Math.PI * 2);
+          c.stroke();
+          c.strokeStyle = '#e8fcff';
+          c.lineWidth = 2.5;
+          c.beginPath();
+          c.arc(cx, cy, 15, 0.4, Math.PI * 1.75);
+          c.stroke();
+          c.fillStyle = '#18f4ff';
+          c.beginPath();
+          c.arc(cx, cy, 6, 0, Math.PI * 2);
+          c.fill();
+          c.fillRect(cx - 36, cy - 1.5, 14, 3);
+          c.fillRect(cx + 22, cy - 1.5, 14, 3);
+        },
+      },
+      {
+        title: 'V-TECH MOTORS',
+        sub: 'QUADRA TURBO  •  NIGHT CITY SPEC',
+        kana: '速',
+        bg0: '#171306',
+        bg1: '#2a2208',
+        primary: '#fcee0a',
+        accent: '#ff2248',
+        glyph: (c, x, y) => {
+          // Sharp racing speed chevrons
+          for (let k = 0; k < 3; k++) {
+            c.fillStyle = k === 2 ? '#ff2248' : '#fcee0a';
+            const ox = x + 22 + k * 20;
+            c.beginPath();
+            c.moveTo(ox, y + 88);
+            c.lineTo(ox + 16, y + 32);
+            c.lineTo(ox + 28, y + 32);
+            c.lineTo(ox + 12, y + 88);
+            c.closePath();
+            c.fill();
+          }
+        },
+      },
+      {
+        title: 'NIGHT BEACH',
+        sub: 'QUIOSQUE 24H  •  SYNTH LOUNGE',
+        kana: '浜辺',
+        bg0: '#160822',
+        bg1: '#2c1028',
+        primary: '#ff6a1a',
+        accent: '#ff2a9d',
+        glyph: (c, x, y) => {
+          // Retro-futuristic striped neon horizon sun
+          const cx = x + 56, cy = y + 58, r = 28;
+          c.save();
+          c.beginPath();
+          c.arc(cx, cy, r, 0, Math.PI * 2);
+          c.clip();
+          const grad = c.createLinearGradient(cx, cy - r, cx, cy + r);
+          grad.addColorStop(0, '#fcee0a');
+          grad.addColorStop(0.5, '#ff6a1a');
+          grad.addColorStop(1, '#ff2a9d');
+          c.fillStyle = grad;
+          c.fillRect(cx - r, cy - r, r * 2, r * 2);
+          c.fillStyle = '#160822';
+          for (let s = 4; s < r; s += 8) c.fillRect(cx - r, cy + s, r * 2, 3.2);
+          c.restore();
+        },
+      },
+      {
+        title: 'SYNTH-CORP',
+        sub: 'BIOTECH // NEURAL SYSTEMS',
+        kana: '生体',
+        bg0: '#0f0722',
+        bg1: '#221044',
+        primary: '#b44cff',
+        accent: '#00f0ff',
+        glyph: (c, x, y) => {
+          const cx = x + 56, cy = y + 60;
+          const hex = (rad: number, stroke: string) => {
+            c.strokeStyle = stroke;
+            c.lineWidth = 3;
+            c.beginPath();
+            for (let i = 0; i < 6; i++) {
+              const a = (i / 6) * Math.PI * 2 - Math.PI / 6;
+              const px = cx + Math.cos(a) * rad, py = cy + Math.sin(a) * rad;
+              if (i === 0) c.moveTo(px, py);
+              else c.lineTo(px, py);
+            }
+            c.closePath();
+            c.stroke();
+          };
+          hex(28, '#b44cff');
+          hex(15, '#00f0ff');
+        },
+      },
+      {
+        title: 'CYBER-DECK',
+        sub: 'NETRUN OS 9.4  •  ICE BREAKER',
+        kana: '電脳',
+        bg0: '#041a15',
+        bg1: '#083228',
+        primary: '#00ff9d',
+        accent: '#00e8ff',
+        glyph: (c, x, y) => {
+          // Equalizer / neural telemetry bar matrix
+          const bars = [26, 48, 36, 56, 30, 44, 22];
+          for (let i = 0; i < bars.length; i++) {
+            c.fillStyle = i % 2 === 0 ? '#00ff9d' : '#00e8ff';
+            c.fillRect(x + 20 + i * 10, y + 88 - bars[i], 7, bars[i]);
+          }
+        },
+      },
+      {
+        title: 'HYPER-GRID',
+        sub: 'POWER SECTOR  •  HIGH VOLTAGE',
+        kana: '電力',
+        bg0: '#180d05',
+        bg1: '#2e1908',
+        primary: '#ffae1a',
+        accent: '#00f0ff',
+        glyph: (c, x, y) => {
+          // Crisp geometric power bolt frame
+          c.strokeStyle = '#ffae1a';
+          c.lineWidth = 3.5;
+          c.strokeRect(x + 26, y + 30, 56, 58);
+          c.fillStyle = '#00f0ff';
+          c.beginPath();
+          c.moveTo(x + 60, y + 34);
+          c.lineTo(x + 42, y + 61);
+          c.lineTo(x + 54, y + 61);
+          c.lineTo(x + 48, y + 84);
+          c.lineTo(x + 68, y + 55);
+          c.lineTo(x + 56, y + 55);
+          c.closePath();
+          c.fill();
+        },
+      },
+    ];
+
+    panels.forEach((spec, idx) => {
+      const col = idx % 2;
+      const row = Math.floor(idx / 2);
+      const px = col * 512;
+      const py = row * 128;
+      const pad = 6;
+      const w = 512 - pad * 2;
+      const h = 128 - pad * 2;
+      const x0 = px + pad;
+      const y0 = py + pad;
+
+      // Rich dark glowing backdrop gradient
+      const bg = ctx.createLinearGradient(x0, y0, x0 + w, y0 + h);
+      bg.addColorStop(0, spec.bg0);
+      bg.addColorStop(1, spec.bg1);
+      ctx.fillStyle = bg;
+      ctx.fillRect(x0, y0, w, h);
+
+      // Subtle right-side color glow wash
+      const glow = ctx.createRadialGradient(x0 + w * 0.72, y0 + h * 0.5, 10, x0 + w * 0.72, y0 + h * 0.5, 220);
+      glow.addColorStop(0, `${spec.primary}38`);
+      glow.addColorStop(1, '#00000000');
+      ctx.fillStyle = glow;
+      ctx.fillRect(x0, y0, w, h);
+
+      // Crisp chamfered double neon frame
+      ctx.strokeStyle = spec.primary;
+      ctx.lineWidth = 3.5;
+      ctx.strokeRect(x0 + 3, y0 + 3, w - 6, h - 6);
+      ctx.fillStyle = spec.accent;
+      ctx.fillRect(x0 + 3, y0 + 3, 14, h - 6);
+      ctx.fillRect(x0 + w - 10, y0 + 3, 7, 28);
+      ctx.fillRect(x0 + w - 10, y0 + h - 31, 7, 28);
+
+      // Vector emblem on left
+      spec.glyph(ctx, x0 + 6, y0);
+
+      // Bold Cyberpunk main headline
+      ctx.save();
+      ctx.fillStyle = spec.primary;
+      ctx.font = '900 44px "Arial Black", "Helvetica Neue", Arial, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.shadowColor = spec.primary;
+      ctx.shadowBlur = 10;
+      ctx.fillText(spec.title, x0 + 114, y0 + 52, 326);
+      ctx.shadowBlur = 0;
+
+      // Crisp high-contrast white/accent inner core pass for razor readability
+      ctx.fillStyle = '#f2fcff';
+      ctx.font = '900 44px "Arial Black", "Helvetica Neue", Arial, sans-serif';
+      ctx.globalAlpha = 0.28;
+      ctx.fillText(spec.title, x0 + 114, y0 + 52, 326);
+      ctx.globalAlpha = 1;
+
+      // Sub-header technical strip
+      ctx.fillStyle = spec.accent;
+      ctx.font = '700 14px "Courier New", monospace';
+      ctx.fillText(spec.sub, x0 + 116, y0 + 91, 326);
+
+      // Vertical katakana / cyber barcode column on right
+      ctx.fillStyle = spec.accent;
+      ctx.font = '700 22px sans-serif';
+      ctx.textAlign = 'center';
+      for (let k = 0; k < spec.kana.length; k++) {
+        ctx.fillText(spec.kana[k], x0 + w - 34, y0 + 36 + k * 28);
+      }
+      // Micro tech bar ticks
+      ctx.fillStyle = spec.primary;
+      for (let b = 0; b < 5; b++) {
+        ctx.fillRect(x0 + w - 48, y0 + 82 + b * 5, 28 - (b % 2) * 10, 2.5);
+      }
+      ctx.restore();
+
+      // Subtle holographic scanlines across the panel
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.16)';
+      for (let sy = y0 + 4; sy < y0 + h - 4; sy += 4) {
+        ctx.fillRect(x0 + 4, sy, w - 8, 1.5);
+      }
+    });
+  }, 8);
+  tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+  return tex;
+}
+
 function cityChart(map: CityMap): Chart {
   return {
     bounds: map.bounds,
@@ -976,6 +1313,7 @@ export class City implements World {
   private readonly materials: Materials;
   private readonly extraMaterials: THREE.Material[] = [];
   private readonly extraGeometries: THREE.BufferGeometry[] = [];
+  private readonly extraTextures: THREE.Texture[] = [];
   private readonly water?: THREE.MeshStandardMaterial;
   /** Trees by map square: near ones have all their leaves + shadows */
   private readonly groves: Grove[] = [];
@@ -1036,6 +1374,7 @@ export class City implements World {
 
     if (map.backdrop?.length) this.buildBackdrop(map.backdrop);
 
+    this.buildCyberNeon();
     this.obstacles.items.push(...cityWalls(map, this.ground));
     this.trees(materials('leaves'));
     this.furniture(materials);
@@ -1236,6 +1575,496 @@ export class City implements World {
     }
   }
 
+  /**
+   * Zero-lag Night City neon infrastructure:
+   * - Chunked vertex-colored rooftop edge trim & skyscraper vertical accents (0 shadows, ~1–3 visible draw calls)
+   * - Chunked holographic rooftop billboards (~75–85 prominent buildings with steel stanchions) + beachfront quiosque neon fascia signs (0 shadows, ~1–3 visible draw calls)
+   */
+  private buildCyberNeon() {
+    const { map } = this;
+    if (!map.buildings.length) return;
+
+    interface StripChunk {
+      pos: number[];
+      col: number[];
+      idx: number[];
+    }
+    interface BoardChunk {
+      pos: number[];
+      uv: number[];
+      idx: number[];
+    }
+
+    const stripChunks = new Map<string, StripChunk>();
+    const boardChunks = new Map<string, BoardChunk>();
+
+    const getStripChunk = (x: number, z: number) => {
+      const key = `${Math.floor(x * INV_NEON_CHUNK)}/${Math.floor(z * INV_NEON_CHUNK)}`;
+      let ch = stripChunks.get(key);
+      if (!ch) stripChunks.set(key, (ch = { pos: [], col: [], idx: [] }));
+      return ch;
+    };
+
+    const getBoardChunk = (x: number, z: number) => {
+      const key = `${Math.floor(x * INV_NEON_CHUNK)}/${Math.floor(z * INV_NEON_CHUNK)}`;
+      let ch = boardChunks.get(key);
+      if (!ch) boardChunks.set(key, (ch = { pos: [], uv: [], idx: [] }));
+      return ch;
+    };
+
+    const tmpCol = new THREE.Color();
+    const pushStripQuad = (
+      ch: StripChunk,
+      p0: Point, p1: Point, p2: Point, p3: Point,
+      r: number, g: number, b: number,
+    ) => {
+      const base = ch.pos.length / 3;
+      ch.pos.push(p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], p2[0], p2[1], p2[2], p3[0], p3[1], p3[2]);
+      ch.col.push(r, g, b, r, g, b, r, g, b, r, g, b);
+      ch.idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    };
+
+    const pushBoardQuad = (
+      ch: BoardChunk,
+      p0: Point, p1: Point, p2: Point, p3: Point,
+      u0: number, v0: number, u1: number, v1: number,
+    ) => {
+      const base = ch.pos.length / 3;
+      ch.pos.push(p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], p2[0], p2[1], p2[2], p3[0], p3[1], p3[2]);
+      ch.uv.push(u0, v0, u1, v0, u1, v1, u0, v1);
+      ch.idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    };
+
+    const panelUV = (panelIdx: number) => {
+      const col = panelIdx % 2;
+      const row = Math.floor(panelIdx / 2) % 4;
+      const uMin = (col * 512 + 7) / 1024;
+      const uMax = ((col + 1) * 512 - 7) / 1024;
+      const vTop = 1 - (row * 128 + 7) / 512;
+      const vBot = 1 - ((row + 1) * 128 - 7) / 512;
+      return { uMin, uMax, vBot, vTop };
+    };
+    // Dark steel swatch in the outer margin of the atlas for mounting stanchions
+    const steelU = 2 / 1024;
+    const steelV = 1 - 2 / 512;
+
+    interface BoardCandidate {
+      cx: number;
+      cz: number;
+      ax: number;
+      az: number;
+      dx: number;
+      dz: number;
+      nx: number;
+      nz: number;
+      len: number;
+      yEaves: number;
+      yRoof: number;
+      score: number;
+      panel: number;
+    }
+
+    interface BladeCandidate {
+      px: number;
+      pz: number;
+      ax: number;
+      az: number;
+      dx: number;
+      dz: number;
+      nx: number;
+      nz: number;
+      uMount: number;
+      yBot: number;
+      bladeW: number;
+      bladeH: number;
+      score: number;
+      panel: number;
+      accentHex: number;
+    }
+
+    const candidates: BoardCandidate[] = [];
+    const bladeCandidates: BladeCandidate[] = [];
+    const { start, labels } = map;
+    const { ground } = this;
+    const startFwdX = Math.sin(start.heading);
+    const startFwdZ = Math.cos(start.heading);
+
+    for (let bi = 0; bi < map.buildings.length; bi++) {
+      const b = map.buildings[bi];
+      if (!b.solid || b.s === 'gothic' || b.s === 'church' || b.s === 'wall' || b.s === 'shed') continue;
+      const h = b.y1 - b.y0;
+      const ring = pairs(b.p[0]);
+      const n = ring.length;
+      if (n < 3) continue;
+      const rng = randomFrom(ring[0][0] * 3.7 + ring[0][1] * 2.1 + bi * 0.13);
+
+      // Compute centroid & exposed edges
+      let cx = 0, cz = 0;
+      for (let i = 0; i < n; i++) { cx += ring[i][0]; cz += ring[i][1]; }
+      cx /= n;
+      cz /= n;
+
+      interface EdgeInfo {
+        ax: number;
+        az: number;
+        dx: number;
+        dz: number;
+        nx: number;
+        nz: number;
+        len: number;
+        ta: number;
+        tc: number;
+        street: boolean;
+      }
+
+      const edges: EdgeInfo[] = [];
+      for (let i = 0; i < n; i++) {
+        if (b.w[0][i] === '1') continue; // shared wall with neighbour
+        const j = (i + 1) % n;
+        const a = ring[i], c = ring[j];
+        const len = Math.hypot(c[0] - a[0], c[1] - a[1]);
+        if (len < 3.2) continue;
+        const ta = b.t?.[0][i] ?? b.y1;
+        const tc = b.t?.[0][j] ?? b.y1;
+        if (Math.abs(ta - tc) > 0.7) continue;
+        const dx = (c[0] - a[0]) / len;
+        const dz = (c[1] - a[1]) / len;
+        edges.push({
+          ax: a[0], az: a[1], dx, dz, nx: dz, nz: -dx, len, ta, tc,
+          street: Number(b.w[0][i]) >= 2,
+        });
+      }
+      if (!edges.length) continue;
+
+      // Sort exposed edges: street-facing & longest first
+      edges.sort((e1, e2) => (Number(e2.street) - Number(e1.street)) * 1000 + (e2.len - e1.len));
+
+      // 1) Neon Rooftop Edge Trim on tall solid buildings (y1 - y0 > 16 m)
+      if (h > 16) {
+        const keepProb = h > 36 ? 0.74 : 0.48;
+        if (rng() < keepProb) {
+          const hex = NEON_STRIP_PALETTE[Math.floor(rng() * NEON_STRIP_PALETTE.length)];
+          tmpCol.set(hex);
+          const r255 = Math.round(tmpCol.r * 255);
+          const g255 = Math.round(tmpCol.g * 255);
+          const b255 = Math.round(tmpCol.b * 255);
+          const ch = getStripChunk(cx, cz);
+          const edgeCount = Math.min(edges.length, h > 34 && rng() < 0.65 ? 2 : 1);
+          const barH = h > 50 ? 0.56 : h > 30 ? 0.44 : 0.34;
+          const barD = 0.22;
+          const outO =
+            b.s === 'haussmann' || b.s === 'civic'
+              ? (b.t ? 0.05 : 0.41)
+              : b.s === 'old'
+                ? (b.t ? 0.05 : 0.23)
+                : b.rm === 'canal'
+                  ? 0.51
+                  : b.rm && b.rm !== 'gravel'
+                    ? 0.29
+                    : 0.04;
+
+          for (let ei = 0; ei < edgeCount; ei++) {
+            const e = edges[ei];
+            if (e.len < 5.5) continue;
+            const inset = Math.min(0.4, e.len * 0.12);
+            const u0 = inset;
+            const u1 = e.len - inset;
+            const yTop = Math.min(e.ta, e.tc);
+            const y0 = yTop - barH * 0.32;
+            const y1 = yTop + barH * 0.68;
+            const pt = (u: number, o: number, y: number): Point => [e.ax + e.dx * u + e.nx * o, y, e.az + e.dz * u + e.nz * o];
+            const o0 = Math.max(0, outO - 0.04);
+            const o1 = outO + barD;
+            // Front face (+nOut), Top face (+Y), Bottom face (-Y, glows looking up from avenue!)
+            pushStripQuad(ch, pt(u1, o1, y0), pt(u0, o1, y0), pt(u0, o1, y1), pt(u1, o1, y1), r255, g255, b255);
+            pushStripQuad(ch, pt(u1, o1, y1), pt(u0, o1, y1), pt(u0, o0, y1), pt(u1, o0, y1), r255, g255, b255);
+            pushStripQuad(ch, pt(u1, o0, y0), pt(u0, o0, y0), pt(u0, o1, y0), pt(u1, o1, y0), r255, g255, b255);
+          }
+
+          // Vertical neon corner accent spine bolted flush to the wall below the cornice on tall towers (h > 44 m)
+          if (h > 44 && rng() < 0.30) {
+            const e = edges[0];
+            const yTop = Math.min(e.ta, e.tc) - 0.45;
+            const spineH = Math.min(18, h * 0.28);
+            const uEnd = e.len - 0.35;
+            const uStart = uEnd - 0.34;
+            const pt = (u: number, o: number, y: number): Point => [e.ax + e.dx * u + e.nx * o, y, e.az + e.dz * u + e.nz * o];
+            pushStripQuad(ch, pt(uEnd, 0.14, yTop - spineH), pt(uStart, 0.14, yTop - spineH), pt(uStart, 0.14, yTop), pt(uEnd, 0.14, yTop), r255, g255, b255);
+          }
+        }
+      }
+
+      // 2) Glowing beachfront quiosque & low cyber-shop fascia signs + eaves accent bars
+      if (b.s === 'shop' && h >= 2.2 && h <= 6.2) {
+        const e = edges[0];
+        if (e.len >= 3.2) {
+          const quiosquePanels = [0, 4, 1, 3, 5, 6]; // COPA // 2077, NIGHT BEACH, NEO-RIO, V-TECH, SYNTH, CYBER-DECK
+          const panel = quiosquePanels[Math.floor(rng() * quiosquePanels.length)];
+          const uv = panelUV(panel);
+          const sw = Math.min(5.2, Math.max(2.6, e.len * 0.78));
+          const sh = Math.min(0.88, sw / 3.8);
+          const mid = e.len * 0.5;
+          const u0 = mid - sw * 0.5;
+          const u1 = mid + sw * 0.5;
+          const hasEave = !!b.rm && b.rm !== 'gravel';
+          const y1 = Math.min(e.ta, e.tc) - (hasEave ? 0.24 : 0.08);
+          const y0 = Math.max(b.y0 + 1.65, y1 - sh);
+          const oSign = 0.14;
+          const pt = (u: number, o: number, y: number): Point => [e.ax + e.dx * u + e.nx * o, y, e.az + e.dz * u + e.nz * o];
+          const bch = getBoardChunk(cx, cz);
+          pushBoardQuad(bch, pt(u1, oSign, y0), pt(u0, oSign, y0), pt(u0, oSign, y1), pt(u1, oSign, y1), uv.uMin, uv.vBot, uv.uMax, uv.vTop);
+
+          // Slim neon eaves strip directly along the quiosque roof lip
+          const hex = NEON_STRIP_PALETTE[Math.floor(rng() * NEON_STRIP_PALETTE.length)];
+          tmpCol.set(hex);
+          const r255 = Math.round(tmpCol.r * 255), g255 = Math.round(tmpCol.g * 255), b255 = Math.round(tmpCol.b * 255);
+          const sch = getStripChunk(cx, cz);
+          const eaveOut = b.rm === 'canal' ? 0.52 : hasEave ? 0.30 : 0.18;
+          const ey0 = Math.min(e.ta, e.tc) - (b.rm === 'canal' ? 0.20 : hasEave ? 0.12 : 0.02);
+          const ey1 = ey0 + 0.14;
+          pushStripQuad(sch, pt(e.len - 0.15, eaveOut, ey0), pt(0.15, eaveOut, ey0), pt(0.15, eaveOut, ey1), pt(e.len - 0.15, eaveOut, ey1), r255, g255, b255);
+        }
+      }
+
+      // 3) Collect prominent medium/tall rooftop billboard candidates & perpendicular avenue blade billboards
+      const best = edges[0];
+      if (best.street && h >= 17 && best.len >= 7.5) {
+        const uMount = best.len * (0.34 + rng() * 0.32);
+        const mx = best.ax + best.dx * uMount;
+        const mz = best.az + best.dz * uMount;
+        // Verify projection space (~3.5 m out from wall) is over open street/sidewalk so blades never clip neighbors
+        const projKind = ground.kindAt(mx + best.nx * 3.5, mz + best.nz * 3.5);
+        if (projKind >= 1 && projKind <= 4) {
+          const distStart = Math.hypot(mx - start.x, mz - start.z);
+          const relX = mx - start.x;
+          const relZ = mz - start.z;
+          const ahead = relX * startFwdX + relZ * startFwdZ;
+          const lateral = Math.abs(relX * startFwdZ - relZ * startFwdX);
+          // Strong priority for buildings lining the main avenue directly ahead of spawn (e.g. Avenida Atlântica!)
+          const spawnSightBoost = ahead > 18 && ahead < 420 && lateral < 130 ? (1 - ahead / 420) * 120 + (1 - lateral / 130) * 60 : 0;
+          let labelBoost = 0;
+          for (let li = 0; li < labels.length; li++) {
+            const dl = Math.hypot(mx - labels[li].x, mz - labels[li].z);
+            if (dl < 220) labelBoost = Math.max(labelBoost, 1 - dl / 220);
+          }
+          const bladeW = h > 32 ? 4.4 + rng() * 1.0 : 3.2 + rng() * 0.7; // bold cantilevered projection scaled to tower height
+          const bladeH = bladeW / 2.75;
+          const minY = b.y0 + 14.5;
+          const maxY = Math.min(Math.min(best.ta, best.tc) - bladeH - 1.8, b.y0 + 28.5);
+          if (maxY >= minY) {
+            const yBot = minY + rng() * (maxY - minY);
+            const score =
+              spawnSightBoost +
+              (distStart < 520 ? (1 - distStart / 520) * 45 : 0) +
+              labelBoost * 36 +
+              Math.min(h, 60) * 0.55 +
+              rng() * 14;
+            bladeCandidates.push({
+              px: mx,
+              pz: mz,
+              ax: best.ax,
+              az: best.az,
+              dx: best.dx,
+              dz: best.dz,
+              nx: best.nx,
+              nz: best.nz,
+              uMount,
+              yBot,
+              bladeW,
+              bladeH,
+              score,
+              panel: Math.floor(rng() * 8),
+              accentHex: NEON_STRIP_PALETTE[Math.floor(rng() * NEON_STRIP_PALETTE.length)],
+            });
+          }
+        }
+      }
+
+      if (h >= 12 && best.len >= 9.5) {
+        let maxRoofY = b.y1;
+        for (let fi = 0; fi < b.r.length; fi++) {
+          const r0 = b.r[fi]?.[0];
+          if (!r0) continue;
+          for (let k = 1; k < r0.length; k += 3) if (r0[k] > maxRoofY) maxRoofY = r0[k];
+        }
+        if (maxRoofY - b.y1 <= 5.5) {
+          const distStart = Math.hypot(cx - start.x, cz - start.z);
+          let labelBoost = 0;
+          for (let li = 0; li < labels.length; li++) {
+            const dl = Math.hypot(cx - labels[li].x, cz - labels[li].z);
+            if (dl < 220) labelBoost = Math.max(labelBoost, 1 - dl / 220);
+          }
+          const score =
+            (best.street ? 35 : 0) +
+            Math.min(h, 65) * 0.75 +
+            Math.min(best.len, 28) * 1.1 +
+            (distStart < 450 ? (1 - distStart / 450) * 55 : 0) +
+            labelBoost * 32 +
+            rng() * 14;
+          candidates.push({
+            cx, cz,
+            ax: best.ax, az: best.az, dx: best.dx, dz: best.dz, nx: best.nx, nz: best.nz,
+            len: best.len,
+            yEaves: Math.min(best.ta, best.tc),
+            yRoof: maxRoofY,
+            score,
+            panel: Math.floor(rng() * 8),
+          });
+        }
+      }
+    }
+
+    // Select up to 82 well-spaced rooftop billboards (min 44 m separation -> dramatic, never cluttered)
+    candidates.sort((a, b) => b.score - a.score);
+    const chosen: BoardCandidate[] = [];
+    const minSepSq = 44 * 44;
+    for (let i = 0; i < candidates.length && chosen.length < 82; i++) {
+      const c = candidates[i];
+      let clear = true;
+      for (let j = 0; j < chosen.length; j++) {
+        const dx = c.cx - chosen[j].cx, dz = c.cz - chosen[j].cz;
+        if (dx * dx + dz * dz < minSepSq) { clear = false; break; }
+      }
+      if (!clear) continue;
+      chosen.push(c);
+    }
+
+    for (let i = 0; i < chosen.length; i++) {
+      const c = chosen[i];
+      // Cycle panel index nicely across chosen billboards so all 8 brands appear cleanly across the skyline
+      const uv = panelUV((c.panel + i) % 8);
+      const bw = Math.min(15.6, Math.max(7.6, c.len * 0.62));
+      const bh = bw / 3.4;
+      const mid = c.len * 0.5;
+      const u0 = mid - bw * 0.5;
+      const u1 = mid + bw * 0.5;
+      // Mount inward inside the roof perimeter (clamped to footprint depth so skinny buildings never overshoot)
+      const midX = c.ax + c.dx * mid;
+      const midZ = c.az + c.dz * mid;
+      const inwardDepth = (c.cx - midX) * (-c.nx) + (c.cz - midZ) * (-c.nz);
+      const oCenter = -Math.min(0.85, Math.max(0.25, inwardDepth * 0.45));
+      const oFront = oCenter + 0.09;
+      const oBack = oCenter - 0.09;
+      const yPanel0 = c.yRoof + 0.8;
+      const yPanel1 = yPanel0 + bh;
+      const yLeg0 = c.yEaves - 0.4;
+      const yLeg1 = yPanel0 + 0.15;
+      const pt = (u: number, o: number, y: number): Point => [c.ax + c.dx * u + c.nx * o, y, c.az + c.dz * u + c.nz * o];
+      const bch = getBoardChunk(c.cx, c.cz);
+
+      // Front face (readable left-to-right from street) & back face (readable left-to-right from rear)
+      pushBoardQuad(bch, pt(u1, oFront, yPanel0), pt(u0, oFront, yPanel0), pt(u0, oFront, yPanel1), pt(u1, oFront, yPanel1), uv.uMin, uv.vBot, uv.uMax, uv.vTop);
+      pushBoardQuad(bch, pt(u0, oBack, yPanel0), pt(u1, oBack, yPanel0), pt(u1, oBack, yPanel1), pt(u0, oBack, yPanel1), uv.uMin, uv.vBot, uv.uMax, uv.vTop);
+
+      // Two dark-steel mounting stanchions anchoring the billboard solidly into the roof (front + back faces)
+      for (const legFrac of [0.22, 0.78]) {
+        const lu = u0 + bw * legFrac;
+        const hw = 0.14;
+        pushBoardQuad(bch, pt(lu + hw, oFront, yLeg0), pt(lu - hw, oFront, yLeg0), pt(lu - hw, oFront, yLeg1), pt(lu + hw, oFront, yLeg1), steelU, steelV, steelU, steelV);
+        pushBoardQuad(bch, pt(lu - hw, oBack, yLeg0), pt(lu + hw, oBack, yLeg0), pt(lu + hw, oBack, yLeg1), pt(lu - hw, oBack, yLeg1), steelU, steelV, steelU, steelV);
+      }
+    }
+
+    // 4) Select up to 44 well-spaced perpendicular cantilevered avenue blade billboards (0 extra draw calls, 0 shadows)
+    bladeCandidates.sort((a, b) => b.score - a.score);
+    const chosenBlades: BladeCandidate[] = [];
+    const bladeMinSepSq = 24 * 24;
+    for (let i = 0; i < bladeCandidates.length && chosenBlades.length < 44; i++) {
+      const c = bladeCandidates[i];
+      let clear = true;
+      for (let j = 0; j < chosenBlades.length; j++) {
+        const dx = c.px - chosenBlades[j].px, dz = c.pz - chosenBlades[j].pz;
+        if (dx * dx + dz * dz < bladeMinSepSq) { clear = false; break; }
+      }
+      if (!clear) continue;
+      chosenBlades.push(c);
+    }
+
+    const heroPanels = [0, 1, 2, 3, 4, 5, 6, 7];
+    for (let i = 0; i < chosenBlades.length; i++) {
+      const c = chosenBlades[i];
+      // Ensure iconic brands (COPA // 2077, NEO-RIO, KIRO-OPTICS, V-TECH, NIGHT BEACH) lead the avenue sightline
+      const panelIdx = i < 10 ? heroPanels[i % 5] : (c.panel + i) % 8;
+      const uv = panelUV(panelIdx);
+      const o0 = 0.85; // clears Haussmann balconies (0.70 m) & cornices cleanly
+      const o1 = o0 + c.bladeW;
+      const uMinus = c.uMount - 0.08;
+      const uPlus = c.uMount + 0.08;
+      const y0 = c.yBot;
+      const y1 = c.yBot + c.bladeH;
+      const pt = (u: number, o: number, y: number): Point => [c.ax + c.dx * u + c.nx * o, y, c.az + c.dz * u + c.nz * o];
+      const bch = getBoardChunk(c.px, c.pz);
+
+      // Double-sided perpendicular blade: face -d & face +d both read crisp left-to-right from either driving direction!
+      pushBoardQuad(bch, pt(uMinus, o1, y0), pt(uMinus, o0, y0), pt(uMinus, o0, y1), pt(uMinus, o1, y1), uv.uMin, uv.vBot, uv.uMax, uv.vTop);
+      pushBoardQuad(bch, pt(uPlus, o0, y0), pt(uPlus, o1, y0), pt(uPlus, o1, y1), pt(uPlus, o0, y1), uv.uMin, uv.vBot, uv.uMax, uv.vTop);
+
+      // Upper & lower dark-steel cantilever brackets anchoring the blade solidly into the building wall
+      for (const by of [y0 + 0.14, y1 - 0.24]) {
+        const by1 = by + 0.12;
+        pushBoardQuad(bch, pt(uMinus, o0 + 0.1, by), pt(uMinus, -0.25, by), pt(uMinus, -0.25, by1), pt(uMinus, o0 + 0.1, by1), steelU, steelV, steelU, steelV);
+        pushBoardQuad(bch, pt(uPlus, -0.25, by), pt(uPlus, o0 + 0.1, by), pt(uPlus, o0 + 0.1, by1), pt(uPlus, -0.25, by1), steelU, steelV, steelU, steelV);
+      }
+
+      // Glowing vertical neon tip bar on the outer edge of the blade (merged into stripChunks, 0 extra draw calls)
+      tmpCol.set(c.accentHex);
+      const r255 = Math.round(tmpCol.r * 255), g255 = Math.round(tmpCol.g * 255), b255 = Math.round(tmpCol.b * 255);
+      const sch = getStripChunk(c.px, c.pz);
+      const oTip = o1 + 0.10;
+      pushStripQuad(sch, pt(uMinus, oTip, y0), pt(uMinus, o1, y0), pt(uMinus, o1, y1), pt(uMinus, oTip, y1), r255, g255, b255);
+      pushStripQuad(sch, pt(uPlus, o1, y0), pt(uPlus, oTip, y0), pt(uPlus, oTip, y1), pt(uPlus, o1, y1), r255, g255, b255);
+      pushStripQuad(sch, pt(uPlus, oTip, y0), pt(uMinus, oTip, y0), pt(uMinus, oTip, y1), pt(uPlus, oTip, y1), r255, g255, b255);
+    }
+
+    // Finalize chunked neon rooftop edge trim meshes
+    if (stripChunks.size) {
+      const stripMat = new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false });
+      this.extraMaterials.push(stripMat);
+      for (const ch of stripChunks.values()) {
+        if (!ch.idx.length) continue;
+        const g = new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(ch.pos), 3));
+        g.setAttribute('color', new THREE.BufferAttribute(new Uint8Array(ch.col), 3, true));
+        const vertCount = ch.pos.length / 3;
+        g.setIndex(new THREE.BufferAttribute(vertCount > 65535 ? new Uint32Array(ch.idx) : new Uint16Array(ch.idx), 1));
+        g.computeBoundingBox();
+        g.computeBoundingSphere();
+        const mesh = new THREE.Mesh(g, stripMat);
+        mesh.castShadow = false;
+        mesh.receiveShadow = false;
+        mesh.frustumCulled = true;
+        mesh.matrixAutoUpdate = false;
+        mesh.updateMatrix();
+        this.group.add(mesh);
+      }
+    }
+
+    // Finalize chunked holographic billboard & quiosque sign meshes
+    if (boardChunks.size) {
+      const atlas = createBillboardAtlas();
+      this.extraTextures.push(atlas);
+      const boardMat = new THREE.MeshBasicMaterial({ map: atlas, toneMapped: false });
+      this.extraMaterials.push(boardMat);
+      for (const ch of boardChunks.values()) {
+        if (!ch.idx.length) continue;
+        const g = new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(ch.pos), 3));
+        g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(ch.uv), 2));
+        const vertCount = ch.pos.length / 3;
+        g.setIndex(new THREE.BufferAttribute(vertCount > 65535 ? new Uint32Array(ch.idx) : new Uint16Array(ch.idx), 1));
+        g.computeBoundingBox();
+        g.computeBoundingSphere();
+        const mesh = new THREE.Mesh(g, boardMat);
+        mesh.castShadow = false;
+        mesh.receiveShadow = false;
+        mesh.frustumCulled = true;
+        mesh.matrixAutoUpdate = false;
+        mesh.updateMatrix();
+        this.group.add(mesh);
+      }
+    }
+  }
+
   private hedge(m: Mesher, line: number[]) {
     const p = pairs(line);
     const green = new THREE.Color(0.9, 1, 0.75);
@@ -1331,7 +2160,7 @@ export class City implements World {
     const { trees } = this.map;
     if (!trees.length) return;
     const random = randomFrom(3);
-    const bark = new THREE.MeshStandardMaterial({ color: 0x6d6152, roughness: 1 });
+    const bark = new THREE.MeshStandardMaterial({ color: 0x323038, roughness: 0.94 });
     const stem = lathe([[0.2, 0], [0.15, 0.4], [0.11, 1], [0.03, 1.5]], 8, true);
     stem.computeBoundingBox();
     stem.computeBoundingSphere();
@@ -1361,7 +2190,7 @@ export class City implements World {
       const tall = h * (isShrub(h) ? 0.55 : 0.36);
       const trunkMat = new THREE.Matrix4().makeScale(1 + h / 30, h * 0.5, 1 + h / 30).setPosition(x, base - 0.05, z);
       const topMat = new THREE.Matrix4().compose(pos.set(x, base + h - tall, z), quat.setFromAxisAngle(UP, random() * 6), scl.set(r, tall, r));
-      const color = new THREE.Color().setHSL(0.2 + random() * 0.08, 0.25, 0.72 + random() * 0.2);
+      const color = new THREE.Color().setHSL(0.32 + random() * 0.08, 0.32, 0.34 + random() * 0.14);
       const key = `${Math.floor(x * INV_GROVE)}/${Math.floor(z * INV_GROVE)}`;
       let list = squares.get(key);
       if (!list) squares.set(key, (list = []));
@@ -1405,17 +2234,29 @@ export class City implements World {
     }
   }
 
-  /** Lamps, bollards, benches, railings and hoardings — spatially chunked and frustum-culled */
+  /** Lamps (cyber gunmetal + neon heads + zero-cost fake-bloom halos), bollards, benches, railings and hoardings */
   private furniture(materials: Materials) {
     const { map, ground } = this;
-    const iron = new THREE.MeshStandardMaterial({ color: 0x20302a, roughness: 0.5, metalness: 0.4 });
-    const lantern = new THREE.MeshStandardMaterial({ color: 0xf3ecd8, roughness: 0.25, transparent: true, opacity: 0.7 });
-    const propMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.65, metalness: 0.15 });
-    const hoardingMat = new THREE.MeshStandardMaterial({ color: 0x9aa39c, roughness: 0.7 });
-    this.extraMaterials.push(iron, lantern, propMat, hoardingMat);
+    const iron = new THREE.MeshStandardMaterial({ color: 0x1a212e, roughness: 0.32, metalness: 0.76 });
+    const lantern = new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false });
+    const haloMat = new THREE.MeshBasicMaterial({
+      map: createGlowTexture(),
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      transparent: true,
+      opacity: 0.42,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+    });
+    const propMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.52, metalness: 0.35 });
+    const hoardingMat = new THREE.MeshStandardMaterial({ color: 0x262e3d, roughness: 0.58, metalness: 0.35 });
+    this.extraMaterials.push(iron, lantern, haloMat, propMat, hoardingMat);
+
+    type PropPart = [geo: THREE.BufferGeometry, mat: THREE.Material, castShadow: boolean, receiveShadow?: boolean, colorFn?: (x: number, z: number, index: number, out: THREE.Color) => void];
+    const tmpColor = new THREE.Color();
 
     const place = (
-      geometries: [THREE.BufferGeometry, THREE.Material, boolean][],
+      geometries: PropPart[],
       at: number[][],
       make: (x: number, y: number, z: number, heading: number) => Obstacle,
       maxDist: number,
@@ -1444,7 +2285,14 @@ export class City implements World {
           const home = new THREE.Matrix4().makeRotationY(heading).setPosition(x, y, z);
           const obstacle = make(x, y, z, heading);
           this.obstacles.items.push(obstacle);
-          for (let mi = 0; mi < meshes.length; mi++) meshes[mi].setMatrixAt(index, home);
+          for (let mi = 0; mi < meshes.length; mi++) {
+            meshes[mi].setMatrixAt(index, home);
+            const colorFn = geometries[mi][4];
+            if (colorFn) {
+              colorFn(x, z, index, tmpColor);
+              meshes[mi].setColorAt(index, tmpColor);
+            }
+          }
           const fallen: Fallen = { meshes, index, obstacle, home, angle: 0, rate: 0, slid: new THREE.Vector3() };
           this.fragile.push(fallen);
           chunkFragile.push(fallen);
@@ -1452,7 +2300,7 @@ export class City implements World {
         for (let mi = 0; mi < meshes.length; mi++) {
           const mesh = meshes[mi];
           mesh.castShadow = geometries[mi][2];
-          mesh.receiveShadow = true;
+          mesh.receiveShadow = geometries[mi][3] ?? true;
           finalizeInstanced(mesh, 4);
           this.group.add(mesh);
         }
@@ -1466,18 +2314,34 @@ export class City implements World {
     const box = (w: number, h: number, d: number, breakForce: number) => (x: number, y: number, z: number, heading: number) =>
       new Obstacle({ kind: 'box', half: new THREE.Vector3(w / 2, h / 2, d / 2) }, new THREE.Vector3(x, y + h / 2, z), { heading, breakForce });
 
+    // Alternating Night City boulevard lamp rhythm: crisp cyan, warm sodium-amber & occasional neon magenta
+    const lampColor = (x: number, z: number, index: number, out: THREE.Color, halo = false) => {
+      const hash = Math.abs(Math.floor(x * 0.17 + z * 0.23) + index) % 7;
+      const hex = hash === 6 ? 0xff3898 : hash % 2 === 0 ? 0x28f0ff : 0xff9e32;
+      out.set(hex);
+      if (halo) out.multiplyScalar(0.85);
+    };
     const lamp = lathe([[0.2, 0], [0.2, 0.25], [0.13, 0.35], [0.11, 0.9], [0.14, 0.95], [0.06, 1.05], [0.045, 3.2], [0.09, 3.25], [0.05, 3.3], [0.14, 3.42]], 8);
-    const cap = lathe([[0.24, 3.95], [0.26, 3.98], [0.12, 4.12], [0.03, 4.25], [0, 4.32]], 6);
-    place([[mergeGeometries([lamp, cap])!, iron, true], [lathe([[0.14, 3.42], [0.23, 3.95]], 6, true), lantern, false]], map.lamps, post(0.16, 3.6, BREAK.lamp), 900);
+    const cap = lathe([[0.25, 3.95], [0.28, 3.98], [0.12, 4.12], [0.03, 4.25], [0, 4.32]], 6);
+    place(
+      [
+        [mergeGeometries([lamp, cap])!, iron, true, true],
+        [lathe([[0.15, 3.42], [0.23, 3.95]], 8, true), lantern, false, false, (x, z, i, out) => lampColor(x, z, i, out, false)],
+        [createLampHaloGeometry(), haloMat, false, false, (x, z, i, out) => lampColor(x, z, i, out, true)],
+      ],
+      map.lamps,
+      post(0.16, 3.6, BREAK.lamp),
+      900,
+    );
 
-    // Merged vertex-colored bollard (1 draw call per chunk instead of 2)
-    const post2 = colorGeo(lathe([[0.07, 0], [0.06, 0.1], [0.045, 0.14], [0.04, 0.92], [0.055, 0.94]], 8), 0x20302a);
-    const knob = colorGeo(lathe([[0.03, 0.94], [0.06, 0.98], [0.06, 1.02], [0, 1.07]], 8), 0xe9e7df);
+    // Merged vertex-colored cyber bollard (1 draw call per chunk)
+    const post2 = colorGeo(lathe([[0.07, 0], [0.06, 0.1], [0.045, 0.14], [0.04, 0.92], [0.055, 0.94]], 8), 0x1c2330);
+    const knob = colorGeo(lathe([[0.03, 0.94], [0.06, 0.98], [0.06, 1.02], [0, 1.07]], 8), 0x62e8ff);
     place([[mergeGeometries([post2, knob])!, propMat, false]], map.bollards, post(0.12, 1.05, BREAK.bollard), 420);
 
-    // Merged vertex-colored bench (1 draw call per chunk instead of 2)
-    const plank = (y: number, z: number, h: number, d: number) => colorGeo(new THREE.BoxGeometry(1.9, h, d).toNonIndexed().translate(0, y, z), 0x2f4a38);
-    const legs = [-0.75, 0.75].map((x) => colorGeo(new THREE.BoxGeometry(0.06, 0.44, 0.45).toNonIndexed().translate(x, 0.22, 0), 0x20302a));
+    // Merged vertex-colored cyber bench (1 draw call per chunk)
+    const plank = (y: number, z: number, h: number, d: number) => colorGeo(new THREE.BoxGeometry(1.9, h, d).toNonIndexed().translate(0, y, z), 0x263442);
+    const legs = [-0.75, 0.75].map((x) => colorGeo(new THREE.BoxGeometry(0.06, 0.44, 0.45).toNonIndexed().translate(x, 0.22, 0), 0x1a202c));
     place([[mergeGeometries([plank(0.45, -0.12, 0.04, 0.2), plank(0.45, 0.12, 0.04, 0.2), plank(0.78, -0.27, 0.22, 0.04), ...legs])!, propMat, true]], map.benches.map((b, i) => [...b, (i * 1.7) % 3]), box(1.9, 0.85, 0.6, BREAK.bench), 450);
 
     // Railings come in short panels that can be knocked down one at a time
@@ -1527,9 +2391,20 @@ export class City implements World {
   private parked() {
     if (!this.map.cars.length) return;
     const shape = parkedCar();
-    const paint = new THREE.MeshPhysicalMaterial({ roughness: 0.45, metalness: 0.2, clearcoat: 1, clearcoatRoughness: 0.08 });
-    const glassMat = new THREE.MeshStandardMaterial({ color: 0x14181b, roughness: 0.08 });
-    const trimMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.65 });
+    const paint = new THREE.MeshPhysicalMaterial({ roughness: 0.25, metalness: 0.58, clearcoat: 1, clearcoatRoughness: 0.05, envMapIntensity: 1.5 });
+    const glassMat = new THREE.MeshStandardMaterial({ color: 0x0b121c, roughness: 0.06, metalness: 0.2, envMapIntensity: 1.6 });
+    const trimMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.52 });
+    // Zero-extra-draw-call emissive glow on parked car red rear LED marker bar & dim cyan front parking lights
+    trimMat.onBeforeCompile = (shader) => {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <emissivemap_fragment>',
+        /* glsl */ `#include <emissivemap_fragment>
+        float cpRear = smoothstep(0.45, 0.85, vColor.r) * (1.0 - smoothstep(0.10, 0.30, vColor.g));
+        float cpFront = smoothstep(0.35, 0.70, vColor.b) * (1.0 - smoothstep(0.15, 0.35, vColor.r));
+        totalEmissiveRadiance += vec3(2.2, 0.10, 0.24) * cpRear + vec3(0.22, 0.72, 0.95) * cpFront;`,
+      );
+    };
+    trimMat.customProgramCacheKey = () => 'parked-cyber-trim-v1';
     this.extraMaterials.push(paint, glassMat, trimMat);
     this.extraGeometries.push(shape.paint, shape.glass, shape.trim);
 
@@ -1538,7 +2413,7 @@ export class City implements World {
       [shape.glass, glassMat, true],
       [shape.trim, trimMat, true],
     ];
-    const colors = [0xe9e9e6, 0x2a2c2f, 0x8c9196, 0x55595e, 0x27364f, 0x7a1f1f, 0xb9bcbe, 0x1c1d1f];
+    const colors = [0x181c26, 0x1c2d4a, 0x4a5364, 0x5c1828, 0x2c282a, 0x163642, 0x748094, 0x2a1a32];
     const col = new THREE.Color();
 
     // Group parked cars into 320 m spatial chunks for tight frustum & shadow culling
@@ -1736,6 +2611,7 @@ export class City implements World {
     });
     for (const g of geos) g.dispose();
     for (const mat of this.extraMaterials) mat.dispose();
+    for (const tex of this.extraTextures) tex.dispose();
     this.materials.dispose();
   }
 }

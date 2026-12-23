@@ -3,12 +3,14 @@ import { Vector3 } from 'three';
 import { describe, expect, it } from 'vitest';
 import { createGroundSample } from '../src/physics/ground';
 import { ObstacleSet } from '../src/physics/obstacles';
+import { createGlowTexture } from '../src/render/shaders';
 import { build, type Carmap, problems } from '../src/world/carmap';
-import { Mesher } from '../src/world/city';
+import { City, Mesher } from '../src/world/city';
 import { cityFrom, encode, readCity } from '../src/world/cityFile';
 import { CityGround, cityWalls, KERB } from '../src/world/cityGround';
-import type { Materials } from '../src/world/cityMaterials';
+import { cityMaterials, type CityMaterial, type Materials } from '../src/world/cityMaterials';
 import { landing } from '../src/world/landing';
+import { ProvingGround } from '../src/world/provingGround';
 import { Terrain } from '../src/world/relief';
 
 // @ts-expect-error node types are not installed; tests run in node
@@ -213,5 +215,153 @@ describe('world optimizations & backdrop/horizon support', () => {
     expect(steepTris).toBeGreaterThan(200);
     expect(maxRatioU).toBeLessThanOrEqual(1.01);
     expect(maxRatioV).toBeLessThanOrEqual(1.01);
+  });
+
+  it('builds Cyberpunk Night City materials, neon skyline, billboards, lamp halos & Cyber Test Track with zero shadow bloat and clean disposal', async () => {
+    // Minimal 2D canvas stub so procedural textures, billboards & City/ProvingGround run deterministically in Node
+    const prevDocument = (globalThis as Record<string, unknown>).document;
+    const noop = () => {};
+    const makeGrad = () => ({ addColorStop: noop });
+    const makeCtx = (canvas: { width: number; height: number }) => ({
+      canvas,
+      fillStyle: '#000000',
+      strokeStyle: '#000000',
+      lineWidth: 1,
+      globalAlpha: 1,
+      font: '',
+      textAlign: 'left',
+      textBaseline: 'alphabetic',
+      shadowColor: '',
+      shadowBlur: 0,
+      setTransform: noop,
+      save: noop,
+      restore: noop,
+      beginPath: noop,
+      closePath: noop,
+      moveTo: noop,
+      lineTo: noop,
+      quadraticCurveTo: noop,
+      arc: noop,
+      ellipse: noop,
+      rect: noop,
+      roundRect: noop,
+      clip: noop,
+      fill: noop,
+      stroke: noop,
+      fillRect: noop,
+      clearRect: noop,
+      strokeRect: noop,
+      fillText: noop,
+      createLinearGradient: makeGrad,
+      createRadialGradient: makeGrad,
+      createImageData: (w: number, h: number) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+      getImageData: (_x: number, _y: number, w: number, h: number) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+      putImageData: noop,
+    });
+    (globalThis as Record<string, unknown>).document = {
+      createElement: () => {
+        const canvas = { width: 64, height: 64, getContext: () => null as unknown };
+        const ctx = makeCtx(canvas);
+        canvas.getContext = () => ctx;
+        return canvas;
+      },
+    };
+
+    try {
+      // 1) All facade materials have crisp procedural emissiveMap; all wet streets use enhanceRoadMaterial
+      const mats = cityMaterials();
+      const emissiveFacades: CityMaterial[] = [
+        'haussmann-upper', 'old-upper', 'civic-upper', 'shops', 'old-ground', 'civic-ground',
+        'gothic', 'west-front', 'village-upper', 'village-attic', 'village-ground', 'village-shops',
+        'rubble-upper', 'rubble-attic', 'rubble-ground', 'villa', 'shed', 'church', 'hall-upper', 'hall-ground',
+      ];
+      for (const name of emissiveFacades) {
+        const m = mats(name);
+        expect(m.emissiveMap, `${name} should have emissiveMap`).toBeInstanceOf(THREE.Texture);
+        expect(m.emissiveIntensity, `${name} emissiveIntensity`).toBeGreaterThanOrEqual(1.25);
+      }
+      const wetRoads: CityMaterial[] = ['asphalt', 'sett', 'fan', 'walk', 'plaza', 'lower'];
+      for (const name of wetRoads) {
+        const m = mats(name);
+        expect(m.customProgramCacheKey(), `${name} should use enhanceRoadMaterial`).toContain('road-wet-');
+      }
+      expect(mats('paint').emissiveIntensity).toBeGreaterThan(0.2);
+      mats.dispose();
+
+      // 2) City build on Copacabana & Cite: verify neon strips, billboards, lamp halos, 0 shadow casters on neon/halos & clean dispose
+      const glowSingleton = createGlowTexture();
+      let glowDisposed = false;
+      const origGlowDispose = glowSingleton.dispose.bind(glowSingleton);
+      glowSingleton.dispose = () => { glowDisposed = true; };
+
+      for (const mapName of ['copacabana.bin', 'cite.bin']) {
+        const blob = new Blob([readFileSync(new URL(`../public/maps/${mapName}`, import.meta.url))]);
+        const city = await City.open(blob, mapName);
+
+        let neonStripMeshes = 0;
+        let billboardMeshes = 0;
+        let lampHaloMeshes = 0;
+        let parkedTrimPatched = 0;
+        city.group.traverse((obj) => {
+          const mesh = obj as THREE.Mesh;
+          if (!mesh.isMesh) return;
+          const m = mesh.material as THREE.MeshBasicMaterial | THREE.MeshStandardMaterial;
+          if (m instanceof THREE.MeshBasicMaterial) {
+            expect(mesh.castShadow, `${mapName} neon/basic mesh must not cast shadows`).toBe(false);
+            expect(mesh.receiveShadow, `${mapName} neon/basic mesh must not receive shadows`).toBe(false);
+            expect(mesh.frustumCulled, `${mapName} neon/basic mesh must be frustum culled`).toBe(true);
+            expect(mesh.matrixAutoUpdate, `${mapName} neon/basic mesh must be static`).toBe(false);
+            if (m.blending === THREE.AdditiveBlending && m.map === glowSingleton) {
+              expect(m.depthWrite).toBe(false);
+              lampHaloMeshes++;
+            } else if (m.vertexColors) {
+              neonStripMeshes++;
+            } else if (m.map) {
+              billboardMeshes++;
+            }
+          } else if (m instanceof THREE.MeshStandardMaterial && m.customProgramCacheKey() === 'parked-cyber-trim-v1') {
+            parkedTrimPatched++;
+          }
+        });
+
+        expect(neonStripMeshes, `${mapName} neon rooftop strip chunks`).toBeGreaterThan(0);
+        expect(neonStripMeshes, `${mapName} neon strip chunks stay coarse`).toBeLessThanOrEqual(16);
+        expect(billboardMeshes, `${mapName} holographic billboard chunks`).toBeGreaterThan(0);
+        expect(billboardMeshes, `${mapName} billboard chunks stay coarse`).toBeLessThanOrEqual(16);
+        expect(lampHaloMeshes, `${mapName} street lamp additive halo chunks`).toBeGreaterThan(0);
+        expect(parkedTrimPatched, `${mapName} parked cars cyber rear-LED trim`).toBeGreaterThan(0);
+
+        city.dispose();
+        expect(glowDisposed, 'City.dispose() must not dispose shared createGlowTexture() singleton').toBe(false);
+      }
+      glowSingleton.dispose = origGlowDispose;
+
+      // 3) ProvingGround Night City Cyber Test Track
+      const track = new ProvingGround();
+      let wetTrackMeshes = 0;
+      let glowingBoards = 0;
+      let pylonBands = 0;
+      track.group.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (!mesh.isMesh) return;
+        const list = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        for (const m of list) {
+          if (m instanceof THREE.MeshStandardMaterial && m.customProgramCacheKey().includes('road-wet-')) wetTrackMeshes++;
+          if (m instanceof THREE.MeshStandardMaterial && m.emissiveMap) glowingBoards++;
+          if (m instanceof THREE.MeshBasicMaterial && mesh instanceof THREE.InstancedMesh) {
+            expect(mesh.castShadow).toBe(false);
+            expect(mesh.frustumCulled).toBe(true);
+            expect(mesh.matrixAutoUpdate).toBe(false);
+            pylonBands++;
+          }
+        }
+      });
+      expect(wetTrackMeshes).toBeGreaterThanOrEqual(5);
+      expect(glowingBoards).toBeGreaterThanOrEqual(30);
+      expect(pylonBands).toBe(1);
+      track.dispose();
+    } finally {
+      (globalThis as Record<string, unknown>).document = prevDocument;
+    }
   });
 });
