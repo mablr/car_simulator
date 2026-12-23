@@ -76,6 +76,28 @@ export interface BodySpec {
   strengthScale: number;
 }
 
+export interface FlightSpec {
+  /** Hover energy drain per second (fraction of 0..1 tank) */
+  drainRate: number;
+  /** Fast recharge rate per second while on wheels (fraction of 0..1 tank) */
+  rechargeRate: number;
+  /** Maximum cruise speed in VTOL flight, m/s */
+  maxSpeed: number;
+  /** Maximum vertical climb rate in VTOL flight, m/s */
+  climbSpeed: number;
+  /** Whether the 4 wheels fold horizontally into downward VTOL thruster pods */
+  foldingWheels?: boolean;
+}
+
+/** Default VTOL flight profile for vehicles without a custom `flight` spec (Alpine & Urus). */
+export const DEFAULT_FLIGHT_SPEC: Readonly<Required<FlightSpec>> = {
+  drainRate: 0.105,
+  rechargeRate: 0.32,
+  maxSpeed: 84,
+  climbSpeed: 19,
+  foldingWheels: false,
+};
+
 export interface CarSpec {
   /** Kerb mass plus driver */
   mass: number;
@@ -84,6 +106,8 @@ export interface CarSpec {
   inertia: { x: number; y: number; z: number };
   /** Optional crush-shell dimensions (defaults to Alpine A110 when omitted) */
   body?: BodySpec;
+  /** Optional VTOL flight profile (defaults to `DEFAULT_FLIGHT_SPEC` when omitted) */
+  flight?: FlightSpec;
   front: AxleSpec;
   rear: AxleSpec;
   steering: { maxAngle: number };
@@ -112,6 +136,8 @@ export interface CarSpec {
     turbo?: { offBoost: number; lag: number };
     /** Crank lies across the car instead of along it */
     transverse?: boolean;
+    /** Pure electric motor: direct-drive zero-RPM torque without dry launch-clutch slip */
+    electric?: boolean;
   };
   drivetrain: {
     /** Driven axles: rear-wheel drive (default) or torque-splitting all-wheel drive */
@@ -407,7 +433,157 @@ export const URUS_2077: CarSpec = {
   },
 };
 
-export type CarId = 'alpine' | 'urus';
+/**
+ * Tesla Cybercab-2077, 575 PS / 750 Nm Dual-Motor Electric AWD VTOL Coupe.
+ *
+ * 1,580 kg kerb+driver, ultra-low 0.48 m underfloor battery CG, 2.76 m wheelbase, 0.44 m² CdA
+ * teardrop aero wedge, instant 750 Nm electric torque with 2-speed lightning DCT (0-100 km/h ~2.8 s,
+ * 292 km/h ground limit), and flagship folding-wheel VTOL antigrav flight mode.
+ */
+export const CYBERCAB_2077: CarSpec = {
+  mass: 1580,
+  cgHeight: 0.48,
+  inertia: { x: 2050, y: 2280, z: 540 },
+  body: {
+    scaleX: 1.1,
+    scaleY: 1.11,
+    scaleZFront: 1.02,
+    scaleZRear: 1.1,
+    floorY: 0.21,
+    strengthScale: 1.38,
+  },
+  flight: {
+    drainRate: 0.072,
+    rechargeRate: 0.4,
+    maxSpeed: 96,
+    climbSpeed: 24,
+    foldingWheels: true,
+  },
+  front: {
+    z: 1.4,
+    halfTrack: 0.8,
+    unsprungMass: 38,
+    wheelInertia: 1.25,
+    suspension: {
+      springRate: 34000,
+      bumpSlow: 2400,
+      bumpFast: 1050,
+      reboundSlow: 3800,
+      reboundFast: 1650,
+      kneeVelocity: 0.13,
+      antiRollRate: 21000,
+      bumpTravel: 0.095,
+      droopTravel: 0.105,
+      rollCentreHeight: 0.08,
+      antiPitch: 0.08,
+      camber: -1.1 * deg,
+      camberGain: -0.48,
+    },
+    tire: {
+      radius: 0.342,
+      rimRadius: 0.258,
+      width: 0.245,
+      verticalStiffness: 245000,
+      verticalDamping: 520,
+      muX: 1.34,
+      muY: 1.15,
+      nominalLoad: 3820,
+      loadSensitivity: 0.08,
+      peakSlipX: 0.105,
+      peakSlipY: 0.135,
+      shape: 1.44,
+      relaxationX: 0.2,
+      relaxationY: 0.4,
+      rollingResistance: 0.01,
+      pneumaticTrail: 0.034,
+    },
+    brakeTorque: 3100,
+    handbrakeTorque: 0,
+  },
+  rear: {
+    z: -1.36,
+    halfTrack: 0.8,
+    unsprungMass: 40,
+    wheelInertia: 1.35,
+    suspension: {
+      springRate: 36500,
+      bumpSlow: 2600,
+      bumpFast: 1150,
+      reboundSlow: 4100,
+      reboundFast: 1800,
+      kneeVelocity: 0.13,
+      antiRollRate: 14500,
+      bumpTravel: 0.1,
+      droopTravel: 0.105,
+      rollCentreHeight: 0.1,
+      antiPitch: -0.08,
+      camber: -1.5 * deg,
+      camberGain: -0.44,
+    },
+    tire: {
+      radius: 0.348,
+      rimRadius: 0.258,
+      width: 0.265,
+      verticalStiffness: 255000,
+      verticalDamping: 520,
+      muX: 1.38,
+      muY: 1.19,
+      nominalLoad: 3940,
+      loadSensitivity: 0.075,
+      peakSlipX: 0.105,
+      peakSlipY: 0.135,
+      shape: 1.44,
+      relaxationX: 0.2,
+      relaxationY: 0.42,
+      rollingResistance: 0.01,
+      pneumaticTrail: 0.036,
+    },
+    brakeTorque: 2200,
+    handbrakeTorque: 2800,
+  },
+  steering: { maxAngle: 35 * deg },
+  topSpeed: 81,
+  aero: { dragArea: 0.44, liftAreaFront: -0.05, liftAreaRear: -0.1, height: 0.54 },
+  engine: {
+    torqueCurve: [
+      [0, 750],
+      [2500, 750],
+      [5200, 750],
+      [6500, 620],
+      [8000, 505],
+      [9500, 420],
+      [11000, 355],
+      [12500, 290],
+      [13500, 210],
+    ],
+    idleRpm: 0,
+    redlineRpm: 11000,
+    limiterRpm: 13200,
+    inertia: 0.12,
+    frictionBase: 10,
+    frictionPerRpm: 0.0025,
+    response: 0.015,
+    transverse: true,
+    electric: true,
+  },
+  drivetrain: {
+    drive: 'awd',
+    frontSplit: 0.44,
+    centerPreload: 65,
+    gears: [2.6, 1.45],
+    reverse: -2.6,
+    finalDrive: 3.4,
+    efficiency: 0.95,
+    clutchCapacity: 1200,
+    shiftTime: 0.05,
+    dualClutch: true,
+    lsdPreload: 55,
+    lsdRampPower: 0.24,
+    lsdRampCoast: 0.12,
+  },
+};
+
+export type CarId = 'alpine' | 'urus' | 'cybercab';
 
 export interface CarCatalogEntry {
   id: CarId;
@@ -417,7 +593,7 @@ export interface CarCatalogEntry {
   drivetrain: string;
   power: string;
   weight: string;
-  audioProfile: 'alpine' | 'v8';
+  audioProfile: 'alpine' | 'v8' | 'electric';
 }
 
 export const CAR_CATALOG: readonly CarCatalogEntry[] = [
@@ -440,6 +616,16 @@ export const CAR_CATALOG: readonly CarCatalogEntry[] = [
     power: '666 PS',
     weight: '2,150 kg',
     audioProfile: 'v8',
+  },
+  {
+    id: 'cybercab',
+    name: 'Tesla Cybercab-2077',
+    subtitle: 'Dual-Motor Electric VTOL',
+    spec: CYBERCAB_2077,
+    drivetrain: 'AWD',
+    power: '575 PS',
+    weight: '1,580 kg',
+    audioProfile: 'electric',
   },
 ];
 

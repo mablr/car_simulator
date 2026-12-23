@@ -1,7 +1,11 @@
 import * as THREE from 'three';
-import { createGroundSample } from '../physics/ground';
+import { createGroundSample, type Ground, type GroundSample } from '../physics/ground';
 import type { Obstacle } from '../physics/obstacles';
 import type { Vehicle } from '../physics/vehicle';
+
+type GroundWithAltitude = Ground & {
+  sampleAt?: (x: number, y: number, z: number, out?: GroundSample) => GroundSample;
+};
 
 export const VIEWS = { chase: 'Behind', cockpit: 'Cockpit', hood: 'Bonnet', wheel: 'Front wheel' } as const;
 export type View = keyof typeof VIEWS;
@@ -51,6 +55,8 @@ export class CameraRig {
   private fovSmooth = 58;
   private boostSmooth = 0;
   private driftSmooth = 0;
+  private flightSmooth = 0;
+  private flightPitchSmooth = 0;
   private headX = 0;
   private headZ = 0;
   private headPitch = 0;
@@ -60,6 +66,8 @@ export class CameraRig {
   private landingShakeCooldown = 0;
   private prevBoosting = false;
   private prevBackfire = 0;
+  private prevFlying = false;
+  private prevSideflipCount = 0;
 
   // Reusable scratch objects (zero per-frame allocations)
   private readonly fwd = new THREE.Vector3();
@@ -194,17 +202,21 @@ export class CameraRig {
     this.heading = Math.atan2(f.x, f.z);
     this.turnRate = this.lag = 0;
     this.height = car.position.y;
-    this.distance = car.spec.mass > 1600 ? 7.2 : 5.85;
+    this.distance = car.spec.mass > 1800 ? 7.2 : car.spec.mass > 1350 ? 6.25 : 5.85;
     this.look.yaw = this.look.pitch = 0;
     this.returning = false;
     this.released = 0;
     this.boostSmooth = 0;
     this.driftSmooth = 0;
+    this.flightSmooth = car.flightBlend;
+    this.flightPitchSmooth = 0;
     this.headX = this.headZ = this.headPitch = this.headYaw = 0;
     this.shakeTrauma = 0;
     this.landingShakeCooldown = 0;
     this.prevBoosting = false;
     this.prevBackfire = 0;
+    this.prevFlying = car.flying;
+    this.prevSideflipCount = car.sideflipCount;
     this.fovSmooth = baseFovFor(this.view);
     const targetNear = this.view === 'cockpit' ? COCKPIT_NEAR : DEFAULT_NEAR;
     let projDirty = false;
@@ -247,42 +259,56 @@ export class CameraRig {
 
     const f = this.fwd.set(0, 0, 1).applyQuaternion(car.orientation);
     let target = this.heading;
+    // Horizontal heading decoupled from roll: during a 360° sideflip, `f` stays horizontal along the car's nose
+    // so the chase camera remains completely upright and never tumbles upside-down!
     if (Math.hypot(f.x, f.z) > 0.3) {
       target = Math.atan2(f.x, f.z);
-      // Lean towards the direction of travel, blending extra yaw during drifts so the car's
-      // gleaming flank, cyan rims, and Akira tail-light ribbons frame cinematically while sliding
-      const driftBlend = 0.35 + 0.26 * this.driftSmooth;
-      const weight = driftBlend * THREE.MathUtils.smoothstep(car.forwardSpeed, 4, 12);
-      if (weight) target += weight * wrap(Math.atan2(car.velocity.x, car.velocity.z) - target);
+      if (!car.sideflipActive) {
+        // Lean towards the direction of travel, blending extra yaw during drifts so the car's
+        // gleaming flank, cyan rims, and Akira tail-light ribbons frame cinematically while sliding
+        const driftBlend = car.flying ? 0.22 : 0.35 + 0.26 * this.driftSmooth;
+        const weight = driftBlend * THREE.MathUtils.smoothstep(car.forwardSpeed, 4, 12);
+        if (weight) target += weight * wrap(Math.atan2(car.velocity.x, car.velocity.z) - target);
+      }
     }
-    const stiffness = 8;
+    const stiffness = car.flying ? 7.5 : 8;
     const error = wrap(this.heading - target);
     const step = (this.turnRate + stiffness * error) * dt;
     const decay = Math.exp(-stiffness * dt);
     this.heading = target + (error + step) * decay;
     this.turnRate = (this.turnRate - stiffness * step) * decay;
 
-    // Kerbs and bumps should shake the car, not the picture
+    // Kerbs and bumps should shake the car, not the picture; track smoothly during flight & sideflip hops
     const rise = car.position.y - this.height;
-    this.height = Math.abs(rise) > 1.5 ? car.position.y : this.height + rise * (1 - Math.exp(-9 * dt));
+    const snapLimit = car.flying || car.sideflipActive ? 8.0 : 1.5;
+    const heightRate = car.flying ? 14 : car.sideflipActive ? 11 : 9;
+    this.height = Math.abs(rise) > snapLimit ? car.position.y : this.height + rise * (1 - Math.exp(-heightRate * dt));
   }
 
   /** How far the camera can back away before it meets a wall */
   private clearance(car: Vehicle, from: THREE.Vector3, away: THREE.Vector3, wanted: number) {
     const near = car.obstacles.nearInto(from.x, from.z, wanted + 0.5, this.nearBuf);
     const walls = this.wallsBuf;
+    const endY = from.y + away.y * wanted;
+    const minY = (from.y < endY ? from.y : endY) - 0.5;
+    const maxY = (from.y > endY ? from.y : endY) + 0.5;
     let wallCount = 0;
     for (let i = 0; i < near.length; i++) {
       const o = near[i];
-      if (!o.movable && o.shape.kind === 'box') walls[wallCount++] = o;
+      if (!o.movable && o.shape.kind === 'box') {
+        if (o.position.y + o._aabbHY < minY || o.position.y - o._aabbHY > maxY) continue;
+        walls[wallCount++] = o;
+      }
     }
     if (wallCount === 0) return wanted;
     const p = this.probePt;
     const normal = this.probeNormal;
-    for (let d = 1.5; d < wanted + 0.3; d += 0.25) {
+    const minDist = car.flying ? 2.6 : 1.5;
+    const hitMargin = car.flying ? 0.12 : 0;
+    for (let d = minDist; d < wanted + 0.3; d += 0.25) {
       p.copy(from).addScaledVector(away, d);
       for (let i = 0; i < wallCount; i++) {
-        if (walls[i].probe(p, normal) > 0) return Math.max(1.5, d - 0.4);
+        if (walls[i].probe(p, normal) > hitMargin) return Math.max(minDist, d - 0.4);
       }
     }
     return wanted;
@@ -300,20 +326,30 @@ export class CameraRig {
     const backfire = car.backfire;
     const landingImpact = car.lastLandingImpact;
 
-    // Smooth nitro surge factor (snappy attack, graceful release)
+    // Smooth nitro surge & VTOL flight blend factors
     const boostTarget = boosting ? 1 : 0;
+    const flightTarget = car.flying ? 1 : car.flightBlend;
+    const flightPitchTarget = car.flying ? THREE.MathUtils.clamp(car.velocity.y * 0.014, -0.22, 0.22) : 0;
     if (dt > 0) {
       const boostRate = boosting ? 6.2 : 3.4;
       this.boostSmooth += (boostTarget - this.boostSmooth) * (1 - Math.exp(-boostRate * dt));
       if (this.boostSmooth < 0.001 && !boosting) this.boostSmooth = 0;
+      this.flightSmooth += (flightTarget - this.flightSmooth) * (1 - Math.exp(-5.0 * dt));
+      if (this.flightSmooth < 0.001 && flightTarget === 0) this.flightSmooth = 0;
+      this.flightPitchSmooth += (flightPitchTarget - this.flightPitchSmooth) * (1 - Math.exp(-5.5 * dt));
+      if (Math.abs(this.flightPitchSmooth) < 0.0005 && flightPitchTarget === 0) this.flightPitchSmooth = 0;
     } else {
       this.boostSmooth = boostTarget;
+      this.flightSmooth = flightTarget;
+      this.flightPitchSmooth = flightPitchTarget;
     }
 
     // Automatic tactile micro-shake triggers (zero cost when idle)
     if (dt > 0) {
       if (this.landingShakeCooldown > 0) this.landingShakeCooldown = Math.max(0, this.landingShakeCooldown - dt);
       if (boosting && !this.prevBoosting) this.addShake(0.32);
+      if (car.flying && !this.prevFlying) this.addShake(0.22);
+      if (car.sideflipCount !== this.prevSideflipCount) this.addShake(0.26);
       if (backfire > 0.32 && this.prevBackfire <= 0.32) this.addShake(0.16 * Math.min(backfire, 1));
       if (landingImpact > 3.5 && this.landingShakeCooldown <= 0) {
         this.addShake(THREE.MathUtils.clamp((landingImpact - 3.0) / 9.5, 0.28, 0.95));
@@ -325,6 +361,8 @@ export class CameraRig {
     }
     this.prevBoosting = boosting;
     this.prevBackfire = backfire;
+    this.prevFlying = car.flying;
+    this.prevSideflipCount = car.sideflipCount;
 
     let targetFov = 58;
     cam.up.set(0, 1, 0);
@@ -339,11 +377,16 @@ export class CameraRig {
         eyeX = driverEyeLocal[0];
         eyeY = driverEyeLocal[1];
         eyeZ = driverEyeLocal[2];
-      } else if (car.spec.mass > 1600) {
+      } else if (car.spec.mass > 1800) {
         // Lamborghini Urus-2077 left-hand drive SUV fallback (shell [0.35, 1.445, 0.10])
         eyeX = 0.35;
         eyeY = 1.445 - car.spec.cgHeight;
         eyeZ = 0.10;
+      } else if (car.spec.flight?.foldingWheels || car.spec.mass > 1350) {
+        // Tesla Cybercab-2077 left-hand drive panoramic coupe fallback (shell [0.34, 1.18, 0.12])
+        eyeX = 0.34;
+        eyeY = 1.18 - car.spec.cgHeight;
+        eyeZ = 0.12;
       } else {
         // Alpine A110-2077 left-hand drive coupe fallback (shell [0.28, 1.11, 0.08])
         eyeX = 0.28;
@@ -351,15 +394,20 @@ export class CameraRig {
         eyeZ = 0.08;
       }
 
-      // Living zero-alloc driver-head physics:
+      // Living zero-alloc driver-head physics (damped cleanly to center during 360° sideflip to prevent A-pillar clip)
+      const headScale = car.sideflipActive ? 0.15 : 1;
       // 1. Lateral G-force head lean (outward on hard cornering, clamped strictly inside cabin width)
       const latG = THREE.MathUtils.clamp(car.acceleration.x / 9.81, -2.5, 2.5);
-      const targetHeadX = THREE.MathUtils.clamp(-latG * 0.038, -0.055, 0.038);
+      const targetHeadX = THREE.MathUtils.clamp(-latG * 0.038 * headScale, -0.055, 0.038);
 
       // 2. Longitudinal acceleration pushback & braking nod (+ subtle Nitro surge pushback)
       const longG = THREE.MathUtils.clamp(car.acceleration.z / 9.81, -2.5, 2.5);
-      const targetHeadZ = THREE.MathUtils.clamp(-longG * 0.032 - this.boostSmooth * 0.022, -0.052, 0.038);
-      const targetHeadPitch = THREE.MathUtils.clamp(longG * 0.015 + this.boostSmooth * 0.010, -0.024, 0.018);
+      const targetHeadZ = THREE.MathUtils.clamp((-longG * 0.032 - this.boostSmooth * 0.022) * headScale, -0.052, 0.038);
+      const targetHeadPitch = THREE.MathUtils.clamp(
+        (longG * 0.015 + this.boostSmooth * 0.010 + this.flightPitchSmooth * 0.18) * headScale,
+        -0.04,
+        0.04,
+      );
 
       // 3. Look-into-corner / drift head glance (~6-10 deg toward steering / drift direction)
       const maxSteer = car.spec.steering.maxAngle || 0.6;
@@ -371,7 +419,7 @@ export class CameraRig {
       const fwdFactor = THREE.MathUtils.smoothstep(car.forwardSpeed, 1.5, 10);
       const steerGlance = steerNorm * fwdFactor * 0.125;
       const driftGlance = THREE.MathUtils.clamp(car.driftAngle, -0.55, 0.55) * 0.25 * this.driftSmooth * fwdFactor;
-      const targetHeadYaw = THREE.MathUtils.clamp(steerGlance + driftGlance, -0.175, 0.175);
+      const targetHeadYaw = THREE.MathUtils.clamp((steerGlance + driftGlance) * headScale, -0.175, 0.175);
 
       if (dt > 0) {
         const kLat = 1 - Math.exp(-7.5 * dt);
@@ -414,9 +462,9 @@ export class CameraRig {
         ),
       );
 
-      // Immersive cockpit FOV: 64 deg base -> 72 deg at high speed -> 77 deg on Nitro Boost
-      const speedFov = 64 + Math.min(speed * 0.125, 8.0);
-      targetFov = THREE.MathUtils.lerp(speedFov, 77.0, this.boostSmooth);
+      // Immersive cockpit FOV: 64 deg base -> 72 deg at high speed -> 77 deg on Nitro Boost (78 deg flight afterburner)
+      const speedFov = 64 + Math.min(speed * 0.125, 8.0 + this.flightSmooth * 1.0);
+      targetFov = THREE.MathUtils.lerp(speedFov, 77.0 + this.flightSmooth * 1.0, this.boostSmooth);
     } else if (this.view === 'hood') {
       cam.position.copy(this.toWorld(car, 0, 0.66, 0.9, this.tmpPos));
       cam.up.applyQuaternion(car.orientation);
@@ -430,30 +478,55 @@ export class CameraRig {
       cam.lookAt(this.toWorld(car, 0.5, -0.12, 0.7, this.tmpLook));
       targetFov = 50;
     } else {
-      const isSuv = car.spec.mass > 1600;
-      const baseDist = isSuv ? 7.2 : 5.85;
+      const isSuv = car.spec.mass > 1800;
+      const isCybercab = !isSuv && (Boolean(car.spec.flight?.foldingWheels) || car.spec.mass > 1350);
+      const baseDist = isSuv ? 7.2 : isCybercab ? 6.25 : 5.85;
       const baseLift = isSuv ? 0.27 : 0.24;
       this.lag += (THREE.MathUtils.clamp(car.acceleration.z * 0.045, -0.5, 0.5) - this.lag) * (1 - Math.exp(-4 * dt));
       const angle = this.heading + look.yaw;
-      const lift = THREE.MathUtils.clamp(baseLift + look.pitch, 0.02, 1.4);
+      const lift = THREE.MathUtils.clamp(baseLift + look.pitch - this.flightPitchSmooth * 0.45, 0.02, 1.4);
       const cosLift = Math.cos(lift);
-      const focus = this.focus.set(car.position.x, this.height + (isSuv ? 0.34 : 0.14), car.position.z);
+      const focusY = isSuv ? 0.34 : isCybercab ? 0.22 : 0.14;
+      const focus = this.focus.set(car.position.x, this.height + focusY, car.position.z);
       const away = this.awayVec.set(-Math.sin(angle) * cosLift, Math.sin(lift), -Math.cos(angle) * cosLift);
-      const wanted = (baseDist + this.lag + speed * 0.008 + this.boostSmooth * 0.42 + this.driftSmooth * 0.35) * this.zoom;
+      const sideflipZoom = car.sideflipActive ? 0.75 * Math.sin(Math.PI * car.sideflipProgress) : 0;
+      const wanted =
+        (baseDist +
+          this.lag +
+          speed * 0.008 +
+          this.boostSmooth * 0.42 +
+          this.driftSmooth * 0.35 +
+          this.flightSmooth * 1.2 +
+          sideflipZoom) *
+        this.zoom;
       const clear = this.clearance(car, focus, away, wanted);
       // Come in at once when a wall is in the way, ease back out
       this.distance = clear < wanted && clear < this.distance ? clear : this.distance + (clear - this.distance) * (1 - Math.exp(-5 * dt));
       cam.position.copy(focus).addScaledVector(away, this.distance);
-      const groundH = car.ground.sample(cam.position.x, cam.position.z, this.groundSample).height;
+      const gWithAlt = car.ground as GroundWithAltitude;
+      const groundH = (
+        gWithAlt.sampleAt
+          ? gWithAlt.sampleAt(cam.position.x, cam.position.y, cam.position.z, this.groundSample)
+          : car.ground.sample(cam.position.x, cam.position.z, this.groundSample)
+      ).height;
       if (cam.position.y < groundH + 0.3) cam.position.y = groundH + 0.3;
-      // Look past the nose from behind, but at the car itself from the side or above
+      // Look past the nose from behind, tracking climb/dive smoothly in flight, and always upright during Sideflips!
       const ahead = 3 * Math.max(0, Math.cos(look.yaw)) * (1 - THREE.MathUtils.smoothstep(lift, 0.4, 1));
-      cam.lookAt(focus.x + Math.sin(this.heading) * ahead, focus.y + (isSuv ? 0.08 : 0.20), focus.z + Math.cos(this.heading) * ahead);
+      const lookPitchLift = ahead * Math.sin(this.flightPitchSmooth) * 1.4;
+      cam.lookAt(
+        focus.x + Math.sin(this.heading) * ahead,
+        focus.y + (isSuv ? 0.08 : 0.2) + lookPitchLift,
+        focus.z + Math.cos(this.heading) * ahead,
+      );
 
-      // Speed & Nitro FOV Surge: 58 deg at rest -> ~68 deg at 220 km/h -> 76 deg during Nitro Boost
-      const speedFov = 58 + Math.min(speed * 0.164, 13.0);
-      const nitroFov = Math.max(speedFov + 5.5, 76.0);
-      targetFov = THREE.MathUtils.lerp(speedFov, nitroFov, this.boostSmooth);
+      // Speed & Nitro FOV Surge: ground 58 -> ~71 -> 76 deg; flight 58 -> 72 -> 78 deg afterburner
+      const groundSpeedFov = 58 + Math.min(speed * 0.164, 13.0);
+      const groundNitroFov = Math.max(groundSpeedFov + 5.5, 76.0);
+      const groundFov = THREE.MathUtils.lerp(groundSpeedFov, groundNitroFov, this.boostSmooth);
+
+      const flightSpeedFov = 58 + Math.min(speed * 0.165, 14.0);
+      const flightFov = THREE.MathUtils.lerp(flightSpeedFov, 78.0, this.boostSmooth);
+      targetFov = THREE.MathUtils.lerp(groundFov, flightFov, this.flightSmooth);
     }
 
     // Damped zero-alloc procedural micro-shake (tightly bounded inside cockpit to avoid A-pillar/roof clipping)

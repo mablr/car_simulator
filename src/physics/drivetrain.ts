@@ -88,6 +88,8 @@ export class Drivetrain {
     const inputRpm = shaftOmega * g * RPM;
     if (g === 0) {
       this.clutchEngagement = 0;
+    } else if (engine.spec.electric) {
+      this.clutchEngagement = 1;
     } else {
       // Bite crisply with revs when launching; fully closed once rolling.
       const launch = 0.78 * smoothstep(950, 3200, engine.omega * RPM);
@@ -304,6 +306,8 @@ export class Drivetrain {
     const inputRpm = shaftOmega * g * RPM;
     if (g === 0) {
       this.clutchEngagement = 0;
+    } else if (engine.spec.electric) {
+      this.clutchEngagement = 1;
     } else {
       const launch = 0.78 * smoothstep(950, 3200, engine.omega * RPM);
       const rolling = smoothstep(820, 1380, inputRpm);

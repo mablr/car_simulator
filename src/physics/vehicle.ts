@@ -1,7 +1,7 @@
 import { Quaternion, Vector3 } from 'three';
 import { Abs, StabilityControl, TractionControl, type DriveMode } from './assists';
 import { Bodywork, CONTACT_STIFFNESS, CORE_STIFFNESS, type CrushNode } from './bodywork';
-import type { AxleSpec, CarSpec } from './carSpec';
+import { DEFAULT_FLIGHT_SPEC, type AxleSpec, type CarSpec, type FlightSpec } from './carSpec';
 import { Damage } from './damage';
 import { Drivetrain } from './drivetrain';
 import { createGroundSample, type Ground, type GroundSample } from './ground';
@@ -20,7 +20,16 @@ export interface Controls {
   handbrake: number; // 0..1
   /** Nitro / Cyber-Boost request, 0..1 (optional for backwards compatibility) */
   nitro?: number;
+  /** VTOL Flight climb request, 0..1 (optional) */
+  ascend?: number;
+  /** VTOL Flight descend request, 0..1 (optional) */
+  descend?: number;
 }
+
+/** Optional altitude-aware ground extension (e.g. landable skyscraper rooftops in CityGround). */
+type GroundWithAltitude = Ground & {
+  sampleAt?: (x: number, y: number, z: number, out?: GroundSample) => GroundSample;
+};
 
 export class Wheel {
   readonly tire: Tire;
@@ -77,6 +86,24 @@ for (let i = 0; i < 12; i++) {
 const UP = new Vector3(0, 1, 0);
 const _resetQ = new Quaternion();
 
+const FLIGHT_BLEND_TIME = 0.35;
+const FLIGHT_MAX_BANK = (24 * Math.PI) / 180;
+const FLIGHT_YAW_RATE = 1.65;
+const FLIGHT_CEILING_START = 240;
+const FLIGHT_CEILING_SPAN = 35;
+const FLIGHT_GLIDE_REGEN = 0.045;
+const SIDEFLIP_GROUND_DURATION = 0.72;
+const SIDEFLIP_AIR_DURATION = 0.56;
+const SIDEFLIP_COOLDOWN = 1.15;
+const SIDEFLIP_LAUNCH_VY = 8.2;
+
+function wrapAngle(a: number) {
+  let r = a;
+  while (r > Math.PI) r -= TWO_PI;
+  while (r < -Math.PI) r += TWO_PI;
+  return r;
+}
+
 /**
  * 14 degree-of-freedom car: 6 for the body, plus vertical travel and spin for each wheel.
  * Wheels are FL, FR, RL, RR.
@@ -119,6 +146,32 @@ export class Vehicle {
   /** Decaying vertical touchdown speed pulse from the last jump landing, m/s */
   lastLandingImpact = 0;
 
+  // --- VTOL Hover / Flight Mode live state (zero-alloc) ---
+  /** True while VTOL Hover/Flight Mode is active */
+  flying = false;
+  /** VTOL flight energy reserve, 0..1 (recharges rapidly on wheels) */
+  flightEnergy = 1;
+  /** Smooth 0..1 flight transition blend (~0.35 s) for wheel folding & VTOL thruster glow */
+  flightBlend = 0;
+  /** Live vertical thruster output, 0..1 (for flames & hover audio) */
+  flightThrust = 0;
+  /** Height above ground/rooftop directly beneath the car, m */
+  altitude = 0;
+
+  // --- 360° Sideflip Barrel-Roll live state (zero-alloc) ---
+  /** True while executing a 360° barrel-roll sideflip */
+  sideflipActive = false;
+  /** Normalized progress through the active 360° sideflip, 0..1 */
+  sideflipProgress = 0;
+  /** Sideflip direction: +1 = left, -1 = right */
+  sideflipDir = 1;
+  /** Seconds remaining before the next sideflip can be triggered (0 = ready) */
+  sideflipCooldown = 0;
+  /** Short-lived pulse set true on trigger (also track `sideflipCount` so no listener misses a flip) */
+  justSideflipped = false;
+  /** Monotonically increasing counter incremented on every triggered sideflip */
+  sideflipCount = 0;
+
   readonly bodywork: Bodywork;
   readonly damage: Damage;
   readonly parts = new Parts(this);
@@ -128,6 +181,7 @@ export class Vehicle {
    */
   readonly crash = { speed: 0, peakG: 0, frameG: 0, point: new Vector3() };
   private readonly isAwd: boolean;
+  private readonly flightSpec: Readonly<FlightSpec>;
   private wasBoosting = false;
   private prevGear = 1;
   private recentThrottle = 0;
@@ -135,6 +189,20 @@ export class Vehicle {
   private backfireCooldown = 0;
   private wasAirborne = false;
   private airPeakFallSpeed = 0;
+  private flightLiftoffTimer = 0;
+  private flightGlidingDown = false;
+  private postFlipCushion = 0;
+  private lastHeading = 0;
+  private lastSteer = 0;
+  private sideflipElapsed = 0;
+  private sideflipDuration = SIDEFLIP_GROUND_DURATION;
+  private sideflipHeading = 0;
+  private sideflipWasGround = true;
+  private sideflipPulseTimer = 0;
+  private readonly _flipStartQ = new Quaternion();
+  private readonly _flipYawQ = new Quaternion();
+  private readonly _flipRollQ = new Quaternion();
+  private readonly _flipLevelQ = new Quaternion();
   private pulse = 0;
   private eventPeak = 0;
   private entrySpeed = 0;
@@ -201,6 +269,7 @@ export class Vehicle {
     );
     this.tires = this.wheels.map((w) => w.tire);
     this.isAwd = spec.drivetrain.drive === 'awd';
+    this.flightSpec = spec.flight ?? DEFAULT_FLIGHT_SPEC;
     this.bodywork = new Bodywork(spec.cgHeight, spec.body);
     this.damage = new Damage(
       this.bodywork,
@@ -242,6 +311,104 @@ export class Vehicle {
   /** Refill Nitro / Cyber-Boost reserve by `amount` (clamped to 0..1). */
   addNitro(amount: number) {
     this.nitro = clamp(this.nitro + amount, 0, 1);
+  }
+
+  /** Refill VTOL Flight Energy reserve by `amount` (clamped to 0..1). */
+  addFlightEnergy(amount: number) {
+    this.flightEnergy = clamp(this.flightEnergy + amount, 0, 1);
+  }
+
+  /** Enable or disable VTOL Hover/Flight Mode cleanly. */
+  setFlying(on: boolean): void {
+    if (on) {
+      if (this.damage.immobilised || this.flightEnergy <= 0.005) return;
+      const wasFlying = this.flying;
+      this.flying = true;
+      this.flightGlidingDown = false;
+      if (!wasFlying) {
+        this.syncOrientationBasis();
+        const hLen = Math.hypot(this._wx, this._wz);
+        if (hLen > 0.05) this.lastHeading = Math.atan2(this._wx, this._wz);
+        // Gentle initial lift kick near ground so toggling flight immediately levitates cleanly to ~2.5 m
+        if (this.altitude < 2.2) {
+          this.flightLiftoffTimer = 0.7;
+          if (this.velocity.y < 4.5) this.velocity.y = 4.5;
+        } else {
+          this.flightLiftoffTimer = 0;
+        }
+      }
+    } else {
+      if (!this.flying) return;
+      this.flying = false;
+      this.flightLiftoffTimer = 0;
+      if (this.altitude > 1.2) {
+        this.flightGlidingDown = true;
+      }
+    }
+  }
+
+  /** Toggle VTOL Hover/Flight Mode; returns the new `flying` state. */
+  toggleFlight(): boolean {
+    if (this.flying) {
+      this.setFlying(false);
+      return false;
+    }
+    if (this.damage.immobilised || this.flightEnergy <= 0.04) return false;
+    this.setFlying(true);
+    return this.flying;
+  }
+
+  /** Trigger a gyro-controlled 360° barrel-roll sideflip (ground hop or aerial roll). */
+  triggerSideflip(dir?: number): boolean {
+    if (this.sideflipActive || this.sideflipCooldown > 0 || this.damage.immobilised) return false;
+    const chosenDir =
+      dir !== undefined && dir !== 0
+        ? dir > 0
+          ? 1
+          : -1
+        : this.lastSteer > 0.1
+          ? 1
+          : this.lastSteer < -0.1
+            ? -1
+            : 1;
+
+    this.syncOrientationBasis();
+    const hLen = Math.hypot(this._wx, this._wz);
+    if (hLen > 0.05) this.lastHeading = Math.atan2(this._wx, this._wz);
+    const onGroundFlip = !this.flying && this.altitude < 1.2;
+
+    this.sideflipActive = true;
+    this.sideflipProgress = 0;
+    this.sideflipDir = chosenDir;
+    this.sideflipCooldown = SIDEFLIP_COOLDOWN;
+    this.sideflipElapsed = 0;
+    this.sideflipDuration = onGroundFlip ? SIDEFLIP_GROUND_DURATION : SIDEFLIP_AIR_DURATION;
+    this.sideflipHeading = this.lastHeading;
+    this.sideflipWasGround = onGroundFlip;
+    this._flipStartQ.copy(this.orientation);
+    this.justSideflipped = true;
+    this.sideflipPulseTimer = 0.08;
+    this.sideflipCount++;
+
+    if (onGroundFlip) {
+      // Crisp ~3.4 m hop so even wide chassis clear the road with >1.5 m headroom mid-inversion
+      this.velocity.y = (this.velocity.y > 0 ? this.velocity.y : 0) + SIDEFLIP_LAUNCH_VY;
+      this.postFlipCushion = 0;
+    } else if (this.flying) {
+      // Refresh a slight hover lift kick so aerial rolls never lose altitude
+      if (this.velocity.y < 1.6) this.velocity.y = 1.6;
+    } else {
+      // Mid-air non-flight roll: tiny hang-time kick so the flip completes cleanly
+      this.velocity.y = (this.velocity.y > -1 ? this.velocity.y : -1) + 2.4;
+      this.postFlipCushion = 1.2;
+    }
+    return true;
+  }
+
+  /** Altitude-aware zero-alloc ground sampling (supports optional `ground.sampleAt` for rooftops). */
+  private sampleGroundAt(x: number, y: number, z: number, out: GroundSample): GroundSample {
+    const g = this.ground as GroundWithAltitude;
+    return g.sampleAt ? g.sampleAt(x, y, z, out) : g.sample(x, z, out);
   }
 
   /** Signed speed along the car's nose */
@@ -324,6 +491,10 @@ export class Vehicle {
     this.nitro = 1;
     this.boosting = false;
     this.wasBoosting = false;
+    this.sideflipActive = false;
+    this.sideflipProgress = 0;
+    this.flightGlidingDown = false;
+    this.postFlipCushion = 0;
     this.backfire = 0;
     this.bovPulse = 0;
     this.brakeHeat[0] = this.brakeHeat[1] = this.brakeHeat[2] = this.brakeHeat[3] = 0;
@@ -337,6 +508,27 @@ export class Vehicle {
     this.backfireCooldown = 0;
     this.wasAirborne = false;
     this.airPeakFallSpeed = 0;
+    this.flying = false;
+    this.flightEnergy = 1;
+    this.flightBlend = 0;
+    this.flightThrust = 0;
+    this.altitude = 0;
+    this.flightLiftoffTimer = 0;
+    this.flightGlidingDown = false;
+    this.postFlipCushion = 0;
+    this.lastHeading = heading;
+    this.lastSteer = 0;
+    this.sideflipActive = false;
+    this.sideflipProgress = 0;
+    this.sideflipDir = 1;
+    this.sideflipCooldown = 0;
+    this.justSideflipped = false;
+    this.sideflipCount = 0;
+    this.sideflipElapsed = 0;
+    this.sideflipDuration = SIDEFLIP_GROUND_DURATION;
+    this.sideflipHeading = heading;
+    this.sideflipWasGround = true;
+    this.sideflipPulseTimer = 0;
   }
 
   /** Advance by a frame's worth of time in fixed 1 ms steps. */
@@ -380,7 +572,9 @@ export class Vehicle {
 
     // Ackermann steering (inlined to avoid float arg boxing)
     {
-      const steerAngle = clamp(controls.steer, -1, 1) * spec.steering.maxAngle;
+      const steerInput = clamp(controls.steer, -1, 1);
+      this.lastSteer = steerInput;
+      const steerAngle = steerInput * spec.steering.maxAngle;
       const wb = spec.front.z - spec.rear.z;
       const tan = Math.tan(steerAngle);
       const halfTrack = spec.front.halfTrack;
@@ -392,15 +586,40 @@ export class Vehicle {
       }
     }
 
+    // Track altitude AGL (rooftop-aware via optional ground.sampleAt) & heading
+    const pos = this.position;
+    const px = pos.x;
+    const py = pos.y;
+    const pz = pos.z;
+    {
+      const hLen = Math.hypot(wx, wz);
+      if (hLen > 0.05) this.lastHeading = Math.atan2(wx, wz);
+      const cgSample = this.sampleGroundAt(px, py, pz, this._groundSample);
+      const rawAlt = py - spec.cgHeight - cgSample.height;
+      this.altitude = rawAlt > 0 ? rawAlt : 0;
+    }
+
+    // Cooldowns & pulse timers for Sideflip
+    if (this.sideflipCooldown > 0) {
+      const nextCd = this.sideflipCooldown - dt;
+      this.sideflipCooldown = nextCd > 0 ? nextCd : 0;
+    }
+    if (this.sideflipPulseTimer > 0) {
+      this.sideflipPulseTimer -= dt;
+      if (this.sideflipPulseTimer <= 0) {
+        this.sideflipPulseTimer = 0;
+        this.justSideflipped = false;
+      }
+    }
+    if (this.damage.immobilised && this.flying) {
+      this.setFlying(false);
+    }
+
     // Forces along the suspension axis on each wheel, resolved after the body accelerates.
     const wheelForce = this._wheelForce;
     const roadTorque = this._roadTorque;
     const axles = this._axles;
     const pack = this._pack;
-    const pos = this.position;
-    const px = pos.x;
-    const py = pos.y;
-    const pz = pos.z;
     let groundedCount = 0;
 
     for (let index = 0; index < 4; index++) {
@@ -454,7 +673,7 @@ export class Vehicle {
       const hwy = py + uy * hx + vy * hy + wy * hz;
       const hwz = pz + uz * hx + vz * hy + wz * hz;
 
-      const g = this.ground.sample(hwx, hwz, this._groundSample);
+      const g = this.sampleGroundAt(hwx, hwy > py ? hwy : py, hwz, this._groundSample);
       const gnx = g.normal.x;
       const gny = g.normal.y;
       const gnz = g.normal.z;
@@ -555,43 +774,50 @@ export class Vehicle {
       wheel.force.z = uz * tfx + vz * tfy + wz * tfz;
 
       // --- Springs, dampers, anti-roll bar, bump stops
-      const other = wheels[index ^ 1];
-      const bar = this.damage.wheels[other.index].lost ? 0 : sus.antiRollRate * (wheel.travel - other.travel);
-      const rawSpring = wheel.sprungLoad + sus.springRate * wheel.travel;
-      let spring = rawSpring > 0 ? rawSpring : 0;
-      const overBump = wheel.travel - sus.bumpTravel;
-      if (overBump > 0) spring += 120000 * overBump + 6e6 * overBump * overBump;
-      const overDroop = -sus.droopTravel - wheel.travel;
-      if (overDroop > 0) spring -= 150000 * overDroop;
+      if (!wheel.onGround && (this.flying || this.sideflipActive)) {
+        // In VTOL flight or mid-sideflip, keep airborne wheels neatly tucked near static ride height
+        // without banging droop stops or tugging vertically on the flying body.
+        const tuckForce = -18000 * wheel.travel - 900 * wheel.travelRate;
+        wheelForce[index] = tuckForce;
+      } else {
+        const other = wheels[index ^ 1];
+        const bar = this.damage.wheels[other.index].lost ? 0 : sus.antiRollRate * (wheel.travel - other.travel);
+        const rawSpring = wheel.sprungLoad + sus.springRate * wheel.travel;
+        let spring = rawSpring > 0 ? rawSpring : 0;
+        const overBump = wheel.travel - sus.bumpTravel;
+        if (overBump > 0) spring += 120000 * overBump + 6e6 * overBump * overBump;
+        const overDroop = -sus.droopTravel - wheel.travel;
+        if (overDroop > 0) spring -= 150000 * overDroop;
 
-      const rate = wheel.travelRate;
-      const slow = rate > 0 ? sus.bumpSlow : sus.reboundSlow;
-      const fast = rate > 0 ? sus.bumpFast : sus.reboundFast;
-      const pace = rate < 0 ? -rate : rate;
-      const knee = sus.kneeVelocity;
-      const damping = slow * (pace < knee ? pace : knee) + fast * (pace > knee ? pace - knee : 0);
+        const rate = wheel.travelRate;
+        const slow = rate > 0 ? sus.bumpSlow : sus.reboundSlow;
+        const fast = rate > 0 ? sus.bumpFast : sus.reboundFast;
+        const pace = rate < 0 ? -rate : rate;
+        const knee = sus.kneeVelocity;
+        const damping = slow * (pace < knee ? pace : knee) + fast * (pace > knee ? pace - knee : 0);
 
-      const jacking = sideLink * tire.fy + longLink * tire.fx;
-      const rateSign = rate > 0 ? 1 : rate < 0 ? -1 : 0;
-      const suspension = spring + bar + rateSign * damping;
-      wheelForce[index] = tfy + jacking - suspension;
+        const jacking = sideLink * tire.fy + longLink * tire.fx;
+        const rateSign = rate > 0 ? 1 : rate < 0 ? -1 : 0;
+        const suspension = spring + bar + rateSign * damping;
+        wheelForce[index] = tfy + jacking - suspension;
 
-      // In-plane tyre force goes through the links; vertical goes through the springs.
-      forceX += tfx;
-      forceZ += tfz;
-      torqueX += cy * tfz;
-      torqueY += cz * tfx - cx * tfz;
-      torqueZ += -cy * tfx;
+        // In-plane tyre force goes through the links; vertical goes through the springs.
+        forceX += tfx;
+        forceZ += tfz;
+        torqueX += cy * tfz;
+        torqueY += cz * tfx - cx * tfz;
+        torqueZ += -cy * tfx;
 
-      const vSus = suspension - jacking;
-      forceY += vSus;
-      torqueX += -hz * vSus;
-      torqueZ += hx * vSus;
+        const vSus = suspension - jacking;
+        forceY += vSus;
+        torqueX += -hz * vSus;
+        torqueZ += hx * vSus;
 
-      const align = tire.aligningTorque;
-      torqueX += nx * align;
-      torqueY += ny * align;
-      torqueZ += nz * align;
+        const align = tire.aligningTorque;
+        torqueX += nx * align;
+        torqueY += ny * align;
+        torqueZ += nz * align;
+      }
     }
 
     // --- Airtime, landing impact, drift telemetry & drift-mode yaw stabilization
@@ -601,13 +827,17 @@ export class Vehicle {
     }
     if (groundedCount === 0) {
       this.airborneTime += dt;
-      const fall = -vel.y;
-      if (fall > this.airPeakFallSpeed) this.airPeakFallSpeed = fall;
+      if (!this.flying) {
+        const fall = -vel.y;
+        if (fall > this.airPeakFallSpeed) this.airPeakFallSpeed = fall;
+      } else {
+        this.airPeakFallSpeed = 0;
+      }
       this.wasAirborne = true;
     } else {
       if (this.wasAirborne) {
         // Require real airtime (>= 0.18 s) and meaningful fall speed so minor kerb/road seams never fire false impacts
-        if (this.airborneTime >= 0.18 && this.airPeakFallSpeed > 1.5) {
+        if (!this.flying && this.airborneTime >= 0.18 && this.airPeakFallSpeed > 1.5) {
           this.lastLandingImpact = this.airPeakFallSpeed;
         }
         this.wasAirborne = false;
@@ -641,23 +871,217 @@ export class Vehicle {
     const canBoost =
       nitroReq > 0.1 &&
       this.nitro > (this.boosting ? 0.005 : 0.02) &&
-      vbz > -2 &&
+      (this.flying || vbz > -2) &&
       !this.damage.immobilised;
     this.boosting = canBoost;
     if (canBoost) {
       const nextNitro = this.nitro - 0.28 * dt;
       this.nitro = nextNitro > 0 ? nextNitro : 0;
-      if (!this.wasBoosting && this.backfire < 0.95) this.backfire = 0.95;
-      const maxBoostSpeed = spec.topSpeed ? spec.topSpeed * 1.18 : 110;
-      const speedScale = clamp((maxBoostSpeed - vbz) / 14, 0, 1);
-      const groundFactor = groundedCount > 0 ? 0.65 + 0.35 * (groundedCount * 0.25) : 0.35;
-      forceZ += spec.mass * 4.2 * speedScale * groundFactor;
+      if (!this.wasBoosting && !spec.engine.electric && this.backfire < 0.95) this.backfire = 0.95;
+      if (!this.flying) {
+        const maxBoostSpeed = spec.topSpeed ? spec.topSpeed * 1.18 : 110;
+        const speedScale = clamp((maxBoostSpeed - vbz) / 14, 0, 1);
+        const groundFactor = groundedCount > 0 ? 0.65 + 0.35 * (groundedCount * 0.25) : 0.35;
+        forceZ += spec.mass * 4.2 * speedScale * groundFactor;
+      }
     } else {
       const nextNitro = this.nitro + 0.045 * dt;
       this.nitro = nextNitro < 1 ? nextNitro : 1;
     }
     this.wasBoosting = canBoost;
     this.drivetrain.engine.overdrive = canBoost ? 1.45 : 1;
+
+    // --- VTOL Hover / Flight Mode Physics & Fast-Recharging Energy Gauge (100% zero-alloc!)
+    const fSpec = this.flightSpec;
+    const ascendReq = clamp(controls.ascend ?? 0, 0, 1);
+    const descendReq = clamp(controls.descend ?? 0, 0, 1);
+    const blendStep = dt / FLIGHT_BLEND_TIME;
+    if (this.flying) {
+      const nextBlend = this.flightBlend + blendStep;
+      this.flightBlend = nextBlend < 1 ? nextBlend : 1;
+    } else {
+      const nextBlend = this.flightBlend - blendStep;
+      this.flightBlend = nextBlend > 0 ? nextBlend : 0;
+    }
+
+    if (this.flying && this.flightEnergy > 0.005) {
+      // Smooth energy drain (or gentle glide regen when descending without climbing/boosting)
+      const glidingDown = descendReq > 0.15 && ascendReq < 0.1 && !canBoost;
+      if (glidingDown) {
+        const nextE = this.flightEnergy + FLIGHT_GLIDE_REGEN * dt;
+        this.flightEnergy = nextE < 1 ? nextE : 1;
+      } else {
+        const drainMult = ascendReq > 0.1 || canBoost ? 1.3 : 1.0;
+        const nextE = this.flightEnergy - fSpec.drainRate * drainMult * dt;
+        this.flightEnergy = nextE > 0 ? nextE : 0;
+      }
+
+      if (this.flightEnergy <= 0.005) {
+        this.flightEnergy = 0;
+        this.setFlying(false);
+      } else {
+        // Horizontal forward & left unit vectors from heading
+        const hxW = Math.sin(this.lastHeading);
+        const hzW = Math.cos(this.lastHeading);
+        const lxW = hzW;
+        const lzW = -hxW;
+        const vFwd = vel.x * hxW + vel.z * hzW;
+        const vSide = vel.x * lxW + vel.z * lzW;
+
+        // Liftoff timer (automatically lifts car to ~2.5 m hover when toggled on the ground)
+        if (ascendReq > 0.1 || descendReq > 0.1) {
+          this.flightLiftoffTimer = 0;
+        } else if (this.flightLiftoffTimer > 0) {
+          this.flightLiftoffTimer = this.flightLiftoffTimer > dt ? this.flightLiftoffTimer - dt : 0;
+        }
+
+        // Smooth touchdown auto-disengage when descending onto road or skyscraper rooftop
+        if (descendReq > 0.25 && this.altitude < 0.65 && vel.y <= 0.6 && vel.y >= -4.8) {
+          this.setFlying(false);
+        } else {
+          // 1. Vertical velocity servo with automatic ground-proximity landing flare + soft ceiling above 240 m AGL
+          let targetVy = 0;
+          if (ascendReq > 0.02) {
+            targetVy = ascendReq * fSpec.climbSpeed;
+          } else if (descendReq > 0.02) {
+            const maxSink = this.altitude < 6 ? 2.2 + (this.altitude / 6) * 15.8 : 18;
+            targetVy = -descendReq * maxSink;
+          } else if (this.flightLiftoffTimer > 0 && this.altitude < 2.6) {
+            targetVy = clamp((2.6 - this.altitude) * 3.0, 0.4, 6.2);
+          } else if (this.altitude < 0.85) {
+            // Subtle ground-effect hover cushion so belly never scrapes while hovering low
+            targetVy = clamp((0.85 - this.altitude) * 2.2, 0, 2.0);
+          }
+
+          let ceilPull = 0;
+          if (this.altitude > FLIGHT_CEILING_START) {
+            const over = this.altitude - FLIGHT_CEILING_START;
+            const ceilFrac = clamp(over / FLIGHT_CEILING_SPAN, 0, 1);
+            if (targetVy > 0) targetVy *= 1 - ceilFrac;
+            ceilPull = -over * 1.15;
+          }
+
+          const vertAccel = clamp((targetVy - vel.y) * 5.2 + ceilPull, -26, 36);
+          const fWorldY = G + vertAccel;
+
+          // 2. Forward / air-brake / reverse flight propulsion & carved lateral anti-skid
+          const fThrottle = clamp(controls.throttle, 0, 1);
+          const fBrake = clamp(controls.brake, 0, 1);
+          const maxFlightSpeed = fSpec.maxSpeed * (canBoost ? 1.2 : 1.0);
+          let fwdAccel = 0;
+          if (fThrottle > 0.02) {
+            // Slight feedforward (+2.2 m/s) offsets aero drag so cruise reaches true maxFlightSpeed cleanly
+            const desiredFwd = (maxFlightSpeed + 2.2) * fThrottle;
+            fwdAccel = clamp((desiredFwd - vFwd) * 1.65, -8, canBoost ? 34 : 24);
+          } else if (fBrake > 0.02) {
+            if (vFwd > 1.5) {
+              fwdAccel = -clamp(vFwd * 2.2, 6, 30) * fBrake;
+            } else {
+              fwdAccel = clamp((-18 * fBrake - vFwd) * 2.0, -14, 14);
+            }
+          } else {
+            // Smooth aerial coasting drag to hover
+            fwdAccel = -vFwd * 0.65;
+          }
+          const sideAccel = -vSide * 2.4;
+
+          const fWorldX = hxW * fwdAccel + lxW * sideAccel;
+          const fWorldZ = hzW * fwdAccel + lzW * sideAccel;
+
+          // Convert desired felt world acceleration into body-axis forces (exact mass per axis!)
+          const aBodyX = ux * fWorldX + uy * fWorldY + uz * fWorldZ;
+          const aBodyY = vx * fWorldX + vy * fWorldY + vz * fWorldZ;
+          const aBodyZ = wx * fWorldX + wy * fWorldY + wz * fWorldZ;
+          const bodyVertMass = groundedCount === 0 ? this.sprungMass : spec.mass;
+          forceX += aBodyX * spec.mass;
+          forceY += aBodyY * bodyVertMass;
+          forceZ += aBodyZ * spec.mass;
+
+          // Live thruster output (0..1) for glowing hover jets & audio hum
+          const targetThrust = clamp(
+            0.42 + (vertAccel / 24) * 0.46 + fThrottle * 0.12 + (canBoost ? 0.16 : 0),
+            0.08,
+            1,
+          );
+          this.flightThrust += (targetThrust - this.flightThrust) * (1 - Math.exp(-dt / 0.08));
+
+          // 3. Banked Aerial Turning & Critically-Damped PD Attitude Stabilization (skipped during Sideflip roll)
+          if (!this.sideflipActive) {
+            const steer = clamp(controls.steer, -1, 1);
+            const targetYawRate = steer * FLIGHT_YAW_RATE;
+            const speedBank = 0.45 + 0.55 * smoothstep(2, 22, Math.abs(vFwd));
+            const targetRoll = -steer * FLIGHT_MAX_BANK * speedBank;
+            const pitchDeg = clamp(
+              -fThrottle * 9.5 + fBrake * 9.0 + ascendReq * 7.5 - descendReq * 6.5,
+              -11,
+              11,
+            );
+            const targetPitch = (pitchDeg * Math.PI) / 180;
+
+            const curPitch = Math.asin(clamp(wy, -1, 1));
+            const curRoll = Math.atan2(uy, vy);
+            const rollErr = wrapAngle(targetRoll - curRoll);
+            const pitchErr = curPitch - targetPitch;
+
+            // Project desired world-Y yaw rate into body frame so banked turns stay horizon-level!
+            const wantAngX = uy * targetYawRate;
+            const wantAngY = vy * targetYawRate;
+            const wantAngZ = wy * targetYawRate;
+
+            const I = spec.inertia;
+            torqueX += (42 * pitchErr + 13 * (wantAngX - angX)) * I.x;
+            torqueY += 10.5 * (wantAngY - angY) * this.yawInertia;
+            torqueZ += (56 * rollErr + 15 * (wantAngZ - angZ)) * I.z;
+          }
+        }
+      }
+    } else {
+      // Not flying: fast ground recharge (~2.5 s Cybercab / ~3.1 s others) or gentle glide regen mid-air
+      const recharge = groundedCount > 0 ? fSpec.rechargeRate : FLIGHT_GLIDE_REGEN;
+      const nextE = this.flightEnergy + recharge * dt;
+      this.flightEnergy = nextE < 1 ? nextE : 1;
+      if (this.flightThrust > 0) {
+        this.flightThrust *= Math.exp(-dt / 0.14);
+        if (this.flightThrust < 1e-4) this.flightThrust = 0;
+      }
+
+      // Gentle gyro-leveling & safe air-drag landing cushion after flight runs out or post-sideflip drop
+      if (groundedCount >= 2) {
+        this.flightGlidingDown = false;
+        this.postFlipCushion = 0;
+      } else if (groundedCount === 0 && !this.sideflipActive) {
+        if (this.flightGlidingDown) {
+          const curPitch = Math.asin(clamp(wy, -1, 1));
+          const curRoll = Math.atan2(uy, vy);
+          const I = spec.inertia;
+          torqueX += (30 * curPitch - 12 * angX) * I.x;
+          torqueZ += (-34 * curRoll - 13 * angZ) * I.z;
+          // Emergency antigrav descent: brisk ~8 m/s high up, flaring smoothly to ~3.4 m/s near touchdown
+          const safeSink = this.altitude < 8 ? 2.5 + (this.altitude / 8) * 5.5 : 8.0;
+          if (vel.y < -safeSink) {
+            const cushionAcc = clamp((-vel.y - safeSink) * 10.5, 0, 28);
+            forceX += uy * cushionAcc * spec.mass;
+            forceY += vy * cushionAcc * spec.mass;
+            forceZ += wy * cushionAcc * spec.mass;
+          }
+        } else if (this.postFlipCushion > 0) {
+          this.postFlipCushion = this.postFlipCushion > dt ? this.postFlipCushion - dt : 0;
+          const curPitch = Math.asin(clamp(wy, -1, 1));
+          const curRoll = Math.atan2(uy, vy);
+          const I = spec.inertia;
+          torqueX += (32 * curPitch - 12 * angX) * I.x;
+          torqueZ += (-36 * curRoll - 13 * angZ) * I.z;
+          // Brisk fall above 2.2 m, then crisp antigrav landing flare so all 4 wheels stick with zero bounce or crush
+          const safeFall = this.altitude < 2.2 ? 1.9 + (this.altitude / 2.2) * 4.1 : 6.0;
+          if (vel.y < -safeFall) {
+            const cushionAcc = clamp((-vel.y - safeFall) * 14.0, 0, 32);
+            forceX += uy * cushionAcc * spec.mass;
+            forceY += vy * cushionAcc * spec.mass;
+            forceZ += wy * cushionAcc * spec.mass;
+          }
+        }
+      }
+    }
 
     // --- Brakes, engine and drivetrain
     const braking = controls.brake > 0.02;
@@ -678,15 +1102,17 @@ export class Vehicle {
     const before = this._before;
     const ws = this.wheelSpeeds;
     const brakeHeat = this.brakeHeat;
+    const airborneFlight = this.flying && groundedCount === 0;
     for (let i = 0; i < 4; i++) {
       const dmg = this.damage.wheels[i];
       const axle = wheels[i].axle;
-      const driverBrake =
-        controls.brake * axle.brakeTorque * this.abs.pressure[i] +
-        controls.handbrake * axle.handbrakeTorque;
-      brakeTorque[i] = (dmg.lost ? 40 : dmg.rub) + this.esc.brakes[i] + driverBrake;
+      const driverBrake = airborneFlight
+        ? 18
+        : controls.brake * axle.brakeTorque * this.abs.pressure[i] +
+          controls.handbrake * axle.handbrakeTorque;
+      brakeTorque[i] = (dmg.lost ? 40 : dmg.rub) + (airborneFlight ? 0 : this.esc.brakes[i]) + driverBrake;
       const wAbs = ws[i] < 0 ? -ws[i] : ws[i];
-      const heatIn = (driverBrake * wAbs) / (axle.brakeTorque * 85);
+      const heatIn = airborneFlight ? 0 : (driverBrake * wAbs) / (axle.brakeTorque * 85);
       const cool = (0.06 + 0.008 * absVbz) * brakeHeat[i];
       brakeHeat[i] = clamp(brakeHeat[i] + (0.85 * heatIn - cool) * dt, 0, 1);
       before[i] = ws[i];
@@ -696,7 +1122,7 @@ export class Vehicle {
     const governor = topLimit > 0 ? clamp((topLimit + 1 - vbz) / 1.5, 0, 1) : 1;
     this.tc.updatePacked(this.tcEnabled, this.tires, pack, this._driveMode, this.isAwd);
     const throttleReq = canBoost && controls.throttle < 0.92 ? 0.92 : controls.throttle;
-    const throttle = throttleReq * governor * this.esc.throttle * this.tc.factor;
+    const throttle = airborneFlight ? 0 : throttleReq * governor * this.esc.throttle * this.tc.factor;
     pack[0] = this.drivetrain.engine.charge;
     pack[1] = dt;
     this.damage.updatePacked(pack);
@@ -719,30 +1145,32 @@ export class Vehicle {
     const curGear = this.drivetrain.gear;
     const rpm = this.drivetrain.engine.omega * RPM;
     const curBoost = this.drivetrain.engine.boost;
-    if (curGear > this.prevGear && this.prevGear >= 1 && rpm > spec.engine.redlineRpm * 0.6) {
-      if (this.backfire < 0.9) this.backfire = 0.9;
-      if (spec.engine.turbo && this.recentBoost > 0.65) {
-        const bp = clamp((this.recentBoost - 0.45) * 1.6, 0.35, 0.9);
-        if (this.bovPulse < bp) this.bovPulse = bp;
+    if (!spec.engine.electric) {
+      if (curGear > this.prevGear && this.prevGear >= 1 && rpm > spec.engine.redlineRpm * 0.6) {
+        if (this.backfire < 0.9) this.backfire = 0.9;
+        if (spec.engine.turbo && this.recentBoost > 0.65) {
+          const bp = clamp((this.recentBoost - 0.45) * 1.6, 0.35, 0.9);
+          if (this.bovPulse < bp) this.bovPulse = bp;
+        }
+      } else if (curGear < this.prevGear && curGear >= 1 && rpm > spec.engine.redlineRpm * 0.56) {
+        if (this.backfire < 0.72) this.backfire = 0.72;
       }
-    } else if (curGear < this.prevGear && curGear >= 1 && rpm > spec.engine.redlineRpm * 0.56) {
-      if (this.backfire < 0.72) this.backfire = 0.72;
-    }
 
-    if (this.recentThrottle > 0.6 && controls.throttle < 0.16) {
-      if (rpm > 4500 && this.backfireCooldown <= 0) {
-        if (this.backfire < 0.88) this.backfire = 0.88;
-        this.backfireCooldown = 0.28;
+      if (this.recentThrottle > 0.6 && controls.throttle < 0.16) {
+        if (rpm > 4500 && this.backfireCooldown <= 0) {
+          if (this.backfire < 0.88) this.backfire = 0.88;
+          this.backfireCooldown = 0.28;
+        }
+        if (spec.engine.turbo && this.recentBoost > 0.58) {
+          const bp = clamp((this.recentBoost - 0.4) * 1.65, 0.4, 1);
+          if (this.bovPulse < bp) this.bovPulse = bp;
+          this.recentBoost = 0;
+        }
+        this.recentThrottle = controls.throttle;
+      } else {
+        const decayedT = this.recentThrottle - 3.5 * dt;
+        this.recentThrottle = controls.throttle > decayedT ? controls.throttle : (decayedT > 0 ? decayedT : 0);
       }
-      if (spec.engine.turbo && this.recentBoost > 0.58) {
-        const bp = clamp((this.recentBoost - 0.4) * 1.65, 0.4, 1);
-        if (this.bovPulse < bp) this.bovPulse = bp;
-        this.recentBoost = 0;
-      }
-      this.recentThrottle = controls.throttle;
-    } else {
-      const decayedT = this.recentThrottle - 3.5 * dt;
-      this.recentThrottle = controls.throttle > decayedT ? controls.throttle : (decayedT > 0 ? decayedT : 0);
     }
     const decayedB = this.recentBoost - 2.5 * dt;
     this.recentBoost = curBoost > decayedB ? curBoost : (decayedB > 0 ? decayedB : 0);
@@ -773,7 +1201,7 @@ export class Vehicle {
     forceZ += dfz;
     torqueX += aeroY * dfz;
     torqueZ -= aeroY * dfx;
-    const dynamic = 0.5 * AIR_DENSITY * vbz * vbz;
+    const dynamic = 0.5 * AIR_DENSITY * vbz * vbz * (1 - this.flightBlend);
     const liftF = dynamic * spec.aero.liftAreaFront;
     const liftR = dynamic * spec.aero.liftAreaRear;
     forceY += liftF + liftR;
@@ -814,6 +1242,12 @@ export class Vehicle {
     for (let i = 0; i < 4; i++) {
       if (this.damage.wheels[i].lost) continue;
       const wheel = wheels[i];
+      if (!wheel.onGround && (this.flying || this.sideflipActive)) {
+        wheel.travel *= Math.exp(-dt * 12);
+        wheel.travelRate = 0;
+        wheel.spinAngle = (wheel.spinAngle + ws[i] * dt) % TWO_PI;
+        continue;
+      }
       const harmOff = this.damage.wheels[i].offset;
       const hx = wheel.side * wheel.axle.halfTrack + harmOff.x;
       const hy = wheel.hubY + wheel.travel + harmOff.y;
@@ -836,28 +1270,87 @@ export class Vehicle {
     pos.x += vel.x * dt;
     pos.y += vel.y * dt;
     pos.z += vel.z * dt;
-    const nwX = angX + alphaX * dt;
-    const nwY = angY + alphaY * dt;
-    const nwZ = angZ + alphaZ * dt;
-    w.x = nwX;
-    w.y = nwY;
-    w.z = nwZ;
 
-    const q = this.orientation;
-    const bx = nwX * dt * 0.5;
-    const by = nwY * dt * 0.5;
-    const bz = nwZ * dt * 0.5;
-    const qx = q.x;
-    const qy = q.y;
-    const qz = q.z;
-    const qw = q.w;
-    const nqx = qx + qw * bx + qy * bz - qz * by;
-    const nqy = qy + qw * by + qz * bx - qx * bz;
-    const nqz = qz + qw * bz + qx * by - qy * bx;
-    const nqw = qw - qx * bx - qy * by - qz * bz;
-    const qLen = Math.sqrt(nqx * nqx + nqy * nqy + nqz * nqz + nqw * nqw);
-    const invQ = qLen > 0 ? 1 / qLen : 1;
-    q.set(nqx * invQ, nqy * invQ, nqz * invQ, nqw * invQ);
+    if (this.sideflipActive) {
+      if (this.contacts > 0 && this.sideflipElapsed > 0.08) {
+        // Real obstacle collision mid-roll: hand back cleanly to rigid-body crash physics
+        this.sideflipActive = false;
+        this.sideflipProgress = 0;
+        const nwX = angX + alphaX * dt;
+        const nwY = angY + alphaY * dt;
+        const nwZ = angZ + alphaZ * dt;
+        w.x = nwX;
+        w.y = nwY;
+        w.z = nwZ;
+        const q = this.orientation;
+        const bx = nwX * dt * 0.5;
+        const by = nwY * dt * 0.5;
+        const bz = nwZ * dt * 0.5;
+        const qx = q.x;
+        const qy = q.y;
+        const qz = q.z;
+        const qw = q.w;
+        const nqx = qx + qw * bx + qy * bz - qz * by;
+        const nqy = qy + qw * by + qz * bx - qx * bz;
+        const nqz = qz + qw * bz + qx * by - qy * bx;
+        const nqw = qw - qx * bx - qy * by - qz * bz;
+        const qLen = Math.sqrt(nqx * nqx + nqy * nqy + nqz * nqz + nqw * nqw);
+        const invQ = qLen > 0 ? 1 / qLen : 1;
+        q.set(nqx * invQ, nqy * invQ, nqz * invQ, nqw * invQ);
+      } else {
+        this.sideflipElapsed += dt;
+        const dur = this.sideflipDuration;
+        const u = this.sideflipElapsed < dur ? this.sideflipElapsed / dur : 1;
+        this.sideflipProgress = u;
+        if (this.flying) {
+          this.sideflipHeading += clamp(controls.steer, -1, 1) * 0.85 * dt;
+        }
+        // Smooth C2 raised-cosine profile: exact 0 -> 360 deg with zero angular velocity at start & end
+        const twoPiU = TWO_PI * u;
+        const rollAngle = -this.sideflipDir * (twoPiU - Math.sin(twoPiU));
+        const rollRate = (-this.sideflipDir * TWO_PI * (1 - Math.cos(twoPiU))) / dur;
+        const h2 = this.sideflipHeading * 0.5;
+        this._flipYawQ.set(0, Math.sin(h2), 0, Math.cos(h2));
+        const levelBlend = smoothstep(0, 0.16, u);
+        this._flipLevelQ.copy(this._flipStartQ).slerp(this._flipYawQ, levelBlend);
+        const r2 = rollAngle * 0.5;
+        this._flipRollQ.set(0, 0, Math.sin(r2), Math.cos(r2));
+        this.orientation.copy(this._flipLevelQ).multiply(this._flipRollQ).normalize();
+        w.set(0, this.flying ? clamp(controls.steer, -1, 1) * 0.85 : 0, rollRate);
+        if (u >= 1) {
+          this.sideflipActive = false;
+          this.sideflipProgress = 0;
+          this.orientation.copy(this._flipYawQ);
+          w.set(0, 0, 0);
+          if (this.sideflipWasGround && !this.flying) {
+            this.postFlipCushion = 1.4;
+          }
+        }
+      }
+    } else {
+      const nwX = angX + alphaX * dt;
+      const nwY = angY + alphaY * dt;
+      const nwZ = angZ + alphaZ * dt;
+      w.x = nwX;
+      w.y = nwY;
+      w.z = nwZ;
+
+      const q = this.orientation;
+      const bx = nwX * dt * 0.5;
+      const by = nwY * dt * 0.5;
+      const bz = nwZ * dt * 0.5;
+      const qx = q.x;
+      const qy = q.y;
+      const qz = q.z;
+      const qw = q.w;
+      const nqx = qx + qw * bx + qy * bz - qz * by;
+      const nqy = qy + qw * by + qz * bx - qx * bz;
+      const nqz = qz + qw * bz + qx * by - qy * bx;
+      const nqw = qw - qx * bx - qy * by - qz * bz;
+      const qLen = Math.sqrt(nqx * nqx + nqy * nqy + nqz * nqz + nqw * nqw);
+      const invQ = qLen > 0 ? 1 / qLen : 1;
+      q.set(nqx * invQ, nqy * invQ, nqz * invQ, nqw * invQ);
+    }
 
     this.obstacles.step(this.ground, dt);
     this.parts.step(this.pulse, this.ground, this.obstacles, dt);
@@ -934,7 +1427,7 @@ export class Vehicle {
     const cwz = this.position.z + uz * atX + vz * atY + wz * atZ;
     wheel.contact.set(cwx, cwy, cwz);
 
-    const g = this.ground.sample(cwx, cwz, this._groundSample);
+    const g = this.sampleGroundAt(cwx, cwy, cwz, this._groundSample);
     const gnx = g.normal.x;
     const gny = g.normal.y;
     const gnz = g.normal.z;
@@ -1179,7 +1672,7 @@ export class Vehicle {
         const wpx = px + ux * atX + vx * atY + wx * atZ;
         const wpy = py + uy * atX + vy * atY + wy * atZ;
         const wpz = pz + uz * atX + vz * atY + wz * atZ;
-        const g = this.ground.sample(wpx, wpz, this._groundSample);
+        const g = this.sampleGroundAt(wpx, wpy > py ? wpy : py, wpz, this._groundSample);
         const depth = (g.height - wpy) * g.normal.y;
         if (depth > 0) {
           point.x = wpx;
@@ -1224,7 +1717,7 @@ export class Vehicle {
           }
         }
         if (checkGround) {
-          const g = this.ground.sample(wpx, wpz, this._groundSample);
+          const g = this.sampleGroundAt(wpx, wpy > py ? wpy : py, wpz, this._groundSample);
           const depth = (g.height - wpy) * g.normal.y;
           if (depth > 0) {
             normal.x = g.normal.x;
@@ -1341,7 +1834,7 @@ export class Vehicle {
     for (let i = 0; i < 4; i++) {
       const w = this.wheels[i];
       this.hubPosition(w, this._hub).applyQuaternion(this.orientation).add(this.position);
-      const s = this.ground.sample(this._hub.x, this._hub.z, this._groundSample).height + w.axle.tire.radius - this._hub.y;
+      const s = this.sampleGroundAt(this._hub.x, this._hub.y, this._hub.z, this._groundSample).height + w.axle.tire.radius - this._hub.y;
       if (s > maxSunk) maxSunk = s;
     }
     if (maxSunk > 0.05) this.position.y += maxSunk;
@@ -1360,6 +1853,10 @@ export class Vehicle {
     this.lastLandingImpact = 0;
     this.boosting = false;
     this.wasBoosting = false;
+    this.sideflipActive = false;
+    this.sideflipProgress = 0;
+    this.flightGlidingDown = false;
+    this.postFlipCushion = 0;
 
     const normal = this._colNormal;
     const away = this._hub;

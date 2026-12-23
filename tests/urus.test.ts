@@ -30,7 +30,7 @@ function run(
 
 describe('CAR_CATALOG and URUS_2077 spec', () => {
   it('exposes alpine and urus catalog entries via CAR_CATALOG and getCarEntry', () => {
-    expect(CAR_CATALOG.map((c) => c.id)).toEqual(['alpine', 'urus']);
+    expect(CAR_CATALOG.map((c) => c.id)).toEqual(['alpine', 'urus', 'cybercab']);
     const alpine = getCarEntry('alpine');
     const urus = getCarEntry('urus');
     expect(alpine.spec).toBe(ALPINE_A110);

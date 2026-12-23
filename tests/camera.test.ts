@@ -1,7 +1,7 @@
 import { Vector3 } from 'three';
 import { describe, expect, it } from 'vitest';
 import { Driver } from '../src/input';
-import { ALPINE_A110, URUS_2077 } from '../src/physics/carSpec';
+import { ALPINE_A110, CYBERCAB_2077, URUS_2077 } from '../src/physics/carSpec';
 import { FLAT } from '../src/physics/ground';
 import { Obstacle, ObstacleSet } from '../src/physics/obstacles';
 import { Vehicle } from '../src/physics/vehicle';
@@ -149,12 +149,18 @@ describe('camera loop, 1st/3rd toggle & cockpit driver-head camera', () => {
     expect(lookDir.y).toBeLessThan(0);
     expect(lookDir.y).toBeGreaterThan(-0.15);
 
-    // Fallback when driverEyeLocal is omitted (Alpine coupe vs Urus SUV)
+    // Fallback when driverEyeLocal is omitted (Alpine coupe vs Cybercab vs Urus SUV)
     alpine.rig.update(alpine.car, 0);
     expect(alpine.rig.camera.position.x).toBeGreaterThan(0.25); // left-hand drive (+X)
+    const cyber = setup(0, [], CYBERCAB_2077);
+    cyber.rig.show('cockpit');
+    cyber.rig.update(cyber.car, 0);
+    expect(cyber.rig.camera.position.x).toBeCloseTo(0.34, 2);
+    expect(cyber.rig.camera.position.y).toBeGreaterThan(alpine.rig.camera.position.y);
     const urus = setup(0, [], URUS_2077);
     urus.rig.show('cockpit');
     urus.rig.update(urus.car, 0);
+    expect(urus.rig.camera.position.y).toBeGreaterThan(cyber.rig.camera.position.y + 0.15);
     expect(urus.rig.camera.position.y).toBeGreaterThan(alpine.rig.camera.position.y + 0.25);
   });
 

@@ -21,6 +21,7 @@ export class AutoShifter {
     this.cooldown -= dt;
     this.sinceLastShift += dt;
     if (this.boostHold > 0) this.boostHold = Math.max(0, this.boostHold - dt);
+    if (car.flying) return;
 
     // Track smoothed sport demand: fast attack (instant kickdown/launch), slow decay so brief
     // throttle lifts or releasing Nitro Boost never trigger awkward upshift -> downshift hunting.
