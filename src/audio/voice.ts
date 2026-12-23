@@ -1,3 +1,5 @@
+export type EngineProfile = 'alpine' | 'v8';
+
 /** What the car is doing, as far as the ear is concerned */
 export interface SoundState {
   rpm: number;
@@ -14,9 +16,30 @@ export interface SoundState {
   slide: number;
   /** Share of the wheels on cobbles or grass, 0..1 */
   rough: number;
+  /** Active engine profile: 'alpine' (turbo inline-4) or 'v8' (4.0L twin-turbo cross-plane V8) */
+  profile?: EngineProfile;
+  /** Exhaust backfire impulse / intensity from physics, 0..1 */
+  backfire?: number;
+  /** Turbo blow-off valve flutter intensity from physics, 0..1 */
+  bov?: number;
+  /** Nitro overdrive jet surge intensity, 0..1 */
+  nitro?: number;
 }
 
-export const SILENT: SoundState = { rpm: 0, load: 0, boost: 0, shifts: 0, speed: 0, skid: 0, slide: 0, rough: 0 };
+export const SILENT: SoundState = {
+  rpm: 0,
+  load: 0,
+  boost: 0,
+  shifts: 0,
+  speed: 0,
+  skid: 0,
+  slide: 0,
+  rough: 0,
+  profile: 'alpine',
+  backfire: 0,
+  bov: 0,
+  nitro: 0,
+};
 
 const noise = () => Math.random() * 2 - 1;
 const mix = (a: number, b: number, t: number) => a + (b - a) * t;
@@ -40,8 +63,9 @@ class Filter {
   }
 
   tune(frequency: number, q = 1 / this.k) {
-    const g = Math.tan(this.piOverRate * (frequency < this.maxFreq ? frequency : this.maxFreq));
-    const k = 1 / q;
+    const f = frequency > 1 ? (frequency < this.maxFreq ? frequency : this.maxFreq) : 1;
+    const g = Math.tan(this.piOverRate * f);
+    const k = 1 / (q > 0.1 ? q : 0.1);
     this.g = g;
     this.k = k;
     this.invDenom = 1 / (1 + g * (g + k));
@@ -82,15 +106,35 @@ class Pipe {
 }
 
 /** Firing strength of each cylinder and how long its pulse takes to reach the collector, s. No two are alike. */
-const CYLINDERS = [[1, 0.0006], [0.93, 0.0009], [1.05, 0.0007], [0.96, 0.0013]] as const;
+const CYLINDERS_I4 = [[1, 0.0006], [0.93, 0.0009], [1.05, 0.0007], [0.96, 0.0013]] as const;
+
+/**
+ * 4.0L cross-plane V8 firing order (1-5-4-8-6-3-7-2): [phaseOffset, baseGain, collectorDelaySec, bank (+1 L / -1 R)].
+ * Bank L fires at 0°, 180°, 270°, 540° (gaps 180-90-270-180); Bank R at 90°, 360°, 450°, 630° (gaps 270-90-180-180).
+ * Uneven per-bank pulse spacing + dual manifold path lengths create the signature cross-plane V8 lope/burble.
+ */
+const CYLINDERS_V8 = [
+  [0.0, 1.08, 0.0006, 1],
+  [0.125, 0.91, 0.0011, -1],
+  [0.25, 1.12, 0.0005, 1],
+  [0.375, 1.03, 0.0008, 1],
+  [0.5, 0.87, 0.0012, -1],
+  [0.625, 0.95, 0.0009, -1],
+  [0.75, 1.06, 0.0007, 1],
+  [0.875, 0.9, 0.001, -1],
+] as const;
+
+const COLLECTOR_SIZE = 512;
+const COLLECTOR_MASK = COLLECTOR_SIZE - 1;
 const TWO_PI = Math.PI * 2;
 
 /**
- * Turbocharged four, heard from behind. Every cylinder sends a pressure pulse down the exhaust once
- * per two crank turns. Pipes and silencer have fixed resonances, which the pulses sweep through as
- * revs rise: that, and the small differences between pulses, is what separates an engine from a tone.
+ * Multi-profile turbocharged engine voice (inline-4 'alpine' + 4.0L twin-turbo cross-plane 'v8'),
+ * plus integrated exhaust backfire multi-pop crackle, metallic BOV flutter, and Nitro jet surge.
  */
 class EngineVoice {
+  private profile: EngineProfile = 'alpine';
+  private switchFade = 1;
   private phase = 0;
   private rpm = 0;
   private load = 0;
@@ -103,16 +147,55 @@ class EngineVoice {
   private shifts = 0;
   private pop = 0;
   private turbine = 0;
-  private readonly strength = new Float64Array([1, 1, 1, 1]);
-  private readonly cylGain = new Float64Array(4);
-  private readonly cylDelay = new Int32Array(4);
-  private readonly collector = new Float32Array(256);
+  private turbine2 = 0;
+
+  // Backfire multi-pop state
+  private prevBackfire = 0;
+  private crackleLeft = 0;
+  private crackleTimer = 0;
+  private backfireAmp = 0;
+  private backfireBoom = 0;
+  private boomPhase = 0;
+  private boomFreq = 115;
+
+  // Metallic BOV flutter ("stututu") state
+  private prevBov = 0;
+  private bovEnv = 0;
+  private bovFlutter = 0;
+  private bovCarrier = 0;
+
+  // Nitro overdrive jet surge state
+  private prevNitro = 0;
+  private nitroEnv = 0;
+  private nitroIgnite = 0;
+  private nitroTurbine = 0;
+  private nitroSubPhase = 0;
+
+  // Cylinder & collector buffers (pre-allocated, zero GC)
+  private readonly strength4 = new Float64Array([1, 1, 1, 1]);
+  private readonly cylGain4 = new Float64Array(4);
+  private readonly cylDelay4 = new Int32Array(4);
+
+  private readonly strength8 = new Float64Array([1, 1, 1, 1, 1, 1, 1, 1]);
+  private readonly cylPhase8 = new Float64Array(8);
+  private readonly cylGain8 = new Float64Array(8);
+  private readonly cylDelay8 = new Int32Array(8);
+  private readonly cylBank8 = new Float64Array(8);
+
+  private readonly collector = new Float32Array(COLLECTOR_SIZE);
   private at = 0;
+
+  // Sample-rate constants
   private readonly invRate: number;
   private readonly inv120Rate: number;
   private readonly rpmAlpha: number;
   private readonly loadAlpha: number;
   private readonly popDecay: number;
+  private readonly switchFadeStep: number;
+  private readonly backfireAmpDecay: number;
+  private readonly backfireBoomDecay: number;
+
+  // Alpine I4 acoustic chain (preserved identically for existing invariants)
   private readonly exhaust: Pipe;
   private readonly tailpipe: Pipe;
   private readonly plenum: Pipe;
@@ -127,20 +210,61 @@ class EngineVoice {
   private readonly valve: Filter;
   private readonly rumble: Filter;
 
+  // Twin-Turbo Cross-Plane V8 acoustic chain
+  private readonly v8Exhaust: Pipe;
+  private readonly v8Tailpipe: Pipe;
+  private readonly v8Plenum: Pipe;
+  private readonly v8BodyFilters: Filter[];
+  private readonly v8BodyLevels: Float64Array;
+  private readonly v8Rasp: Filter;
+  private readonly v8Roar0: Filter;
+  private readonly v8Roar1: Filter;
+  private readonly v8Muffler: Filter;
+  private readonly v8Rumble: Filter;
+  private readonly v8Sub: Filter;
+
+  // FX filter chains (backfire crackle/boom, BOV metallic flutter, Nitro jet surge)
+  private readonly backfireBand: Filter;
+  private readonly backfireLow: Filter;
+  private readonly bovFilter0: Filter;
+  private readonly bovFilter1: Filter;
+  private readonly nitroRoar: Filter;
+  private readonly nitroJet: Filter;
+
   constructor(rate: number) {
     this.invRate = 1 / rate;
     this.inv120Rate = 1 / (120 * rate);
     this.rpmAlpha = 50 / rate;
     this.loadAlpha = 60 / rate;
     this.popDecay = 1 - 95 / rate;
+    this.switchFadeStep = 50 / rate;
+    this.backfireAmpDecay = Math.exp(-62 / rate);
+    this.backfireBoomDecay = Math.exp(-22 / rate);
+
+    const maxDelay = COLLECTOR_MASK - 1;
     for (let i = 0; i < 4; i++) {
-      this.cylGain[i] = CYLINDERS[i][0];
-      this.cylDelay[i] = Math.round(CYLINDERS[i][1] * rate);
+      this.cylGain4[i] = CYLINDERS_I4[i][0];
+      this.cylDelay4[i] = Math.min(maxDelay, Math.round(CYLINDERS_I4[i][1] * rate));
     }
+    for (let i = 0; i < 8; i++) {
+      this.cylPhase8[i] = CYLINDERS_V8[i][0];
+      this.cylGain8[i] = CYLINDERS_V8[i][1];
+      this.cylDelay8[i] = Math.min(maxDelay, Math.round(CYLINDERS_V8[i][2] * rate));
+      this.cylBank8[i] = CYLINDERS_V8[i][3];
+    }
+
+    // Alpine I4 pipes & formants
     this.exhaust = new Pipe(rate, 0.0092, -0.42, 0.35);
     this.tailpipe = new Pipe(rate, 0.0031, 0.3, 0.5);
     this.plenum = new Pipe(rate, 0.0022, -0.5, 0.4);
-    const bodySpecs = [[95, 1, 0.8], [215, 1.2, 1.7], [430, 1.8, 1.05], [820, 1.6, 0.95], [1650, 1.3, 0.75], [2900, 1.2, 0.45]] as const;
+    const bodySpecs = [
+      [95, 1, 0.8],
+      [215, 1.2, 1.7],
+      [430, 1.8, 1.05],
+      [820, 1.6, 0.95],
+      [1650, 1.3, 0.75],
+      [2900, 1.2, 0.45],
+    ] as const;
     this.bodyFilters = bodySpecs.map(([f, q]) => new Filter(rate, f, q));
     this.bodyLevels = Float64Array.from(bodySpecs, (s) => s[2]);
     this.rasp = new Filter(rate, 1300, 0.8);
@@ -151,17 +275,55 @@ class EngineVoice {
     this.whoosh = new Filter(rate, 2500, 1.2);
     this.valve = new Filter(rate, 1700, 0.9);
     this.rumble = new Filter(rate, 30);
+
+    // 4.0L Twin-Turbo V8 pipes & formants
+    this.v8Exhaust = new Pipe(rate, 0.0122, -0.44, 0.34);
+    this.v8Tailpipe = new Pipe(rate, 0.0039, 0.32, 0.48);
+    this.v8Plenum = new Pipe(rate, 0.0032, -0.48, 0.38);
+    const v8Specs = [
+      [64, 1.15, 1.45],
+      [138, 1.3, 1.9],
+      [310, 1.65, 1.35],
+      [690, 1.75, 1.18],
+      [1420, 1.45, 0.92],
+      [2650, 1.25, 0.56],
+    ] as const;
+    this.v8BodyFilters = v8Specs.map(([f, q]) => new Filter(rate, f, q));
+    this.v8BodyLevels = Float64Array.from(v8Specs, (s) => s[2]);
+    this.v8Rasp = new Filter(rate, 980, 0.95);
+    this.v8Roar0 = new Filter(rate, 210, 2.0);
+    this.v8Roar1 = new Filter(rate, 520, 1.9);
+    this.v8Muffler = new Filter(rate, 760);
+    this.v8Rumble = new Filter(rate, 22);
+    this.v8Sub = new Filter(rate, 145, 0.8);
+
+    // FX filters
+    this.backfireBand = new Filter(rate, 1550, 1.8);
+    this.backfireLow = new Filter(rate, 185, 1.9);
+    this.bovFilter0 = new Filter(rate, 2600, 4.4);
+    this.bovFilter1 = new Filter(rate, 3850, 5.0);
+    this.nitroRoar = new Filter(rate, 210, 0.9);
+    this.nitroJet = new Filter(rate, 2600, 1.2);
   }
 
   /** Slow-moving parts, once per block */
   prepare(s: SoundState, dt: number) {
+    const nextProfile: EngineProfile = s.profile === 'v8' ? 'v8' : 'alpine';
+    if (nextProfile !== this.profile) {
+      this.profile = nextProfile;
+      this.collector.fill(0);
+      if (this.time > 0.005) this.switchFade = 0;
+    }
+
+    const isV8 = this.profile === 'v8';
     if (s.shifts !== this.shifts) {
       this.shifts = s.shifts;
       if (s.load > 0.4) this.pop = 1; // the bark between gears
     }
     this.heat += (s.load - this.heat) * (1 - Math.exp(-dt / (s.load > this.heat ? 0.5 : 1.3)));
-    const spin = s.boost * limit((s.rpm - 1200) / 3200);
-    this.spool += (spin - this.spool) * (1 - Math.exp(-dt / 0.3));
+    const spin = s.boost * limit((s.rpm - (isV8 ? 1050 : 1200)) / (isV8 ? 2700 : 3200));
+    this.spool += (spin - this.spool) * (1 - Math.exp(-dt / (isV8 ? 0.22 : 0.3)));
+
     // Lifting off leaves the turbo pushing against a closed throttle: the valve lets it out
     if (s.load > 0.6) this.armed = true;
     else if (this.armed && s.load < 0.2) {
@@ -169,13 +331,94 @@ class EngineVoice {
       if (this.spool > 0.3) this.dump = this.spool;
     }
     this.dump *= Math.exp(-dt / 0.13);
-    this.muffler.tune(mix(900, 1500, limit(s.rpm / 6800)) + 4500 * this.load);
-    this.whoosh.tune(1400 + 2600 * this.spool);
+
+    if (isV8) {
+      this.v8Muffler.tune(mix(720, 1650, limit(s.rpm / 6800)) + 4800 * this.load);
+      this.whoosh.tune(1250 + 2900 * this.spool);
+    } else {
+      this.muffler.tune(mix(900, 1500, limit(s.rpm / 6800)) + 4500 * this.load);
+      this.whoosh.tune(1400 + 2600 * this.spool);
+    }
     this.valve.tune(900 + 1700 * this.dump);
+
+    // --- Exhaust Backfire Pops & Bangs ---
+    const bf = limit(s.backfire ?? 0);
+    if ((bf > 0.1 && this.prevBackfire <= 0.1) || (bf > this.prevBackfire + 0.25 && bf > 0.2)) {
+      this.backfireAmp = Math.max(this.backfireAmp, 0.72 + 0.5 * bf);
+      this.backfireBoom = Math.max(this.backfireBoom, 0.68 + 0.52 * bf);
+      this.pop = Math.max(this.pop, 0.55 + 0.45 * bf);
+      this.boomFreq = isV8 ? 86 + Math.random() * 24 : 112 + Math.random() * 28;
+      this.backfireBand.tune((isV8 ? 1220 : 1520) + Math.random() * 900, 1.7 + Math.random() * 0.7);
+      this.crackleLeft = 2 + Math.floor(Math.random() * 3);
+      this.crackleTimer = 0.032 + Math.random() * 0.038;
+    } else if (bf > 0.35 && this.crackleLeft === 0 && this.crackleTimer <= 0) {
+      this.crackleLeft = 1;
+      this.crackleTimer = 0.048 + Math.random() * 0.048;
+    }
+    this.prevBackfire = bf;
+
+    if (this.crackleTimer > 0) this.crackleTimer -= dt;
+    if (this.crackleLeft > 0 && this.crackleTimer <= 0) {
+      this.crackleLeft--;
+      const sub = 0.42 + Math.random() * 0.48;
+      this.backfireAmp = Math.max(this.backfireAmp, sub);
+      this.backfireBoom = Math.max(this.backfireBoom, sub * 0.76);
+      this.pop = Math.max(this.pop, sub * 0.6);
+      this.boomFreq = (isV8 ? 90 : 118) + Math.random() * 34;
+      this.backfireBand.tune(1280 + Math.random() * 1150, 1.8 + Math.random() * 0.85);
+      this.crackleTimer = 0.034 + Math.random() * 0.052;
+    }
+
+    // --- Turbo Blow-Off Valve ("stututu" compressor flutter) ---
+    const bov = limit(s.bov ?? 0);
+    if (bov > 0.06 && (bov > this.prevBov + 0.05 || bov > this.bovEnv)) {
+      if (this.bovEnv < 0.14) this.bovFlutter = 0;
+      this.bovEnv = Math.max(this.bovEnv, bov);
+    }
+    this.prevBov = bov;
+    this.bovEnv *= Math.exp(-dt / 0.17);
+    if (this.bovEnv > 0.004) {
+      const baseFreq = (isV8 ? 1950 : 1750) + 2100 * this.bovEnv;
+      this.bovFilter0.tune(baseFreq, 2.6);
+      this.bovFilter1.tune(baseFreq * 1.48, 3.2);
+    }
+
+    // --- Nitro Overdrive Jet Surge ---
+    const nitro = limit(s.nitro ?? 0);
+    if (nitro > 0.2 && this.prevNitro <= 0.2) this.nitroIgnite = 1;
+    this.prevNitro = nitro;
+    const nitroTau = nitro > this.nitroEnv ? 0.065 : 0.22;
+    this.nitroEnv += (nitro - this.nitroEnv) * (1 - Math.exp(-dt / nitroTau));
+    this.nitroIgnite *= Math.exp(-dt / 0.16);
+    if (this.nitroEnv > 0.002 || this.nitroIgnite > 0.002) {
+      const pace = limit(s.speed / 85);
+      this.nitroRoar.tune(145 + 210 * pace + 125 * this.nitroIgnite, 0.9);
+      this.nitroJet.tune(1900 + 2200 * this.nitroEnv + 800 * pace, 1.2);
+    }
   }
 
   fill(out: Float32Array, s: SoundState) {
-    const { collector, cylGain, cylDelay, strength, bodyFilters, bodyLevels, invRate, inv120Rate, rpmAlpha, loadAlpha, popDecay } = this;
+    if (this.profile === 'v8') this.fillV8(out, s);
+    else this.fillAlpine(out, s);
+  }
+
+  private fillAlpine(out: Float32Array, s: SoundState) {
+    const {
+      collector,
+      cylGain4: cylGain,
+      cylDelay4: cylDelay,
+      strength4: strength,
+      bodyFilters,
+      bodyLevels,
+      invRate,
+      inv120Rate,
+      rpmAlpha,
+      loadAlpha,
+      popDecay,
+      switchFadeStep,
+      backfireAmpDecay,
+      backfireBoomDecay,
+    } = this;
     const targetRpm = s.rpm;
     const targetLoad = s.load;
     const heat = this.heat;
@@ -194,8 +437,36 @@ class EngineVoice {
     const hiss = this.hiss;
     const whoosh = this.whoosh;
     const valve = this.valve;
-    const b0 = bodyFilters[0], b1 = bodyFilters[1], b2 = bodyFilters[2], b3 = bodyFilters[3], b4 = bodyFilters[4], b5 = bodyFilters[5];
-    const l0 = bodyLevels[0], l1 = bodyLevels[1], l2 = bodyLevels[2], l3 = bodyLevels[3], l4 = bodyLevels[4], l5 = bodyLevels[5];
+    const b0 = bodyFilters[0],
+      b1 = bodyFilters[1],
+      b2 = bodyFilters[2],
+      b3 = bodyFilters[3],
+      b4 = bodyFilters[4],
+      b5 = bodyFilters[5];
+    const l0 = bodyLevels[0],
+      l1 = bodyLevels[1],
+      l2 = bodyLevels[2],
+      l3 = bodyLevels[3],
+      l4 = bodyLevels[4],
+      l5 = bodyLevels[5];
+
+    // FX state locals
+    const backfireBand = this.backfireBand;
+    const backfireLow = this.backfireLow;
+    const bovFilter0 = this.bovFilter0;
+    const bovFilter1 = this.bovFilter1;
+    const nitroRoar = this.nitroRoar;
+    const nitroJet = this.nitroJet;
+    const bovEnv = this.bovEnv;
+    const nitroEnv = this.nitroEnv;
+    const nitroIgnite = this.nitroIgnite;
+    const boomFreq = this.boomFreq;
+    const hasBackfire = this.backfireAmp > 1e-4 || this.backfireBoom > 1e-4;
+    const hasBov = bovEnv > 0.004;
+    const hasNitro = nitroEnv > 0.002 || nitroIgnite > 0.002;
+    const fxActive = hasBackfire || hasBov || hasNitro;
+    const bovStep = (15 + 11 * bovEnv) * invRate;
+    const bovCarrierStep = (1750 + 2100 * bovEnv) * invRate;
 
     let time = this.time;
     let rpm = this.rpm;
@@ -204,6 +475,14 @@ class EngineVoice {
     let at = this.at;
     let pop = this.pop;
     let turbine = this.turbine;
+    let switchFade = this.switchFade;
+    let backfireAmp = this.backfireAmp;
+    let backfireBoom = this.backfireBoom;
+    let boomPhase = this.boomPhase;
+    let bovFlutter = this.bovFlutter;
+    let bovCarrier = this.bovCarrier;
+    let nitroTurbine = this.nitroTurbine;
+    let nitroSubPhase = this.nitroSubPhase;
 
     for (let k = 0; k < out.length; k++) {
       time += invRate;
@@ -230,11 +509,11 @@ class EngineVoice {
         if (!(x < 14)) continue;
         const pulse = x * Math.exp(1 - x) * strength[i];
         push += pulse;
-        collector[(at + cylDelay[i]) & 255] += pulse;
+        collector[(at + cylDelay[i]) & COLLECTOR_MASK] += pulse;
       }
       const gas = collector[at];
       collector[at] = 0;
-      at = (at + 1) & 255;
+      at = (at + 1) & COLLECTOR_MASK;
 
       const force = 0.3 + 1.1 * load;
       pop *= popDecay;
@@ -246,8 +525,7 @@ class EngineVoice {
       x -= rumble.low; // no standing pressure
 
       let sound =
-        b0.run(x) * l0 + b1.run(x) * l1 + b2.run(x) * l2 +
-        b3.run(x) * l3 + b4.run(x) * l4 + b5.run(x) * l5;
+        b0.run(x) * l0 + b1.run(x) * l1 + b2.run(x) * l2 + b3.run(x) * l3 + b4.run(x) * l4 + b5.run(x) * l5;
       muffler.run(sound + rasp.run(x) * 0.5 * load);
       sound = muffler.low;
 
@@ -261,7 +539,55 @@ class EngineVoice {
       sound += Math.sin(turbine * TWO_PI) * 0.022 * spoolSq;
       sound += whoosh.run(noise()) * 0.2 * spool * load;
       if (dump > 0.01) sound += valve.run(noise()) * dump * (0.75 + 0.35 * Math.sin(time * TWO_PI * 27));
-      out[k] = Math.tanh(sound * limit(rpm / 400) * 0.75) * 0.8;
+
+      if (switchFade < 1) {
+        switchFade += switchFadeStep;
+        if (switchFade > 1) switchFade = 1;
+      }
+      const engineOut = Math.tanh(sound * limit(rpm / 400) * 0.75) * 0.8 * switchFade;
+
+      if (!fxActive) {
+        out[k] = engineOut;
+        continue;
+      }
+
+      let fx = 0;
+      if (hasBackfire) {
+        backfireAmp *= backfireAmpDecay;
+        backfireBoom *= backfireBoomDecay;
+        boomPhase += boomFreq * (0.65 + 0.55 * backfireBoom) * invRate;
+        if (boomPhase >= 1) boomPhase -= Math.floor(boomPhase);
+        const n = noise();
+        const crack = backfireBand.run(n * backfireAmp * 2.2);
+        const boom = (Math.sin(boomPhase * TWO_PI) * 0.75 + backfireLow.run(n) * 0.65) * backfireBoom;
+        fx += crack * 0.95 + boom * 0.68;
+      }
+      if (hasBov) {
+        bovFlutter += bovStep;
+        if (bovFlutter >= 1) bovFlutter -= Math.floor(bovFlutter);
+        bovCarrier += bovCarrierStep;
+        if (bovCarrier >= 1) bovCarrier -= Math.floor(bovCarrier);
+        const chop = 0.5 + 0.5 * Math.sin(bovFlutter * TWO_PI);
+        const gate = 0.18 + 0.82 * chop * chop;
+        const src = noise() * 1.55 + Math.sin(bovCarrier * TWO_PI) * 0.42;
+        fx += (bovFilter0.run(src) * 0.92 + bovFilter1.run(src) * 0.52) * bovEnv * gate * 1.35;
+      }
+      if (hasNitro) {
+        const turbFreq = 680 + 1150 * nitroEnv + 420 * limit(rpm / 6800) + 380 * nitroIgnite;
+        nitroTurbine += turbFreq * invRate;
+        if (nitroTurbine >= 1) nitroTurbine -= Math.floor(nitroTurbine);
+        const subFreq = 46 + 26 * nitroEnv + 45 * nitroIgnite;
+        nitroSubPhase += subFreq * invRate;
+        if (nitroSubPhase >= 1) nitroSubPhase -= Math.floor(nitroSubPhase);
+        const n = noise();
+        const whine = (Math.sin(nitroTurbine * TWO_PI) * 0.65 + Math.sin(nitroTurbine * TWO_PI * 1.5) * 0.28) * 0.14 * nitroEnv;
+        const subRoar =
+          Math.sin(nitroSubPhase * TWO_PI) * (0.24 * nitroEnv + 0.32 * nitroIgnite) +
+          nitroRoar.run(n) * (0.42 * nitroEnv + 0.45 * nitroIgnite);
+        const plasma = nitroJet.run(n) * (0.22 * nitroEnv + 0.28 * nitroIgnite);
+        fx += whine + subRoar + plasma;
+      }
+      out[k] = Math.tanh(engineOut + fx * 0.72) * 0.96;
     }
 
     this.time = time;
@@ -271,6 +597,245 @@ class EngineVoice {
     this.at = at;
     this.pop = pop;
     this.turbine = turbine;
+    this.switchFade = switchFade;
+    this.backfireAmp = backfireAmp;
+    this.backfireBoom = backfireBoom;
+    this.boomPhase = boomPhase;
+    this.bovFlutter = bovFlutter;
+    this.bovCarrier = bovCarrier;
+    this.nitroTurbine = nitroTurbine;
+    this.nitroSubPhase = nitroSubPhase;
+  }
+
+  /** Muscular 4.0L Twin-Turbo Cross-Plane V8 (Lamborghini Urus-2077) */
+  private fillV8(out: Float32Array, s: SoundState) {
+    const {
+      collector,
+      cylPhase8,
+      cylGain8,
+      cylDelay8,
+      cylBank8,
+      strength8,
+      v8BodyFilters,
+      v8BodyLevels,
+      invRate,
+      inv120Rate,
+      rpmAlpha,
+      loadAlpha,
+      popDecay,
+      switchFadeStep,
+      backfireAmpDecay,
+      backfireBoomDecay,
+    } = this;
+    const targetRpm = s.rpm;
+    const targetLoad = s.load;
+    const heat = this.heat;
+    const spool = this.spool;
+    const spoolSq = spool * spool;
+    const dump = this.dump;
+    const twinBaseFreq = 2850 + 6400 * spool;
+    const turbineStep = twinBaseFreq * invRate;
+    const turbine2Step = twinBaseFreq * 1.045 * invRate;
+
+    const exhaust = this.v8Exhaust;
+    const tailpipe = this.v8Tailpipe;
+    const plenum = this.v8Plenum;
+    const rumble = this.v8Rumble;
+    const subFilter = this.v8Sub;
+    const rasp = this.v8Rasp;
+    const muffler = this.v8Muffler;
+    const roar0 = this.v8Roar0;
+    const roar1 = this.v8Roar1;
+    const hiss = this.hiss;
+    const whoosh = this.whoosh;
+    const valve = this.valve;
+    const b0 = v8BodyFilters[0],
+      b1 = v8BodyFilters[1],
+      b2 = v8BodyFilters[2],
+      b3 = v8BodyFilters[3],
+      b4 = v8BodyFilters[4],
+      b5 = v8BodyFilters[5];
+    const l0 = v8BodyLevels[0],
+      l1 = v8BodyLevels[1],
+      l2 = v8BodyLevels[2],
+      l3 = v8BodyLevels[3],
+      l4 = v8BodyLevels[4],
+      l5 = v8BodyLevels[5];
+
+    const backfireBand = this.backfireBand;
+    const backfireLow = this.backfireLow;
+    const bovFilter0 = this.bovFilter0;
+    const bovFilter1 = this.bovFilter1;
+    const nitroRoar = this.nitroRoar;
+    const nitroJet = this.nitroJet;
+    const bovEnv = this.bovEnv;
+    const nitroEnv = this.nitroEnv;
+    const nitroIgnite = this.nitroIgnite;
+    const boomFreq = this.boomFreq;
+    const hasBackfire = this.backfireAmp > 1e-4 || this.backfireBoom > 1e-4;
+    const hasBov = bovEnv > 0.004;
+    const hasNitro = nitroEnv > 0.002 || nitroIgnite > 0.002;
+    const fxActive = hasBackfire || hasBov || hasNitro;
+    const bovStep = (16 + 12 * bovEnv) * invRate;
+    const bovCarrierStep = (1950 + 2100 * bovEnv) * invRate;
+
+    let time = this.time;
+    let rpm = this.rpm;
+    let load = this.load;
+    let phase = this.phase;
+    let at = this.at;
+    let pop = this.pop;
+    let turbine = this.turbine;
+    let turbine2 = this.turbine2;
+    let switchFade = this.switchFade;
+    let backfireAmp = this.backfireAmp;
+    let backfireBoom = this.backfireBoom;
+    let boomPhase = this.boomPhase;
+    let bovFlutter = this.bovFlutter;
+    let bovCarrier = this.bovCarrier;
+    let nitroTurbine = this.nitroTurbine;
+    let nitroSubPhase = this.nitroSubPhase;
+
+    for (let k = 0; k < out.length; k++) {
+      time += invRate;
+      rpm += (targetRpm - rpm) * rpmAlpha;
+      load += (targetLoad - load) * loadAlpha;
+      const phaseStep = rpm * inv120Rate;
+      phase += phaseStep;
+      if (phase >= 1) phase -= Math.floor(phase);
+
+      const rpmNorm = limit(rpm / 6800);
+      // Cross-plane uneven bank burble is pronounced at idle/low RPM and coalesces into a ferocious howl above 4000 RPM
+      const burbleDepth = mix(0.28, 0.07, limit((rpm - 900) / 3800));
+      const width = Math.min((mix(0.00125, 0.00038, load) * rpm) / 120, 0.026);
+      const invWidth = width > 0 ? 1 / width : Infinity;
+
+      let push = 0;
+      for (let i = 0; i < 8; i++) {
+        let age = phase + cylPhase8[i];
+        if (age >= 1) age -= 1;
+        if (age < phaseStep) {
+          const bankScale = 1 + cylBank8[i] * burbleDepth;
+          strength8[i] = cylGain8[i] * bankScale * (1 + noise() * mix(0.2, 0.055, limit(rpm / 3200)));
+          const overrun = load < 0.14 && rpm > 2400 ? heat : 0;
+          if (overrun > 0 && Math.random() < overrun * 0.16) pop = Math.max(pop, 0.45 + 0.55 * Math.random());
+        }
+        const x = age * invWidth;
+        if (!(x < 13)) continue;
+        const pulse = x * Math.exp(1 - x) * strength8[i];
+        push += pulse;
+        collector[(at + cylDelay8[i]) & COLLECTOR_MASK] += pulse;
+      }
+      const gas = collector[at] * 0.62;
+      collector[at] = 0;
+      at = (at + 1) & COLLECTOR_MASK;
+
+      // Deep cross-plane fundamental chest rumble (2nd + 4th + asymmetric 3rd crank order warmth)
+      const p2 = phase * TWO_PI;
+      const subWave =
+        Math.sin(p2 * 2) * mix(0.32, 0.14, rpmNorm) +
+        Math.sin(p2 * 3) * mix(0.22, 0.07, rpmNorm) +
+        Math.sin(p2 * 4) * (0.26 + 0.22 * load);
+      subFilter.run(subWave * (0.35 + 0.75 * load));
+
+      const force = 0.34 + 1.18 * load;
+      pop *= popDecay;
+      const bang = pop * (0.75 + 0.85 * noise());
+      const torn = noise() * gas * (0.14 + 0.58 * load);
+      let raw = tailpipe.run(exhaust.run(gas * force + torn * 0.4 + bang));
+      // Warm even-order exhaust manifold saturation (bounded before DC-blocking highpass)
+      const sat = Math.tanh(raw * (0.95 + 0.45 * load));
+      let x = raw * 0.68 + sat * 0.42 + 0.11 * sat * sat;
+      rumble.run(x);
+      x -= rumble.low;
+
+      let sound =
+        b0.run(x) * l0 + b1.run(x) * l1 + b2.run(x) * l2 + b3.run(x) * l3 + b4.run(x) * l4 + b5.run(x) * l5;
+      muffler.run(sound + rasp.run(x) * (0.38 + 0.46 * rpmNorm) * (0.25 + 0.75 * load));
+      sound = muffler.low + subFilter.low * 0.55;
+
+      // Muscular 4.0L V8 plenum roar & exotic high-RPM howl (4000–6800 RPM)
+      const breath = plenum.run((push * 0.55 - 0.35) * (0.08 + load) + noise() * push * 0.18 * load);
+      const howlScale = 0.3 + 0.95 * limit((rpm - 1400) / 4800);
+      sound += (roar0.run(breath) * 0.72 + roar1.run(breath) * 0.78) * howlScale;
+      sound += hiss.run(noise() * push * 0.55) * (0.03 + 0.055 * rpmNorm);
+
+      // Twin-turbo detuned compressor howl (two turbines beating softly under boost)
+      turbine += turbineStep;
+      if (turbine >= 1) turbine -= Math.floor(turbine);
+      turbine2 += turbine2Step;
+      if (turbine2 >= 1) turbine2 -= Math.floor(turbine2);
+      const twinWhine = (Math.sin(turbine * TWO_PI) + Math.sin(turbine2 * TWO_PI)) * 0.5;
+      sound += twinWhine * (0.028 + 0.02 * rpmNorm) * spoolSq;
+      sound += whoosh.run(noise()) * 0.24 * spool * (0.25 + 0.75 * load);
+      if (dump > 0.01) sound += valve.run(noise()) * dump * (0.75 + 0.35 * Math.sin(time * TWO_PI * 25));
+
+      if (switchFade < 1) {
+        switchFade += switchFadeStep;
+        if (switchFade > 1) switchFade = 1;
+      }
+      const engineOut = Math.tanh(sound * limit(rpm / 380) * 0.82) * 0.84 * switchFade;
+
+      if (!fxActive) {
+        out[k] = engineOut;
+        continue;
+      }
+
+      let fx = 0;
+      if (hasBackfire) {
+        backfireAmp *= backfireAmpDecay;
+        backfireBoom *= backfireBoomDecay;
+        boomPhase += boomFreq * (0.65 + 0.55 * backfireBoom) * invRate;
+        if (boomPhase >= 1) boomPhase -= Math.floor(boomPhase);
+        const n = noise();
+        const crack = backfireBand.run(n * backfireAmp * 2.3);
+        const boom = (Math.sin(boomPhase * TWO_PI) * 0.8 + backfireLow.run(n) * 0.72) * backfireBoom;
+        fx += crack * 0.96 + boom * 0.86;
+      }
+      if (hasBov) {
+        bovFlutter += bovStep;
+        if (bovFlutter >= 1) bovFlutter -= Math.floor(bovFlutter);
+        bovCarrier += bovCarrierStep;
+        if (bovCarrier >= 1) bovCarrier -= Math.floor(bovCarrier);
+        const chop = 0.5 + 0.5 * Math.sin(bovFlutter * TWO_PI);
+        const gate = 0.18 + 0.82 * chop * chop;
+        const src = noise() * 1.55 + Math.sin(bovCarrier * TWO_PI) * 0.45;
+        fx += (bovFilter0.run(src) * 0.95 + bovFilter1.run(src) * 0.56) * bovEnv * gate * 1.4;
+      }
+      if (hasNitro) {
+        const turbFreq = 640 + 1180 * nitroEnv + 460 * rpmNorm + 380 * nitroIgnite;
+        nitroTurbine += turbFreq * invRate;
+        if (nitroTurbine >= 1) nitroTurbine -= Math.floor(nitroTurbine);
+        const subFreq = 44 + 26 * nitroEnv + 44 * nitroIgnite;
+        nitroSubPhase += subFreq * invRate;
+        if (nitroSubPhase >= 1) nitroSubPhase -= Math.floor(nitroSubPhase);
+        const n = noise();
+        const whine = (Math.sin(nitroTurbine * TWO_PI) * 0.65 + Math.sin(nitroTurbine * TWO_PI * 1.5) * 0.3) * 0.14 * nitroEnv;
+        const subRoar =
+          Math.sin(nitroSubPhase * TWO_PI) * (0.28 * nitroEnv + 0.35 * nitroIgnite) +
+          nitroRoar.run(n) * (0.45 * nitroEnv + 0.48 * nitroIgnite);
+        const plasma = nitroJet.run(n) * (0.24 * nitroEnv + 0.3 * nitroIgnite);
+        fx += whine + subRoar + plasma;
+      }
+      out[k] = Math.tanh(engineOut + fx * 0.72) * 0.96;
+    }
+
+    this.time = time;
+    this.rpm = rpm;
+    this.load = load;
+    this.phase = phase;
+    this.at = at;
+    this.pop = pop;
+    this.turbine = turbine;
+    this.turbine2 = turbine2;
+    this.switchFade = switchFade;
+    this.backfireAmp = backfireAmp;
+    this.backfireBoom = backfireBoom;
+    this.boomPhase = boomPhase;
+    this.bovFlutter = bovFlutter;
+    this.bovCarrier = bovCarrier;
+    this.nitroTurbine = nitroTurbine;
+    this.nitroSubPhase = nitroSubPhase;
   }
 }
 
@@ -393,7 +958,11 @@ export function crash(rate: number) {
     const n = Math.min(Math.floor(decay * 6 * rate), out.length - from);
     for (let i = 0; i < n; i++) {
       const t = i / rate;
-      out[from + i] += level * Math.exp(-t / decay) * Math.min(1, t * 2500) * (Math.sin(TWO_PI * frequency * t) * (1 - dirt) + noise() * dirt);
+      out[from + i] +=
+        level *
+        Math.exp(-t / decay) *
+        Math.min(1, t * 2500) *
+        (Math.sin(TWO_PI * frequency * t) * (1 - dirt) + noise() * dirt);
     }
   };
   burst(0, 0.9, 58, 0.09, 0.05);
@@ -402,7 +971,13 @@ export function crash(rate: number) {
   for (let i = 0; i < 60; i++) {
     const start = -Math.log(1 - Math.random() * 0.97) * 0.14;
     const pitch = 260 * 2 ** (Math.random() * 4.3);
-    burst(start, (0.3 * Math.random() * Math.exp(-start / 0.3)) / (1 + pitch / 2500), pitch, 0.006 + 0.03 * Math.random(), 0.3 + 0.5 * Math.random());
+    burst(
+      start,
+      (0.3 * Math.random() * Math.exp(-start / 0.3)) / (1 + pitch / 2500),
+      pitch,
+      0.006 + 0.03 * Math.random(),
+      0.3 + 0.5 * Math.random(),
+    );
   }
   let peak = 0;
   for (let i = 0; i < out.length; i++) {
@@ -424,7 +999,11 @@ export function burst(rate: number) {
     const t = i / rate;
     const hiss = noise();
     low += (hiss - low) * 0.25;
-    const v = hiss * Math.exp(-t / 0.006) + 1.6 * low * Math.exp(-t / 0.045) + 0.7 * Math.sin(TWO_PI * 85 * t) * Math.exp(-t / 0.05) + 0.1 * hiss * Math.exp(-t / 0.18);
+    const v =
+      hiss * Math.exp(-t / 0.006) +
+      1.6 * low * Math.exp(-t / 0.045) +
+      0.7 * Math.sin(TWO_PI * 85 * t) * Math.exp(-t / 0.05) +
+      0.1 * hiss * Math.exp(-t / 0.18);
     out[i] = v;
     const a = Math.abs(v);
     if (a > peak) peak = a;

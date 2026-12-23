@@ -1,11 +1,21 @@
 import type { Vehicle } from '../physics/vehicle';
 import { clamp } from '../physics/util';
-import { burst, crash, type SoundState } from './voice';
+import { burst, crash, type EngineProfile, type SoundState } from './voice';
 import workletUrl from './worklet?worker&url';
+
+export type { EngineProfile };
+export type AudioCueKind = 'gate' | 'combo' | 'finish' | 'nitro';
+
+/** Optional live FX overrides for `CarAudio.update()`; read from `car` automatically when omitted. */
+export interface CarAudioUpdateExtras {
+  backfire?: number;
+  bovPulse?: number;
+  boosting?: boolean;
+}
 
 const VOLUME = 0.8;
 
-/** Plays the car. Browsers allow sound only after a key press or click, so nothing exists until `start`. */
+/** Plays the car, FX (backfire, BOV, nitro), and cyberpunk gameplay cues. Starts on first user gesture. */
 export class CarAudio {
   private ctx?: AudioContext;
   private master!: GainNode;
@@ -13,10 +23,48 @@ export class CarAudio {
   private crashes: AudioBuffer[] = [];
   private pop?: AudioBuffer;
   private lastImpact = 0;
+  private readonly lastCueTime: Record<AudioCueKind, number> = { gate: -1, combo: -1, finish: -1, nitro: -1 };
   private shifts = 0;
   private shifting = false;
-  private readonly msg: SoundState = { rpm: 0, load: 0, boost: 0, shifts: 0, speed: 0, skid: 0, slide: 0, rough: 0 };
+  private _profile: EngineProfile = 'alpine';
+  private readonly msg: SoundState = {
+    rpm: 0,
+    load: 0,
+    boost: 0,
+    shifts: 0,
+    speed: 0,
+    skid: 0,
+    slide: 0,
+    rough: 0,
+    profile: 'alpine',
+    backfire: 0,
+    bov: 0,
+    nitro: 0,
+  };
   muted = false;
+
+  get profile(): EngineProfile {
+    return this._profile;
+  }
+
+  /** Returns the shared AudioContext if already started. */
+  getContext(): AudioContext | undefined {
+    return this.ctx;
+  }
+
+  /** Ensures the shared AudioContext exists and is running (call inside a user gesture). */
+  ensureContext(): AudioContext {
+    this.start();
+    return this.ctx!;
+  }
+
+  /** Live-switch engine DSP profile ('alpine' turbo-4 ↔ 'v8' 4.0L twin-turbo V8) with zero AudioContext rebuild. */
+  setProfile(profile: EngineProfile) {
+    this._profile = profile;
+    this.shifting = false;
+    this.msg.profile = profile;
+    if (this.car) this.car.port.postMessage({ type: 'profile', profile });
+  }
 
   start() {
     if (this.ctx) {
@@ -60,6 +108,7 @@ export class CarAudio {
       await ctx.audioWorklet.addModule(workletUrl);
       this.car = new AudioWorkletNode(ctx, 'car', { numberOfInputs: 0, outputChannelCount: [1] });
       this.car.connect(this.master);
+      this.car.port.postMessage({ type: 'profile', profile: this._profile });
     } catch (e) {
       console.warn('No engine sound:', e);
     }
@@ -90,12 +139,103 @@ export class CarAudio {
     source.start();
   }
 
+  /** Subtle, clean Cyberpunk synth chimes for race gates, banked combos, race finish, and Nitro ignition. */
+  playCue(kind: AudioCueKind) {
+    const { ctx } = this;
+    if (!ctx || this.muted || ctx.state !== 'running') return;
+    const now = ctx.currentTime;
+    if (now - this.lastCueTime[kind] < 0.05) return;
+    this.lastCueTime[kind] = now;
+
+    if (kind === 'gate') {
+      // Crisp 2-note neon glass checkpoint ping: D5 -> A5
+      this.playTone(ctx, 587.33, now, 0.11, 0.15, 'triangle');
+      this.playTone(ctx, 880.0, now + 0.06, 0.17, 0.14, 'triangle');
+      this.playTone(ctx, 1760.0, now + 0.06, 0.14, 0.04, 'sine');
+    } else if (kind === 'combo') {
+      // Sleek ascending Dm9 cyber arpeggio: D5 -> F5 -> A5 -> E6
+      const notes = [587.33, 698.46, 880.0, 1318.51];
+      for (let i = 0; i < notes.length; i++) {
+        const t = now + i * 0.048;
+        this.playTone(ctx, notes[i], t, 0.18, 0.12 + i * 0.015, 'triangle');
+        this.playTone(ctx, notes[i] * 2, t, 0.11, 0.03, 'sine');
+      }
+    } else if (kind === 'finish') {
+      // Triumphant Night City cyber fanfare arpeggio + warm blooming Dm9 chord
+      const arp = [587.33, 880.0, 1046.5, 1174.66];
+      for (let i = 0; i < arp.length; i++) {
+        this.playTone(ctx, arp[i], now + i * 0.065, 0.26, 0.14, 'triangle');
+      }
+      const chordStart = now + 0.22;
+      const chord = [293.66, 440.0, 698.46, 880.0];
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.Q.value = 1.6;
+      filter.frequency.setValueAtTime(900, chordStart);
+      filter.frequency.exponentialRampToValueAtTime(3400, chordStart + 0.28);
+      filter.frequency.exponentialRampToValueAtTime(650, chordStart + 1.05);
+      filter.connect(this.master);
+      for (let i = 0; i < chord.length; i++) {
+        const osc = ctx.createOscillator();
+        const env = ctx.createGain();
+        osc.type = i < 2 ? 'sawtooth' : 'triangle';
+        osc.frequency.setValueAtTime(chord[i], chordStart);
+        osc.detune.setValueAtTime(i % 2 === 0 ? -6 : 6, chordStart);
+        env.gain.setValueAtTime(0.0001, chordStart);
+        env.gain.linearRampToValueAtTime(0.065, chordStart + 0.04);
+        env.gain.exponentialRampToValueAtTime(0.0001, chordStart + 1.02);
+        osc.connect(env).connect(filter);
+        osc.start(chordStart);
+        osc.stop(chordStart + 1.05);
+      }
+    } else if (kind === 'nitro') {
+      // Sleek rising cyber-turbine ignition sweep + crisp high ping
+      const osc = ctx.createOscillator();
+      const env = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(195, now);
+      osc.frequency.exponentialRampToValueAtTime(880, now + 0.14);
+      const filt = ctx.createBiquadFilter();
+      filt.type = 'bandpass';
+      filt.Q.value = 2.4;
+      filt.frequency.setValueAtTime(520, now);
+      filt.frequency.exponentialRampToValueAtTime(2800, now + 0.14);
+      env.gain.setValueAtTime(0.0001, now);
+      env.gain.linearRampToValueAtTime(0.16, now + 0.014);
+      env.gain.exponentialRampToValueAtTime(0.0001, now + 0.19);
+      osc.connect(filt).connect(env).connect(this.master);
+      osc.start(now);
+      osc.stop(now + 0.21);
+      this.playTone(ctx, 1174.66, now + 0.04, 0.14, 0.09, 'sine');
+    }
+  }
+
+  private playTone(
+    ctx: AudioContext,
+    freq: number,
+    start: number,
+    duration: number,
+    gain: number,
+    type: OscillatorType,
+  ) {
+    const osc = ctx.createOscillator();
+    const env = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, start);
+    env.gain.setValueAtTime(0.0001, start);
+    env.gain.linearRampToValueAtTime(gain, start + 0.006);
+    env.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+    osc.connect(env).connect(this.master);
+    osc.start(start);
+    osc.stop(start + duration + 0.015);
+  }
+
   toggle() {
     this.muted = !this.muted;
     if (this.ctx) this.master.gain.setTargetAtTime(this.muted ? 0 : VOLUME, this.ctx.currentTime, 0.02);
   }
 
-  update(car: Vehicle) {
+  update(car: Vehicle, extras?: CarAudioUpdateExtras) {
     const { drivetrain } = car;
     if (drivetrain.shifting && !this.shifting && drivetrain.targetGear > drivetrain.gear) this.shifts++;
     this.shifting = drivetrain.shifting;
@@ -111,9 +251,19 @@ export class CarAudio {
       if (w.surface !== 'asphalt') rough += 0.25;
       rough += 0.6 * w.tire.flat; // thumping along on the rim
       if (w.surface === 'grass') continue;
-      skid += clamp((w.tire.rho - 0.85) * 0.6, 0, 1) * clamp(w.tire.slideSpeed / 3, 0, 1) * clamp(w.load / 4000, 0, 1.5);
+      skid +=
+        clamp((w.tire.rho - 0.85) * 0.6, 0, 1) *
+        clamp(w.tire.slideSpeed / 3, 0, 1) *
+        clamp(w.load / 4000, 0, 1.5);
       if (w.tire.slideSpeed > slide) slide = w.tire.slideSpeed;
     }
+
+    // Read telemetry directly from Vehicle (compatible both before and after physics telemetry lands)
+    const telemetry = car as Vehicle & CarAudioUpdateExtras;
+    const backfire = extras?.backfire ?? telemetry.backfire ?? 0;
+    const bov = extras?.bovPulse ?? telemetry.bovPulse ?? 0;
+    const boosting = extras?.boosting ?? telemetry.boosting ?? false;
+
     const m = this.msg;
     m.rpm = engine.rpm;
     m.load = engine.limiting ? 0 : engine.charge * engine.health;
@@ -123,6 +273,10 @@ export class CarAudio {
     m.skid = clamp(skid * 0.5, 0, 1);
     m.slide = slide;
     m.rough = rough;
+    m.profile = this._profile;
+    m.backfire = backfire > 0 ? backfire : 0;
+    m.bov = bov > 0 ? bov : 0;
+    m.nitro = boosting ? 1 : 0;
     this.car.port.postMessage(m);
   }
 }

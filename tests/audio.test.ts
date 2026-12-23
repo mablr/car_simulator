@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { CarVoice, crash, SILENT, type SoundState } from '../src/audio/voice';
+import { CarAudio } from '../src/audio/carAudio';
+import {
+  CYBER_RADIO_BPM,
+  CYBER_RADIO_STEP_SECONDS,
+  CyberRadio,
+  getBassCutoffHz,
+  getStepMidiNotes,
+  midiToFreq,
+} from '../src/audio/cyberRadio';
+import { burst, CarVoice, crash, SILENT, type SoundState } from '../src/audio/voice';
 
 const RATE = 48000;
 /** The second second of a steady sound */
@@ -19,10 +28,21 @@ function tone(x: Float32Array, frequency: number) {
   });
   return Math.hypot(re, im) / x.length;
 }
+function peakAndFinite(x: Float32Array) {
+  let peak = 0;
+  let allFinite = true;
+  for (let i = 0; i < x.length; i++) {
+    const v = x[i];
+    if (!Number.isFinite(v)) allFinite = false;
+    else if (Math.abs(v) > peak) peak = Math.abs(v);
+  }
+  return { peak, allFinite };
+}
 
 describe('sound', () => {
   it('is silent when nothing moves', () => {
     expect(loudness(listen({}))).toBeLessThan(1e-4);
+    expect(loudness(listen({ profile: 'v8' }))).toBeLessThan(1e-4);
   });
 
   it('sounds like an inline four: two firings per crank turn, uneven ones quieter', () => {
@@ -50,5 +70,245 @@ describe('sound', () => {
     }
     expect(peak).toBeLessThan(3);
     expect(Math.max(...crash(RATE).map(Math.abs))).toBeCloseTo(1, 5);
+    expect(Math.max(...burst(RATE).map(Math.abs))).toBeCloseTo(1, 5);
+  });
+
+  it('produces a rich, deep, muscular 4.0L twin-turbo V8 profile across idle and redline', () => {
+    const idleV8 = listen({ profile: 'v8', rpm: 850, load: 0.25, boost: 0.1 });
+    const midV8 = listen({ profile: 'v8', rpm: 3600, load: 0.9, boost: 0.8 });
+    const roarV8 = listen({ profile: 'v8', rpm: 6200, load: 1, boost: 1 });
+    const lightV8 = listen({ profile: 'v8', rpm: 4000, load: 0.12, boost: 0.1 });
+    const heavyV8 = listen({ profile: 'v8', rpm: 4000, load: 1, boost: 1 });
+
+    for (const buf of [idleV8, midV8, roarV8, lightV8, heavyV8]) {
+      const { peak, allFinite } = peakAndFinite(buf);
+      expect(allFinite).toBe(true);
+      expect(peak).toBeGreaterThan(0.02);
+      expect(peak).toBeLessThan(1.5);
+    }
+
+    // V8 responds strongly to throttle
+    expect(loudness(heavyV8)).toBeGreaterThan(1.25 * loudness(lightV8));
+
+    // V8 carries deeper sub-160 Hz low-end chest rumble at low RPM than the Alpine inline-4
+    const lowAlpine = listen({ profile: 'alpine', rpm: 1400, load: 0.6, boost: 0.3 });
+    const lowV8 = listen({ profile: 'v8', rpm: 1400, load: 0.6, boost: 0.3 });
+    const subBand = (x: Float32Array) =>
+      tone(x, 47) + tone(x, 70) + tone(x, 93) + tone(x, 117) + tone(x, 140);
+    expect(subBand(lowV8)).toBeGreaterThan(subBand(lowAlpine) * 1.15);
+
+    // High-RPM V8 has strong 4th-order firing presence (8 firings per 2 crank turns)
+    const crankHz = 5400 / 60;
+    const highV8 = listen({ profile: 'v8', rpm: 5400, load: 1, boost: 1 });
+    expect(tone(highV8, crankHz * 4)).toBeGreaterThan(0.01);
+  });
+
+  it('handles live switching between alpine and v8 plus backfire, BOV, and nitro cleanly without NaNs or clipping', () => {
+    // 1. Backfire adds measurable punch on overrun/decel
+    const renderTrigger = (fx: Partial<SoundState>) => {
+      const voice = new CarVoice(RATE);
+      const out = new Float32Array(RATE);
+      for (let i = 0; i < out.length; i += 128) {
+        const active = i > RATE * 0.25 && i < RATE * 0.55;
+        voice.render(out.subarray(i, i + 128), {
+          ...SILENT,
+          profile: 'v8',
+          rpm: 3500,
+          load: 0.1,
+          boost: 0.2,
+          ...(active ? fx : {}),
+        });
+      }
+      return out.subarray(Math.floor(RATE * 0.25), Math.floor(RATE * 0.7));
+    };
+
+    const baseDecel = renderTrigger({});
+    const withBackfire = renderTrigger({ backfire: 0.95 });
+    const withBov = renderTrigger({ bov: 0.95 });
+    const withNitro = renderTrigger({ nitro: 1 });
+
+    expect(loudness(withBackfire)).toBeGreaterThan(loudness(baseDecel) * 1.15);
+    expect(loudness(withBov)).toBeGreaterThan(loudness(baseDecel) * 1.05);
+    expect(loudness(withNitro)).toBeGreaterThan(loudness(baseDecel) * 1.25);
+
+    for (const buf of [withBackfire, withBov, withNitro]) {
+      const { peak, allFinite } = peakAndFinite(buf);
+      expect(allFinite).toBe(true);
+      expect(peak).toBeLessThan(2.5);
+    }
+
+    // 2. Extreme live switching + all FX combined stress test
+    const voice = new CarVoice(RATE);
+    const block = new Float32Array(128);
+    let maxPeak = 0;
+    for (let i = 0; i < 1600; i++) {
+      const isV8 = (i >> 7) % 2 === 1;
+      const on = i % 160 < 80;
+      voice.render(block, {
+        rpm: on ? 6800 : 1200,
+        load: on ? 1 : 0,
+        boost: on ? 1 : 0.2,
+        shifts: i >> 5,
+        speed: on ? 82 : 12,
+        skid: on ? 1 : 0,
+        slide: 35,
+        rough: on ? 1 : 0,
+        profile: isV8 ? 'v8' : 'alpine',
+        backfire: i % 90 < 8 ? 1 : 0,
+        bov: i % 110 < 12 ? 0.9 : 0,
+        nitro: on ? 1 : 0,
+      });
+      const { peak, allFinite } = peakAndFinite(block);
+      expect(allFinite).toBe(true);
+      if (peak > maxPeak) maxPeak = peak;
+    }
+    expect(maxPeak).toBeLessThan(3);
+  });
+});
+
+describe('CyberRadio & CarAudio API', () => {
+  it('opens darksynth bass filter dynamically with speed and Nitro Boost', () => {
+    expect(CYBER_RADIO_BPM).toBe(118);
+    expect(CYBER_RADIO_STEP_SECONDS).toBeCloseTo(60 / 118 / 4, 6);
+    expect(midiToFreq(69)).toBeCloseTo(440, 6);
+
+    const idleCut = getBassCutoffHz(0, false);
+    const fastCut = getBassCutoffHz(1, false);
+    const nitroCut = getBassCutoffHz(1, true);
+    expect(fastCut).toBeGreaterThan(idleCut * 3);
+    expect(nitroCut).toBeGreaterThan(fastCut * 1.4);
+
+    for (let s = 0; s < 128; s++) {
+      const normal = getStepMidiNotes(s, false);
+      const boosted = getStepMidiNotes(s, true);
+      expect(normal.bassMidi).toBeGreaterThanOrEqual(31);
+      expect(normal.bassMidi).toBeLessThanOrEqual(56);
+      expect(boosted.arpMidi).toBeGreaterThan(normal.bassMidi);
+    }
+  });
+
+  it('supports CyberRadio lifecycle cleanly with a mock AudioContext and starts OFF by default', () => {
+    const makeParam = () => ({
+      value: 0,
+      setValueAtTime: () => {},
+      linearRampToValueAtTime: () => {},
+      exponentialRampToValueAtTime: () => {},
+      setTargetAtTime: () => {},
+      cancelScheduledValues: () => {},
+    });
+    const makeNode = () => {
+      const node = {
+        gain: makeParam(),
+        frequency: makeParam(),
+        detune: makeParam(),
+        Q: makeParam(),
+        delayTime: makeParam(),
+        threshold: makeParam(),
+        knee: makeParam(),
+        ratio: makeParam(),
+        attack: makeParam(),
+        release: makeParam(),
+        type: 'sine',
+        loop: false,
+        buffer: null as unknown,
+        connect: (dest: unknown) => dest,
+        disconnect: () => {},
+        start: () => {},
+        stop: () => {},
+      };
+      return node;
+    };
+    let time = 0;
+    const mockCtx = {
+      state: 'running',
+      sampleRate: 48000,
+      get currentTime() {
+        return time;
+      },
+      destination: makeNode(),
+      resume: () => Promise.resolve(),
+      suspend: () => Promise.resolve(),
+      close: () => Promise.resolve(),
+      createGain: () => makeNode(),
+      createDynamicsCompressor: () => makeNode(),
+      createBiquadFilter: () => makeNode(),
+      createOscillator: () => makeNode(),
+      createDelay: () => makeNode(),
+      createBuffer: (_ch: number, len: number) => ({
+        getChannelData: () => new Float32Array(len),
+      }),
+      createBufferSource: () => makeNode(),
+    } as unknown as AudioContext;
+
+    const radio = new CyberRadio(mockCtx);
+    expect(radio.enabled).toBe(false);
+
+    expect(radio.toggle()).toBe(true);
+    expect(radio.enabled).toBe(true);
+
+    radio.setIntensity(0.75, false);
+    radio.setIntensity(1, true);
+    time = 0.5;
+    radio.setEnabled(false);
+    expect(radio.enabled).toBe(false);
+
+    radio.setEnabled(true);
+    expect(radio.enabled).toBe(true);
+    radio.dispose();
+    expect(radio.enabled).toBe(false);
+  });
+
+  it('handles CarAudio profile switching and plays all cyberpunk cues cleanly', () => {
+    const audio = new CarAudio();
+    expect(audio.profile).toBe('alpine');
+    audio.setProfile('v8');
+    expect(audio.profile).toBe('v8');
+    audio.setProfile('alpine');
+    expect(audio.profile).toBe('alpine');
+    expect(audio.getContext()).toBeUndefined();
+    // Safe no-op before AudioContext starts
+    expect(() => {
+      audio.playCue('gate');
+      audio.playCue('combo');
+      audio.playCue('finish');
+      audio.playCue('nitro');
+      audio.toggle();
+    }).not.toThrow();
+
+    // Exercise active cue synthesis path with a mock AudioContext
+    let oscStarts = 0;
+    const makeParam = () => ({
+      value: 0,
+      setValueAtTime: () => {},
+      linearRampToValueAtTime: () => {},
+      exponentialRampToValueAtTime: () => {},
+      setTargetAtTime: () => {},
+    });
+    const makeNode = () => ({
+      gain: makeParam(),
+      frequency: makeParam(),
+      detune: makeParam(),
+      Q: makeParam(),
+      type: 'sine',
+      connect: (dest: unknown) => dest,
+      start: () => {
+        oscStarts++;
+      },
+      stop: () => {},
+    });
+    const mockCtx = {
+      state: 'running',
+      currentTime: 1.0,
+      createOscillator: () => makeNode(),
+      createGain: () => makeNode(),
+      createBiquadFilter: () => makeNode(),
+    } as unknown as AudioContext;
+    const active = new CarAudio();
+    Object.assign(active as unknown as Record<string, unknown>, { ctx: mockCtx, master: makeNode() });
+    active.playCue('gate');
+    active.playCue('combo');
+    active.playCue('finish');
+    active.playCue('nitro');
+    expect(oscStarts).toBeGreaterThanOrEqual(16);
   });
 });
