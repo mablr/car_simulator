@@ -7,6 +7,7 @@ import { Drivetrain } from './drivetrain';
 import { createGroundSample, type Ground, type GroundSample } from './ground';
 import { ObstacleSet, type Obstacle } from './obstacles';
 import { Parts } from './parts';
+import { Timber } from './timber';
 import { Tire } from './tire';
 import { clamp, G, smoothstep } from './util';
 
@@ -762,6 +763,11 @@ export class Vehicle {
   }
 
   // Scratch fields for zero-boxing touchNode()
+  private readonly _timber: Timber[] = [];
+  private readonly _la = new Vector3();
+  private readonly _lb = new Vector3();
+  private readonly _ln = new Vector3();
+  private readonly _clear = new Vector3();
   private _tnAtX = 0;
   private _tnAtY = 0;
   private _tnAtZ = 0;
@@ -818,7 +824,7 @@ export class Vehicle {
       rvz -= wx * obsVel.x + wy * obsVel.y + wz * obsVel.z;
     }
     // Light objects get a softer contact, or they would be flung by the integrator.
-    const mass = obstacle ? obstacle.mass : Infinity;
+    const mass = obstacle ? obstacle.heft : Infinity;
     const baseStiff = node.core ? CORE_STIFFNESS : CONTACT_STIFFNESS;
     const massStiff = mass * 4000;
     const stiffness = baseStiff < massStiff ? baseStiff : massStiff;
@@ -870,6 +876,99 @@ export class Vehicle {
     }
   }
 
+  /**
+   * Bodywork against a felled tree. Nodes stand further apart than a branch is thick, so each stick counts as
+   * a flat bar as wide as the gaps, and everything beyond it is pushed back to the side the car is on.
+   */
+  private collideTimber(tree: Timber, dt: number) {
+    const { bodywork, position, _la: la, _lb: lb, _ln: n, _colNormal: normal, _colPoint: point } = this;
+    const { nodes } = bodywork;
+    const [ux, uy, uz, vx, vy, vz, wx, wy, wz] = [this._ux, this._uy, this._uz, this._vx, this._vy, this._vz, this._wx, this._wy, this._wz];
+    const spineY = 0.5 * (bodywork.minY + bodywork.maxY) - 0.08;
+    const back = bodywork.minZ + 0.85, front = bodywork.maxZ - 0.85;
+    let deepest = 0;
+    let free = true;
+    const slot = this._touchingLoads.length - 1; // the others are in use
+    for (const s of tree.sticks) {
+      const { limb } = s;
+      if (limb?.torn) continue;
+      const wide = s.r > 0.21 ? s.r : 0.21;
+      let dx = s.A.x - position.x, dy = s.A.y - position.y, dz = s.A.z - position.z;
+      la.set(ux * dx + uy * dy + uz * dz, vx * dx + vy * dy + vz * dz, wx * dx + wy * dy + wz * dz);
+      dx = s.B.x - position.x; dy = s.B.y - position.y; dz = s.B.z - position.z;
+      lb.set(ux * dx + uy * dy + uz * dz, vx * dx + vy * dy + vz * dz, wx * dx + wy * dy + wz * dz);
+      if (Math.min(la.x, lb.x) > bodywork.maxX + wide || Math.max(la.x, lb.x) < bodywork.minX - wide
+        || Math.min(la.y, lb.y) > bodywork.maxY + wide || Math.max(la.y, lb.y) < bodywork.minY - wide
+        || Math.min(la.z, lb.z) > bodywork.maxZ + wide || Math.max(la.z, lb.z) < bodywork.minZ - wide) continue;
+      const ex = lb.x - la.x, ey = lb.y - la.y, ez = lb.z - la.z;
+      const long2 = ex * ex + ey * ey + ez * ez || 1e-6;
+      // Where the stick and the backbone of the car come closest
+      let t = 0.5, spine = 0;
+      for (let k = 0; k < 4; k++) {
+        spine = clamp(la.z + ez * t, back, front);
+        t = clamp((-la.x * ex + (spineY - la.y) * ey + (spine - la.z) * ez) / long2, 0, 1);
+      }
+      n.set(-(la.x + ex * t), spineY - (la.y + ey * t), spine - (la.z + ez * t));
+      const apart = n.length();
+      if (apart > 0.16) s.side.copy(n.divideScalar(apart));
+      else n.copy(s.side);
+      normal.set(ux * n.x + vx * n.y + wx * n.z, uy * n.x + vy * n.y + wy * n.z, uz * n.x + vz * n.y + wz * n.z);
+      tree.heft = limb ? Math.min(tree.mass * 0.3, limb.strength / 700) : tree.mass * 0.3;
+      this._touchingLoads[slot] = 0;
+      let sunk = 0;
+      for (let ni = 0; ni < nodes.length; ni++) {
+        const node = nodes[ni];
+        const px = node.rest.x + node.offset.x, py = node.rest.y + node.offset.y, pz = node.rest.z + node.offset.z;
+        const qx = px - la.x, qy = py - la.y, qz = pz - la.z;
+        const f = (qx * ex + qy * ey + qz * ez) / long2;
+        const c = f < 0 ? 0 : f > 1 ? 1 : f;
+        const rx = qx - ex * c, ry = qy - ey * c, rz = qz - ez * c;
+        const along = rx * n.x + ry * n.y + rz * n.z;
+        if (along >= s.r || along < -0.7) continue;
+        if (rx * rx + ry * ry + rz * rz - along * along > wide * wide) continue;
+        const depth = s.r - along;
+        if (depth > deepest) { deepest = depth; this._clear.copy(normal); }
+        if (tree.fresh) continue;
+        if (depth > sunk) sunk = depth;
+        free = false;
+        point.set(position.x + ux * px + vx * py + wx * pz, position.y + uy * px + vy * py + wy * pz, position.z + uz * px + vz * py + wz * pz);
+        this._tnAtX = px;
+        this._tnAtY = py;
+        this._tnAtZ = pz;
+        this._tnDepth = depth < 0.4 ? depth : 0.4;
+        this._tnFriction = 0.35;
+        this.touchNode(node, tree, slot);
+      }
+      // Metal only gives so much: past that, car and trunk go on together
+      if (!limb && sunk > 0.14) {
+        const cx = la.x + ex * t, cy = la.y + ey * t, cz = la.z + ez * t;
+        point.set(position.x + ux * cx + vx * cy + wx * cz, position.y + uy * cx + vy * cy + wy * cz, position.z + uz * cx + vz * cy + wz * cz);
+        const { angularVelocity: turn, velocity } = this;
+        const tv = tree.velocityAt(point, this._colObsVel);
+        const [ax, ay, az] = [cy * n.z - cz * n.y, cz * n.x - cx * n.z, cx * n.y - cy * n.x];
+        const closing = (tv.x - velocity.x) * normal.x + (tv.y - velocity.y) * normal.y + (tv.z - velocity.z) * normal.z - (turn.x * ax + turn.y * ay + turn.z * az);
+        const wanted = closing + Math.min(3, (sunk - 0.14) * 12);
+        if (wanted > 0) {
+          const { inertia, mass } = this.spec;
+          const give = 1 / mass + (ax * ax) / inertia.x + (ay * ay) / this.yawInertia + (az * az) / inertia.z + tree.give(point, normal);
+          const push = (wanted / give) * Math.min(1, dt / 0.004) / dt;
+          this.applyForce(n.x * push, n.y * push, n.z * push, cx, cy, cz);
+          this._colTotX += n.x * push;
+          this._colTotY += n.y * push;
+          this._colTotZ += n.z * push;
+          this._colContacts++;
+          tree.pushScalar(-normal.x * push, -normal.y * push, -normal.z * push, point.x, point.y, point.z, dt);
+        }
+      }
+      if (limb && this._touchingLoads[slot] > 0) tree.bear(limb, this._touchingLoads[slot], true);
+    }
+    if (tree.fresh && deepest > 0) {
+      tree.shift(this._clear, -deepest);
+      tree.fresh = false;
+    }
+    if (!free) tree.touched = true;
+  }
+
   /** Bodywork against obstacles, and against the ground when rolled or bottomed out. */
   private collidePacked() {
     const vbx = this._pack[0];
@@ -908,6 +1007,8 @@ export class Vehicle {
     const touching = this._touching;
     const touchingCentres = this._touchingCentres;
     let touchingCount = 0;
+    const timber = this._timber;
+    let timbers = 0;
 
     if (nearbyLen > 0) {
       bodywork.ensureBounds();
@@ -928,6 +1029,10 @@ export class Vehicle {
       for (let i = 0; i < nearbyLen; i++) {
         const o = nearby[i];
         if (o.broken) continue;
+        if (o instanceof Timber) {
+          if ((o.position.x - wcx) ** 2 + (o.position.y - wcy) ** 2 + (o.position.z - wcz) ** 2 < (o.reach + 2.6) ** 2) timber[timbers++] = o;
+          continue;
+        }
         if (o.movable) o.syncTransform();
         if (
           Math.abs(o.position.x - wcx) > o._aabbHX + whx ||
@@ -946,7 +1051,7 @@ export class Vehicle {
         touchingCentres[touchingCount].set(px + wx * localZ, py + wy * localZ, pz + wz * localZ);
         touchingCount++;
       }
-      if (touchingCount > this._touchingLoads.length) {
+      if (touchingCount >= this._touchingLoads.length) {
         this._touchingLoads = new Float64Array(touchingCount * 2);
       }
       for (let i = 0; i < touchingCount; i++) this._touchingLoads[i] = 0;
@@ -1037,6 +1142,8 @@ export class Vehicle {
         }
       }
     }
+
+    for (let i = 0; i < timbers; i++) this.collideTimber(timber[i], dt);
 
     // Last resort for extreme speeds: a fixed pole never crosses the middle of the car.
     for (let i = 0; i < nearbyLen; i++) {

@@ -6,8 +6,8 @@ import { drawn } from './texture';
 
 /** Shared by everything that moves in the wind, s */
 export const WIND_TIME = { value: 0 };
-/** Trees nearer to this spot (x, z) than z metres are drawn in full by others */
-export const TREE_FOCUS = { value: new THREE.Vector3(0, 0, 0) };
+/** Seen from this spot (x, z), trees are drawn in full up to z metres, and as a mere outline beyond w metres */
+export const TREE_FOCUS = { value: new THREE.Vector4(0, 0, 0, 200) };
 
 let pictures: { map: THREE.Texture; relief?: THREE.Texture } | undefined;
 
@@ -41,16 +41,22 @@ function drawnLeaves() {
       ctx.fill();
     }
   }, 4);
-  map.repeat.set(4, 2);
+  map.repeat.set(5, 2);
   return map;
 }
 
 const SWAY = /* glsl */ `
 uniform float uWind;
-uniform vec3 uTreeFocus;
-attribute vec3 aSway;
+uniform vec4 uTreeFocus;
+#ifdef TREE_FADES
+	varying vec2 vShown;
+#endif
+attribute vec4 aSway;
 #ifdef TREE_PUSHED
 	attribute vec3 aPush;
+#endif
+#ifdef TREE_PARTS
+	attribute float aParts;
 #endif
 #ifdef TREE_CUT
 	attribute float aCut;
@@ -66,7 +72,7 @@ const MOVE = /* glsl */ `
 		vCut = vec3( position.y, aCut, atan( position.z, position.x ) );
 	#endif
 	mat3 grown = mat3( instanceMatrix );
-	vec3 size = vec3( dot( grown[ 0 ], grown[ 0 ] ), dot( grown[ 1 ], grown[ 1 ] ), dot( grown[ 2 ], grown[ 2 ] ) );
+	vec3 size = max( vec3( dot( grown[ 0 ], grown[ 0 ] ), dot( grown[ 1 ], grown[ 1 ] ), dot( grown[ 2 ], grown[ 2 ] ) ), 1e-9 );
 	vec2 stands = instanceMatrix[ 3 ].xz;
 	float up = max( position.y, 0.0 ) * sqrt( size.y );
 	float own = dot( stands, vec2( 0.37, 0.53 ) );
@@ -74,6 +80,10 @@ const MOVE = /* glsl */ `
 	vec2 wind = vec2( 0.81, 0.58 );
 	vec2 lean = wind * gust * ( 0.6 + 0.4 * sin( uWind * 1.25 + own ) ) * 0.0011;
 	vec3 shake = vec3( 0.0 );
+	#ifdef TREE_PARTS
+		lean = vec2( 0.0 ); // what lies on the ground only rustles
+		gust *= 0.4;
+	#endif
 	#ifdef TREE_PUSHED
 		lean += aPush.xy;
 		shake = aPush.z * aSway.y * vec3( sin( uWind * 31.0 + aSway.x * 40.0 ), 0.7 * sin( uWind * 37.0 + aSway.x * 60.0 ), sin( uWind * 27.0 + aSway.x * 50.0 ) );
@@ -89,17 +99,34 @@ const MOVE = /* glsl */ `
 	vec3 moved = vec3( lean.x * up * up, 0.0, lean.y * up * up );
 	moved.y = - dot( moved.xz, moved.xz ) / max( 2.0 * up, 0.5 );
 	transformed += ( moved + shake ) * grown / size;
-	#ifdef TREE_LIGHT
-		// Those close by are drawn in full instead
-		if ( distance( stands, uTreeFocus.xy ) < uTreeFocus.z ) transformed = vec3( 0.0 );
+	#ifdef TREE_PARTS
+		if ( ( ( int( aParts ) >> int( aSway.w + 0.5 ) ) & 1 ) == 0 ) transformed = vec3( 0.0 );
+	#endif
+	#ifdef TREE_FADES
+		// One way of drawing a tree melts into the next: each gets the share of pixels the other leaves
+		float away = distance( stands, uTreeFocus.xy );
+		float close = 1.0 - smoothstep( uTreeFocus.z * 0.62, uTreeFocus.z, away );
+		#ifdef TREE_LEAVES
+			float remote = smoothstep( uTreeFocus.w * 0.72, uTreeFocus.w, away );
+		#else
+			float remote = smoothstep( uTreeFocus.w + 40.0, uTreeFocus.w + 90.0, away );
+		#endif
+		#if defined( TREE_LIGHT )
+			vShown = vec2( close, 1.0 - remote );
+		#elif defined( TREE_STILL )
+			vShown = vec2( 1.0 - remote, 1.0 );
+		#else
+			vShown = vec2( 0.0, close );
+		#endif
+		if ( vShown.x >= vShown.y ) transformed = vec3( 0.0 );
 	#endif
 }
 `;
 
-type Part = 'full' | 'light' | 'far' | 'felled';
+type Part = 'full' | 'light' | 'far' | 'felled' | 'loose';
 
 function sway<T extends THREE.MeshStandardMaterial>(mat: T, part: Part, leaves: boolean): T {
-  const flags = [leaves && 'TREE_LEAVES', (part === 'full' || part === 'felled') && 'TREE_PUSHED', part === 'light' && 'TREE_LIGHT', part === 'far' && 'TREE_STILL', part === 'felled' && !leaves && 'TREE_CUT'].filter(Boolean) as string[];
+  const flags = [leaves && 'TREE_LEAVES', (part === 'full' || part === 'felled') && 'TREE_PUSHED', part === 'light' && 'TREE_LIGHT', (part === 'far' || part === 'loose') && 'TREE_STILL', part !== 'felled' && part !== 'loose' && 'TREE_FADES', part === 'felled' && 'TREE_PARTS', part === 'felled' && !leaves && 'TREE_CUT'].filter(Boolean) as string[];
   const defines = flags.map((f) => `#define ${f}\n`).join('');
   return chainOnBeforeCompile<T>(mat, `tree-${flags.join('-')}`, (shader) => {
     shader.uniforms.uWind = WIND_TIME;
@@ -109,13 +136,23 @@ function sway<T extends THREE.MeshStandardMaterial>(mat: T, part: Part, leaves: 
       .replace('#include <begin_vertex>', MOVE)
       .replace('#include <color_vertex>', '#include <color_vertex>\n#ifdef USE_INSTANCING_COLOR\n\tvColor.rgb *= aSway.z;\n#endif');
     shader.fragmentShader = defines + shader.fragmentShader;
+    if (flags.includes('TREE_FADES')) {
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', '#include <common>\nvarying vec2 vShown;')
+        .replace('#include <clipping_planes_fragment>', /* glsl */ `
+#include <clipping_planes_fragment>
+if ( vShown.x > 0.0 || vShown.y < 1.0 ) {
+	float grain = fract( 52.9829189 * fract( dot( gl_FragCoord.xy, vec2( 0.06711056, 0.00583715 ) ) ) );
+	if ( grain < vShown.x || grain >= vShown.y ) discard;
+}`);
+    }
     if (part === 'felled' && !leaves) {
       shader.fragmentShader = shader.fragmentShader
         .replace('#include <common>', '#include <common>\nvarying vec3 vCut;')
         .replace('#include <map_fragment>', /* glsl */ `
 if ( vCut.y != 0.0 ) {
 	// Splintered, not sawn
-	float torn = abs( vCut.y ) + 0.09 * sin( vCut.z * 3.0 + 1.0 ) + 0.07 * abs( sin( vCut.z * 11.0 ) ) + 0.05 * sin( vCut.z * 23.0 );
+	float torn = abs( vCut.y ) + 0.05 * sin( vCut.z * 3.0 + 1.0 ) + 0.06 * abs( sin( vCut.z * 11.0 ) ) + 0.03 * sin( vCut.z * 23.0 );
 	if ( ( vCut.x - torn ) * sign( vCut.y ) < 0.0 ) discard;
 }
 #include <map_fragment>`)
@@ -125,7 +162,7 @@ if ( vCut.y != 0.0 ) {
     if (!leaves) return;
     shader.vertexShader = shader.vertexShader.replace('#include <uv_vertex>', /* glsl */ `
 #include <uv_vertex>
-vMapUv = ( mapTransform * vec3( uv + vec2( aKind * 0.25, 0.0 ), 1.0 ) ).xy;
+vMapUv = ( mapTransform * vec3( uv + vec2( aKind * 0.2, 0.0 ), 1.0 ) ).xy;
 #ifdef USE_ALPHAMAP
 	vAlphaMapUv = vMapUv;
 #endif`);
@@ -166,4 +203,19 @@ export function barkMaterial(part: Part, drawing: THREE.Texture) {
   const mat = new THREE.MeshStandardMaterial({ map: drawing, roughness: 0.95 });
   if (part === 'felled') mat.side = THREE.DoubleSide;
   return sway(photo(mat, 'bark', { replace: true, relief: 1.3 }), part, false);
+}
+
+/** Shadows of trees in pieces: only the pieces that are there */
+export function piecesDepth(leaves: boolean) {
+  const mat = new THREE.MeshDepthMaterial({ side: THREE.DoubleSide });
+  mat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', `#include <common>\nattribute vec4 aSway;\nattribute float aParts;\nattribute float ${leaves ? 'aKind' : 'aCut'};`)
+      .replace('#include <uv_vertex>', leaves ? '#include <uv_vertex>\n#ifdef USE_MAP\nvMapUv = ( mapTransform * vec3( uv + vec2( aKind * 0.2, 0.0 ), 1.0 ) ).xy;\n#endif\n#ifdef USE_ALPHAMAP\nvAlphaMapUv = vMapUv;\n#endif' : '#include <uv_vertex>')
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+${leaves ? '' : 'if ( aCut > 0.0 ) transformed.y = max( transformed.y, aCut );\nif ( aCut < 0.0 ) transformed.y = min( transformed.y, - aCut );'}
+if ( ( ( int( aParts ) >> int( aSway.w + 0.5 ) ) & 1 ) == 0 ) transformed = vec3( 0.0 );`);
+  };
+  mat.customProgramCacheKey = () => `tree-pieces-${leaves}`;
+  return mat;
 }

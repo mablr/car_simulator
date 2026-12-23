@@ -10,7 +10,7 @@ import { BAY, cityMaterials, type CityMaterial, FLOOR, GROUND_FLOOR, LANCET, typ
 import { CHART, type Chart, type World } from './kit';
 import { type Decks, outline } from './decks';
 import { type Spot, Terrain } from './relief';
-import { Trees } from './trees';
+import { type Planted, Trees } from './trees';
 import { addVillageBuilding, isVillage } from './village';
 
 export type Point = [x: number, y: number, z: number];
@@ -1497,13 +1497,14 @@ export class City implements World {
 
   private plant() {
     const { map, ground } = this;
-    if (!map.trees.length) return undefined;
+    if (!map.trees.length && !map.palms?.length) return undefined;
     const trunks = new Map(this.obstacles.items.filter((o) => !o.isBox).map((o) => [`${o.position.x}/${o.position.z}`, o]));
-    const planted = map.trees.map(([x, y, z, height]) => ({
+    const planted: Planted[] = map.trees.map(([x, y, z, height]) => ({
       x, z, y: y || KERB + ground.hump(x, z), height,
       obstacle: y || isShrub(height) ? undefined : trunks.get(`${x}/${z}`),
       soil: !ground.paved(x, z),
     }));
+    for (const [x, z, height] of map.palms ?? []) planted.push({ x, z, height, palm: true, y: (ground.paved(x, z) ? KERB : 0) + ground.hump(x, z), obstacle: trunks.get(`${x}/${z}`), soil: !ground.paved(x, z) });
     const trees = new Trees(planted, this.obstacles, (x, z) => ground.hump(x, z), map.relief ? 5.2 : 3.8);
     this.group.add(trees.group);
     return trees;

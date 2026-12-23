@@ -56,6 +56,8 @@ export interface CityMap {
   /** Bridges on a map with hills */
   decks?: Deck[];
   trees: [number, number, number, number][];
+  /** x, z, height */
+  palms?: [number, number, number][];
   lamps: [number, number][];
   /** Overhead lines: x and z of each pole in turn */
   wires?: number[][];
@@ -497,9 +499,9 @@ export function pairs(ring: number[]) {
 }
 
 /** What of a tree stops a car; nothing for shrubs and those out of reach */
-export function treeTrunk([x, y, z, h]: CityMap['trees'][number], ground: CityGround) {
-  if (y || isShrub(h)) return undefined;
-  return new Obstacle({ kind: 'cylinder', radius: trunkRadius(h), half: 2 }, new Vector3(x, ground.hump(x, z) + 2, z), { breakForce: treeStrength(h) });
+export function treeTrunk([x, y, z, h]: CityMap['trees'][number], ground: CityGround, palm = false) {
+  if (y || (!palm && isShrub(h))) return undefined;
+  return new Obstacle({ kind: 'cylinder', radius: trunkRadius(h, palm), half: 2 }, new Vector3(x, ground.hump(x, z) + 2, z), { breakForce: treeStrength(h, palm) });
 }
 
 /** Everything that never moves: house fronts, parapets, trees and the hoardings at the map's limit */
@@ -561,6 +563,7 @@ export function cityWalls(map: CityMap, ground: CityGround) {
     const o = treeTrunk(t, ground);
     if (o) items.push(o);
   }
+  for (const [x, z, h] of map.palms ?? []) items.push(treeTrunk([x, 0, z, h], ground, true)!);
   return items;
 }
 

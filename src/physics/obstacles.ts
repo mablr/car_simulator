@@ -30,6 +30,8 @@ export class Obstacle {
   broken: Vector3 | null = null;
   /** Hardest push since somebody last looked, N; for things that shake without giving way */
   jolt = 0;
+  /** How firm it feels to the car, in kg */
+  heft: number;
   private _awake = false;
   private quiet = 0;
   protected readonly maxSpin: number = 40;
@@ -83,6 +85,7 @@ export class Obstacle {
     if (options.up) this.rotation.premultiply(_tmpQuat.setFromUnitVectors(UP, options.up));
     this.mass = options.mass ?? Infinity;
     this.movable = Number.isFinite(this.mass);
+    this.heft = this.mass;
     this.breakForce = options.breakForce ?? Infinity;
     this._homePos = this.movable ? this.position.clone() : this.position;
     this._homeRot = this.movable ? this.rotation.clone() : this.rotation;
@@ -873,6 +876,25 @@ export class ObstacleSet {
 
     out.length = count;
     return out;
+  }
+
+  /** Something new that moves, until it is removed or the map starts over. Cheaper than adding to `items`. */
+  add(o: Obstacle) {
+    o._owner = this;
+    o._moved = true;
+    this.movedMovables.push(o);
+    if (o.awake) this._onAwakeChange(o, true);
+    else o.awake = true;
+  }
+
+  remove(o: Obstacle) {
+    o._owner = null;
+    o.awake = false;
+    for (const list of [this.movedMovables, this.awakeMovables]) {
+      const i = list.indexOf(o);
+      if (i >= 0) list.splice(i, 1);
+    }
+    o.broken = new Vector3(); // for whoever still has it on a list
   }
 
   near(p: Vector3, range: number): Obstacle[] {

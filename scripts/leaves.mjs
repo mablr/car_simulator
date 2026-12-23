@@ -1,6 +1,6 @@
 // Grows twigs and clumps of foliage from photographed CC0 leaves (ambientCG) and packs them into one picture.
 // Usage: node scripts/leaves.mjs <folder with an unpacked 1K-PNG download per leaf set>   (needs ImageMagick and avifenc)
-//   leaves.avif     colour, four kinds side by side: a twig above, a dense clump below
+//   leaves.avif     colour, four kinds side by side: a twig above, a dense clump below; last a palm frond, fresh and tattered
 //   leaves.nr.avif  red, blue: slope of the surface; green: where there is a leaf
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -127,16 +127,33 @@ function twig(t, leaves, x, y, angle, length, long, light, shoots = 6) {
   }
 }
 
-const wide = 2048;
+/** A palm frond from stalk to tip, squeezed into a square: in the game it is three times as long as it is wide */
+function frond(t, leaves, light, gaps) {
+  for (const layer of [0, 1]) {
+    for (let i = 0; i < 74; i++) for (const side of [-1, 1]) {
+      const f = 0.07 + (0.92 * (i + random() * 0.7)) / 74;
+      if (random() < gaps) continue;
+      const y = 508 - f * 470;
+      const long = 238 * Math.sin(Math.PI * (0.12 + 0.86 * f) ** 0.75) ** 0.6 * (0.86 + random() * 0.18);
+      lay(t, leaves[Math.floor(random() * leaves.length)], 256 + side * 2, y, side * (1.32 - 0.5 * f ** 3 + (random() - 0.5) * 0.16), long, 0.075 + random() * 0.03, light * (layer ? 0.9 + random() * 0.3 : 0.6 + random() * 0.2));
+    }
+    if (layer) stick(t, 256, 511, 256, 34, 5, 1.35 * light);
+  }
+}
+
+const wide = 2560;
 const [rgb, nr] = [Buffer.alloc(wide * SIZE * 3), Buffer.alloc(wide * SIZE * 3)];
-KINDS.forEach((kind, i) => {
+[...KINDS, { set: 'LeafSet014', turn: 0, long: 0, tone: [98, 116, 58] }].forEach((kind, i) => {
   const leaves = leavesOf(kind);
   console.log(kind.set, leaves.length, 'leaves');
   const one = tile();
-  twig(one, leaves, 256, 510, 0, 410, kind.long * 512, 1, 11);
   const many = tile();
+  if (!kind.long) {
+    frond(one, leaves, 1, 0.04);
+    frond(many, leaves, 0.86, 0.3);
+  } else twig(one, leaves, 256, 510, 0, 410, kind.long * 512, 1, 11);
   // From the back to the front, each layer lighter and nearer the middle
-  for (let layer = 0; layer < 3; layer++) {
+  if (kind.long) for (let layer = 0; layer < 3; layer++) {
     const n = [9, 8, 6][layer];
     for (let k = 0; k < n; k++) {
       const a = (k / n) * 6.283 + layer * 0.4 + random() * 0.3;
@@ -171,7 +188,7 @@ for (const size of [1024, 512]) {
   mkdirSync(join(to, `${size}`), { recursive: true });
   for (const [name, ext, quality, chroma] of [['c', '', 50, '420'], ['n', '.nr', 34, '444']]) {
     const png = join(tmp, `${name}${size}.png`);
-    execFileSync('magick', ['-size', `${wide}x${SIZE}`, '-depth', '8', join(tmp, `${name}.rgb`), '-resize', `${size * 2}x${size}!`, '-strip', png]);
+    execFileSync('magick', ['-size', `${wide}x${SIZE}`, '-depth', '8', join(tmp, `${name}.rgb`), '-resize', `${size * 2.5}x${size}!`, '-strip', png]);
     execFileSync('avifenc', ['-q', `${quality}`, '-s', '4', '-y', chroma, ...(name === 'n' ? ['--cicp', '1/13/0'] : []), png, join(to, `${size}`, `leaves${ext}.avif`)], { stdio: 'ignore' });
   }
 }
