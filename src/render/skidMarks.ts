@@ -37,7 +37,7 @@ const LOOK = /* glsl */ `
 		if ( kind == ${BLOT} ) ink = strength * ( 0.6 + 0.5 * grain ) * ( 1.0 - smoothstep( 0.45, 1.0, length( vMark.xy ) + 0.25 * ( streaks - 0.5 ) ) );
 		diffuseColor.rgb = vec3( 0.011, 0.011, 0.012 );
 	}
-	diffuseColor.a = clamp( ink, 0.0, 0.93 );
+	diffuseColor.a = clamp( ink, 0.0, 0.93 ) * vFresh;
 `;
 
 /** Half the length of the patch a tyre stands on, m */
@@ -48,6 +48,7 @@ const FLOATS = 3 + 3 + 4;
 /**
  * Rubber laid on the road, scratches from bare rims and furrows in the grass.
  * A ring buffer of quads; the shader draws the tread, so one quad does for each step.
+ * Once it is full the oldest marks make room for new ones, fading out over the last stretch.
  */
 export class SkidMarks {
   readonly mesh: THREE.Mesh;
@@ -55,6 +56,8 @@ export class SkidMarks {
   private readonly buffer: THREE.InterleavedBuffer;
   private next = 0;
   private used = 0;
+  /** Where the next quad goes, and how many there are */
+  private readonly ring = { value: new THREE.Vector2() };
   private readonly last = Array.from({ length: 4 }, () => ({
     active: false, begun: false, at: new THREE.Vector3(), side: new THREE.Vector3(), normal: new THREE.Vector3(), strength: 0, kind: RUBBER, along: 0, spun: 0, blots: 0,
   }));
@@ -67,6 +70,7 @@ export class SkidMarks {
   constructor(private readonly max = 6000) {
     this.data = new Float32Array(max * 4 * FLOATS);
     this.buffer = new THREE.InterleavedBuffer(this.data, FLOATS).setUsage(THREE.DynamicDrawUsage);
+    this.ring.value.set(0, max);
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.InterleavedBufferAttribute(this.buffer, 3, 0));
     geo.setAttribute('normal', new THREE.InterleavedBufferAttribute(this.buffer, 3, 3));
@@ -80,8 +84,10 @@ export class SkidMarks {
       polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -12,
     });
     chainOnBeforeCompile(material, 'skidMarks', (shader) => {
-      shader.vertexShader = `attribute vec4 mark;\nvarying vec4 vMark;\n${shader.vertexShader}`.replace('#include <begin_vertex>', '#include <begin_vertex>\n	vMark = mark;');
+      shader.uniforms.ring = this.ring;
+      shader.vertexShader = `attribute vec4 mark;\nuniform vec2 ring;\nvarying vec4 vMark;\nvarying float vFresh;\n${shader.vertexShader}`.replace('#include <begin_vertex>', '#include <begin_vertex>\n	vMark = mark;\n	float age = mod( ring.x - 1.0 - float( gl_VertexID / 4 ) + ring.y, ring.y ) / ring.y;\n	vFresh = 1.0 - smoothstep( 0.8, 1.0, age );');
       shader.fragmentShader = /* glsl */ `varying vec4 vMark;
+varying float vFresh;
 float markHash( vec2 p ) { p = fract( p * vec2( 0.1031, 0.103 ) ); p += dot( p, p.yx + 33.33 ); return fract( ( p.x + p.y ) * p.x ); }
 float markNoise( vec2 p ) {
 	vec2 i = floor( p ), f = fract( p );
@@ -101,7 +107,7 @@ ${shader.fragmentShader}`
   }
 
   clear() {
-    this.next = this.used = 0;
+    this.next = this.used = this.ring.value.x = 0;
     this.mesh.visible = false;
     this.mesh.geometry.setDrawRange(0, 0);
     this.buffer.clearUpdateRanges();
@@ -124,6 +130,7 @@ ${shader.fragmentShader}`
     else this.buffer.addUpdateRange(this.next * 4 * FLOATS, 4 * FLOATS);
     this.buffer.needsUpdate = true;
     this.next = (this.next + 1) % this.max;
+    this.ring.value.x = this.next;
     this.used = Math.min(this.used + 1, this.max);
     this.mesh.visible = true;
     this.mesh.geometry.setDrawRange(0, this.used * 6);

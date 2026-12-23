@@ -76,7 +76,7 @@ const car = new Vehicle(ALPINE_A110, world.ground, world.obstacles);
 const toStart = () => car.reset(world.start.x, world.start.z, world.start.heading);
 toStart();
 const model = new CarModel(car);
-const skids = new SkidMarks();
+const skids = new SkidMarks(cost.marks);
 const arrows = new ForceArrows();
 const groundScratch = createGroundSample();
 const heightAt = (x: number, z: number) => world.ground.sample(x, z, groundScratch).height;

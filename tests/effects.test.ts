@@ -43,6 +43,15 @@ describe('skid marks', () => {
     const at = (i: number) => new THREE.Vector3().fromBufferAttribute(position, i);
     expect(at(18).distanceTo(at(19))).toBeGreaterThan(0.12);
   });
+
+  it('make room for new ones once the buffer is full', () => {
+    const [car, marks] = [rolling(80), new SkidMarks(12)];
+    for (let i = 0; i < 60; i++) { step(car, { handbrake: 1 }); marks.update(car, 0.016); }
+    expect(quads(marks)).toBe(12);
+    const { position } = marks.mesh.geometry.attributes;
+    const newest = Math.max(...Array.from({ length: 48 }, (_, i) => position.getZ(i)));
+    expect(newest).toBeGreaterThan(car.position.z - 3);
+  });
 });
 
 describe('smoke', () => {
