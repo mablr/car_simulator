@@ -3,6 +3,7 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { createGroundSample } from '../physics/ground';
 import { PANELS, type LoosePart } from '../physics/parts';
 import type { CarId, TireSpec } from '../physics/carSpec';
+import type { GroundSample } from '../physics/ground';
 import type { Vehicle } from '../physics/vehicle';
 import { clamp, smoothstep } from '../physics/util';
 import { Cockpit } from './cockpit';
@@ -13,6 +14,10 @@ import { drawn, lettering } from './texture';
 
 export type CarModelId = CarId;
 export type CarAtmosphereMode = 'night' | 'dusk';
+
+interface GroundWithSampleAt {
+  sampleAt?: (x: number, y: number, z: number, out?: GroundSample) => GroundSample;
+}
 
 export interface CarLivery {
   readonly id: number;
@@ -31,7 +36,7 @@ export interface CarLivery {
   readonly rimGlow: number;
 }
 
-/** 5 instant zero-cost Cyberpunk 2077 liveries shared across Alpine A110-2077 & Lamborghini Urus-2077. */
+/** 6 instant zero-cost Cyberpunk 2077 liveries shared across Alpine A110-2077, Lamborghini Urus-2077 & Tesla Cybercab-2077. */
 export const CAR_LIVERIES: readonly CarLivery[] = [
   {
     id: 0,
@@ -113,13 +118,29 @@ export const CAR_LIVERIES: readonly CarLivery[] = [
     caliperEmissive: 0x004c5c,
     rimGlow: 0xff2a9d,
   },
+  {
+    id: 5,
+    name: 'Cybercab Gold',
+    swatch: '#e0bc62',
+    accentSwatch: '#00f0ff',
+    paint: 0xe0bc62,
+    metalness: 0.56,
+    roughness: 0.23,
+    clearcoatRoughness: 0.028,
+    accent: 0x00f0ff,
+    accentBase: 0x072c38,
+    accentIntensity: 2.85,
+    caliper: 0xffd666,
+    caliperEmissive: 0x6b5108,
+    rimGlow: 0x00f0ff,
+  },
 ];
 
 /** Badge on a transparent texture */
-const badge = (text: string, color: string, spacing: number, background?: string) =>
+const badge = (text: string, color: string, spacing: number, background?: string, font = '600 66px', maxWidth = 468) =>
   drawn(512, 96, (ctx) => {
     ctx.letterSpacing = `${spacing}px`;
-    lettering(ctx, text, '600 66px', color, 256 + spacing / 2, 51, background);
+    lettering(ctx, text, font, color, 256 + spacing / 2, 51, background, maxWidth);
   });
 
 /** Illuminated cyber hexagonal crest emblem for the Lamborghini Urus-2077 prow. */
@@ -187,25 +208,35 @@ function cyberPlate(main: string, tag: string, bright: boolean) {
     ctx.fillRect(20, 24, 10, 80);
 
     // Top micro header tag
-    ctx.letterSpacing = '6px';
-    lettering(ctx, tag, '700 20px', '#00f0ff', 266, 30);
+    ctx.letterSpacing = tag.length > 14 ? '3px' : '6px';
+    lettering(ctx, tag, '700 18px', '#00f0ff', 268, 30, undefined, 430);
 
-    // Hero cyber plate numeral
-    ctx.letterSpacing = '14px';
-    lettering(ctx, main, '800 62px', bright ? '#fcee0a' : '#d8f6ff', 270, 80);
+    // Hero cyber plate numeral (scales cleanly so long plates like CYBERCAB 77 stay crisp with generous margins)
+    if (main.length > 7) {
+      ctx.letterSpacing = '4px';
+      lettering(ctx, main, '800 44px', bright ? '#fcee0a' : '#d8f6ff', 268, 82, undefined, 432);
+    } else {
+      ctx.letterSpacing = '14px';
+      lettering(ctx, main, '800 62px', bright ? '#fcee0a' : '#d8f6ff', 270, 80, undefined, 432);
+    }
   });
 }
 
 /**
- * Shared 64x4 wheel texture pair so carbon spokes + glowing cyber rim rings
+ * Shared 64x4 wheel texture pair so carbon spokes / Cybercab brushed aero-discs + glowing cyber rim rings
  * merge into ONE single draw call per spinning wheel (0 extra draw calls).
- * Left half [0..31]: matte carbon alloy, zero glow.
- * Right half [34..63]: dark lip + grayscale segmented glowing rim ring (tinted live by `alloy.emissive` on `setLivery`).
+ * [0..15]: dark carbon alloy barrel, zero glow.
+ * [16..31]: warm brushed champagne-gold metallic finish (for Cybercab closed aero-disc covers), zero glow.
+ * [34..63]: dark lip + grayscale segmented glowing rim/thruster ring (tinted live by `alloy.emissive` on `setLivery`).
  */
-function createCyberAlloyTextures() {
+function createCyberAlloyTextures(isCybercab = false) {
   const map = drawn(64, 4, (ctx) => {
     ctx.fillStyle = '#1b212e';
-    ctx.fillRect(0, 0, 32, 4);
+    ctx.fillRect(0, 0, isCybercab ? 16 : 32, 4);
+    if (isCybercab) {
+      ctx.fillStyle = '#c4a252';
+      ctx.fillRect(16, 0, 16, 4);
+    }
     ctx.fillStyle = '#26303d';
     ctx.fillRect(32, 0, 32, 4);
   }, 1);
@@ -218,7 +249,7 @@ function createCyberAlloyTextures() {
     ctx.fillRect(0, 0, 34, 4);
     for (let x = 35; x < 64; x++) {
       const t = (x - 36) / 26;
-      const pulse = 0.74 + 0.26 * (0.5 + 0.5 * Math.cos(t * Math.PI * 10));
+      const pulse = 0.76 + 0.24 * (0.5 + 0.5 * Math.cos(t * Math.PI * 10));
       const v = Math.round(255 * pulse);
       ctx.fillStyle = `rgb(${v},${v},${v})`;
       ctx.fillRect(x, 0, 1, 4);
@@ -229,6 +260,155 @@ function createCyberAlloyTextures() {
   emissiveMap.magFilter = THREE.LinearFilter;
 
   return { map, emissiveMap };
+}
+
+/**
+ * Procedural 64x128 additive VTOL thruster texture (zero extra asset files):
+ * - Top half [y=0..63] (v=0.5..1.0): downward Mach-diamond plasma jet plume.
+ * - Bottom half [y=64..127] (v=0.0..0.5): blazing concentric downward hover-ring glow disc.
+ */
+function createVtolThrusterTexture(): THREE.CanvasTexture {
+  const tex = drawn(64, 128, (ctx) => {
+    ctx.clearRect(0, 0, 64, 128);
+    const img = ctx.createImageData(64, 128);
+    const d = img.data;
+
+    // Top half (y = 0..63): sleek translucent downward Mach-diamond plasma plume (y=0 nozzle, y=63 fading tip)
+    for (let y = 0; y < 64; y++) {
+      const t = y / 63;
+      const nozzleIn = smoothstep(0.0, 0.10, t);
+      const tipOut = Math.pow(Math.max(0, 1 - t), 2.15);
+      const shock1 = Math.exp(-((t - 0.18) * (t - 0.18)) / 0.0055) * 0.44;
+      const shock2 = Math.exp(-((t - 0.46) * (t - 0.46)) / 0.010) * 0.24;
+      const axial = nozzleIn * (tipOut * 0.72 + shock1 + shock2);
+      const halfSpan = Math.max(0.12, 0.44 * (1 - t * 0.62));
+      for (let x = 0; x < 64; x++) {
+        const u = (x / 63) - 0.5;
+        const rad = Math.max(0, 1 - Math.abs(u) / halfSpan);
+        const soft = rad * rad * (3 - 2 * rad);
+        const core = Math.pow(rad, 3.0) * 0.34;
+        const v = clamp(axial * (soft * 0.64 + core), 0, 0.88);
+        const off = (y * 64 + x) * 4;
+        d[off] = 255;
+        d[off + 1] = 255;
+        d[off + 2] = 255;
+        d[off + 3] = Math.round(v * 255);
+      }
+    }
+
+    // Bottom half (y = 64..127): crisp concentric VTOL hover-ring glow disc
+    for (let y = 64; y < 128; y++) {
+      const dy = ((y - 64) / 63) * 2 - 1;
+      for (let x = 0; x < 64; x++) {
+        const dx = (x / 63) * 2 - 1;
+        const r = Math.hypot(dx, dy);
+        if (r >= 1) continue;
+        const outerRing = Math.exp(-((r - 0.66) * (r - 0.66)) / 0.016) * 0.88;
+        const innerRing = Math.exp(-((r - 0.32) * (r - 0.32)) / 0.018) * 0.62;
+        const softHalo = Math.pow(Math.max(0, 1 - r), 2.6) * 0.28;
+        const edgeClip = smoothstep(1.0, 0.88, r);
+        const v = clamp((outerRing + innerRing + softHalo) * edgeClip, 0, 0.90);
+        const off = (y * 64 + x) * 4;
+        d[off] = 255;
+        d[off + 1] = 255;
+        d[off + 2] = 255;
+        d[off + 3] = Math.round(v * 255);
+      }
+    }
+
+    ctx.putImageData(img, 0, 0);
+  }, 1);
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.generateMipmaps = false;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  return tex;
+}
+
+/**
+ * Single batched geometry per VTOL thruster pod (4 instances = 1 draw call total, 0 when grounded):
+ * - Tapered downward plasma cone + crossed axial plasma blades (y = 0 -> -1)
+ * - Horizontal additive hover-ring glow disc mounted right at the thruster mouth (y = -0.02)
+ */
+function createVtolThrusterGeometry(): THREE.BufferGeometry {
+  const pos: number[] = [];
+  const uv: number[] = [];
+  const idx: number[] = [];
+
+  const rings: readonly [t: number, r: number][] = [
+    [0.0, 0.16],
+    [0.12, 0.20],
+    [0.30, 0.17],
+    [0.56, 0.105],
+    [0.82, 0.045],
+    [1.0, 0.010],
+  ];
+  const segs = 12;
+
+  // 1. Sculpted downward plasma jet cone (top texture half: v = 1.0 nozzle -> 0.51 tip)
+  for (let ri = 0; ri < rings.length; ri++) {
+    const [t, r] = rings[ri];
+    const y = -t;
+    const v = 0.99 - t * 0.48;
+    for (let si = 0; si <= segs; si++) {
+      const a = (si / segs) * Math.PI * 2;
+      pos.push(Math.cos(a) * r, y, Math.sin(a) * r);
+      uv.push(0.5, v);
+    }
+  }
+  const stride = segs + 1;
+  for (let ri = 0; ri < rings.length - 1; ri++) {
+    for (let si = 0; si < segs; si++) {
+      const a = ri * stride + si;
+      const b = a + 1;
+      const c = a + stride;
+      const d = c + 1;
+      idx.push(a, b, c, b, d, c);
+    }
+  }
+
+  // 2. Two slender internal crossed axial plasma core blades (keeps Mach diamonds crisp without blowing out!)
+  for (const alongZ of [false, true]) {
+    const base = pos.length / 3;
+    for (let ri = 0; ri < rings.length; ri++) {
+      const [t, r] = rings[ri];
+      const y = -t;
+      const v = 0.99 - t * 0.48;
+      const w = r * 0.78;
+      if (alongZ) pos.push(0, y, -w, 0, y, w);
+      else pos.push(-w, y, 0, w, y, 0);
+      uv.push(0.02, v, 0.98, v);
+    }
+    for (let ri = 0; ri < rings.length - 1; ri++) {
+      const a = base + ri * 2;
+      idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+    }
+  }
+
+  // 3. Additive downward hover-ring glow disc right under the wheel hub (bottom texture half: v = 0.01..0.49)
+  const discBase = pos.length / 3;
+  const dr = 0.34;
+  const dy = -0.022;
+  pos.push(
+    -dr, dy, -dr,
+    dr, dy, -dr,
+    dr, dy, dr,
+    -dr, dy, dr,
+  );
+  uv.push(
+    0.02, 0.01,
+    0.98, 0.01,
+    0.98, 0.49,
+    0.02, 0.49,
+  );
+  idx.push(discBase, discBase + 1, discBase + 2, discBase, discBase + 2, discBase + 3);
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  geo.setIndex(idx);
+  return geo;
 }
 
 /**
@@ -561,6 +741,19 @@ const urusPanelAt: PanelAtFn = (x, y, z) => {
   if (y < 0.84 && z < -1.96) return PANEL['rear bumper'];
   if (wide > 0.84 && y > 0.22 && y < 1.12 && z > -0.98 && z < 1.02) return PANEL[`${side} door`];
   if (y > 0.56 && z > 1.02 && z < 2.18) return PANEL[`${side} wing`];
+  return -1;
+};
+
+const CYBERCAB_BONNET = curve([[1.18, 0.78], [1.50, 0.72], [1.82, 0.58], [2.06, 0.36], [2.20, 0]]);
+const cybercabPanelAt: PanelAtFn = (x, y, z) => {
+  const side = x > 0 ? 'left' : 'right';
+  const wide = Math.abs(x);
+  if (y > 0.62 && z > 1.18 && z < 2.20 && wide < CYBERCAB_BONNET(z)) return PANEL.bonnet;
+  if (y > 0.90 && z < -0.78 && z > -2.14 && wide < 0.62) return PANEL['engine lid'];
+  if (y < 0.56 && z > 1.88) return PANEL['front bumper'];
+  if (y < 0.74 && z < -1.78) return PANEL['rear bumper'];
+  if (wide > 0.82 && y > 0.19 && y < 0.96 && z > -0.52 && z < 0.94) return PANEL[`${side} door`];
+  if (y > 0.50 && z > 0.94 && z < 2.02) return PANEL[`${side} wing`];
   return -1;
 };
 
@@ -1516,6 +1709,472 @@ function buildUrusShell(car: Vehicle, shell: THREE.Group, mats: ShellMaterials):
   };
 }
 
+/**
+ * Build the sculpted 3D Tesla Cybercab-2077 bodywork (`y = 0` on road):
+ * - ~4.42 m long, ~1.94 m wide, 1.385 m tall sleek 2-seat aerodynamic teardrop wedge-fastback coupe
+ * - Sharp low wedge nose with iconic full-width white-cyan LED lightbar + glowing cyan aero splitter
+ * - Sweeping panoramic teardrop windshield & glass roof canopy — NO rear glass (slatted metallic fastback deck hatch!)
+ * - Sculpted clean taut flanks with butterfly-door seam accents & razor-thin side aero camera stalks
+ * - Crisp 3D ducktail aero lip, iconic full-width crimson-amber LED rear lightbar, illuminated `CYBERCAB 77` plate
+ * - Sharp rear cyber diffuser with TWIN blue-cyan plasma flight thruster nozzles (2 exact flame anchors!)
+ */
+function buildCybercabShell(car: Vehicle, shell: THREE.Group, mats: ShellMaterials): ShellBuildResult {
+  const { spec } = car;
+  const ownedMaterials: THREE.Material[] = [];
+  const ownedTextures: THREE.Texture[] = [];
+  const add = (geo: THREE.BufferGeometry, mat: THREE.Material, x = 0, y = 0, z = 0) => {
+    const m = new THREE.Mesh(geo, mat);
+    m.position.set(x, y, z);
+    m.castShadow = true;
+    shell.add(m);
+    return m;
+  };
+  const { paint, black, liner, chrome, cyberAccent, cyberYellow, cyberMagenta, gap, gloss, metal } = mats;
+
+  // Warm cyber-amber/gold lightbar secondary accent material for Cybercab's crimson-amber rear signature
+  const cyberAmber = new THREE.MeshStandardMaterial({
+    color: 0x3b2204,
+    emissive: 0xffa822,
+    emissiveIntensity: 2.6,
+    roughness: 0.16,
+    metalness: 0.2,
+  });
+  ownedMaterials.push(cyberAmber);
+
+  // Proportions matched to CYBERCAB_2077 (~4.42 m × 1.94 m × 1.385 m, wheelbase 2.76 m)
+  const fz = spec.front.z;
+  const rz = spec.rear.z;
+  const front = Math.max(2.24, fz + 0.84);
+  const back = Math.min(-2.18, rz - 0.82);
+
+  const frontHalfW = Math.max(0.968, spec.front.halfTrack + spec.front.tire.width * 0.5 + 0.036);
+  const rearHalfW = Math.max(0.978, spec.rear.halfTrack + spec.rear.tire.width * 0.5 + 0.032);
+  const waistW = frontHalfW - 0.022;
+
+  // --- Lower body wedge-fastback curves
+  const deck = curve([
+    [back, 0.965], [back + 0.14, 1.008], [back + 0.42, 1.032], [-1.25, 1.028], [-0.48, 1.005],
+    [0.45, 0.980], [1.05, 0.955], [1.34, 0.922], [1.66, 0.858], [1.96, 0.778],
+    [front - 0.14, 0.735], [front, 0.678],
+  ]);
+  const crest = curve([
+    [back, 0.916], [back + 0.16, 0.962], [back + 0.46, 0.984], [-1.20, 0.976], [-0.45, 0.946],
+    [0.45, 0.918], [1.10, 0.892], [1.42, 0.864], [1.74, 0.804], [front - 0.22, 0.735],
+    [front - 0.09, 0.684], [front, 0.638],
+  ]);
+  const plan = curve([
+    [back, 0.818], [back + (rz - back) * 0.28, 0.894], [back + (rz - back) * 0.68, rearHalfW - 0.012],
+    [rz, rearHalfW], [rz + 0.46, waistW], [fz - 0.46, waistW], [fz, frontHalfW],
+    [fz + (front - fz) * 0.44, frontHalfW - 0.022], [front - 0.24, 0.892], [front - 0.09, 0.832], [front, 0.778],
+  ]);
+  const sill = curve([
+    [back, 0.285], [back + 0.28, 0.214], [back + 0.62, 0.174], [1.60, 0.168], [front - 0.18, 0.172], [front, 0.186],
+  ]);
+  // Subtle taut sculpted lower flank tuck (clean minimalist Cybercab surfacing)
+  const dish = curve([[-0.92, 0], [-0.42, 0.022], [0.25, 0.024], [0.85, 0.016], [1.12, 0]]);
+
+  // Clean aerodynamic circular-chamfered cyber wheel arches sized for folding aero-disc hover wheels
+  const arches = [spec.front, spec.rear].map((a) => ({
+    z: a.z,
+    axle: a.tire.radius,
+    r: a.tire.radius + 0.052,
+    halfTrack: a.halfTrack,
+  }));
+  const arch = (z: number) => {
+    let y = 0;
+    for (const a of arches) {
+      if (Math.abs(z - a.z) < a.r) y = Math.max(y, a.axle + Math.sqrt(a.r ** 2 - (z - a.z) ** 2));
+    }
+    return y;
+  };
+  const rounding = (z: number) => {
+    const t = Math.max(0, 1 - Math.min(front - z, z - back) / 0.038);
+    return 0.038 * (1 - Math.sqrt(1 - t * t));
+  };
+
+  let zs = [...range(back, front, 148), ...[0.004, 0.011, 0.022, 0.034].flatMap((d) => [back + d, front - d])];
+  const archEdges = arches.flatMap((a) => [a.z - a.r, a.z + a.r]);
+  for (const a of arches) {
+    for (let i = 0; i <= 30; i++) zs.push(a.z - Math.cos((i / 30) * Math.PI) * a.r);
+    zs.push(a.z - a.r - 0.006, a.z + a.r + 0.006);
+  }
+  zs.sort((a, b) => a - b);
+  zs = zs.filter((z) => archEdges.some((e) => Math.abs(z - e) < 1e-9 || Math.abs(Math.abs(z - e) - 0.006) < 1e-9) || !archEdges.some((e) => Math.abs(z - e) < 0.011));
+  zs = zs.filter((z, i) => i === 0 || z - zs[i - 1] > (z > front - 0.05 || z < back + 0.05 ? 0.002 : 0.0055));
+
+  const lower = (z: number, cut = true): Point[] => {
+    const r = rounding(z);
+    const w = plan(z) - r;
+    const top = deck(z) - r;
+    const c = crest(z) - r;
+    const rise = top - c;
+    const bottom = Math.max(sill(z) + r, cut ? arch(z) : 0);
+    const at = (t: number) => 0.175 + (c - 0.175) * t;
+    const hollow = dish(z);
+    // Clean futuristic taut flank with crisp Cybercab upper chamfer crease at at(0.75)
+    const raw: Point[] = [
+      [w * 0.915, bottom],
+      [w * 0.968, at(0.10)],
+      [w * (0.985 - hollow * 0.6), at(0.24)],
+      [w * (0.990 - hollow), at(0.40)],
+      [w * (0.996 - hollow * 0.4), at(0.56)],
+      [w * 1.002, at(0.73)],
+      [w * 0.996, at(0.82)],
+      [w * 0.972, at(0.90)],
+      [w * 0.946, at(0.955)],
+      [w * 0.912, c],
+      [w * 0.82, c + rise * 0.30],
+      [w * 0.68, c + rise * 0.54],
+      [w * 0.52, c + rise * 0.74],
+      [w * 0.36, c + rise * 0.88],
+      [w * 0.21, c + rise * 0.96],
+      [w * 0.10, c + rise * 0.99],
+      [0, top],
+    ];
+    const tuck = smoothstep(-1.72, back, z);
+    const side = raw.slice(0, 10).map(([x, y]): Point => [y, x * (1 - 0.095 * tuck * smoothstep(0.58, 0.24, y))]);
+    side[0][0] = Math.min(sill(z) + r, at(0.05));
+    const shape = curve(side);
+    const low = side[0][0];
+    return raw.map(([x, y], i) => {
+      if (i > 9) return [x, y];
+      const up = bottom + ((side[i][0] - low) * (c - bottom)) / (c - low);
+      return [shape(up), up];
+    });
+  };
+
+  // Futuristic teardrop-wedge plan bow: clean curved nose prow & crisp aero boat-tail sweep
+  const bend = (t: number) => Math.max(0, t) ** 1.18;
+  const bow = (x: number, z: number) => {
+    const k = Math.min(1, Math.abs(x) / 0.92);
+    return -0.28 * k ** 2.15 * bend((z - 1.72) / (front - 1.72)) + 0.21 * k ** 2.2 * bend((-1.62 - z) / (-1.62 - back));
+  };
+
+  const skin = loft(zs, (z) => lower(z), bow);
+  const whole = loft(zs, (z) => lower(z, false), bow);
+  for (const [view, s] of [['left', 1], ['right', -1]] as const) {
+    const plain = new Projector([whole], view);
+    const { position, normal } = skin.attributes;
+    for (let i = 0; i < position.count; i++) {
+      const [x, y, z] = [position.getX(i), position.getY(i), position.getZ(i)];
+      if (x * s < 0.74 || y > crest(z) - 0.02 || !arches.some((a) => Math.abs(z - a.z) < a.r + 0.05)) continue;
+      const hit = plain.at(z, y);
+      if (hit) normal.setXYZ(i, ...(hit.n.toArray() as [number, number, number]));
+    }
+  }
+  whole.dispose();
+
+  // --- Sweeping Teardrop Fastback Canopy (`glasshouse` peak 1.385 m, sloping flush into ducktail!)
+  const roofBack = back + 0.12;
+  const roof = curve([
+    [roofBack, 0.995], [-1.72, 1.088], [-1.35, 1.186], [-0.95, 1.278], [-0.55, 1.348],
+    [-0.18, 1.380], [0.12, 1.385], [0.38, 1.352], [0.62, 1.258], [0.88, 1.116],
+    [1.12, 0.978], [1.26, 0.912],
+  ]);
+  const cabin = (z: number): Point[] => {
+    const base = 0.87;
+    const h = Math.max(0.04, roof(z) - base);
+    // Dramatic aerodynamic teardrop taper toward the rear fastback tail!
+    const rearPinch = 0.215 * smoothstep(-0.18, roofBack, z);
+    const frontPinch = 0.065 * smoothstep(0.42, 1.26, z);
+    const x = (y: number) => 0.845 - rearPinch - frontPinch - 0.44 * Math.max(0, y - 0.91);
+    const side = (t: number, inset = 0): Point => [Math.max(0.04, x(base + h * t) - inset), base + h * t];
+    return [
+      side(0), side(0.24), side(0.48), side(0.68), side(0.79, 0.010),
+      side(0.87, 0.028), side(0.93, 0.062), side(0.97, 0.112),
+      [Math.min(0.36, side(0.985)[0] * 0.72), base + h * 0.988],
+      [0.18, base + h * 0.998],
+      [0, base + h],
+    ];
+  };
+  const glasshouse = loft(range(roofBack, 1.26, 120), cabin, (x, z) => {
+    const k = Math.min(1, Math.abs(x) / 0.84);
+    return -0.26 * k * k * smoothstep(0.26, 1.26, z) + 0.18 * k * k * smoothstep(-0.70, roofBack, z);
+  });
+  add(skin, paint).userData.panel = 'skin';
+  const glasshouseMesh = add(glasshouse, paint);
+  glasshouseMesh.userData.panel = 'skin';
+  glasshouseMesh.userData.cockpitHide = true;
+
+  const views = new Map<View, Projector>();
+  const on = (view: View) => {
+    if (!views.has(view)) views.set(view, new Projector([skin, glasshouse], view));
+    return views.get(view)!;
+  };
+  const cabinSide = new Map((['top', 'left', 'right'] as const).map((v) => [v as View, new Projector([glasshouse], v)]));
+
+  // Cybercab illuminated wordmarks & `CYBERCAB 77` rear plate (tight font/spacing so 0 clipping!)
+  const frontWordTex = badge('CYBERCAB', '#d8f9ff', 12, undefined, '600 50px', 460);
+  const rearWordTex = badge('CYBERCAB', '#ffe7a6', 12, undefined, '600 50px', 460);
+  const rearPlateTex = cyberPlate('CYBERCAB 77', 'TESLA // VTOL 2077', true);
+  ownedTextures.push(frontWordTex, rearWordTex, rearPlateTex);
+
+  const frontWordMat = new THREE.MeshStandardMaterial({
+    map: frontWordTex, emissive: 0x8ef4ff, emissiveMap: frontWordTex, emissiveIntensity: 0.75,
+    transparent: true, metalness: 0.5, roughness: 0.24,
+  });
+  const rearWordMat = new THREE.MeshStandardMaterial({
+    map: rearWordTex, emissive: 0xffd666, emissiveMap: rearWordTex, emissiveIntensity: 1.35,
+    transparent: true, metalness: 0.45, roughness: 0.22,
+  });
+  const rearPlateMat = new THREE.MeshStandardMaterial({
+    map: rearPlateTex, emissive: 0xffffff, emissiveMap: rearPlateTex, emissiveIntensity: 1.55,
+    roughness: 0.2, metalness: 0.2,
+  });
+  ownedMaterials.push(frontWordMat, rearWordMat, rearPlateMat);
+
+  const centerScratch = new THREE.Vector3();
+  const flat = (geo: THREE.BufferGeometry, mat: THREE.Material) => {
+    const m = add(geo, mat);
+    m.castShadow = false;
+    const at = geo.boundingBox ?? (geo.computeBoundingBox(), geo.boundingBox!);
+    const { x, y, z } = at.getCenter(centerScratch);
+    m.userData.panel = cybercabPanelAt(x, y, z);
+    return m;
+  };
+
+  // --- Continuous Panoramic Teardrop Windshield & Overhead Glass Roof Canopy (NO REAR GLASS!)
+  const [screen, rearHatchGlass, sideGlass] = mats.windows;
+  // Sweeping continuous panoramic glass running from windshield base z=1.20 smoothly over the cabin to z=-0.56
+  flat(cabinSide.get('top')!.patch([
+    [0, 1.195], [0.42, 1.145], [0.68, 1.00], [0.71, 0.84], [0.63, 0.54],
+    [0.54, 0.20], [0.50, -0.18], [0.45, -0.52], [0.24, -0.58], [0, -0.59],
+    [-0.24, -0.58], [-0.45, -0.52], [-0.50, -0.18], [-0.54, 0.20], [-0.63, 0.54],
+    [-0.71, 0.84], [-0.68, 1.00], [-0.42, 1.145],
+  ], 0.005, { rings: 9, steps: 84 }), screen);
+
+  // Sleek Metallic Slatted Fastback Rear Deck Hatch (NO rear glass — body-colored deck with 6 crisp aero slats!)
+  const fastbackSlats: readonly [z: number, halfW: number][] = [
+    [-0.74, 0.43],
+    [-0.94, 0.41],
+    [-1.14, 0.39],
+    [-1.34, 0.37],
+    [-1.54, 0.35],
+    [-1.74, 0.32],
+  ];
+  for (const [sz, sw] of fastbackSlats) {
+    flat(cabinSide.get('top')!.ribbon([[sw, sz + 0.04], [sw * 0.5, sz + 0.012], [0, sz], [-sw * 0.5, sz + 0.012], [-sw, sz + 0.04]], 0.042, 0.009, false), gloss);
+    flat(cabinSide.get('top')!.ribbon([[sw * 0.92, sz - 0.018], [0, sz - 0.028], [-sw * 0.92, sz - 0.018]], 0.010, 0.006, false), black);
+  }
+  // Glowing cyber telemetry spine bar running down the center of the metallic fastback hatch
+  flat(cabinSide.get('top')!.ribbon([[0, -0.64], [0, -1.25], [0, -1.86]], 0.016, 0.011, false), cyberAccent);
+  // Subtle narrow high-mounted smoked aero visor strip at very top of hatch (uses rearHatchGlass so 4-window array stays live)
+  flat(cabinSide.get('top')!.patch([
+    [0, -0.59], [0.43, -0.56], [0.42, -0.65], [0, -0.67], [-0.42, -0.65], [-0.43, -0.56],
+  ], 0.005, { round: false, rings: 2, steps: 28 }), rearHatchGlass);
+
+  // Clean minimalist hood shut lines
+  flat(on('top').ribbon([[0.74, 1.24], [0.70, 1.56], [0.58, 1.88], [0.36, 2.08], [0, 2.16], [-0.36, 2.08], [-0.58, 1.88], [-0.70, 1.56], [-0.74, 1.24]], 0.005, 0.002, true), gap);
+
+  // --- Iconic Full-Width Front White-Cyan LED Lightbar + Sleek Wedge Nose & Aero Chin Splitter
+  // Full-width recessed dark gloss front lightbar visor channel
+  flat(on('front').patch([
+    [0, 0.515], [0.42, 0.525], [0.74, 0.562], [0.785, 0.618],
+    [0.74, 0.652], [0.42, 0.618], [0, 0.608],
+    [-0.42, 0.618], [-0.74, 0.652], [-0.785, 0.618], [-0.74, 0.562], [-0.42, 0.525],
+  ], 0.004, { round: false, steps: 64 }), gloss);
+
+  // Sleek low minimalist lower air dam & active aero shutter slot
+  flat(on('front').patch([
+    [0, 0.325], [0.46, 0.332], [0.68, 0.358], [0.64, 0.242], [0.42, 0.225], [0, 0.220],
+    [-0.42, 0.225], [-0.64, 0.242], [-0.68, 0.358], [-0.46, 0.332],
+  ], 0.004, { round: false, steps: 56 }), black);
+  flat(on('front').ribbon([[-0.63, 0.244], [-0.36, 0.228], [0, 0.224], [0.36, 0.228], [0.63, 0.244]], 0.013, 0.012, false), cyberAccent);
+  flat(on('front').label(0, 0.445, 0.48, 0.062, 0.008), frontWordMat);
+
+  // 3D Sculpted Sleek Front Aero Splitter Blade + Glowing Cyan Lip
+  const frontSplitter = add(sculptedWing(0.76, 0.26, 0.16, 0.026, 0.020, 0.12, 0.006, 10), gloss, 0, 0.174, front - 0.10);
+  frontSplitter.userData.panel = PANEL['front bumper'];
+  const frontSplitterGlow = add(sculptedWing(0.74, 0.030, 0.024, 0.012, 0.010, 0.12, 0.006, 10), cyberAccent, 0, 0.173, front + 0.022);
+  frontSplitterGlow.castShadow = false;
+  frontSplitterGlow.userData.panel = PANEL['front bumper'];
+
+  // --- Crisp Integrated Ducktail Aero Lip Spoiler tucked flush into the bowed fastback Kammback deck (0 air gap!)
+  const ducktail = add(sculptedWing(0.66, 0.22, 0.15, 0.036, 0.022, -0.10, -0.046, 12), paint, 0, 0.966, back + 0.095);
+  ducktail.rotation.x = 0.16;
+  ducktail.userData.panel = PANEL['engine lid'];
+  const ducktailLip = add(sculptedWing(0.64, 0.026, 0.020, 0.014, 0.010, -0.10, -0.046, 10), gloss, 0, 0.986, back - 0.012);
+  ducktailLip.rotation.x = 0.16;
+  ducktailLip.userData.panel = PANEL['engine lid'];
+
+  // --- Rear Fascia: Iconic Full-Width Crimson-Amber LED Lightbar, `CYBERCAB 77` Plate, Sharp Diffuser & TWIN Plasma Flight Thrusters!
+  // Sharp rear cyber diffuser pocket
+  flat(on('rear').patch([
+    [-0.72, 0.485], [-0.48, 0.505], [0.48, 0.505], [0.72, 0.485],
+    [0.69, 0.345], [0.48, 0.328], [-0.48, 0.328], [-0.69, 0.345],
+  ], 0.004, { round: false, steps: 56 }), black);
+  flat(on('rear').ribbon([[-0.68, 0.348], [-0.44, 0.334], [0.44, 0.334], [0.68, 0.348]], 0.014, 0.009, false), cyberAccent);
+
+  // Recessed illuminated `CYBERCAB 77` cyber plate
+  flat(on('rear').patch([[-0.30, 0.528], [0.30, 0.528], [0.28, 0.665], [-0.28, 0.665]], 0.003, { round: false }), gloss);
+  flat(on('rear').label(0, 0.596, 0.52, 0.118, 0.009), rearPlateMat);
+
+  // Full-width recessed gloss rear lightbar housing
+  flat(on('rear').patch([
+    [-0.785, 0.758], [-0.52, 0.752], [0, 0.750], [0.52, 0.752], [0.785, 0.758],
+    [0.792, 0.858], [0.52, 0.862], [0, 0.864], [-0.52, 0.862], [-0.792, 0.858],
+  ], 0.004, { round: false, steps: 64 }), gloss);
+  flat(on('rear').label(0, 0.708, 0.46, 0.056, 0.008), rearWordMat);
+
+  // TWIN BLUE-CYAN PLASMA FLIGHT THRUSTERS nestled in rear diffuser (2 exact NitroFlames / Flight jet anchors!)
+  const exhaustShellPositions: [number, number, number][] = [];
+  for (const ex of [-0.34, 0.34]) {
+    const ez = back + 0.042;
+    const ey = 0.388;
+    // Sleek brushed titanium thruster shroud
+    add(new THREE.CylinderGeometry(0.072, 0.080, 0.16, 20, 1, true).rotateX(Math.PI / 2), chrome, ex, ey, ez).userData.panel = PANEL['rear bumper'];
+    // Deep recessed dark thruster combustion throat
+    add(new THREE.CylinderGeometry(0.064, 0.064, 0.03, 20).rotateX(Math.PI / 2), black, ex, ey, ez + 0.025).userData.panel = PANEL['rear bumper'];
+    // Glowing blue-cyan inner plasma nozzle ring!
+    const plasmaRing = add(new THREE.CylinderGeometry(0.066, 0.066, 0.022, 20, 1, true).rotateX(Math.PI / 2), cyberAccent, ex, ey, ez - 0.068);
+    plasmaRing.castShadow = false;
+    plasmaRing.userData.panel = PANEL['rear bumper'];
+    // Incandescent inner plasma core disc
+    const coreDisc = add(new THREE.CircleGeometry(0.044, 16).rotateY(Math.PI), cyberAccent, ex, ey, ez - 0.015);
+    coreDisc.castShadow = false;
+    coreDisc.userData.panel = PANEL['rear bumper'];
+    exhaustShellPositions.push([ex, ey, ez - 0.086]);
+  }
+  // 4 sharp vertical carbon rear diffuser aero strakes framing the twin plasma thrusters
+  for (const x of [-0.62, -0.14, 0.14, 0.62]) {
+    const fin = add(new THREE.BoxGeometry(0.016, 0.135, 0.21), gloss, x, 0.365, back + 0.105);
+    fin.userData.panel = PANEL['rear bumper'];
+    const finGlow = add(new THREE.BoxGeometry(0.018, 0.011, 0.205), cyberAccent, x, 0.302, back + 0.102);
+    finGlow.castShadow = false;
+    finGlow.userData.panel = PANEL['rear bumper'];
+  }
+
+  const mainHeadlightAnchors: (THREE.Vector3 | undefined)[] = [undefined, undefined];
+  const innerHeadlightAnchors: (THREE.Vector3 | undefined)[] = [undefined, undefined];
+  const tailGlowAnchors: (THREE.Vector3 | undefined)[] = [undefined, undefined];
+  const tailRibbonShellPositions: [number, number, number][] = [[-0.79, 0.808, back - 0.07], [0.79, 0.808, back - 0.07]];
+
+  for (const s of [-1, 1]) {
+    const idx = s > 0 ? 1 : 0;
+    const lamp = mats.headlights[idx];
+    const stop = mats.brakeLights[idx];
+    const flank = on(s > 0 ? 'left' : 'right');
+
+    // 1. Iconic Full-Width Front White-Cyan LED Lightbar (left/right halves meet seamlessly at x=0!)
+    flat(on('front').ribbon(mirrorX([[0, 0.562], [0.26, 0.566], [0.54, 0.580], [0.755, 0.608]], s), 0.036, 0.011, false), lamp);
+    // Crisp lower corner DRL cyber-cyan accent blade
+    flat(on('front').ribbon(mirrorX([[0.50, 0.532], [0.72, 0.556]], s), 0.010, 0.010, false), cyberAccent);
+    // Corner vertical aero air-curtain slot
+    flat(on('front').patch(mirrorX([[0.76, 0.485], [0.815, 0.465], [0.79, 0.305], [0.735, 0.320]], s), 0.004, { round: false, rings: 2 }), black);
+    mainHeadlightAnchors[idx] = on('front').at(s * 0.62, 0.59)?.p;
+    innerHeadlightAnchors[idx] = on('front').at(s * 0.24, 0.565)?.p;
+
+    // 2. Iconic Full-Width Rear Crimson-Amber Segmented Cybercab LED Lightbar!
+    flat(on('rear').ribbon(mirrorX([[0, 0.804], [0.28, 0.804], [0.56, 0.806], [0.775, 0.808]], s), 0.038, 0.011, false), stop);
+    // Warm amber-gold cyber upper micro-blade crowning the crimson bar
+    flat(on('rear').ribbon(mirrorX([[0.04, 0.840], [0.42, 0.841], [0.765, 0.842]], s), 0.011, 0.011, false), cyberAmber);
+    // Subtle lower reverse bar tucked beneath the lightbar visor
+    flat(on('rear').patch(mirrorX([[0.48, 0.756], [0.66, 0.758], [0.65, 0.774], [0.49, 0.772]], s), 0.008, { round: false, rings: 2 }), mats.reverseLights);
+    tailGlowAnchors[idx] = on('rear').at(s * 0.38, 0.808)?.p;
+    // Anchor Akira ribbons strictly outside & behind the curved rear lightbar corners so they never slice across the trunk!
+    tailRibbonShellPositions[idx] = [s * 0.79, 0.808, back - 0.07];
+
+    // 3. Frameless Sweeping Teardrop Side Window (2-seat coupe teardrop taper!)
+    const sideCabin = cabinSide.get(s > 0 ? 'left' : 'right')!;
+    flat(sideCabin.patch([
+      [0.86, 0.935], [0.35, 0.942], [-0.25, 0.962], [-0.68, 0.995],
+      [-0.64, 1.075], [-0.36, 1.215], [0.02, 1.275], [0.32, 1.245], [0.64, 1.095],
+    ], 0.005, { round: true, rings: 8, steps: 72 }), sideGlass);
+
+    // 4. Clean Sculpted Flank with Butterfly-Door Seam Accents & Cyber Rocker Blade
+    // Sweeping butterfly/dihedral door seam line (front hinge rises toward A-pillar, sweeping cleanly back)
+    flat(flank.ribbon([[0.90, 0.885], [0.92, 0.62], [0.87, 0.24], [0.22, 0.22], [-0.46, 0.25], [-0.52, 0.62], [-0.54, 0.95]], 0.005, 0.002, false), gap);
+    // Subtle cyber flush touch-pad door release accent
+    flat(flank.ribbon([[-0.38, 0.835], [-0.50, 0.840]], 0.011, 0.006, false), cyberAccent);
+    // Sleek cyber-tri fender status micro-badge behind front wheel
+    const badgeMats = [cyberAccent, cyberYellow, cyberMagenta];
+    for (let i = 0; i < 3; i++) {
+      const bz = 0.84 - i * 0.034;
+      flat(flank.patch([[bz, 0.86], [bz - 0.030, 0.862], [bz - 0.030, 0.880], [bz, 0.878]], 0.005, { round: false, rings: 1, steps: 12 }), badgeMats[i]);
+    }
+    // Aerodynamic matte-black lower rocker skirt + glowing cyan cyber sill blade
+    flat(flank.ribbon([[0.94, 0.222], [0.02, 0.214], [-0.86, 0.224]], 0.058, 0.004, false), black);
+    flat(flank.ribbon([[0.92, 0.264], [0.02, 0.256], [-0.84, 0.266]], 0.016, 0.008, false), cyberAccent);
+
+    // 5. Sleek Cyber Aero Wheel-Arch Trim Lips
+    for (const a of arches) {
+      const baseSill = sill(a.z);
+      const flareR = a.r + 0.030;
+      const flarePts: Point[] = [];
+      for (let k = 0; k <= 12; k++) {
+        const ang = (k / 12) * Math.PI;
+        const az = a.z - Math.cos(ang) * flareR;
+        const ay = Math.max(baseSill + 0.03, a.axle + Math.sin(ang) * flareR);
+        flarePts.push([az, ay]);
+      }
+      flat(flank.ribbon(flarePts, 0.032, 0.008, true), gloss);
+    }
+
+    // 6. Futuristic Razor-Thin Cyber Aero Side-Camera Pods (replaces bulky side mirrors!)
+    const camPod = add(sculptedWing(0.068, 0.11, 0.065, 0.034, 0.020, 0.025, 0.008, 4), gloss, s * 0.94, 0.965, 0.68);
+    camPod.rotation.y = -s * 0.25;
+    const camLens = add(new THREE.BoxGeometry(0.032, 0.018, 0.010), cyberAccent, s * 0.965, 0.965, 0.625);
+    camLens.castShadow = false;
+    const camArm = add(new THREE.BoxGeometry(0.10, 0.018, 0.042), gloss, s * 0.875, 0.935, 0.70);
+    camArm.rotation.z = s * 0.26;
+    for (const m of [camPod, camLens, camArm]) m.userData.panel = PANEL[s > 0 ? 'left mirror' : 'right mirror'];
+
+    // 7. Deep Dark Wheel-Well Arch Liners
+    for (const a of arches) {
+      add(new THREE.CylinderGeometry(a.r + 0.008, a.r + 0.008, 0.42, 40, 1, true, 0, Math.PI).rotateZ(Math.PI / 2), liner, s * (a.halfTrack - 0.04), a.axle + 0.01, a.z);
+    }
+  }
+
+  // --- Solid Underbody Skateboard Battery Floor (smooth futuristic flat undertray visible during 360° Sideflip & Flight!)
+  for (const a of arches) add(new THREE.BoxGeometry(1.10, 0.44, 0.82, 6, 1, 6), black, 0, 0.45, a.z);
+  add(new THREE.BoxGeometry(1.18, 0.36, 3.84, 6, 1, 24), black, 0, 0.37, 0.02);
+  add(new THREE.BoxGeometry(1.68, 0.36, 1.76, 6, 1, 14), black, 0, 0.36, 0.04);
+  // Glowing dual cyber antigrav undertray rails (looks epic during 360° Sideflip barrel-roll & high-altitude flight!)
+  for (const s of [-1, 1]) {
+    const rail = add(new THREE.BoxGeometry(0.055, 0.018, 2.24), cyberAccent, s * 0.46, 0.175, 0.02);
+    rail.castShadow = false;
+  }
+
+  // --- Internal Crash Structure (electric skateboard rails & bumper beams)
+  const box = (w: number, h: number, d: number, mat: THREE.Material, x: number, y: number, z: number) => add(new THREE.BoxGeometry(w, h, d, 6, 2, 2), mat, x, y, z);
+  box(1.22, 0.11, 0.06, metal, 0, 0.42, front - 0.16);
+  box(0.88, 0.24, 0.06, black, 0, 0.36, front - 0.24);
+  box(1.22, 0.11, 0.06, metal, 0, 0.48, back + 0.16);
+  for (const s of [-1, 1]) {
+    box(0.09, 0.10, 0.68, metal, s * 0.45, 0.42, 1.78);
+    box(0.09, 0.10, 0.56, metal, s * 0.45, 0.46, -1.72);
+    box(0.035, 0.075, 1.48, metal, s * 0.84, 0.46, 0.04);
+  }
+
+  return {
+    front,
+    back,
+    mainHeadlightAnchors,
+    innerHeadlightAnchors,
+    tailGlowAnchors,
+    exhaustShellPositions,
+    tailRibbonShellPositions,
+    headlightSpotPos: [0, 0.64, front - 0.04],
+    headlightSpotTarget: [0, -0.06, front + 21.0],
+    brakeLightPos: [0, 0.66, back - 0.18],
+    panelAt: cybercabPanelAt,
+    hideInCockpit: (x, y, z) => y > 0.875 && z > -0.78 && z < 1.14 - 0.32 * x * x && Math.abs(x) < 0.84,
+    windowProbes: [[0, 1.12, 0.80], [0, 1.24, -0.60], [0.76, 1.10, 0.08], [-0.76, 1.10, 0.08]],
+    lampProbeX: 0.62,
+    lampProbeY: 0.14,
+    headlightProbeZ: front - 0.20,
+    brakeProbeZ: back + 0.18,
+    tailGlowWidth: 1.56,
+    tailGlowHeight: 0.34,
+    underglowWidth: 4.9,
+    underglowLength: 7.3,
+    underglowZCenter: 0.04,
+    discRadius: 0.175,
+    ownedMaterials,
+    ownedTextures,
+  };
+}
+
 export class CarModel {
   readonly carId: CarModelId;
   /** Moves with the sprung body */
@@ -1523,7 +2182,7 @@ export class CarModel {
   readonly root = new THREE.Group();
   /** Parts torn off, in world axes */
   readonly loose = new THREE.Group();
-  /** Exact exhaust pipe tip positions in car-root (CG) local space (2 on Alpine, 4 quad on Urus). */
+  /** Exact exhaust / thruster tip positions in car-root (CG) local space (2 on Alpine/Cybercab, 4 quad on Urus). */
   readonly exhaustLocalPositions: readonly [number, number, number][];
   /** Exact left/right outer rear LED tail-light bar corners in car-root (CG) local space [right, left]. */
   readonly tailRibbonLocalPositions: readonly [number, number, number][];
@@ -1531,6 +2190,10 @@ export class CarModel {
   readonly cockpit: Cockpit;
   /** Exact left-hand driver-eye anchor in car-root (CG) local space (`+X` left, `+Y` up, `+Z` forward). */
   readonly driverEyeLocal: readonly [number, number, number];
+  /** Batched 4-wheel VTOL plasma thruster pods (1 draw call when flying, 0 when grounded). */
+  readonly vtolThrusters: THREE.InstancedMesh;
+  /** Whether this car's 4 wheels physically fold 90° flat into hover-thruster pods during flight. */
+  readonly hasFoldingWheels: boolean;
 
   private readonly shown = new Map<LoosePart, THREE.Object3D>();
   private readonly wheels: { hub: THREE.Group; spin: THREE.Group; tyre: THREE.Mesh; whole: THREE.BufferGeometry; torn?: THREE.BufferGeometry }[] = [];
@@ -1566,18 +2229,21 @@ export class CarModel {
   private readonly lampPt = new THREE.Vector3();
   private readonly lampOff = new THREE.Vector3();
 
-  // Reactive underglow smoothing state (zero per-frame allocations)
+  // Reactive underglow & VTOL hover smoothing state (zero per-frame allocations)
   private underglowDrift = 0;
   private underglowBoost = 0;
   private underglowBrake = 0;
+  private underglowFlight = 0;
   private underglowPhase = 0;
+  private hoverSpinPhase = 0;
+  private _wheelFoldRad = 0;
   private liveryId = 0;
   private atmosphere: CarAtmosphereMode = 'night';
   private _cockpitView = false;
   private lastBrake = 0;
   private disposed = false;
 
-  // Zero-allocation scratch objects for road-hugging neon underglow projection
+  // Zero-allocation scratch objects for road-hugging neon underglow & VTOL thrusters
   private readonly groundSample = createGroundSample();
   private readonly invQuat = new THREE.Quaternion();
   private readonly localNormal = new THREE.Vector3();
@@ -1585,6 +2251,12 @@ export class CarModel {
   private readonly localFwd = new THREE.Vector3();
   private readonly localBasis = new THREE.Matrix4();
   private readonly carUp = new THREE.Vector3();
+  private readonly vtolPos = new THREE.Vector3();
+  private readonly vtolQuat = new THREE.Quaternion();
+  private readonly vtolEuler = new THREE.Euler();
+  private readonly vtolScl = new THREE.Vector3();
+  private readonly vtolMat4 = new THREE.Matrix4();
+  private readonly vtolCol = new THREE.Color();
 
   private readonly wheelMaterials: {
     rubber: THREE.MeshStandardMaterial;
@@ -1596,12 +2268,22 @@ export class CarModel {
   private readonly ownedTextures = new Set<THREE.Texture>();
 
   constructor(private readonly car: Vehicle, carId?: CarModelId) {
-    this.carId = carId ?? (car.spec.mass > 1600 ? 'urus' : 'alpine');
+    const specFlight = car.spec.flight;
+    this.carId = carId ?? (
+      specFlight?.foldingWheels || Math.abs(car.spec.mass - 1580) < 25
+        ? 'cybercab'
+        : car.spec.mass > 1600
+          ? 'urus'
+          : 'alpine'
+    );
+    this.hasFoldingWheels = this.carId === 'cybercab' || Boolean(specFlight?.foldingWheels);
     const { spec } = car;
     const glowTex = createGlowTexture(); // Shared singleton — NEVER disposed by CarModel!
 
-    // Stealth Cyber Bodywork (live-swappable across CAR_LIVERIES via setLivery)
-    const defaultLivery = CAR_LIVERIES[0];
+    // Stealth Cyber Bodywork (live-swappable across all 6 CAR_LIVERIES via setLivery; Cybercab defaults to #5 Cybercab Gold!)
+    const defaultLiveryId = this.carId === 'cybercab' ? 5 : 0;
+    this.liveryId = defaultLiveryId;
+    const defaultLivery = CAR_LIVERIES[defaultLiveryId];
     const paint = enhanceCarPaint(new THREE.MeshPhysicalMaterial({
       color: defaultLivery.paint,
       metalness: defaultLivery.metalness,
@@ -1701,7 +2383,11 @@ export class CarModel {
       reverseLights: this.reverseLights,
       headlights: this.headlights,
     };
-    const built = this.carId === 'urus' ? buildUrusShell(car, shell, shellMats) : buildAlpineShell(car, shell, shellMats);
+    const built = this.carId === 'urus'
+      ? buildUrusShell(car, shell, shellMats)
+      : this.carId === 'cybercab'
+        ? buildCybercabShell(car, shell, shellMats)
+        : buildAlpineShell(car, shell, shellMats);
     for (const m of built.ownedMaterials) this.ownedMaterials.add(m);
     for (const t of built.ownedTextures) this.ownedTextures.add(t);
 
@@ -1888,7 +2574,8 @@ export class CarModel {
     this.root.add(this.underglow);
 
     // --- Wheels & Per-Wheel Glowing Ventilated Brake Discs
-    const cyberAlloyTex = createCyberAlloyTextures();
+    const isCybercab = this.carId === 'cybercab';
+    const cyberAlloyTex = createCyberAlloyTextures(isCybercab);
     const brakeRotorTex = createBrakeRotorTextures();
     this.ownedTextures.add(cyberAlloyTex.map);
     this.ownedTextures.add(cyberAlloyTex.emissiveMap);
@@ -1903,8 +2590,8 @@ export class CarModel {
         emissive: defaultLivery.rimGlow,
         emissiveMap: cyberAlloyTex.emissiveMap,
         emissiveIntensity: 2.15,
-        metalness: 0.72,
-        roughness: 0.32,
+        metalness: isCybercab ? 0.66 : 0.72,
+        roughness: isCybercab ? 0.25 : 0.32,
         side: THREE.DoubleSide,
       }),
       caliper: new THREE.MeshStandardMaterial({
@@ -1953,8 +2640,47 @@ export class CarModel {
       this.wheels.push({ hub, spin, tyre, whole: tyre.geometry });
     }
 
+    // --- Batched 4-Wheel VTOL Plasma Thruster Cones + Downward Hover-Ring Glow (1 draw call flying, 0 grounded!)
+    const vtolGeo = createVtolThrusterGeometry();
+    const vtolTex = createVtolThrusterTexture();
+    const vtolMat = new THREE.MeshBasicMaterial({
+      map: vtolTex,
+      color: 0xffffff,
+      blending: THREE.AdditiveBlending,
+      transparent: true,
+      opacity: 0.45,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+      fog: false,
+    });
+    this.ownedGeometries.add(vtolGeo);
+    this.ownedTextures.add(vtolTex);
+    this.ownedMaterials.add(vtolMat);
+
+    this.vtolThrusters = new THREE.InstancedMesh(vtolGeo, vtolMat, 4);
+    this.vtolThrusters.name = 'VtolThrusters';
+    this.vtolThrusters.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.vtolThrusters.castShadow = false;
+    this.vtolThrusters.receiveShadow = false;
+    this.vtolThrusters.frustumCulled = false;
+    this.vtolThrusters.matrixAutoUpdate = false;
+    this.vtolThrusters.updateMatrix();
+    this.vtolThrusters.renderOrder = 3;
+    // Pre-allocate instanceColor so USE_INSTANCING_COLOR compiles behind #loading (zero mid-flight stall!)
+    this.vtolCol.setRGB(0, 0, 0);
+    for (let i = 0; i < 4; i++) this.vtolThrusters.setColorAt(i, this.vtolCol);
+    this.vtolThrusters.instanceColor!.setUsage(THREE.DynamicDrawUsage);
+    this.vtolThrusters.visible = false;
+    this.body.add(this.vtolThrusters);
+
     // Default to Deep Night high-beam & vivid cyber glow tuning
     this.setAtmosphere('night');
+  }
+
+  /** Live folding hover-wheel tilt angle in radians (0 = driving vertical, pi/2 = flat VTOL hover pod). */
+  get wheelFoldRad(): number {
+    return this._wheelFoldRad;
   }
 
   get livery(): number {
@@ -2041,7 +2767,7 @@ export class CarModel {
     this.headlightSpot.intensity = intactHeadlights === 2 ? full : intactHeadlights === 1 ? half : 0;
   }
 
-  /** Instant zero-allocation, zero-recompile livery switch across all 5 Cyberpunk 2077 palettes. */
+  /** Instant zero-allocation, zero-recompile livery switch across all 6 Cyberpunk 2077 palettes. */
   setLivery(id: number): void {
     const n = CAR_LIVERIES.length;
     const idx = ((Math.floor(id) % n) + n) % n;
@@ -2071,6 +2797,8 @@ export class CarModel {
     const { rubber, alloy, caliper: caliperMat } = this.wheelMaterials;
     const h = width / 2;
     const isUrus = this.carId === 'urus';
+    const isCybercab = this.carId === 'cybercab';
+    const barrelU = isCybercab ? 0.12 : 0.2;
     // Lathe runs around Y; rotate so the axle is X.
     const lathe = (pts: Point[]) => new THREE.LatheGeometry(pts.map(([x, y]) => new THREE.Vector2(x, y)), 56).rotateZ(-Math.PI / 2);
     const mesh = (geo: THREE.BufferGeometry, mat: THREE.Material, parent: THREE.Object3D) => {
@@ -2082,8 +2810,8 @@ export class CarModel {
 
     // Tire profile
     mesh(lathe([[rim, -h * 0.9], [r * 0.86, -h * 1.03], [r * 0.96, -h * 0.95], [r, -h * 0.76], [r, h * 0.76], [r * 0.96, h * 0.95], [r * 0.86, h * 1.03], [rim, h * 0.9]]), rubber, spin);
-    // Matte carbon rim barrel (UV locked in left half of atlas -> 0 glow)
-    mesh(setConstantUV(lathe([[rim, -h * 0.9], [rim * 0.925, -h * 0.7], [rim * 0.925, h * 0.7], [rim, h * 0.92]]), 0.2, 0.5), alloy, spin);
+    // Matte carbon rim barrel (UV locked in non-glowing left slice of atlas -> 0 glow)
+    mesh(setConstantUV(lathe([[rim, -h * 0.9], [rim * 0.925, -h * 0.7], [rim * 0.925, h * 0.7], [rim, h * 0.92]]), barrelU, 0.5), alloy, spin);
 
     // Glowing cyber outer LED rim ring (UV in right half of alloy atlas -> 0 extra draw calls!)
     const lipOut = side * h * 0.94;
@@ -2100,13 +2828,48 @@ export class CarModel {
     }
     mesh(cyberRimRing, alloy, spin);
 
-    const addStrut = (from: THREE.Vector3, to: THREE.Vector3, thickX: number, thickW: number) => {
-      const spoke = mesh(setConstantUV(new THREE.BoxGeometry(thickX, from.distanceTo(to), thickW), 0.2, 0.5), alloy, spin);
+    const addStrut = (from: THREE.Vector3, to: THREE.Vector3, thickX: number, thickW: number, uvU = barrelU) => {
+      const spoke = mesh(setConstantUV(new THREE.BoxGeometry(thickX, from.distanceTo(to), thickW), uvU, 0.5), alloy, spin);
       spoke.position.copy(from).add(to).multiplyScalar(0.5);
       spoke.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), to.clone().sub(from).normalize());
     };
 
-    if (isUrus) {
+    if (isCybercab) {
+      // Iconic Tesla Cybercab Flush Closed Brushed Titanium-Gold Aero-Disc Cover + Dual Concentric VTOL LED Thruster Rings!
+      const discX = side * h * 0.89;
+      const aeroDisc = lathe([
+        [0.042, discX + side * 0.018],
+        [rim * 0.38, discX + side * 0.015],
+        [rim * 0.76, discX + side * 0.007],
+        [rim * 0.925, discX - side * 0.004],
+        [rim * 0.925, discX - side * 0.024],
+        [0.042, discX - side * 0.018],
+      ]);
+      mesh(setConstantUV(aeroDisc, 0.38, 0.5), alloy, spin);
+
+      // Inner concentric glowing VTOL thruster stator ring (doubles as blazing hover pod core when folded 90 deg!)
+      const innerRing = lathe([
+        [rim * 0.42, discX + side * 0.010],
+        [rim * 0.42, discX + side * 0.022],
+        [rim * 0.52, discX + side * 0.020],
+        [rim * 0.52, discX + side * 0.010],
+      ]);
+      const innerUv = innerRing.attributes.uv;
+      for (let i = 0; i < innerUv.count; i++) innerUv.setXY(i, 0.60 + 0.36 * innerUv.getX(i), 0.5);
+      mesh(innerRing, alloy, spin);
+
+      // 6 sleek radial sculpted aero turbine vanes (crisp spin & hover-turbine readability!)
+      const at3 = (x: number, radius: number, angle: number) =>
+        new THREE.Vector3(x, Math.cos(angle) * radius, Math.sin(angle) * radius);
+      for (let i = 0; i < 6; i++) {
+        const ang = (i / 6) * Math.PI * 2;
+        addStrut(at3(discX + side * 0.018, rim * 0.14, ang), at3(discX + side * 0.008, rim * 0.90, ang + 0.16), 0.012, 0.018, 0.12);
+      }
+
+      // Recessed dark metallic center thruster hub cap
+      const cap = mesh(setConstantUV(new THREE.CylinderGeometry(0.056, 0.064, 0.026, 20).rotateZ(-side * Math.PI / 2), 0.12, 0.5), alloy, spin);
+      cap.position.x = discX + side * 0.016;
+    } else if (isUrus) {
       // Massive 23" Deep-Concave Angular Lamborghini Y-Spoke Turbine Wheels!
       const xHub = side * h * 0.54;
       const xFork = side * h * 0.69;
@@ -2156,11 +2919,28 @@ export class CarModel {
   /** Zero-allocation per-frame vehicle visual update. */
   update(brake: number, dt = 0) {
     const { car, wheels, brakeRotorMats } = this;
+    const flightBlend = clamp(car.flightBlend, 0, 1);
+    const flightThrust = clamp(car.flightThrust, 0, 1);
+    const fold = this.hasFoldingWheels ? smoothstep(0, 1, flightBlend) : 0;
+    const foldAngle = (Math.PI * 0.5) * fold;
+    this._wheelFoldRad = foldAngle;
+
+    const safeDt = dt > 0 ? Math.min(dt, 0.1) : 0;
+    if (safeDt > 0 && flightBlend > 0.01) {
+      this.hoverSpinPhase = (this.hoverSpinPhase + safeDt * (7.5 + 14 * flightThrust + (car.boosting ? 8 : 0))) % 62.83185;
+    }
+
     this.root.position.copy(car.position);
     this.root.quaternion.copy(car.orientation);
     const carWheels = car.wheels;
     const dmgWheels = car.damage.wheels;
     const brakeHeat = car.brakeHeat;
+
+    const showVtol = flightBlend >= 0.02;
+    const thrustScale = showVtol ? flightBlend * (0.55 + 0.65 * flightThrust) * (car.boosting ? 1.22 : 1.0) : 0;
+    const tiltX = showVtol ? clamp(car.acceleration.z * 0.016, -0.26, 0.26) : 0;
+    const tiltZ = showVtol ? clamp(-car.acceleration.x * 0.014, -0.22, 0.22) : 0;
+    const vtolPulse = showVtol ? 0.5 + 0.5 * Math.sin(this.underglowPhase * 34) : 0;
 
     for (let i = 0; i < carWheels.length; i++) {
       const w = carWheels[i];
@@ -2174,8 +2954,51 @@ export class CarModel {
         tyre.geometry.setDrawRange(0, Math.ceil(dw.carcass * 14) * (all / 14));
       }
       car.hubPosition(w, hub.position);
-      hub.rotation.set(0, w.steerAngle, -w.side * w.camber, 'YXZ');
-      if (!dw.lost) spin.rotation.set(w.spinAngle, 0, 0);
+      if (fold > 0.001) {
+        // Articulated Back-to-the-Future / Blade-Runner hover-wheel cantilever shift clears the arch cleanly!
+        hub.position.x += w.side * 0.145 * fold;
+        hub.position.y -= 0.075 * fold;
+      }
+      hub.rotation.set(0, w.steerAngle * (1 - fold), -w.side * (w.camber * (1 - fold) + foldAngle), 'YXZ');
+      if (!dw.lost) {
+        const spinX = fold > 0.001 ? w.spinAngle * (1 - fold) + this.hoverSpinPhase * fold : w.spinAngle;
+        spin.rotation.set(spinX, 0, 0);
+      }
+
+      // Batched downward VTOL plasma thruster pod under every wheel (Cybercab, Alpine & Urus!)
+      if (showVtol) {
+        const f1 = 0.86 + 0.14 * Math.sin(this.underglowPhase * 42 + i * 1.73);
+        const f2 = 0.90 + 0.10 * Math.cos(this.underglowPhase * 61 + i * 2.41);
+        const flicker = f1 * f2;
+        const tire = w.axle.tire;
+        const nozzleY = this.hasFoldingWheels
+          ? hub.position.y - tire.width * (0.44 * fold + 0.72 * (1 - fold))
+          : hub.position.y - tire.radius * 0.74;
+        const nozzleX = this.hasFoldingWheels ? hub.position.x : hub.position.x * 0.94;
+        this.vtolPos.set(nozzleX, nozzleY, hub.position.z);
+        this.vtolEuler.set(tiltX, this.hoverSpinPhase * 0.65 + i * 1.57, tiltZ, 'YXZ');
+        this.vtolQuat.setFromEuler(this.vtolEuler);
+
+        const radBase = (tire.radius / 0.34) * (0.68 + 0.18 * thrustScale);
+        const jetLen = (0.44 + 0.44 * thrustScale) * flicker;
+        this.vtolScl.set(radBase, jetLen, radBase);
+        this.vtolMat4.compose(this.vtolPos, this.vtolQuat, this.vtolScl);
+        this.vtolThrusters.setMatrixAt(i, this.vtolMat4);
+
+        const bright = clamp(0.46 + 0.48 * thrustScale, 0.32, 0.96) * flicker;
+        if (car.boosting) {
+          // Hyper translucent electric-cyan <-> neon violet-magenta overdrive VTOL plasma
+          const m = vtolPulse * 0.45;
+          this.vtolCol.setRGB((0.26 + 0.48 * m) * bright, (0.76 - 0.42 * m) * bright, 1.05 * bright);
+        } else if (this.liveryId === 5) {
+          // Sleek electric-cyan Mach-diamond VTOL plasma under Cybercab Gold folded hover wheels
+          this.vtolCol.setRGB((0.04 + 0.10 * flightThrust) * bright, (0.78 + 0.10 * flightThrust) * bright, 1.04 * bright);
+        } else {
+          // Classic Blade-Runner translucent electric-cyan VTOL plasma thruster
+          this.vtolCol.setRGB(0.04 * bright, 0.78 * bright, 1.04 * bright);
+        }
+        this.vtolThrusters.setColorAt(i, this.vtolCol);
+      }
 
       // Glowing red-hot ventilated brake disc driven live by `car.brakeHeat[i]`
       const rotorMat = brakeRotorMats[i];
@@ -2188,6 +3011,14 @@ export class CarModel {
       } else if (rotorMat.emissiveIntensity !== 0) {
         rotorMat.emissiveIntensity = 0;
       }
+    }
+
+    if (showVtol) {
+      this.vtolThrusters.visible = true;
+      this.vtolThrusters.instanceMatrix.needsUpdate = true;
+      this.vtolThrusters.instanceColor!.needsUpdate = true;
+    } else if (this.vtolThrusters.visible) {
+      this.vtolThrusters.visible = false;
     }
 
     if (this.deformer.update()) this.breakParts();
@@ -2224,16 +3055,28 @@ export class CarModel {
 
   private updateUnderglow(brake: number, dt: number) {
     const { car } = this;
-    const g = car.ground.sample(car.position.x, car.position.z, this.groundSample);
+    const flightBlend = clamp(car.flightBlend, 0, 1);
+    const flightThrust = clamp(car.flightThrust, 0, 1);
+    if (dt > 0) this.underglowPhase = (this.underglowPhase + dt) % 62.83185;
+
+    const gnd = car.ground as typeof car.ground & GroundWithSampleAt;
+    const g = gnd.sampleAt
+      ? gnd.sampleAt(car.position.x, car.position.y, car.position.z, this.groundSample)
+      : car.ground.sample(car.position.x, car.position.z, this.groundSample);
     const clearance = (car.position.y - g.height) * g.normal.y;
     this.carUp.set(0, 1, 0).applyQuaternion(car.orientation);
     const upright = smoothstep(0.15, 0.55, this.carUp.dot(g.normal));
-    const airFade = clamp(1 - Math.max(0, clearance - car.spec.cgHeight - 0.08) / 1.25, 0, 1);
+    const altAboveRide = Math.max(0, clearance - car.spec.cgHeight);
+    const groundAirFade = clamp(1 - Math.max(0, altAboveRide - 0.08) / 1.25, 0, 1);
+    // In Flight Mode, antigrav underglow illuminates the wet avenue / rooftop brightly at low hover,
+    // then fades cleanly out above 10 m so zero fake glow floats in mid-air!
+    const flightAirFade = flightBlend > 0.01 ? smoothstep(13.5, 1.5, altAboveRide) * flightBlend : 0;
+    const airFade = Math.max(groundAirFade, flightAirFade);
     const fade = upright * airFade;
     this.underglow.visible = fade > 0.01;
     if (!this.underglow.visible) return;
 
-    // Smooth real-time color response (cruise cyan -> drift hot magenta -> nitro yellow/hyper-cyan overdrive + brake rear crimson)
+    // Smooth real-time color response (cruise cyan -> drift hot magenta -> flight cyan/gold antigrav -> nitro overdrive + brake rear crimson)
     const rate = dt > 0 ? 1 - Math.exp(-dt * 9.5) : 1;
     const targetDrift = clamp(car.driftIntensity ?? 0, 0, 1);
     const targetBoost = car.boosting ? 1 : 0;
@@ -2241,10 +3084,11 @@ export class CarModel {
     this.underglowDrift += (targetDrift - this.underglowDrift) * rate;
     this.underglowBoost += (targetBoost - this.underglowBoost) * rate;
     this.underglowBrake += (targetBrake - this.underglowBrake) * rate;
-    if (dt > 0) this.underglowPhase = (this.underglowPhase + dt) % 62.83185;
+    this.underglowFlight += (flightBlend - this.underglowFlight) * rate;
 
     const d = this.underglowDrift;
     const b = this.underglowBoost;
+    const f = this.underglowFlight;
     const pulse = 0.5 + 0.5 * Math.sin(this.underglowPhase * 22);
 
     // Base Cruise Electric Cyan (#00e5ff) -> Drift Hot Neon Magenta (#ff1e8a)
@@ -2255,6 +3099,25 @@ export class CarModel {
     let edgeR = 0.78 + (1.0 - 0.78) * d;
     let edgeG = 0.14 + (0.06 - 0.14) * d;
     let edgeB = 0.78 + (0.42 - 0.78) * d;
+
+    // Flight Mode Antigrav Field: electric-cyan core + glowing Cybercab gold/cyan outer wash!
+    if (f > 0.005) {
+      const hoverPulse = 0.5 + 0.5 * Math.sin(this.underglowPhase * 14);
+      const flightCoreR = 0.06 + 0.24 * hoverPulse;
+      const flightCoreG = 0.95;
+      const flightCoreB = 1.0;
+
+      const flightEdgeR = 0.96;
+      const flightEdgeG = 0.76 + 0.12 * hoverPulse;
+      const flightEdgeB = 0.24 + 0.34 * (1 - hoverPulse);
+
+      coreR += (flightCoreR - coreR) * f;
+      coreG += (flightCoreG - coreG) * f;
+      coreB += (flightCoreB - coreB) * f;
+      edgeR += (flightEdgeR - edgeR) * f;
+      edgeG += (flightEdgeG - edgeG) * f;
+      edgeB += (flightEdgeB - edgeB) * f;
+    }
 
     // Nitro Boost Overdrive: flares into blazing Cyber-Yellow (#fcee0a) <-> Hyper-Cyan (#40ffff) pulse!
     if (b > 0.005) {
@@ -2278,11 +3141,11 @@ export class CarModel {
     const u = this.underglowUniforms;
     u.uCoreColor.value.setRGB(coreR, coreG, coreB);
     u.uEdgeColor.value.setRGB(edgeR, edgeG, edgeB);
-    u.uBrakePulse.value = this.underglowBrake;
+    u.uBrakePulse.value = this.underglowBrake * (1 - f * 0.75);
     const isNight = this.atmosphere === 'night';
     const baseOpacity = isNight ? UNDERGLOW_BASE_OPACITY : UNDERGLOW_BASE_OPACITY_DUSK;
-    const maxOpacity = isNight ? 1.35 : 1.20;
-    const energy = 1 + 0.12 * d + b * (0.24 + 0.08 * pulse);
+    const maxOpacity = isNight ? 1.42 : 1.24;
+    const energy = 1 + 0.12 * d + b * (0.24 + 0.08 * pulse) + f * (0.22 + 0.20 * flightThrust);
     u.uOpacity.value = Math.min(maxOpacity, baseOpacity * energy) * fade;
 
     this.invQuat.copy(car.orientation).invert();
@@ -2294,6 +3157,9 @@ export class CarModel {
     this.localFwd.crossVectors(this.localRight, this.localNormal).normalize();
     this.localBasis.makeBasis(this.localRight, this.localNormal, this.localFwd);
     this.underglow.quaternion.setFromRotationMatrix(this.localBasis);
+
+    const spread = 1 + f * clamp(altAboveRide * 0.075, 0, 0.65);
+    this.underglow.scale.set(spread, 1, spread);
 
     const groundDist = Math.max(0.08, clearance) - 0.032;
     this.underglow.position

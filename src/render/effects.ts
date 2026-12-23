@@ -352,13 +352,14 @@ class Bits {
 
 const about = (spread: number) => (Math.random() - 0.5) * spread;
 const DEBRIS_COLORS = [0x141d32, 0x101218, 0x4b778e, 0x8f9aa8].map((c) => new THREE.Color(c));
-/** Electric hot-amber, molten orange, white-hot arc, electric cyan & neon magenta sparks (linear RGB, toneMapped: false) */
+/** Electric hot-amber, molten orange, white-hot arc, electric cyan, neon magenta & Cybercab gold sparks (linear RGB, toneMapped: false) */
 const SPARK_COLORS = [
   new THREE.Color(1.0, 0.44, 0.04),
   new THREE.Color(1.0, 0.18, 0.015),
   new THREE.Color(1.0, 0.94, 0.82),
   new THREE.Color(0.02, 0.92, 1.0),
   new THREE.Color(1.0, 0.03, 0.32),
+  new THREE.Color(1.0, 0.80, 0.22),
 ];
 const Z_AXIS = new THREE.Vector3(0, 0, 1);
 
@@ -535,8 +536,10 @@ export class Debris extends Bits {
   readonly sparksMesh: THREE.InstancedMesh;
   private readonly sparkEmitter: CyberSparks;
   private landingCooldown = 0;
+  private lastSideflipCount = 0;
   private readonly tmpPos = new THREE.Vector3();
   private readonly tmpVel = new THREE.Vector3();
+  private readonly tmpOff = new THREE.Vector3();
 
   constructor(heightAt: (x: number, z: number) => number) {
     super(heightAt, new THREE.TetrahedronGeometry(1).scale(1, 0.4, 1), new THREE.MeshStandardMaterial({ roughness: 0.32, metalness: 0.35 }), 160);
@@ -552,6 +555,7 @@ export class Debris extends Bits {
   override clear() {
     super.clear();
     this.landingCooldown = 0;
+    this.lastSideflipCount = 0;
     this.sparkEmitter?.clear();
   }
 
@@ -633,13 +637,60 @@ export class Debris extends Bits {
     }
   }
 
-  /** Bare hubs and rims dragging over the road, plus stunt-ramp landing spark bursts. */
+  /** Crisp 360° radial burst of electric-cyan & brushed-gold cyber energy sparks at the start of every Sideflip! */
+  burstSideflipSparks(car: Vehicle) {
+    const count = 36;
+    const pos = this.tmpPos;
+    const vel = this.tmpVel;
+    const off = this.tmpOff;
+    for (let i = 0; i < count; i++) {
+      const ang = (i / count) * Math.PI * 2 + about(0.18);
+      const ca = Math.cos(ang);
+      const sa = Math.sin(ang);
+      const rad = 0.85 + Math.random() * 0.45;
+      off.set(ca * rad, -0.15 + Math.random() * 0.45, sa * rad * 1.45).applyQuaternion(car.orientation);
+      pos.copy(car.position).add(off);
+
+      const speedOut = 4.5 + Math.random() * 6.5;
+      vel.set(ca * speedOut, 1.4 + Math.random() * 3.8, sa * speedOut).applyQuaternion(car.orientation);
+      vel.addScaledVector(car.velocity, 0.68);
+
+      // Electric cyan (#00f0ff), Cybercab gold (#ffd666) & white-hot arc core
+      const pick = i % 5;
+      const cIdx = pick < 2 ? 3 : pick < 4 ? 5 : 2;
+      this.sparkEmitter.emit(pos, vel, 0.022 + Math.random() * 0.018, 0.34 + Math.random() * 0.42, cIdx);
+    }
+  }
+
+  /** Bare hubs and rims dragging over the road, stunt-ramp landing bursts, and Sideflip cyber energy sparks. */
   sparks(car: Vehicle, dt: number) {
     if (this.landingCooldown > 0) this.landingCooldown = Math.max(0, this.landingCooldown - dt);
     const landing = car.lastLandingImpact;
     if (landing > 3.5 && this.landingCooldown <= 0) {
       this.burstLandingSparks(car, landing);
       this.landingCooldown = 0.35;
+    }
+
+    // Emit crisp electric cyan/gold energy burst at the start of every Sideflip (`sideflipCount` increment)
+    const flipCount = car.sideflipCount;
+    if (flipCount > this.lastSideflipCount) {
+      this.lastSideflipCount = flipCount;
+      this.burstSideflipSparks(car);
+    } else if (flipCount < this.lastSideflipCount) {
+      this.lastSideflipCount = flipCount;
+    }
+
+    // Subtle trailing electric-cyan & gold cyber sparks while barrel-rolling mid-Sideflip
+    if (car.sideflipActive && dt > 0 && Math.random() < dt * 52) {
+      this.tmpOff.set(about(1.6), about(0.6), about(2.2)).applyQuaternion(car.orientation);
+      this.tmpPos.copy(car.position).add(this.tmpOff);
+      this.tmpVel.set(
+        car.velocity.x * 0.55 + about(4.2),
+        car.velocity.y * 0.45 + about(3.0),
+        car.velocity.z * 0.55 + about(4.2),
+      );
+      const cIdx = Math.random() < 0.55 ? 3 : Math.random() < 0.85 ? 5 : 2;
+      this.sparkEmitter.emit(this.tmpPos, this.tmpVel, 0.017 + Math.random() * 0.015, 0.24 + Math.random() * 0.30, cIdx);
     }
 
     const wheels = car.wheels;
@@ -1104,6 +1155,8 @@ export class NitroFlames {
   private readonly tipWorld = new THREE.Vector3();
   private readonly quat = new THREE.Quaternion();
   private readonly spinQuat = new THREE.Quaternion();
+  private readonly splayQuat = new THREE.Quaternion();
+  private readonly splayAxis = new THREE.Vector3();
   private readonly scl = new THREE.Vector3();
   private readonly mat = new THREE.Matrix4();
   private readonly col = new THREE.Color();
@@ -1167,6 +1220,12 @@ export class NitroFlames {
   update(car: Vehicle, dt: number): void {
     const boosting = car.boosting;
     const backfire = clamp(car.backfire, 0, 1);
+    const flying = car.flying;
+    const flightBlend = clamp(car.flightBlend, 0, 1);
+    const flightThrust = clamp(car.flightThrust, 0, 1);
+    const sideflipActive = car.sideflipActive;
+    const sideflipProg = clamp(car.sideflipProgress, 0, 1);
+    const flipPulse = sideflipActive ? Math.sin(sideflipProg * Math.PI) : 0;
 
     const targetNitro = boosting ? 1 : 0;
     if (dt > 0) {
@@ -1179,7 +1238,9 @@ export class NitroFlames {
 
     const popActive = backfire > 0.05;
     const nitroActive = this.nitroBlend > 0.008;
-    if (this.exhaustCount === 0 || (!nitroActive && !popActive)) {
+    const flightActive = flying || flightBlend > 0.04;
+    const flipActive = sideflipActive && flipPulse > 0.02;
+    if (this.exhaustCount === 0 || (!nitroActive && !popActive && !flightActive && !flipActive)) {
       if (this.mesh.visible) {
         this.mesh.visible = false;
         this.mesh.count = 0;
@@ -1191,11 +1252,14 @@ export class NitroFlames {
     const rpmNorm = clamp(engine.rpm / Math.max(engine.spec.redlineRpm, 1000), 0, 1.15);
     const charge = clamp(engine.charge, 0, 1);
     const safeDt = dt > 0 ? Math.min(dt, 0.1) : 0;
-    this.phase += safeDt * (46 + rpmNorm * 56 + (boosting ? 30 : 0));
+    this.phase += safeDt * (46 + rpmNorm * 56 + (boosting ? 30 : 0) + (flightActive ? 28 : 0) + (flipActive ? 42 : 0));
 
     const popStrength = popActive ? clamp((backfire - 0.05) / 0.95, 0, 1) : 0;
     const popRoot = Math.sqrt(popStrength);
     const nitro = this.nitroBlend;
+    const speedFactor = clamp(car.speed / 85, 0, 1);
+    const flightLevel = flightActive ? Math.max(flightBlend, flying ? 0.5 : 0) : 0;
+    const flightPower = flightLevel * (0.58 + 0.48 * flightThrust + 0.36 * speedFactor);
     // Scale flame radius slightly wider for quad/single setups; keep crisp inside pipe diameter
     const radiusScale = this.exhaustCount >= 4 ? 0.96 : 1.04;
 
@@ -1219,30 +1283,31 @@ export class NitroFlames {
         let b = 0;
 
         if (nitroActive) {
-          const power = nitro * (0.78 + 0.22 * charge + 0.16 * rpmNorm) * flicker;
+          // Blazing Nitro Overdrive (and extra-huge Flight Afterburner when flying + Nitro!)
+          const afterburner = 1 + flightLevel * 0.48;
+          const power = nitro * (0.78 + 0.22 * charge + 0.16 * rpmNorm) * flicker * afterburner;
           if (layer === 0) {
-            // Outer roaring hot-magenta plasma sheath (linear RGB for vivid sRGB saturation)
-            rad = (0.092 + 0.028 * f2) * radiusScale * (0.7 + 0.3 * nitro);
+            // Outer roaring hot-magenta / violet plasma sheath
+            rad = (0.092 + 0.028 * f2) * radiusScale * (0.7 + 0.3 * nitro) * (1 + flightLevel * 0.22);
             len = (1.28 + 0.68 * f1) * power;
-            r = 1.05 * nitro;
-            g = 0.022 * nitro;
-            b = 0.34 * nitro;
+            r = (1.05 - 0.35 * flightLevel) * nitro;
+            g = (0.022 + 0.12 * flightLevel) * nitro;
+            b = (0.34 + 0.72 * flightLevel) * nitro;
           } else if (layer === 1) {
             // Mid blazing electric-cyan plasma jet
-            rad = (0.062 + 0.018 * f1) * radiusScale * (0.7 + 0.3 * nitro);
+            rad = (0.062 + 0.018 * f1) * radiusScale * (0.7 + 0.3 * nitro) * (1 + flightLevel * 0.18);
             len = (0.98 + 0.50 * f2) * power;
-            r = 0.012 * nitro;
-            g = 0.84 * nitro;
-            b = 1.05 * nitro;
+            r = 0.015 * nitro;
+            g = 0.88 * nitro;
+            b = 1.08 * nitro;
           } else {
             // Inner incandescent white-cyan Mach shock core
-            rad = (0.036 + 0.011 * f2) * radiusScale;
+            rad = (0.036 + 0.011 * f2) * radiusScale * (1 + flightLevel * 0.15);
             len = (0.56 + 0.28 * f1) * power;
-            r = 0.58 * nitro;
+            r = 0.62 * nitro;
             g = 0.96 * nitro;
-            b = 1.05 * nitro;
+            b = 1.08 * nitro;
           }
-          // Add explosive backfire surge when popping on Nitro ignition / upshift
           if (popStrength > 0) {
             len += (layer === 0 ? 0.42 : layer === 1 ? 0.30 : 0.18) * popRoot;
             rad += (layer === 0 ? 0.038 : 0.020) * popRoot;
@@ -1250,7 +1315,32 @@ export class NitroFlames {
             g = Math.min(1.2, g + popStrength * (layer === 0 ? 0.24 : 0.55));
             b = Math.min(1.2, b + popStrength * (layer === 2 ? 0.50 : 0.04));
           }
-        } else {
+        } else if (flightActive) {
+          // Continuous crisp cyan-violet rear cruise plasma jets during Flight Mode!
+          const power = flightPower * flicker;
+          if (layer === 0) {
+            // Outer glowing cyber-violet plasma sheath
+            rad = (0.088 + 0.022 * f2) * radiusScale * (0.65 + 0.35 * flightLevel);
+            len = (0.96 + 0.52 * f1) * power;
+            r = 0.46 * flightLevel;
+            g = 0.14 * flightLevel;
+            b = 1.06 * flightLevel;
+          } else if (layer === 1) {
+            // Mid electric-cyan ion cruise jet
+            rad = (0.058 + 0.015 * f1) * radiusScale * (0.65 + 0.35 * flightLevel);
+            len = (0.74 + 0.38 * f2) * power;
+            r = 0.02 * flightLevel;
+            g = 0.86 * flightLevel;
+            b = 1.08 * flightLevel;
+          } else {
+            // Incandescent ice-white plasma core
+            rad = (0.034 + 0.009 * f2) * radiusScale;
+            len = (0.44 + 0.22 * f1) * power;
+            r = 0.66 * flightLevel;
+            g = 0.97 * flightLevel;
+            b = 1.08 * flightLevel;
+          }
+        } else if (popActive) {
           // Sharp explosive amber-orange / white-cyan backfire pop!
           if (layer === 0) {
             rad = (0.112 + 0.036 * f1) * radiusScale * popRoot;
@@ -1273,8 +1363,36 @@ export class NitroFlames {
           }
         }
 
+        // Dramatic radial burst flare pulse during 360° Sideflip barrel-roll!
+        if (flipActive) {
+          const burst = flipPulse * (0.78 + 0.22 * f1);
+          rad = Math.max(rad, (layer === 0 ? 0.155 : layer === 1 ? 0.105 : 0.062) * radiusScale * burst);
+          len += (layer === 0 ? 1.08 : layer === 1 ? 0.78 : 0.48) * burst;
+          if (layer === 0) {
+            r = Math.min(1.25, r + 0.95 * burst);
+            g = Math.min(1.15, g + 0.65 * burst);
+            b = Math.min(1.25, b + 0.42 * burst);
+          } else if (layer === 1) {
+            r = Math.min(1.2, r + 0.08 * burst);
+            g = Math.min(1.2, g + 0.94 * burst);
+            b = Math.min(1.25, b + 1.12 * burst);
+          } else {
+            r = Math.min(1.25, r + 0.85 * burst);
+            g = Math.min(1.25, g + 0.98 * burst);
+            b = Math.min(1.25, b + 1.12 * burst);
+          }
+        }
+
         this.spinQuat.setFromAxisAngle(Z_AXIS, roll + layer * 1.05);
         this.quat.copy(car.orientation).multiply(this.spinQuat);
+        if (flipActive && layer < 2) {
+          // Subtle radial outward thruster splay during Sideflip barrel-roll
+          const splayAng = (layer === 0 ? 0.28 : 0.15) * flipPulse;
+          const dirA = e * Math.PI + layer * 1.6 + this.phase * 0.25;
+          this.splayAxis.set(Math.cos(dirA), Math.sin(dirA), 0);
+          this.splayQuat.setFromAxisAngle(this.splayAxis, splayAng);
+          this.quat.multiply(this.splayQuat);
+        }
         this.scl.set(rad, rad, len);
         this.mat.compose(this.tipWorld, this.quat, this.scl);
         this.mesh.setMatrixAt(slot, this.mat);
@@ -1298,11 +1416,11 @@ export class NitroFlames {
 }
 
 const MAX_TRAIL_ANCHORS = 2;
-const TRAIL_SEGMENTS = 36;
+const TRAIL_SEGMENTS = 48;
 const RIBBONS_PER_ANCHOR = 2; // crossed horizontal + vertical blades -> readable from every camera angle!
-const MAX_TRAIL_AGE = 0.46;
+const MAX_TRAIL_AGE = 0.62;
 const TRAIL_SAMPLE_INTERVAL = 0.013;
-const TRAIL_SAMPLE_DIST_SQ = 0.35 * 0.35;
+const TRAIL_SAMPLE_DIST_SQ = 0.32 * 0.32;
 const TRAIL_TELEPORT_DIST_SQ = 12 * 12;
 
 /** Soft incandescent-core cross-section texture for Akira neon tail-light ribbons. */
@@ -1357,6 +1475,8 @@ export class LightTrails {
   private readonly age = new Float32Array(MAX_TRAIL_ANCHORS * TRAIL_SEGMENTS);
   private readonly sampleBoost = new Float32Array(MAX_TRAIL_ANCHORS * TRAIL_SEGMENTS);
   private readonly sampleDrift = new Float32Array(MAX_TRAIL_ANCHORS * TRAIL_SEGMENTS);
+  private readonly sampleFlight = new Float32Array(MAX_TRAIL_ANCHORS * TRAIL_SEGMENTS);
+  private readonly sampleFlip = new Float32Array(MAX_TRAIL_ANCHORS * TRAIL_SEGMENTS);
   private readonly sampleAlpha = new Float32Array(MAX_TRAIL_ANCHORS * TRAIL_SEGMENTS);
 
   private readonly posBuf: Float32Array;
@@ -1474,6 +1594,9 @@ export class LightTrails {
     const speed = car.speed;
     const boosting = car.boosting;
     const driftIntensity = clamp(car.driftIntensity, 0, 1);
+    const flightBlend = clamp(car.flightBlend, 0, 1);
+    const flying = car.flying;
+    const sideflipActive = car.sideflipActive;
 
     const boostTarget = boosting ? 1 : 0;
     if (safeDt > 0) {
@@ -1483,11 +1606,14 @@ export class LightTrails {
       this.boostSmooth = boostTarget;
     }
 
-    // Smooth activation: high speed (> ~26 m/s), high-angle drift (> 0.25), or Nitro Boost
+    // Smooth activation: high speed (> ~26 m/s), drift, Nitro Boost, VTOL Flight Mode, OR 360° Sideflip!
     const speedFactor = smoothstep(24, 46, speed);
     const driftFactor = smoothstep(0.22, 0.72, driftIntensity) * smoothstep(5, 14, speed);
     const boostFactor = this.boostSmooth * smoothstep(2, 10, speed);
-    const emitIntensity = Math.max(speedFactor * 0.80, driftFactor * 0.94, boostFactor * 1.15);
+    const flightLevel = Math.max(flightBlend, flying ? 0.6 : 0);
+    const flightFactor = smoothstep(0.12, 0.65, flightLevel) * 0.96;
+    const flipFactor = sideflipActive ? 1.32 : 0;
+    const emitIntensity = Math.max(speedFactor * 0.80, driftFactor * 0.94, boostFactor * 1.15, flightFactor, flipFactor);
 
     const activeEmit = emitIntensity > 0.015;
     let hasSamples = false;
@@ -1580,6 +1706,8 @@ export class LightTrails {
             this.age[s] = 0;
             this.sampleBoost[s] = this.boostSmooth;
             this.sampleDrift[s] = driftIntensity;
+            this.sampleFlight[s] = flightLevel;
+            this.sampleFlip[s] = sideflipActive ? 1 : 0;
             this.sampleAlpha[s] = emitIntensity;
           }
         } else {
@@ -1590,7 +1718,9 @@ export class LightTrails {
           const dz = wz - this.pz[prevSlot];
           const distSq = dx * dx + dy * dy + dz * dz;
 
-          if (this.sampleTimer >= TRAIL_SAMPLE_INTERVAL || distSq >= TRAIL_SAMPLE_DIST_SQ) {
+          const interval = sideflipActive ? 0.011 : TRAIL_SAMPLE_INTERVAL;
+          const minDistSq = sideflipActive ? 0.18 * 0.18 : TRAIL_SAMPLE_DIST_SQ;
+          if (this.sampleTimer >= interval || distSq >= minDistSq) {
             const nextH = (this.head[a] + 1) % TRAIL_SEGMENTS;
             this.head[a] = nextH;
             if (this.count[a] < TRAIL_SEGMENTS) this.count[a]++;
@@ -1605,6 +1735,8 @@ export class LightTrails {
           this.age[headSlot] = 0;
           this.sampleBoost[headSlot] = this.boostSmooth;
           this.sampleDrift[headSlot] = driftIntensity;
+          this.sampleFlight[headSlot] = flightLevel;
+          this.sampleFlip[headSlot] = sideflipActive ? 1 : 0;
           this.sampleAlpha[headSlot] = emitIntensity;
         }
       }
@@ -1655,29 +1787,52 @@ export class LightTrails {
         if (alive) {
           const ageNorm = clamp(this.age[slot] / MAX_TRAIL_AGE, 0, 1);
           const idxNorm = k / Math.max(1, c - 1);
-          const fade = Math.pow(Math.max(0, 1 - ageNorm), 1.55) * Math.pow(Math.max(0, 1 - idxNorm), 0.75);
+          const headSoft = k === 0 ? 0.28 : k === 1 ? 0.76 : 1.0;
+          const fade = headSoft * Math.pow(Math.max(0, 1 - ageNorm), 1.55) * Math.pow(Math.max(0, 1 - idxNorm), 0.75);
           const alpha = this.sampleAlpha[slot] * fade;
 
           if (alpha > 0.002) {
             const bMix = this.sampleBoost[slot];
             const dMix = smoothstep(0.25, 0.85, this.sampleDrift[slot]);
-            // Linear RGB for saturated sRGB output: Akira crimson-magenta -> drift neon magenta -> Nitro electric cyan!
-            const baseR = 1.0;
-            const baseG = 0.015 + 0.015 * dMix;
-            const baseB = 0.14 + 0.24 * dMix;
+            const fMix = this.sampleFlight[slot];
+            const flipMix = this.sampleFlip[slot];
+            // Linear RGB for saturated sRGB output: Akira crimson-magenta -> Flight cyan-violet -> Sideflip dual-helix cyan & gold-magenta -> Nitro electric cyan!
+            let r = 1.0;
+            let g = 0.015 + 0.015 * dMix;
+            let b = 0.14 + 0.24 * dMix;
+
+            if (fMix > 0.01) {
+              // Flight Mode: glowing electric cyan (anchor 0) & cyan-violet plasma wing (anchor 1)
+              const fr = a === 0 ? 0.04 : 0.34;
+              const fg = a === 0 ? 0.90 : 0.42;
+              const fb = 1.06;
+              r += (fr - r) * fMix;
+              g += (fg - g) * fMix;
+              b += (fb - b) * fMix;
+            }
+
+            if (flipMix > 0.01) {
+              // 360° Sideflip double-helix corkscrew: blazing electric-cyan strand + luminous cyber-gold/magenta strand!
+              const sr = a === 0 ? 0.08 : 1.08;
+              const sg = a === 0 ? 0.96 : 0.74;
+              const sb = a === 0 ? 1.12 : 0.24;
+              r += (sr - r) * flipMix;
+              g += (sg - g) * flipMix;
+              b += (sb - b) * flipMix;
+            }
 
             // Near-head Nitro flare gets an extra incandescent white-cyan kick
             const headKick = bMix * (1 - idxNorm) * 0.20;
-            const r = baseR + (0.012 - baseR) * bMix + headKick;
-            const g = baseG + (0.86 - baseG) * bMix + headKick * 0.4;
-            const b = baseB + (1.00 - baseB) * bMix;
+            r = r + (0.012 - r) * bMix + headKick;
+            g = g + (0.86 - g) * bMix + headKick * 0.4;
+            b = b + (1.00 - b) * bMix;
 
             cr = r * alpha;
             cg = g * alpha;
             cb = b * alpha;
 
             const taper = 0.22 + 0.78 * (1 - ageNorm);
-            const boostW = 1 + 0.38 * bMix;
+            const boostW = 1 + 0.38 * bMix + 0.32 * flipMix + 0.18 * fMix;
             halfH = 0.082 * taper * boostW;
             halfV = 0.064 * taper * boostW;
           }

@@ -5,10 +5,13 @@ import { clamp, G, RPM, smoothstep } from '../physics/util';
 import type { Vehicle } from '../physics/vehicle';
 
 const MAX_WHEEL_RAD = 5.65; // ±324° lock-to-lock around the inclined steering column
+const MAX_YOKE_RAD = 2.45; // ±140° responsive futuristic steer-by-wire Cyber-Yoke throw
 const SHIFT_LED_COUNT = 10;
 
-// Pre-cached speed & gear lookup strings for zero-allocation per-frame canvas updates
+// Pre-cached speed, altitude & percent strings for zero-allocation per-frame canvas updates
 const SPEED_STRINGS: readonly string[] = Array.from({ length: 500 }, (_, i) => String(i));
+const ALT_STRINGS: readonly string[] = Array.from({ length: 400 }, (_, i) => `ALT ${String(i).padStart(3, '0')}m`);
+const PCT_STRINGS: readonly string[] = Array.from({ length: 101 }, (_, i) => `${i}%`);
 const GEAR_STRINGS: Record<number, string> = {
   [-1]: 'R',
   0: 'N',
@@ -25,6 +28,7 @@ const GEAR_STRINGS: Record<number, string> = {
 export interface CockpitLayout {
   readonly carId: CarId;
   readonly isUrus: boolean;
+  readonly isCybercab: boolean;
   /** Driver-eye position in road-level shell coordinates (`y = 0` on road). */
   readonly eyeShell: readonly [number, number, number];
   /** Steering wheel hub center in shell coordinates. */
@@ -66,6 +70,7 @@ export interface CockpitLayout {
 const ALPINE_LAYOUT: CockpitLayout = {
   carId: 'alpine',
   isUrus: false,
+  isCybercab: false,
   eyeShell: [0.28, 1.11, 0.08],
   wheelCenter: [0.28, 0.858, 0.565],
   wheelRake: 0.34,
@@ -100,6 +105,7 @@ const ALPINE_LAYOUT: CockpitLayout = {
 const URUS_LAYOUT: CockpitLayout = {
   carId: 'urus',
   isUrus: true,
+  isCybercab: false,
   eyeShell: [0.35, 1.445, 0.10],
   wheelCenter: [0.35, 1.180, 0.605],
   wheelRake: 0.34,
@@ -131,8 +137,45 @@ const URUS_LAYOUT: CockpitLayout = {
   carTag: 'URUS-2077',
 };
 
+const CYBERCAB_LAYOUT: CockpitLayout = {
+  carId: 'cybercab',
+  isUrus: false,
+  isCybercab: true,
+  eyeShell: [0.30, 1.195, 0.08],
+  wheelCenter: [0.30, 0.922, 0.56],
+  wheelRake: 0.34,
+  wheelRadius: 0.148,
+  wheelFlatY: -0.102,
+  wheelTubeR: 0.0155,
+  clusterPos: [0.30, 0.946, 0.85],
+  clusterWidth: 0.215,
+  clusterHeight: 0.068,
+  clusterTiltX: 0.24,
+  centerScreenPos: [-0.065, 0.978, 0.80],
+  centerScreenWidth: 0.365,
+  centerScreenHeight: 0.184,
+  centerScreenRot: [0.16, -0.34],
+  hudPos: [0.30, 1.115, 0.92],
+  hudWidth: 0.22,
+  hudHeight: 0.080,
+  halfWidth: 0.82,
+  dashTopY: 0.955,
+  dashFrontZ: 1.08,
+  dashRearZ: 0.70,
+  binnacleTopY: 0.992,
+  roofHeaderY: 1.385,
+  roofHeaderZ: 0.50,
+  mirrorY: 1.354,
+  mirrorZ: 0.53,
+  defaultAccentHex: 0x00f0ff,
+  topMarkerHex: 0xffd666,
+  carTag: 'CYBERCAB-2077',
+};
+
 export function getCockpitLayout(carId: CarId): CockpitLayout {
-  return carId === 'urus' ? URUS_LAYOUT : ALPINE_LAYOUT;
+  if (carId === 'urus') return URUS_LAYOUT;
+  if (carId === 'cybercab') return CYBERCAB_LAYOUT;
+  return ALPINE_LAYOUT;
 }
 
 // ---------------------------------------------------------------------------
@@ -415,13 +458,69 @@ function createBinnacleArch(
   return mergeParts(parts, false);
 }
 
-/** Build the glowing 12-o'clock marker + center hub emblem + 10 dynamic F1 shift-light LED jewels in ONE mesh. */
+/** Build the glowing 12-o'clock marker + center hub emblem + 10 dynamic F1 shift-light / VTOL flight LED jewels in ONE mesh. */
 function createWheelEmissiveAssembly(layout: CockpitLayout): {
   geometry: THREE.BufferGeometry;
   ledRanges: { start: number; count: number }[];
 } {
   const parts: THREE.BufferGeometry[] = [];
-  const { wheelRadius: R, wheelFlatY: flatY, wheelTubeR: tR, isUrus, topMarkerHex } = layout;
+  const { wheelRadius: R, wheelFlatY: flatY, wheelTubeR: tR, isUrus, isCybercab, topMarkerHex } = layout;
+
+  if (isCybercab) {
+    // 1. Sleek glowing gold/cyan lower Cyber-Yoke accent bar & horn tip markers
+    const lowerBar = createTubePath(
+      [
+        [0.095, flatY + 0.004, -tR * 0.92],
+        [0.045, flatY - 0.002, -tR * 0.96],
+        [0, flatY - 0.003, -tR * 0.98],
+        [-0.045, flatY - 0.002, -tR * 0.96],
+        [-0.095, flatY + 0.004, -tR * 0.92],
+      ],
+      0.0036,
+      0.0036,
+      6,
+    );
+    paintVertexHex(lowerBar, 0x00f0ff);
+    parts.push(lowerBar);
+
+    for (const s of [-1, 1]) {
+      const tipAccent = boxAt(0.016, 0.0045, 0.005, s * 0.140, 0.062, -tR * 0.85, 0, 0, s * 0.25);
+      paintVertexHex(tipAccent, topMarkerHex);
+      parts.push(tipAccent);
+    }
+
+    // 2. Center Cyber-Yoke brushed-gold delta chevron emblem on hub face
+    const hubFaceZ = -0.024;
+    const barTop = boxAt(0.032, 0.0042, 0.003, 0, 0.011, hubFaceZ);
+    const stem = boxAt(0.0052, 0.024, 0.003, 0, -0.003, hubFaceZ);
+    const wingL = boxAt(0.015, 0.0032, 0.003, 0.010, 0.005, hubFaceZ, 0, 0, -0.35);
+    const wingR = boxAt(0.015, 0.0032, 0.003, -0.010, 0.005, hubFaceZ, 0, 0, 0.35);
+    for (const p of [barTop, stem, wingL, wingR]) {
+      paintVertexHex(p, 0xffd666);
+      parts.push(p);
+    }
+
+    // 3. 10 dynamic VTOL Flight / Speed LED jewels across the upper chamfer brow of the Cyber-Yoke hub
+    let vertexCursor = 0;
+    for (const p of parts) vertexCursor += p.attributes.position.count;
+    const ledRanges: { start: number; count: number }[] = [];
+    for (let i = 0; i < SHIFT_LED_COUNT; i++) {
+      const t = i / (SHIFT_LED_COUNT - 1);
+      const lx = (0.5 - t) * 0.104; // +0.052 (driver left) .. -0.052 (driver right)
+      const ly = 0.033 - Math.abs(t - 0.5) * 0.006;
+      const led = new THREE.BoxGeometry(0.0082, 0.0046, 0.005);
+      led.translate(lx, ly, -0.024);
+      paintVertexColor(led, 0.05, 0.08, 0.12);
+      const vCount = led.attributes.position.count;
+      ledRanges.push({ start: vertexCursor, count: vCount });
+      vertexCursor += vCount;
+      parts.push(led);
+    }
+
+    const geometry = mergeParts(parts, true);
+    (geometry.attributes.color as THREE.BufferAttribute).setUsage(THREE.DynamicDrawUsage);
+    return { geometry, ledRanges };
+  }
 
   // 1. Glowing 12-o'clock racing top marker stripe hugging the rim
   const markerPts: [number, number, number][] = [];
@@ -494,10 +593,64 @@ function createWheelEmissiveAssembly(layout: CockpitLayout): {
   return { geometry, ledRanges };
 }
 
-/** Build the sculpted steering wheel grip + spokes + hub (vertex-colored for alcantara + titanium contrast). */
+/** Build the sculpted steering wheel / Cyber-Yoke grip + spokes + hub (vertex-colored for alcantara + titanium/gold contrast). */
 function createSteeringWheelGrip(layout: CockpitLayout): THREE.BufferGeometry {
-  const { wheelRadius: R, wheelFlatY: flatY, wheelTubeR: tR, isUrus } = layout;
+  const { wheelRadius: R, wheelFlatY: flatY, wheelTubeR: tR, isUrus, isCybercab } = layout;
   const parts: THREE.BufferGeometry[] = [];
+
+  if (isCybercab) {
+    // Sleek futuristic open-top flat-bottom Tesla Cyber-Yoke (zero gauge/windshield obstruction!)
+    const yokeRim = createTubePath(
+      [
+        [0.136, 0.066, 0.002],
+        [0.149, 0.042, -0.002],
+        [0.153, 0.006, -0.004],
+        [0.148, -0.040, -0.002],
+        [0.126, -0.084, 0.0],
+        [0.084, flatY + 0.002, 0.0],
+        [0.0, flatY, 0.0],
+        [-0.084, flatY + 0.002, 0.0],
+        [-0.126, -0.084, 0.0],
+        [-0.148, -0.040, -0.002],
+        [-0.153, 0.006, -0.004],
+        [-0.149, 0.042, -0.002],
+        [-0.136, 0.066, 0.002],
+      ],
+      tR * 1.05,
+      tR * 0.96,
+      10,
+    );
+    paintVertexColor(yokeRim, 0.13, 0.15, 0.20);
+    parts.push(yokeRim);
+
+    // Sculpted chamfered matte-obsidian trapezoidal yoke center boss
+    const boss = boxAt(0.118, 0.072, 0.038, 0, -0.002, 0.002);
+    paintVertexColor(boss, 0.11, 0.13, 0.18);
+    parts.push(boss);
+
+    // Brushed metallic Champagne-Gold center bezel brow & horizontal yoke wing spokes
+    const brow = boxAt(0.122, 0.011, 0.042, 0, 0.036, 0.001);
+    paintVertexColor(brow, 0.78, 0.67, 0.42);
+    parts.push(brow);
+
+    for (const s of [-1, 1]) {
+      const spoke = boxAt(0.095, 0.024, 0.014, s * 0.096, -0.008, 0.003, 0, 0, s * -0.08);
+      paintVertexColor(spoke, 0.78, 0.67, 0.42);
+      parts.push(spoke);
+
+      // Matte-black capacitive thumb scroll wheel pod
+      const pod = boxAt(0.026, 0.028, 0.018, s * 0.082, -0.006, -0.004, 0, 0, s * -0.08);
+      paintVertexColor(pod, 0.08, 0.10, 0.15);
+      parts.push(pod);
+
+      // Lower chamfered gold bridge strut into flat bottom bar
+      const strut = boxAt(0.016, 0.062, 0.014, s * 0.034, -0.068, 0.002, 0, 0, s * 0.18);
+      paintVertexColor(strut, 0.76, 0.65, 0.40);
+      parts.push(strut);
+    }
+
+    return mergeParts(parts, true);
+  }
 
   // Perforated dark alcantara/carbon grip rim
   const rim = createSteeringRim(R, flatY, tR, isUrus, 44, 10);
@@ -541,14 +694,14 @@ function createSteeringWheelGrip(layout: CockpitLayout): THREE.BufferGeometry {
   return mergeParts(parts, true);
 }
 
-/** Build rocker-style twin metallic shift paddles (1 draw call, pivots smoothly left/right on shifts!). */
+/** Build rocker-style twin metallic shift / flight-trim paddles (1 draw call, pivots smoothly left/right on shifts!). */
 function createShiftPaddles(layout: CockpitLayout): THREE.BufferGeometry {
-  const { isUrus } = layout;
+  const { isUrus, isCybercab } = layout;
   const parts: THREE.BufferGeometry[] = [];
-  const pH = isUrus ? 0.098 : 0.082;
-  const pW = isUrus ? 0.030 : 0.024;
-  const px = isUrus ? 0.104 : 0.096;
-  const py = 0.022;
+  const pH = isUrus ? 0.098 : isCybercab ? 0.068 : 0.082;
+  const pW = isUrus ? 0.030 : isCybercab ? 0.022 : 0.024;
+  const px = isUrus ? 0.104 : isCybercab ? 0.092 : 0.096;
+  const py = isCybercab ? 0.002 : 0.022;
   const pz = 0.032; // cleanly behind steering wheel spokes
 
   for (const s of [-1, 1]) {
@@ -572,6 +725,7 @@ function placeLocal(geo: THREE.BufferGeometry, x: number, y: number, z: number, 
 function buildCabinCarbonShell(layout: CockpitLayout): THREE.BufferGeometry {
   const {
     isUrus,
+    isCybercab,
     halfWidth: W,
     dashTopY,
     dashFrontZ,
@@ -587,47 +741,67 @@ function buildCabinCarbonShell(layout: CockpitLayout): THREE.BufferGeometry {
   } = layout;
 
   const parts: THREE.BufferGeometry[] = [];
-  const dashBackStartZ = cz + 0.036; // strictly behind both 3D display planes!
+  const dashBackStartZ = isCybercab ? Math.max(cz + 0.045, sz + 0.092) : cz + 0.036; // strictly behind all 3D display planes!
   const topDeckDepth = Math.max(0.08, dashFrontZ - dashBackStartZ);
   const topDeckMidZ = (dashFrontZ + dashBackStartZ) * 0.5;
   const fullDepth = dashFrontZ - dashRearZ;
   const fullMidZ = (dashFrontZ + dashRearZ) * 0.5;
-
-  // 1. Wrap-around Upper Dashboard Deck (3 non-overlapping zones so cluster & center screen are 100% unobstructed!)
-  // (a) Forward cowl shelf behind screens running cleanly to the windshield base
-  parts.push(boxAt(W * 1.96, 0.044, topDeckDepth, 0, dashTopY - 0.022, topDeckMidZ, 0.06));
-  // (b) Left outer driver-side dash shoulder (outside cluster binnacle)
-  const leftEdgeIn = cx + layout.clusterWidth * 0.54;
-  const leftSpan = Math.max(0.08, W - leftEdgeIn);
-  parts.push(boxAt(leftSpan, 0.055, fullDepth, leftEdgeIn + leftSpan * 0.5, dashTopY - 0.028, fullMidZ, 0.05));
-  // (c) Right passenger-side dash wing (to the right of center screen)
-  const rightEdgeIn = sx - layout.centerScreenWidth * 0.56;
-  const rightSpan = Math.max(0.12, W + rightEdgeIn);
-  parts.push(boxAt(rightSpan, 0.055, fullDepth, -W + rightSpan * 0.5, dashTopY - 0.028, fullMidZ, 0.05));
-  // (d) Lower knee-bolster dashboard fascia strictly BELOW both screens
   const screenBottomY = Math.min(cy - layout.clusterHeight * 0.5, sy - layout.centerScreenHeight * 0.5) - 0.018;
-  parts.push(boxAt(W * 1.88, 0.22, fullDepth * 0.82, 0, screenBottomY - 0.11, fullMidZ + 0.02, -0.08));
 
-  // Dark cowl bulkhead & footwell baffle (prevents any road/light bleed underneath dash)
-  parts.push(boxAt(W * 1.86, 0.36, 0.04, 0, screenBottomY - 0.26, dashFrontZ - 0.02));
-  parts.push(boxAt(W * 1.80, 0.04, 0.90, 0, screenBottomY - 0.40, dashRearZ - 0.38));
+  if (isCybercab) {
+    // Ultra-clean futuristic Tesla Cybercab floating obsidian dash wing (100% panoramic view, 0 screen occlusion!)
+    // (a) Forward upper cowl deck running cleanly behind screens to panoramic windshield base
+    parts.push(boxAt(W * 1.96, 0.040, topDeckDepth, 0, dashTopY - 0.028, topDeckMidZ, 0.05));
+    // (b) Sleek full-width cantilevered lower dash wing strictly BELOW both screens
+    parts.push(boxAt(W * 1.94, 0.058, fullDepth * 0.90, 0, screenBottomY - 0.028, fullMidZ + 0.02, 0.02));
+    // (c) Lower knee-bolster fascia & solid footwell baffle (zero light/road bleed!)
+    parts.push(boxAt(W * 1.88, 0.22, fullDepth * 0.72, 0, screenBottomY - 0.145, fullMidZ + 0.06, -0.06));
+    parts.push(boxAt(W * 1.86, 0.36, 0.04, 0, screenBottomY - 0.28, dashFrontZ - 0.02));
+    parts.push(boxAt(W * 1.80, 0.04, 0.92, 0, screenBottomY - 0.42, dashRearZ - 0.38));
 
-  // 2. Sculpted Instrument Cluster Binnacle Cowl (curved Alpine / hexagonal Lamborghini Urus!)
-  parts.push(
-    createBinnacleArch(
-      cx,
-      screenBottomY - 0.01,
-      binnacleTopY,
-      cz - 0.065,
-      cz + 0.065,
-      layout.clusterWidth * 0.64,
-      isUrus,
-    ),
-  );
-  // Dark recessed cluster backing plate strictly behind cluster plane (+0.020 local Z)
-  const clusterBack = new THREE.BoxGeometry(layout.clusterWidth + 0.032, layout.clusterHeight + 0.028, 0.026);
-  clusterBack.translate(0, 0, 0.020);
-  parts.push(placeLocal(clusterBack, cx, cy, cz, layout.clusterTiltX, 0));
+    // Recessed minimal display backings strictly behind display planes (+Z)
+    const clusterBack = new THREE.BoxGeometry(layout.clusterWidth + 0.024, layout.clusterHeight + 0.022, 0.022);
+    clusterBack.translate(0, 0, 0.018);
+    parts.push(placeLocal(clusterBack, cx, cy, cz, layout.clusterTiltX, 0));
+
+    // Sleek cantilevered pedestal behind giant panoramic center touchscreen
+    parts.push(boxAt(0.085, 0.14, 0.075, sx + 0.015, sy - 0.095, sz + 0.055));
+  } else {
+    // 1. Wrap-around Upper Dashboard Deck (3 non-overlapping zones so cluster & center screen are 100% unobstructed!)
+    // (a) Forward cowl shelf behind screens running cleanly to the windshield base
+    parts.push(boxAt(W * 1.96, 0.044, topDeckDepth, 0, dashTopY - 0.022, topDeckMidZ, 0.06));
+    // (b) Left outer driver-side dash shoulder (outside cluster binnacle)
+    const leftEdgeIn = cx + layout.clusterWidth * 0.54;
+    const leftSpan = Math.max(0.08, W - leftEdgeIn);
+    parts.push(boxAt(leftSpan, 0.055, fullDepth, leftEdgeIn + leftSpan * 0.5, dashTopY - 0.028, fullMidZ, 0.05));
+    // (c) Right passenger-side dash wing (to the right of center screen)
+    const rightEdgeIn = sx - layout.centerScreenWidth * 0.56;
+    const rightSpan = Math.max(0.12, W + rightEdgeIn);
+    parts.push(boxAt(rightSpan, 0.055, fullDepth, -W + rightSpan * 0.5, dashTopY - 0.028, fullMidZ, 0.05));
+    // (d) Lower knee-bolster dashboard fascia strictly BELOW both screens
+    parts.push(boxAt(W * 1.88, 0.22, fullDepth * 0.82, 0, screenBottomY - 0.11, fullMidZ + 0.02, -0.08));
+
+    // Dark cowl bulkhead & footwell baffle (prevents any road/light bleed underneath dash)
+    parts.push(boxAt(W * 1.86, 0.36, 0.04, 0, screenBottomY - 0.26, dashFrontZ - 0.02));
+    parts.push(boxAt(W * 1.80, 0.04, 0.90, 0, screenBottomY - 0.40, dashRearZ - 0.38));
+
+    // 2. Sculpted Instrument Cluster Binnacle Cowl (curved Alpine / hexagonal Lamborghini Urus!)
+    parts.push(
+      createBinnacleArch(
+        cx,
+        screenBottomY - 0.01,
+        binnacleTopY,
+        cz - 0.065,
+        cz + 0.065,
+        layout.clusterWidth * 0.64,
+        isUrus,
+      ),
+    );
+    // Dark recessed cluster backing plate strictly behind cluster plane (+0.020 local Z)
+    const clusterBack = new THREE.BoxGeometry(layout.clusterWidth + 0.032, layout.clusterHeight + 0.028, 0.026);
+    clusterBack.translate(0, 0, 0.020);
+    parts.push(placeLocal(clusterBack, cx, cy, cz, layout.clusterTiltX, 0));
+  }
 
   // 3. Steering column shroud aligned cleanly along the exact wheel rake axis (sloping down-forward below cluster!)
   const colLen = Math.max(0.16, cz - wz + 0.02);
@@ -747,10 +921,11 @@ function buildCabinCarbonShell(layout: CockpitLayout): THREE.BufferGeometry {
   return mergeParts(parts, false);
 }
 
-/** Build brushed metallic gunmetal/titanium interior trims, vent rings, struts & mirror face (1 draw call). */
+/** Build brushed metallic gunmetal/titanium/gold interior trims, vent rings, struts & mirror face (1 draw call). */
 function buildCabinMetallicTrim(layout: CockpitLayout): THREE.BufferGeometry {
   const {
     isUrus,
+    isCybercab,
     halfWidth: W,
     dashTopY,
     dashRearZ,
@@ -792,33 +967,46 @@ function buildCabinMetallicTrim(layout: CockpitLayout): THREE.BufferGeometry {
   }
 
   // Twin side metallic rails framing the center bridge console
-  const railW = isUrus ? 0.145 : 0.11;
-  const railY = isUrus ? dashTopY - 0.155 : dashTopY - 0.165;
+  const railW = isUrus ? 0.145 : isCybercab ? 0.115 : 0.11;
+  const railY = isUrus ? dashTopY - 0.155 : isCybercab ? dashTopY - 0.175 : dashTopY - 0.165;
   for (const s of [-1, 1]) {
     parts.push(boxAt(0.012, 0.020, 0.84, -0.02 + s * railW, railY, dashRearZ - 0.34, 0.16));
   }
 
-  // 3. Sculpted Side Air Vent Bezels (round turbine rings on Alpine / hexagonal Lamborghini vents on Urus!)
-  for (const s of [-1, 1]) {
-    const vx = s * (W - 0.11);
-    const vy = dashTopY - 0.068;
-    const vz = dashRearZ + 0.06;
-    const vent = isUrus
-      ? new THREE.CylinderGeometry(0.036, 0.036, 0.016, 6).rotateX(Math.PI / 2).rotateZ(Math.PI / 6)
-      : new THREE.CylinderGeometry(0.032, 0.032, 0.016, 16).rotateX(Math.PI / 2);
-    vent.translate(vx, vy, vz);
-    parts.push(vent);
-  }
-
-  // Urus twin hexagonal passenger-wing vents (strictly outside centerScreen rect -> 100% unobstructed!) + ANIMA bezel
-  if (isUrus) {
-    for (const vx of [-0.29, -0.42]) {
-      const hv = new THREE.CylinderGeometry(0.030, 0.030, 0.014, 6).rotateX(Math.PI / 2).rotateZ(Math.PI / 6);
-      hv.translate(vx, dashTopY - 0.058, dashRearZ + 0.055);
-      parts.push(hv);
+  if (isCybercab) {
+    // Sweeping full-width brushed Champagne-Gold floating dash wing accent bar (strictly below screens!)
+    const wingY = Math.min(cy - layout.clusterHeight * 0.5, sy - layout.centerScreenHeight * 0.5) - 0.026;
+    parts.push(boxAt(W * 1.90, 0.014, 0.022, 0, wingY, dashRearZ + 0.02));
+    // Sculpted brushed-gold butterfly door blades
+    for (const s of [-1, 1]) {
+      parts.push(boxAt(0.014, 0.022, 0.72, s * (W - 0.028), dashTopY - 0.115, 0.24));
     }
-    // Metallic ANIMA Tamburo center toggle bezel
-    parts.push(boxAt(0.048, 0.018, 0.065, -0.02, dashTopY - 0.118, dashRearZ - 0.09, 0.22));
+  } else {
+    // 3. Sculpted Side Air Vent Bezels (round turbine rings on Alpine / hexagonal Lamborghini vents on Urus!)
+    for (const s of [-1, 1]) {
+      const vx = s * (W - 0.11);
+      const vy = dashTopY - 0.068;
+      const vz = dashRearZ + 0.06;
+      const vent = isUrus
+        ? new THREE.CylinderGeometry(0.036, 0.036, 0.016, 6).rotateX(Math.PI / 2).rotateZ(Math.PI / 6)
+        : new THREE.CylinderGeometry(0.032, 0.032, 0.016, 16).rotateX(Math.PI / 2);
+      vent.translate(vx, vy, vz);
+      parts.push(vent);
+    }
+
+    // Urus twin hexagonal passenger-wing vents (strictly outside centerScreen rect -> 100% unobstructed!) + ANIMA bezel
+    if (isUrus) {
+      for (const vx of [-0.29, -0.42]) {
+        const hv = new THREE.CylinderGeometry(0.030, 0.030, 0.014, 6).rotateX(Math.PI / 2).rotateZ(Math.PI / 6);
+        hv.translate(vx, dashTopY - 0.058, dashRearZ + 0.055);
+        parts.push(hv);
+      }
+      // Metallic ANIMA Tamburo center toggle bezel
+      parts.push(boxAt(0.048, 0.018, 0.065, -0.02, dashTopY - 0.118, dashRearZ - 0.09, 0.22));
+    }
+
+    // Subtle binnacle metallic eyebrow accent
+    parts.push(boxAt(layout.clusterWidth * 0.55, 0.004, 0.010, cx, binnacleTopY - 0.004, cz - 0.068));
   }
 
   // 4. Overhead Rearview Mirror dark metallic reflective face (facing -Z toward driver)
@@ -828,9 +1016,6 @@ function buildCabinMetallicTrim(layout: CockpitLayout): THREE.BufferGeometry {
   for (const s of [-1, 1]) {
     parts.push(boxAt(0.012, 0.014, 0.24, s * (W - 0.032), dashTopY - 0.155, 0.36));
   }
-
-  // Suppress unused variable warning for binnacleTopY by adding subtle binnacle metallic eyebrow accent
-  parts.push(boxAt(layout.clusterWidth * 0.55, 0.004, 0.010, cx, binnacleTopY - 0.004, cz - 0.068));
 
   return mergeParts(parts, false);
 }
@@ -842,51 +1027,72 @@ function buildCabinNeonTrim(layout: CockpitLayout): {
 } {
   const {
     isUrus,
+    isCybercab,
     halfWidth: W,
     dashTopY,
     dashRearZ,
     binnacleTopY,
     mirrorY,
     mirrorZ,
-    clusterPos: [cx, , cz],
+    clusterPos: [cx, cy, cz],
+    centerScreenPos: [, sy],
   } = layout;
 
   const liveryParts: THREE.BufferGeometry[] = [];
   const staticParts: THREE.BufferGeometry[] = [];
 
-  // 1. Continuous dashboard contour ambient neon light-pipes (left shoulder -> binnacle brow -> right wing, NEVER crossing screens!)
-  const zLine = dashRearZ + 0.008;
-  const yLine = dashTopY - 0.012;
-  const leftStart = cx + layout.clusterWidth * 0.56;
-  const rightEnd = layout.centerScreenPos[0] - layout.centerScreenWidth * 0.58;
-  // Driver binnacle brow contour
-  liveryParts.push(
-    createTubePath(
-      [
-        [W - 0.03, yLine - 0.006, zLine + 0.02],
-        [leftStart + 0.02, yLine, zLine],
-        [cx + layout.clusterWidth * 0.42, binnacleTopY - 0.006, cz - 0.065],
-        [cx, binnacleTopY + 0.002, cz - 0.068],
-        [cx - layout.clusterWidth * 0.42, binnacleTopY - 0.006, cz - 0.065],
-        [cx - layout.clusterWidth * 0.62, yLine + 0.008, cz - 0.02],
-      ],
-      0.0042,
-      0.0036,
-      6,
-    ),
-  );
-  // Passenger dash wing accent strip
-  liveryParts.push(
-    createTubePath(
-      [
-        [rightEnd, yLine, zLine],
-        [-(W - 0.03), yLine - 0.006, zLine + 0.02],
-      ],
-      0.0042,
-      0.0036,
-      6,
-    ),
-  );
+  if (isCybercab) {
+    // Sleek wraparound Cybercab floating dash wing ambient light-pipe strictly BELOW both screens!
+    const wingY = Math.min(cy - layout.clusterHeight * 0.5, sy - layout.centerScreenHeight * 0.5) - 0.014;
+    liveryParts.push(
+      createTubePath(
+        [
+          [W - 0.025, wingY + 0.012, dashRearZ + 0.04],
+          [W * 0.52, wingY, dashRearZ + 0.012],
+          [0, wingY - 0.004, dashRearZ + 0.008],
+          [-W * 0.52, wingY, dashRearZ + 0.012],
+          [-(W - 0.025), wingY + 0.012, dashRearZ + 0.04],
+        ],
+        0.0044,
+        0.0038,
+        6,
+      ),
+    );
+  } else {
+    // 1. Continuous dashboard contour ambient neon light-pipes (left shoulder -> binnacle brow -> right wing, NEVER crossing screens!)
+    const zLine = dashRearZ + 0.008;
+    const yLine = dashTopY - 0.012;
+    const leftStart = cx + layout.clusterWidth * 0.56;
+    const rightEnd = layout.centerScreenPos[0] - layout.centerScreenWidth * 0.58;
+    // Driver binnacle brow contour
+    liveryParts.push(
+      createTubePath(
+        [
+          [W - 0.03, yLine - 0.006, zLine + 0.02],
+          [leftStart + 0.02, yLine, zLine],
+          [cx + layout.clusterWidth * 0.42, binnacleTopY - 0.006, cz - 0.065],
+          [cx, binnacleTopY + 0.002, cz - 0.068],
+          [cx - layout.clusterWidth * 0.42, binnacleTopY - 0.006, cz - 0.065],
+          [cx - layout.clusterWidth * 0.62, yLine + 0.008, cz - 0.02],
+        ],
+        0.0042,
+        0.0036,
+        6,
+      ),
+    );
+    // Passenger dash wing accent strip
+    liveryParts.push(
+      createTubePath(
+        [
+          [rightEnd, yLine, zLine],
+          [-(W - 0.03), yLine - 0.006, zLine + 0.02],
+        ],
+        0.0042,
+        0.0036,
+        6,
+      ),
+    );
+  }
 
   // 2. Left & right door-sill ambient neon accent blades
   for (const s of [-1, 1]) {
@@ -1199,6 +1405,133 @@ function renderCenterStatic(ctx: CanvasRenderingContext2D, layout: CockpitLayout
   ctx.strokeRect(132, 102, 110, 44);
 }
 
+/** Pre-render static Cybercab minimalist behind-yoke micro-telemetry strip (512×160). */
+function renderCybercabStripStatic(ctx: CanvasRenderingContext2D): void {
+  const W = 512;
+  const H = 160;
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, '#070c16');
+  bg.addColorStop(1, '#050811');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.strokeStyle = 'rgba(201, 173, 106, 0.58)';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(6, 6, W - 12, H - 12);
+
+  // Subtle top gold micro accents
+  ctx.fillStyle = '#c9ad6a';
+  ctx.fillRect(22, 4, 58, 4);
+  ctx.fillRect(W - 80, 4, 58, 4);
+
+  ctx.textBaseline = 'middle';
+  ctx.font = '700 13px "JetBrains Mono", monospace';
+  ctx.fillStyle = '#c9ad6a';
+  ctx.textAlign = 'left';
+  ctx.fillText('PWR / THR', 24, 30);
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#00f0ff';
+  ctx.fillText('VTOL / FLT', W - 24, 30);
+
+  // Left power bar frame & right flight-energy bar frame
+  ctx.strokeStyle = 'rgba(201, 173, 106, 0.38)';
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(24, 46, 132, 22);
+  ctx.strokeStyle = 'rgba(0, 240, 255, 0.40)';
+  ctx.strokeRect(W - 156, 46, 132, 22);
+
+  ctx.textAlign = 'center';
+  ctx.font = '700 12px "JetBrains Mono", monospace';
+  ctx.fillStyle = '#8cb4c8';
+  ctx.fillText('KM/H', 256, 132);
+}
+
+/** Pre-render static Giant Center Panoramic Tesla/Cyberpunk Flight & Drive Screen (512×256). */
+function renderCybercabCenterStatic(ctx: CanvasRenderingContext2D): void {
+  const W = 512;
+  const H = 256;
+
+  // Deep obsidian cyber avionics glass backdrop
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, '#070b15');
+  bg.addColorStop(0.55, '#050810');
+  bg.addColorStop(1, '#090e1c');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // Subtle horizontal scanlines
+  ctx.fillStyle = 'rgba(0, 240, 255, 0.028)';
+  for (let y = 34; y < H - 8; y += 6) ctx.fillRect(8, y, W - 16, 1);
+
+  // Brushed Champagne-Gold & Electric-Cyan outer panoramic bezel
+  ctx.strokeStyle = 'rgba(201, 173, 106, 0.62)';
+  ctx.lineWidth = 2.5;
+  ctx.strokeRect(4, 4, W - 8, H - 8);
+
+  // Top header ribbon
+  ctx.fillStyle = 'rgba(201, 173, 106, 0.12)';
+  ctx.fillRect(6, 6, W - 12, 26);
+
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  ctx.font = '800 12px "JetBrains Mono", monospace';
+  ctx.fillStyle = '#ebd294';
+  ctx.fillText('CYBERCAB-2077 // AVIONICS', 14, 19);
+
+  // Vertical column dividers separating [Speed/FLT/N2O] | [Artificial Horizon] | [G-Radar/VTOL]
+  ctx.strokeStyle = 'rgba(0, 240, 255, 0.20)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(160, 38);
+  ctx.lineTo(160, H - 12);
+  ctx.moveTo(366, 38);
+  ctx.lineTo(366, H - 12);
+  ctx.stroke();
+
+  // Left column static bar frames (FLT Energy & NITRO)
+  ctx.textAlign = 'left';
+  ctx.font = '700 10px "JetBrains Mono", monospace';
+  ctx.fillStyle = '#00f0ff';
+  ctx.fillText('FLT ENERGY', 14, 152);
+  ctx.strokeStyle = 'rgba(0, 240, 255, 0.42)';
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(14, 162, 136, 16);
+
+  ctx.fillStyle = '#fcee0a';
+  ctx.fillText('NITRO OVRDRV', 14, 200);
+  ctx.strokeStyle = 'rgba(252, 238, 10, 0.42)';
+  ctx.strokeRect(14, 210, 136, 16);
+
+  // Right column: Circular G-Force Radar static rings (center 439, 102, radius 42)
+  const gx = 439;
+  const gy = 102;
+  ctx.textAlign = 'center';
+  ctx.font = '700 10px "JetBrains Mono", monospace';
+  ctx.fillStyle = '#9ac0d4';
+  ctx.fillText('G-FORCE RADAR', gx, 48);
+
+  ctx.strokeStyle = 'rgba(0, 240, 255, 0.28)';
+  ctx.lineWidth = 1.2;
+  for (const r of [14, 28, 42]) {
+    ctx.beginPath();
+    ctx.arc(gx, gy, r, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.beginPath();
+  ctx.moveTo(gx - 46, gy);
+  ctx.lineTo(gx + 46, gy);
+  ctx.moveTo(gx, gy - 46);
+  ctx.lineTo(gx, gy + 46);
+  ctx.stroke();
+
+  // Right bottom: VTOL Hover Pod / Wheel Mode status frame
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ebd294';
+  ctx.fillText('HOVER PODS', gx, 178);
+  ctx.strokeStyle = 'rgba(201, 173, 106, 0.40)';
+  ctx.strokeRect(378, 190, 122, 48);
+}
+
 // ---------------------------------------------------------------------------
 // Main Sculpted 3D Animated Cockpit Class (9 draw calls in 1st-person, 0 in 3rd!)
 // ---------------------------------------------------------------------------
@@ -1241,6 +1574,7 @@ export class Cockpit {
   private readonly tmpDriftColor = new THREE.Color(0xff1e8a);
   private readonly tmpBoostColor = new THREE.Color(0xfcee0a);
   private readonly tmpHyperCyan = new THREE.Color(0x40ffff);
+  private readonly tmpFlightCyan = new THREE.Color(0x00f5ff);
   private accentHexStr = '#00f0ff';
 
   private steerSmooth = 0;
@@ -1251,6 +1585,8 @@ export class Cockpit {
   private phase = 0;
   private driftSmooth = 0;
   private boostSmooth = 0;
+  private flightSmooth = 0;
+  private neonMoodActive = false;
 
   // Pre-allocated 6-point G-force trail ring buffer (zero GC!)
   private readonly gTrailX = new Float32Array(6);
@@ -1271,22 +1607,22 @@ export class Cockpit {
     this.group.name = `Cockpit_${carId}`;
     this.group.visible = false; // 0 draw calls & 0 CPU in 3rd-person!
 
-    // --- 1. Static Merged Matte-Carbon Interior Shell (1 draw call)
+    // --- 1. Static Merged Matte-Carbon / Obsidian Interior Shell (1 draw call)
     const carbonGeo = buildCabinCarbonShell(this.layout);
     const carbonMat = new THREE.MeshStandardMaterial({
-      color: 0x0b0f18,
-      roughness: 0.74,
-      metalness: 0.14,
+      color: this.layout.isCybercab ? 0x0c0f16 : 0x0b0f18,
+      roughness: this.layout.isCybercab ? 0.68 : 0.74,
+      metalness: this.layout.isCybercab ? 0.18 : 0.14,
     });
     const carbonMesh = this.makeStaticMesh(carbonGeo, carbonMat, 'CockpitCarbon');
     this.group.add(carbonMesh);
 
-    // --- 2. Static Merged Brushed Metallic Trim & Mirror Face (1 draw call)
+    // --- 2. Static Merged Brushed Metallic Trim (Champagne-Gold on Cybercab, Gunmetal/Titanium on Alpine & Urus)
     const trimGeo = buildCabinMetallicTrim(this.layout);
     const trimMat = new THREE.MeshStandardMaterial({
-      color: 0x455266,
-      roughness: 0.28,
-      metalness: 0.86,
+      color: this.layout.isCybercab ? 0xc9ad6a : 0x455266,
+      roughness: this.layout.isCybercab ? 0.25 : 0.28,
+      metalness: this.layout.isCybercab ? 0.84 : 0.86,
     });
     const trimMesh = this.makeStaticMesh(trimGeo, trimMat, 'CockpitTrim');
     this.group.add(trimMesh);
@@ -1337,19 +1673,23 @@ export class Cockpit {
 
     const paddlesGeo = createShiftPaddles(this.layout);
     const paddlesMat = new THREE.MeshStandardMaterial({
-      color: this.layout.isUrus ? 0x8594a8 : 0x76869c,
+      color: this.layout.isCybercab ? 0xbca05e : this.layout.isUrus ? 0x8594a8 : 0x76869c,
       roughness: 0.24,
       metalness: 0.9,
     });
     this.paddlesMesh = this.makeDynamicMesh(paddlesGeo, paddlesMat, 'ShiftPaddles');
     this.steeringWheel.add(this.paddlesMesh);
 
-    // --- 7. Live 512×256 Animated 3D Instrument Cluster (1 draw call)
-    const clusterStatic = makeCanvas(512, 256);
+    // --- 7. Live Animated 3D Instrument Cluster (512×256 Alpine/Urus, 512×160 Cybercab flush micro-strip, 1 draw call)
+    const clusterH = this.layout.isCybercab ? 160 : 256;
+    const clusterStatic = makeCanvas(512, clusterH);
     this.clusterStatic = clusterStatic.canvas;
-    if (clusterStatic.ctx) renderClusterStatic(clusterStatic.ctx, this.layout, this.redlineRpm, this.maxScaleRpm);
+    if (clusterStatic.ctx) {
+      if (this.layout.isCybercab) renderCybercabStripStatic(clusterStatic.ctx);
+      else renderClusterStatic(clusterStatic.ctx, this.layout, this.redlineRpm, this.maxScaleRpm);
+    }
 
-    const clusterLive = makeCanvas(512, 256);
+    const clusterLive = makeCanvas(512, clusterH);
     this.clusterCtx = clusterLive.ctx;
     if (this.clusterCtx) this.clusterCtx.drawImage(this.clusterStatic, 0, 0);
     this.clusterTex = makeDisplayTexture(clusterLive.canvas);
@@ -1368,12 +1708,17 @@ export class Cockpit {
     clusterMesh.updateMatrix();
     this.group.add(clusterMesh);
 
-    // --- 8. Live 256×160 Animated Center Console Cyber Screen (1 draw call)
-    const centerStatic = makeCanvas(256, 160);
+    // --- 8. Live Center Console Screen (512×256 Giant Panoramic Flight & Drive Screen on Cybercab, 256×160 on Alpine/Urus)
+    const centerW = this.layout.isCybercab ? 512 : 256;
+    const centerH = this.layout.isCybercab ? 256 : 160;
+    const centerStatic = makeCanvas(centerW, centerH);
     this.centerStatic = centerStatic.canvas;
-    if (centerStatic.ctx) renderCenterStatic(centerStatic.ctx, this.layout);
+    if (centerStatic.ctx) {
+      if (this.layout.isCybercab) renderCybercabCenterStatic(centerStatic.ctx);
+      else renderCenterStatic(centerStatic.ctx, this.layout);
+    }
 
-    const centerLive = makeCanvas(256, 160);
+    const centerLive = makeCanvas(centerW, centerH);
     this.centerCtx = centerLive.ctx;
     if (this.centerCtx) this.centerCtx.drawImage(this.centerStatic, 0, 0);
     this.centerTex = makeDisplayTexture(centerLive.canvas);
@@ -1469,10 +1814,17 @@ export class Cockpit {
   update(car: Vehicle, brake: number, dt: number): void {
     if (!this.group.visible || this.disposed) return;
 
+    const flying = car.flying;
+    const flightBlend = clamp(car.flightBlend, 0, 1);
+    const flightThrust = clamp(car.flightThrust, 0, 1);
+    const flightEnergy = clamp(car.flightEnergy, 0, 1);
+    const altitude = Math.max(0, car.altitude);
+    const sideflipActive = car.sideflipActive;
+
     const safeDt = dt > 0 ? Math.min(dt, 0.1) : 0;
     if (safeDt > 0) this.phase = (this.phase + safeDt) % 62.83185;
 
-    // 1. Smooth responsive steering wheel rotation around the inclined steering column
+    // 1. Smooth responsive steering wheel / Cyber-Yoke rotation around the inclined steering column
     const maxSteer = car.spec.steering.maxAngle || 0.6;
     const meanFrontSteer = (car.wheels[0].steerAngle + car.wheels[1].steerAngle) * 0.5;
     const steerNorm = clamp(meanFrontSteer / maxSteer, -1.15, 1.15);
@@ -1483,7 +1835,8 @@ export class Cockpit {
       this.steerSmooth = steerNorm;
     }
     // Right-hand rule: +steerAngle = turn LEFT (+X) => rotate top rim (+Y) toward +X => negative Z rotation!
-    this.steeringWheel.rotation.z = -this.steerSmooth * MAX_WHEEL_RAD;
+    const wheelThrow = this.layout.isCybercab ? MAX_YOKE_RAD : MAX_WHEEL_RAD;
+    this.steeringWheel.rotation.z = -this.steerSmooth * wheelThrow;
 
     // 2. Shift paddle pull-back animation (right paddle pulls back on upshift, left on downshift!)
     const gear = car.drivetrain.gear;
@@ -1504,18 +1857,43 @@ export class Cockpit {
     }
     this.paddlesMesh.rotation.y = this.paddleDir * this.paddleAnim * 0.17;
 
-    // 3. Top-rim 10-LED F1/Cyberpunk shift-light strip (cyan -> yellow -> flashing crimson!)
+    // 3. Top-rim / Cyber-Yoke 10-LED shift-light & VTOL flight-energy LED strip
     const rpm = car.drivetrain.engine.omega * RPM;
     const rpmFrac = clamp(rpm / this.redlineRpm, 0, 1.12);
     const flashOn = Math.sin(this.phase * 28) >= 0;
-    const nearLimiter = rpmFrac >= 0.94 || car.drivetrain.engine.limiting;
-    const litCount = rpmFrac <= 0.62 ? 0 : Math.min(SHIFT_LED_COUNT, Math.ceil(((rpmFrac - 0.62) / 0.34) * SHIFT_LED_COUNT));
+    const nearLimiter = !flying && (rpmFrac >= 0.94 || car.drivetrain.engine.limiting);
+    const speedFrac = clamp(car.speed / 82, 0, 1);
+    const litCount = flying
+      ? Math.round(flightEnergy * SHIFT_LED_COUNT)
+      : this.layout.isCybercab
+        ? Math.min(SHIFT_LED_COUNT, Math.ceil(Math.max(speedFrac, rpmFrac * 0.85) * SHIFT_LED_COUNT))
+        : rpmFrac <= 0.62
+          ? 0
+          : Math.min(SHIFT_LED_COUNT, Math.ceil(((rpmFrac - 0.62) / 0.34) * SHIFT_LED_COUNT));
     const ledArr = this.wheelLedAttr.array as Float32Array;
     for (let i = 0; i < SHIFT_LED_COUNT; i++) {
       let r = 0.05;
       let g = 0.07;
       let b = 0.11;
-      if (nearLimiter) {
+      if (flying) {
+        if (flightEnergy < 0.18 && flashOn) {
+          r = 1.0;
+          g = 0.16;
+          b = 0.36;
+        } else if (i < litCount) {
+          if (i < 6) {
+            // Blazing VTOL Electric Cyan
+            r = 0.04;
+            g = 0.96;
+            b = 1.0;
+          } else {
+            // Warm Cybercab Gold peak reserve
+            r = 1.0;
+            g = 0.84;
+            b = 0.32;
+          }
+        }
+      } else if (nearLimiter) {
         if (flashOn) {
           r = 1.0;
           g = 0.14;
@@ -1528,10 +1906,10 @@ export class Cockpit {
           g = 0.94;
           b = 1.0;
         } else if (i < 7) {
-          // Cyber Yellow
+          // Cyber Yellow / Gold
           r = 0.99;
-          g = 0.93;
-          b = 0.04;
+          g = 0.90;
+          b = this.layout.isCybercab ? 0.34 : 0.04;
         } else {
           // Hot Crimson
           r = 1.0;
@@ -1550,16 +1928,27 @@ export class Cockpit {
     }
     this.wheelLedAttr.needsUpdate = true;
 
-    // 4. Ambient cabin neon mood shift (active livery -> drift hot magenta -> nitro yellow/hyper-cyan pulse)
+    // 4. Ambient cabin neon mood shift (active livery -> Flight Mode bright electric-cyan pulse / drift magenta / nitro overdrive)
     const rate = safeDt > 0 ? 1 - Math.exp(-safeDt * 8.5) : 1;
     const dTarget = clamp(car.driftIntensity, 0, 1);
     const bTarget = car.boosting ? 1 : 0;
     this.driftSmooth += (dTarget - this.driftSmooth) * rate;
     this.boostSmooth += (bTarget - this.boostSmooth) * rate;
+    this.flightSmooth += (flightBlend - this.flightSmooth) * rate;
 
-    if (this.driftSmooth > 0.005 || this.boostSmooth > 0.005) {
+    if (this.driftSmooth > 0.005 || this.boostSmooth > 0.005 || this.flightSmooth > 0.005) {
+      this.neonMoodActive = true;
       const col = this.liveAccentColor.copy(this.baseAccentColor);
       if (this.driftSmooth > 0.005) col.lerp(this.tmpDriftColor, this.driftSmooth * 0.72);
+      if (this.flightSmooth > 0.005) {
+        const fPulse = 0.78 + 0.22 * Math.sin(this.phase * (10 + flightThrust * 8));
+        const fcR = this.tmpFlightCyan.r * fPulse;
+        const fcG = this.tmpFlightCyan.g * fPulse;
+        const fcB = this.tmpFlightCyan.b * fPulse;
+        col.r += (fcR - col.r) * this.flightSmooth * 0.92;
+        col.g += (fcG - col.g) * this.flightSmooth * 0.92;
+        col.b += (fcB - col.b) * this.flightSmooth * 0.92;
+      }
       if (this.boostSmooth > 0.005) {
         const pulse = 0.5 + 0.5 * Math.sin(this.phase * 20);
         const br = this.tmpBoostColor.r * (1 - pulse * 0.45) + this.tmpHyperCyan.r * (pulse * 0.45);
@@ -1570,15 +1959,42 @@ export class Cockpit {
         col.b += (bb - col.b) * this.boostSmooth * 0.85;
       }
       this.writeCabinNeonColor(col.r, col.g, col.b);
+    } else if (this.neonMoodActive) {
+      this.neonMoodActive = false;
+      this.writeCabinNeonColor(this.baseAccentColor.r, this.baseAccentColor.g, this.baseAccentColor.b);
     }
 
     // 5. Update the 3 live CanvasTexture displays (only in browser with 2D context)
-    if (this.clusterCtx) this.drawCluster(car, brake, rpm, rpmFrac, flashOn);
-    if (this.centerCtx) this.drawCenterScreen(car, safeDt, rpmFrac);
-    if (this.hudCtx) this.drawWindshieldHud(car, rpmFrac, flashOn);
+    if (this.clusterCtx) {
+      if (this.layout.isCybercab) {
+        this.drawCybercabStrip(car, brake, flying, flightEnergy, altitude, flightThrust, flashOn);
+      } else {
+        this.drawCluster(car, brake, rpm, rpmFrac, flashOn, flying, flightBlend, flightEnergy, altitude);
+      }
+    }
+    if (this.centerCtx) {
+      if (this.layout.isCybercab) {
+        this.drawCybercabCenterScreen(car, safeDt, flying, flightBlend, flightThrust, flightEnergy, altitude, sideflipActive, flashOn);
+      } else {
+        this.drawCenterScreen(car, safeDt, rpmFrac);
+      }
+    }
+    if (this.hudCtx) {
+      this.drawWindshieldHud(car, rpmFrac, flashOn, flying, flightBlend, flightEnergy, altitude, sideflipActive);
+    }
   }
 
-  private drawCluster(car: Vehicle, brake: number, rpm: number, rpmFrac: number, flashOn: boolean): void {
+  private drawCluster(
+    car: Vehicle,
+    brake: number,
+    rpm: number,
+    rpmFrac: number,
+    flashOn: boolean,
+    flying: boolean,
+    flightBlend: number,
+    flightEnergy: number,
+    altitude: number,
+  ): void {
     const ctx = this.clusterCtx!;
     const W = 512;
     const cx = 256;
@@ -1705,10 +2121,10 @@ export class Cockpit {
       ctx.fillText(`${Math.round(nitroFrac * 100)}%`, W - 22, 198);
     }
 
-    // Drive mode badge (SPORT / DRIFT / PRO)
+    // Drive mode badge (or blazing VTOL badge + compact FLT/ALT telemetry on Alpine & Urus during Flight Mode!)
     const mode = car.driveMode;
-    const modeColor = mode === 'drift' ? '#ff2a9d' : mode === 'pro' ? '#ff2a6d' : '#00f0ff';
-    ctx.fillStyle = 'rgba(10, 18, 34, 0.9)';
+    const modeColor = flying ? '#00f5ff' : mode === 'drift' ? '#ff2a9d' : mode === 'pro' ? '#ff2a6d' : '#00f0ff';
+    ctx.fillStyle = flying ? 'rgba(0, 62, 82, 0.92)' : 'rgba(10, 18, 34, 0.9)';
     ctx.fillRect(W - 118, 46, 56, 22);
     ctx.strokeStyle = modeColor;
     ctx.lineWidth = 1.5;
@@ -1716,7 +2132,35 @@ export class Cockpit {
     ctx.textAlign = 'center';
     ctx.font = '800 11px "JetBrains Mono", monospace';
     ctx.fillStyle = modeColor;
-    ctx.fillText(mode === 'drift' ? 'DRIFT' : mode === 'pro' ? 'PRO' : 'SPORT', W - 90, 58);
+    ctx.fillText(flying ? 'VTOL' : mode === 'drift' ? 'DRIFT' : mode === 'pro' ? 'PRO' : 'SPORT', W - 90, 58);
+
+    // Live compact FLT & ALT telemetry badges on Alpine & Urus clusters when flying!
+    if (flying || flightBlend > 0.05) {
+      const altInt = clamp(Math.round(altitude), 0, 399);
+      const fltPct = clamp(Math.round(flightEnergy * 100), 0, 100);
+      // ALT badge right beneath MODE box
+      ctx.fillStyle = 'rgba(6, 20, 36, 0.92)';
+      ctx.fillRect(W - 126, 74, 68, 22);
+      ctx.strokeStyle = 'rgba(0, 240, 255, 0.72)';
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(W - 126, 74, 68, 22);
+      ctx.textAlign = 'center';
+      ctx.font = '800 10px "JetBrains Mono", monospace';
+      ctx.fillStyle = '#00f5ff';
+      ctx.fillText(ALT_STRINGS[altInt], W - 92, 86);
+
+      // FLT energy badge + micro progress bar below ALT
+      ctx.fillStyle = 'rgba(6, 20, 36, 0.92)';
+      ctx.fillRect(W - 126, 102, 68, 28);
+      ctx.strokeStyle = flightEnergy < 0.2 ? '#ff2a6d' : 'rgba(255, 214, 102, 0.75)';
+      ctx.strokeRect(W - 126, 102, 68, 28);
+      ctx.fillStyle = flightEnergy < 0.2 && flashOn ? '#ff2a6d' : '#ffd666';
+      ctx.fillText(`FLT ${PCT_STRINGS[fltPct]}`, W - 92, 112);
+      ctx.fillStyle = 'rgba(0, 240, 255, 0.18)';
+      ctx.fillRect(W - 121, 121, 58, 5);
+      ctx.fillStyle = flightEnergy < 0.2 ? '#ff2a6d' : '#00f0ff';
+      ctx.fillRect(W - 121, 121, Math.round(flightEnergy * 58), 5);
+    }
 
     // 6. Bottom strip: 5 Live Warning / Assist LEDs (ABS, TC, ESC, BRK, LIM)
     const ledY = 232;
@@ -1825,66 +2269,492 @@ export class Cockpit {
     this.centerTex.needsUpdate = true;
   }
 
-  private drawWindshieldHud(car: Vehicle, rpmFrac: number, flashOn: boolean): void {
+  /** Render Cybercab's sleek minimalist behind-yoke micro-telemetry bar (512×160). */
+  private drawCybercabStrip(
+    car: Vehicle,
+    brake: number,
+    flying: boolean,
+    flightEnergy: number,
+    altitude: number,
+    flightThrust: number,
+    flashOn: boolean,
+  ): void {
+    const ctx = this.clusterCtx!;
+    const W = 512;
+    ctx.drawImage(this.clusterStatic, 0, 0);
+
+    // Center digital speed + mode chip
+    const kmh = clamp(Math.round(car.speed * 3.6), 0, 499);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '800 66px "JetBrains Mono", monospace';
+    ctx.fillStyle = car.boosting ? '#fcee0a' : flying ? '#00f5ff' : '#f4fbff';
+    ctx.fillText(SPEED_STRINGS[kmh], 256, 78);
+
+    // Top mode pill (VTOL / D / R)
+    const gearLabel = flying ? 'VTOL' : car.drivetrain.gear < 0 ? 'R' : car.drivetrain.gear === 0 ? 'N' : 'D';
+    ctx.fillStyle = flying ? '#00f5ff' : '#c9ad6a';
+    ctx.fillRect(216, 16, 80, 24);
+    ctx.font = '900 16px "JetBrains Mono", monospace';
+    ctx.fillStyle = '#060a12';
+    ctx.fillText(gearLabel, 256, 29);
+
+    // Left bar: electric drive power / VTOL thrust output
+    const pwr = flying ? clamp(0.25 + flightThrust * 0.75, 0, 1) : clamp(car.drivetrain.engine.charge, 0, 1);
+    const pwrW = Math.round(pwr * 128);
+    if (pwrW > 0) {
+      ctx.fillStyle = car.boosting ? '#fcee0a' : flying ? '#00f5ff' : '#ffd666';
+      ctx.fillRect(26, 48, pwrW, 18);
+    }
+    // Lower-left brake/regen indicator
+    const brkW = Math.round(clamp(brake, 0, 1) * 128);
+    ctx.fillStyle = 'rgba(255, 42, 109, 0.16)';
+    ctx.fillRect(24, 84, 132, 12);
+    if (brkW > 0) {
+      ctx.fillStyle = '#ff2a6d';
+      ctx.fillRect(26, 86, brkW, 8);
+    }
+    ctx.textAlign = 'left';
+    ctx.font = '700 12px "JetBrains Mono", monospace';
+    ctx.fillStyle = brake > 0.08 ? '#ff4a82' : '#7b9cb2';
+    ctx.fillText(brake > 0.08 ? 'REGEN BRK' : 'AWD EV', 24, 118);
+
+    // Right bar: live FLT energy + ALT readout
+    const fltW = Math.round(flightEnergy * 128);
+    if (fltW > 0) {
+      ctx.fillStyle = flightEnergy < 0.2 && flashOn ? '#ff2a6d' : '#00f5ff';
+      ctx.fillRect(W - 154, 48, fltW, 18);
+    }
+    const fltPct = clamp(Math.round(flightEnergy * 100), 0, 100);
+    const altInt = clamp(Math.round(altitude), 0, 399);
+    ctx.textAlign = 'right';
+    ctx.font = '800 14px "JetBrains Mono", monospace';
+    ctx.fillStyle = flying ? '#00f5ff' : '#ebd294';
+    ctx.fillText(ALT_STRINGS[altInt], W - 24, 96);
+    ctx.font = '700 12px "JetBrains Mono", monospace';
+    ctx.fillStyle = flightEnergy < 0.2 ? '#ff4a82' : '#9fefff';
+    ctx.fillText(`FLT ${PCT_STRINGS[fltPct]}`, W - 24, 120);
+
+    this.clusterTex.needsUpdate = true;
+  }
+
+  /**
+   * Render Cybercab's GIANT 512×256 Center Panoramic Tesla/Cyberpunk Flight & Drive Screen:
+   * - Crisp digital KM/H, MODE (`FLIGHT VTOL` / `DRIVE`), ALT (`ALT 084m`), FLT energy bar (`FLT 86%`)
+   * - Live Artificial Horizon pitch/roll attitude indicator (tilts, pitches & barrel-rolls dynamically!)
+   * - Live G-Force Radar with 6-point glowing trail, NITRO bar & Folding Hover-Pod telemetry
+   */
+  private drawCybercabCenterScreen(
+    car: Vehicle,
+    dt: number,
+    flying: boolean,
+    flightBlend: number,
+    flightThrust: number,
+    flightEnergy: number,
+    altitude: number,
+    sideflipActive: boolean,
+    flashOn: boolean,
+  ): void {
+    const ctx = this.centerCtx!;
+    const W = 512;
+    ctx.drawImage(this.centerStatic, 0, 0);
+
+    // Live header accent line & bold MODE pill
+    const headerCol = sideflipActive
+      ? (flashOn ? '#ff2a9d' : '#00f5ff')
+      : car.boosting
+        ? '#fcee0a'
+        : flying
+          ? '#00f5ff'
+          : '#c9ad6a';
+    ctx.fillStyle = headerCol;
+    ctx.fillRect(6, 32, W - 12, 2);
+
+    // Center-top MODE pill (`FLIGHT VTOL` / `DRIVE` / `360° FLIP`)
+    const pillX = 216;
+    ctx.fillStyle = sideflipActive ? '#ff2a9d' : flying ? '#00f5ff' : '#c9ad6a';
+    ctx.fillRect(pillX, 9, 118, 20);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '900 11px "JetBrains Mono", monospace';
+    ctx.fillStyle = '#050811';
+    ctx.fillText(sideflipActive ? '360° SIDEFLIP' : flying ? 'FLIGHT VTOL' : 'DRIVE AWD', pillX + 59, 19);
+
+    // Top-right Drive Mode badge
+    const mode = car.driveMode;
+    const modeCol = mode === 'drift' ? '#ff2a9d' : mode === 'pro' ? '#ff4a6e' : '#00f0ff';
+    ctx.textAlign = 'right';
+    ctx.font = '800 11px "JetBrains Mono", monospace';
+    ctx.fillStyle = modeCol;
+    ctx.fillText(mode === 'drift' ? 'DRIFT' : mode === 'pro' ? 'PRO' : 'SPORT', W - 14, 19);
+
+    // --- LEFT COLUMN: Digital KM/H, ALT, FLT Energy Bar & NITRO Bar ---
+    const kmh = clamp(Math.round(car.speed * 3.6), 0, 499);
+    ctx.textAlign = 'left';
+    ctx.font = '800 54px "JetBrains Mono", monospace';
+    ctx.fillStyle = car.boosting ? '#fcee0a' : flying ? '#e8fdff' : '#ffffff';
+    ctx.fillText(SPEED_STRINGS[kmh], 14, 76);
+
+    ctx.font = '700 11px "JetBrains Mono", monospace';
+    ctx.fillStyle = '#8cb4c8';
+    ctx.fillText('KM/H', 118, 88);
+
+    // Prominent ALTITUDE box (`ALT 084m`)
+    const altInt = clamp(Math.round(altitude), 0, 399);
+    ctx.fillStyle = flying ? 'rgba(0, 74, 96, 0.72)' : 'rgba(18, 24, 38, 0.85)';
+    ctx.fillRect(14, 106, 136, 30);
+    ctx.strokeStyle = flying ? '#00f5ff' : 'rgba(201, 173, 106, 0.45)';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(14, 106, 136, 30);
+    ctx.textAlign = 'center';
+    ctx.font = '800 16px "JetBrains Mono", monospace';
+    ctx.fillStyle = flying || altitude > 1.5 ? '#00f5ff' : '#ebd294';
+    ctx.fillText(ALT_STRINGS[altInt], 82, 122);
+
+    // Live FLT Energy bar (`FLT 86%`)
+    const fltPct = clamp(Math.round(flightEnergy * 100), 0, 100);
+    const fltBarW = Math.round(flightEnergy * 132);
+    if (fltBarW > 0) {
+      ctx.fillStyle = flightEnergy < 0.2 && flashOn ? '#ff2a6d' : flying ? '#00f5ff' : '#40d8ff';
+      ctx.fillRect(16, 164, fltBarW, 12);
+    }
+    ctx.textAlign = 'right';
+    ctx.font = '800 11px "JetBrains Mono", monospace';
+    ctx.fillStyle = flightEnergy < 0.2 ? '#ff4a82' : '#00f5ff';
+    ctx.fillText(PCT_STRINGS[fltPct], 150, 152);
+
+    // Live NITRO bar
+    const nitroFrac = clamp(car.nitro, 0, 1);
+    const nitroPct = clamp(Math.round(nitroFrac * 100), 0, 100);
+    const nitroBarW = Math.round(nitroFrac * 132);
+    if (nitroBarW > 0) {
+      ctx.fillStyle = car.boosting ? (flashOn ? '#fcee0a' : '#40ffff') : '#ffd666';
+      ctx.fillRect(16, 212, nitroBarW, 12);
+    }
+    ctx.fillStyle = car.boosting ? (flashOn ? '#fcee0a' : '#40ffff') : '#fcee0a';
+    ctx.fillText(car.boosting ? 'OVRDRV' : PCT_STRINGS[nitroPct], 150, 200);
+
+    // --- CENTER COLUMN: LIVE ARTIFICIAL HORIZON (Attitude Pitch & Roll Indicator!) ---
+    const hx = 263;
+    const hy = 136;
+    const hr = 82;
+
+    // Extract exact pitch & roll from car.orientation quaternion (zero allocations!)
+    const q = car.orientation;
+    const qx = q.x;
+    const qy = q.y;
+    const qz = q.z;
+    const qw = q.w;
+    const fy = clamp(2 * (qy * qz - qw * qx), -1, 1);
+    const ry = 2 * (qx * qy + qw * qz);
+    const uy = 1 - 2 * (qx * qx + qz * qz);
+    const pitch = Math.asin(fy); // + = nose up
+    const roll = Math.atan2(ry, uy); // + = right bank (left side up)
+    const pitchPx = clamp(pitch * 125, -hr * 0.92, hr * 0.92);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(hx, hy, hr, 0, Math.PI * 2);
+    ctx.clip();
+
+    // Rotate horizon opposite car roll (-roll) and shift vertically with pitch (+pitchPx)
+    ctx.translate(hx, hy);
+    ctx.rotate(-roll);
+
+    // Sky hemisphere (deep cyber night-blue -> electric horizon cyan)
+    const skyGrad = ctx.createLinearGradient(0, pitchPx - hr * 1.5, 0, pitchPx);
+    skyGrad.addColorStop(0, '#041226');
+    skyGrad.addColorStop(0.68, '#083354');
+    skyGrad.addColorStop(1, '#0c6b8e');
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(-hr * 1.6, pitchPx - hr * 2.2, hr * 3.2, hr * 2.2);
+
+    // Ground hemisphere (obsidian cyber-magenta -> dark indigo grid)
+    const gndGrad = ctx.createLinearGradient(0, pitchPx, 0, pitchPx + hr * 1.5);
+    gndGrad.addColorStop(0, '#2a1336');
+    gndGrad.addColorStop(0.45, '#130c1f');
+    gndGrad.addColorStop(1, '#07060d');
+    ctx.fillStyle = gndGrad;
+    ctx.fillRect(-hr * 1.6, pitchPx, hr * 3.2, hr * 2.2);
+
+    // Glowing electric-cyan artificial horizon line
+    ctx.strokeStyle = '#00f5ff';
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.moveTo(-hr * 1.3, pitchPx);
+    ctx.lineTo(hr * 1.3, pitchPx);
+    ctx.stroke();
+
+    // Avionics pitch ladder ticks (+20°, +10°, -10°, -20°)
+    ctx.strokeStyle = 'rgba(220, 250, 255, 0.72)';
+    ctx.lineWidth = 1.4;
+    for (const deg of [-20, -10, 10, 20]) {
+      const ly = pitchPx - (deg * Math.PI / 180) * 125;
+      const halfW = Math.abs(deg) === 10 ? 22 : 34;
+      ctx.beginPath();
+      ctx.moveTo(-halfW, ly);
+      ctx.lineTo(-8, ly);
+      ctx.moveTo(8, ly);
+      ctx.lineTo(halfW, ly);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Outer circular avionics bezel & top bank-angle tick marks
+    ctx.strokeStyle = flying ? '#00f5ff' : '#c9ad6a';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.arc(hx, hy, hr, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = 'rgba(235, 210, 148, 0.65)';
+    ctx.lineWidth = 1.5;
+    for (const aDeg of [-45, -30, -15, 0, 15, 30, 45]) {
+      const a = (-90 + aDeg) * (Math.PI / 180);
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      const rIn = aDeg === 0 ? hr - 9 : hr - 6;
+      ctx.beginPath();
+      ctx.moveTo(hx + ca * rIn, hy + sa * rIn);
+      ctx.lineTo(hx + ca * hr, hy + sa * hr);
+      ctx.stroke();
+    }
+
+    // Fixed Champagne-Gold Cybercab Center Boresight Wings (— v —)
+    ctx.strokeStyle = '#ffd666';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(hx - 34, hy);
+    ctx.lineTo(hx - 12, hy);
+    ctx.lineTo(hx - 6, hy + 7);
+    ctx.moveTo(hx + 34, hy);
+    ctx.lineTo(hx + 12, hy);
+    ctx.lineTo(hx + 6, hy + 7);
+    ctx.stroke();
+    ctx.fillStyle = '#00f5ff';
+    ctx.beginPath();
+    ctx.arc(hx, hy, 2.8, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Live numeric Pitch & Roll degrees under the Artificial Horizon
+    const pitchDeg = Math.round((pitch * 180) / Math.PI);
+    const rollDeg = Math.round((roll * 180) / Math.PI);
+    ctx.textAlign = 'center';
+    ctx.font = '700 10px "JetBrains Mono", monospace';
+    ctx.fillStyle = '#9fefff';
+    ctx.fillText(`PITCH ${pitchDeg >= 0 ? '+' : ''}${pitchDeg}°  ROLL ${rollDeg >= 0 ? '+' : ''}${rollDeg}°`, hx, 236);
+
+    // --- RIGHT COLUMN: Live G-Force Radar + Hover-Pod Status ---
+    const gx = 439;
+    const gy = 102;
+    const latG = clamp(-car.acceleration.x / G, -1.6, 1.6);
+    const lonG = clamp(car.acceleration.z / G, -1.6, 1.6);
+    const dotX = gx + (latG / 1.5) * 40;
+    const dotY = gy - (lonG / 1.5) * 40;
+
+    this.gTrailAccum += dt;
+    if (this.gTrailAccum >= 0.032 || dt === 0) {
+      this.gTrailAccum = 0;
+      this.gTrailX[this.gTrailHead] = dotX;
+      this.gTrailY[this.gTrailHead] = dotY;
+      this.gTrailHead = (this.gTrailHead + 1) % 6;
+    }
+
+    for (let i = 0; i < 6; i++) {
+      const idx = (this.gTrailHead + i) % 6;
+      const tx = this.gTrailX[idx];
+      const ty = this.gTrailY[idx];
+      if (tx === 0 && ty === 0) continue;
+      const a = ((i + 1) / 6) * 0.45;
+      ctx.fillStyle = `rgba(0, 240, 255, ${a.toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(tx, ty, 2.0 + i * 0.3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = car.boosting ? '#fcee0a' : flying ? '#00f5ff' : '#ffd666';
+    ctx.beginPath();
+    ctx.arc(dotX, dotY, 4.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(dotX, dotY, 2.0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const totalG = Math.hypot(latG, lonG);
+    ctx.textAlign = 'center';
+    ctx.font = '700 10px "JetBrains Mono", monospace';
+    ctx.fillStyle = '#d4f4ff';
+    ctx.fillText(`${totalG.toFixed(2)} G`, gx, 156);
+
+    // Folding Hover-Pod angle + live VTOL Thrust output bars
+    const foldDeg = Math.round(smoothstep(0, 1, flightBlend) * 90);
+    ctx.font = '800 11px "JetBrains Mono", monospace';
+    ctx.fillStyle = flying ? '#00f5ff' : '#ebd294';
+    ctx.fillText(flying ? `VTOL ${foldDeg}° LOCK` : `ROAD ${foldDeg}°`, gx, 204);
+
+    // 8 crisp thruster output bars
+    const thrustLevel = flying ? clamp(0.28 + flightThrust * 0.72, 0, 1) : clamp(car.speed / 80, 0, 1);
+    for (let i = 0; i < 8; i++) {
+      const lit = (i + 1) / 8 <= thrustLevel + 0.05;
+      ctx.fillStyle = !lit
+        ? 'rgba(0, 240, 255, 0.14)'
+        : car.boosting
+          ? '#fcee0a'
+          : flying
+            ? '#00f5ff'
+            : '#c9ad6a';
+      ctx.fillRect(386 + i * 13.5, 217, 10, 14);
+    }
+
+    this.centerTex.needsUpdate = true;
+  }
+
+  private drawWindshieldHud(
+    car: Vehicle,
+    rpmFrac: number,
+    flashOn: boolean,
+    flying: boolean,
+    flightBlend: number,
+    flightEnergy: number,
+    altitude: number,
+    sideflipActive: boolean,
+  ): void {
     const ctx = this.hudCtx!;
     const W = 256;
     const H = 96;
     ctx.clearRect(0, 0, W, H);
 
-    const accent = car.boosting ? '#fcee0a' : '#00f0ff';
+    const accent = car.boosting ? '#fcee0a' : '#00f5ff';
+    const flightHud = flying || flightBlend > 0.15;
 
     // Subtle glowing HUD corner brackets
-    ctx.strokeStyle = car.boosting ? 'rgba(252, 238, 10, 0.72)' : 'rgba(0, 240, 255, 0.58)';
+    ctx.strokeStyle = car.boosting ? 'rgba(252, 238, 10, 0.72)' : 'rgba(0, 240, 255, 0.64)';
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.moveTo(20, 14);
-    ctx.lineTo(10, 14);
-    ctx.lineTo(10, 74);
-    ctx.lineTo(20, 74);
-    ctx.moveTo(W - 20, 14);
-    ctx.lineTo(W - 10, 14);
-    ctx.lineTo(W - 10, 74);
-    ctx.lineTo(W - 20, 74);
+    ctx.moveTo(20, 12);
+    ctx.lineTo(10, 12);
+    ctx.lineTo(10, 78);
+    ctx.lineTo(20, 78);
+    ctx.moveTo(W - 20, 12);
+    ctx.lineTo(W - 10, 12);
+    ctx.lineTo(W - 10, 78);
+    ctx.lineTo(W - 20, 78);
     ctx.stroke();
 
-    // Crisp translucent speed + gear readout
     const kmh = clamp(Math.round(car.speed * 3.6), 0, 499);
-    const gearLabel = GEAR_STRINGS[car.drivetrain.gear] ?? '1';
     ctx.textBaseline = 'middle';
 
-    ctx.textAlign = 'right';
-    ctx.font = '800 44px "JetBrains Mono", monospace';
-    ctx.fillStyle = accent;
-    ctx.fillText(SPEED_STRINGS[kmh], 154, 41);
+    if (flightHud) {
+      // --- FLIGHT MODE WINDSHIELD AVIONICS PROJECTION ---
+      // Dynamic glowing flight attitude chevrons tilting smoothly with live car roll & pitch!
+      const q = car.orientation;
+      const fy = clamp(2 * (q.y * q.z - q.w * q.x), -1, 1);
+      const ry = 2 * (q.x * q.y + q.w * q.z);
+      const uy = 1 - 2 * (q.x * q.x + q.z * q.z);
+      const pitchOff = clamp(Math.asin(fy) * 26, -12, 12);
+      const roll = Math.atan2(ry, uy);
 
-    ctx.textAlign = 'left';
-    ctx.font = '700 12px "JetBrains Mono", monospace';
-    ctx.fillStyle = 'rgba(180, 245, 255, 0.85)';
-    ctx.fillText('KM/H', 160, 50);
+      ctx.save();
+      ctx.translate(128, 42 + pitchOff);
+      ctx.rotate(-roll);
+      ctx.strokeStyle = sideflipActive ? '#ff2a9d' : 'rgba(0, 245, 255, 0.85)';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      // Left & right attitude wing bars + center flight-path chevron
+      ctx.moveTo(-48, 0);
+      ctx.lineTo(-20, 0);
+      ctx.lineTo(-14, 6);
+      ctx.moveTo(48, 0);
+      ctx.lineTo(20, 0);
+      ctx.lineTo(14, 6);
+      // Outer glowing chevrons (<   >)
+      ctx.moveTo(-58, -7);
+      ctx.lineTo(-65, 0);
+      ctx.lineTo(-58, 7);
+      ctx.moveTo(58, -7);
+      ctx.lineTo(65, 0);
+      ctx.lineTo(58, 7);
+      ctx.stroke();
+      ctx.restore();
 
-    // Gear glyph
-    ctx.textAlign = 'center';
-    ctx.font = '900 30px "JetBrains Mono", monospace';
-    ctx.fillStyle = rpmFrac > 0.94 && flashOn ? '#ff2a6d' : '#fcee0a';
-    ctx.fillText(gearLabel, 220, 41);
+      // Left speed readout
+      ctx.textAlign = 'left';
+      ctx.font = '800 28px "JetBrains Mono", monospace';
+      ctx.fillStyle = accent;
+      ctx.fillText(SPEED_STRINGS[kmh], 18, 36);
+      ctx.font = '700 10px "JetBrains Mono", monospace';
+      ctx.fillStyle = 'rgba(180, 245, 255, 0.85)';
+      ctx.fillText('KM/H', 18, 56);
 
-    // Micro RPM shift-bar underneath
-    const barX = 24;
-    const barY = 72;
-    const barW = 208;
-    ctx.fillStyle = 'rgba(0, 240, 255, 0.16)';
-    ctx.fillRect(barX, barY, barW, 6);
-    const fillW = Math.round(clamp(rpmFrac, 0, 1) * barW);
-    if (fillW > 0) {
-      ctx.fillStyle = rpmFrac > 0.93 ? (flashOn ? '#ff2a6d' : '#ffffff') : rpmFrac > 0.74 ? '#fcee0a' : '#00f0ff';
-      ctx.fillRect(barX, barY, fillW, 6);
-    }
+      // Right live ALTITUDE readout (`ALT 084m`)
+      const altInt = clamp(Math.round(altitude), 0, 399);
+      ctx.textAlign = 'right';
+      ctx.font = '800 18px "JetBrains Mono", monospace';
+      ctx.fillStyle = '#00f5ff';
+      ctx.fillText(ALT_STRINGS[altInt], W - 18, 34);
 
-    if (car.boosting) {
+      const fltPct = clamp(Math.round(flightEnergy * 100), 0, 100);
+      ctx.font = '700 11px "JetBrains Mono", monospace';
+      ctx.fillStyle = flightEnergy < 0.2 && flashOn ? '#ff2a6d' : '#ffd666';
+      ctx.fillText(`FLT ${PCT_STRINGS[fltPct]}`, W - 18, 54);
+
+      // Bottom FLT energy projection bar
+      const barX = 24;
+      const barY = 74;
+      const barW = 208;
+      ctx.fillStyle = 'rgba(0, 240, 255, 0.16)';
+      ctx.fillRect(barX, barY, barW, 6);
+      const fillW = Math.round(flightEnergy * barW);
+      if (fillW > 0) {
+        ctx.fillStyle = flightEnergy < 0.2 ? (flashOn ? '#ff2a6d' : '#ffffff') : car.boosting ? '#fcee0a' : '#00f5ff';
+        ctx.fillRect(barX, barY, fillW, 6);
+      }
+
+      if (sideflipActive || car.boosting) {
+        ctx.textAlign = 'center';
+        ctx.font = '800 11px "JetBrains Mono", monospace';
+        ctx.fillStyle = sideflipActive ? (flashOn ? '#ff2a9d' : '#00f5ff') : (flashOn ? '#fcee0a' : '#40ffff');
+        ctx.fillText(sideflipActive ? '>> 360° SIDEFLIP <<' : '>> AFTERBURNER <<', 128, 13);
+      }
+    } else {
+      // --- ROAD DRIVE WINDSHIELD HUD PROJECTION ---
+      const gearLabel = GEAR_STRINGS[car.drivetrain.gear] ?? '1';
+      ctx.textAlign = 'right';
+      ctx.font = '800 44px "JetBrains Mono", monospace';
+      ctx.fillStyle = accent;
+      ctx.fillText(SPEED_STRINGS[kmh], 154, 41);
+
+      ctx.textAlign = 'left';
+      ctx.font = '700 12px "JetBrains Mono", monospace';
+      ctx.fillStyle = 'rgba(180, 245, 255, 0.85)';
+      ctx.fillText('KM/H', 160, 50);
+
+      // Gear glyph
       ctx.textAlign = 'center';
-      ctx.font = '800 11px "JetBrains Mono", monospace';
-      ctx.fillStyle = flashOn ? '#fcee0a' : '#40ffff';
-      ctx.fillText('>> OVERDRIVE <<', 128, 15);
+      ctx.font = '900 30px "JetBrains Mono", monospace';
+      ctx.fillStyle = rpmFrac > 0.94 && flashOn ? '#ff2a6d' : this.layout.isCybercab ? '#ffd666' : '#fcee0a';
+      ctx.fillText(this.layout.isCybercab ? (car.drivetrain.gear < 0 ? 'R' : 'D') : gearLabel, 220, 41);
+
+      // Micro RPM / Electric Power bar underneath
+      const barX = 24;
+      const barY = 72;
+      const barW = 208;
+      ctx.fillStyle = 'rgba(0, 240, 255, 0.16)';
+      ctx.fillRect(barX, barY, barW, 6);
+      const fillFrac = this.layout.isCybercab ? clamp(car.speed / 82, 0, 1) : clamp(rpmFrac, 0, 1);
+      const fillW = Math.round(fillFrac * barW);
+      if (fillW > 0) {
+        ctx.fillStyle = fillFrac > 0.93 ? (flashOn ? '#ff2a6d' : '#ffffff') : fillFrac > 0.74 ? '#fcee0a' : '#00f0ff';
+        ctx.fillRect(barX, barY, fillW, 6);
+      }
+
+      if (sideflipActive || car.boosting) {
+        ctx.textAlign = 'center';
+        ctx.font = '800 11px "JetBrains Mono", monospace';
+        ctx.fillStyle = sideflipActive ? (flashOn ? '#ff2a9d' : '#00f5ff') : (flashOn ? '#fcee0a' : '#40ffff');
+        ctx.fillText(sideflipActive ? '>> 360° SIDEFLIP <<' : '>> OVERDRIVE <<', 128, 15);
+      }
     }
 
     this.hudTex.needsUpdate = true;
