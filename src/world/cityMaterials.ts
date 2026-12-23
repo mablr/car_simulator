@@ -455,6 +455,7 @@ export function cityMaterials() {
     cobble: () => photo(ground([128, 122, 112], 18, 1.4, 5), 'cobble', { replace: true, ground: true, relief: 0.8 }),
     gravel: () => photo(ground([172, 162, 142], 26, 2, 6), 'gravel', floor),
     earth: () => photo(ground([140, 118, 88], 26, 2.5, 7), 'earth', floor),
+    dirt: () => photo(ground([176, 145, 102], 28, 2.6, 7), 'earth', { ...floor, colour: 1.05, relief: 1.15 }),
     verge: () => verge(),
     park: () => photo(ground([196, 180, 146], 26, 2.5, 9), 'sand', floor),
     grass: () => photo(ground([88, 112, 54], 40, 3, 12), 'grass', floor),

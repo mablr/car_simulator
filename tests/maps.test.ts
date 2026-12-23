@@ -66,7 +66,7 @@ describe('maps in the older plain form', () => {
 
 describe('built-in maps', () => {
   it('open with Paris, then Copacabana, which can be driven on from its start', async () => {
-    expect(MAPS.map((m) => m.id)).toEqual(['cite', 'copacabana', 'test']);
+    expect(MAPS.map((m) => m.id)).toEqual(['cite', 'copacabana', 'portugal', 'test']);
     const map = await readCity(new Blob([readFileSync(new URL('../public/maps/copacabana.bin', import.meta.url))]));
     const ground = new CityGround(map);
     const car = new Vehicle(ALPINE_A110, ground, new ObstacleSet(cityWalls(map, ground)));
@@ -77,5 +77,29 @@ describe('built-in maps', () => {
     for (let i = 0; i < 120; i++) drive(0.7);
     expect(Math.hypot(car.position.x - map.start.x, car.position.z - map.start.z)).toBeGreaterThan(5);
     expect(car.crash.peakG).toBeLessThan(2);
+  });
+
+  it('include Rally de Portugal — Fafe with a flush dirt stage ready to drive', async () => {
+    const entry = MAPS.find((m) => m.id === 'portugal');
+    expect(entry?.name).toBe('Rally de Portugal — Fafe');
+    const map = await readCity(new Blob([readFileSync(new URL('../public/maps/portugal.bin', import.meta.url))]));
+    expect(map.name).toBe('Rally de Portugal — Fafe');
+    const ground = new CityGround(map);
+    const atStart = ground.sample(map.start.x, map.start.z);
+    expect(atStart.kind).toBe('dirt');
+    expect(atStart.grip).toBeCloseTo(0.72, 2);
+    expect(atStart.drag).toBeCloseTo(2.1, 2);
+    expect(Math.abs(atStart.kerb!.height)).toBeLessThan(0.02);
+    expect(atStart.kerb!.slope).toBeLessThan(0.14);
+
+    const car = new Vehicle(ALPINE_A110, ground, new ObstacleSet(cityWalls(map, ground)));
+    car.reset(map.start.x, map.start.z, map.start.heading);
+    const drive = (throttle: number) => car.update({ throttle, brake: 0, steer: 0, handbrake: 0 }, 1 / 60);
+    for (let i = 0; i < 60; i++) drive(0);
+    expect(car.wheels.every((w) => w.onGround)).toBe(true);
+    for (let i = 0; i < 150; i++) drive(0.7);
+    expect(Math.hypot(car.position.x - map.start.x, car.position.z - map.start.z)).toBeGreaterThan(5);
+    expect(car.crash.peakG).toBeLessThan(2);
+    expect(car.damage.wheels.some((w) => w.punctured)).toBe(false);
   });
 });

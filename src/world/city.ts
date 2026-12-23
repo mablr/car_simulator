@@ -189,7 +189,7 @@ class Part {
 
 const FLAT_MATERIALS = new Set<CityMaterial>([
   'asphalt', 'sett', 'fan', 'walk', 'plaza', 'park', 'grass', 'lower', 'backdrop', 'base', 'kerb', 'field', 'stream', 'paint',
-  'river', 'chippings', 'flags', 'cobble', 'gravel', 'earth', 'verge',
+  'river', 'chippings', 'flags', 'cobble', 'gravel', 'earth', 'dirt', 'verge',
 ]);
 
 /** Where one building's triangles ended up, so that they can be taken out of the picture */
@@ -1089,7 +1089,7 @@ function cityChart(map: CityMap): Chart {
         ctx.fill('evenodd');
       };
       const color: Partial<Record<CityMap['surfaces'][number]['k'], string>> = {
-        asphalt: CHART.road, sett: CHART.road, fan: CHART.road, stream: CHART.water, river: CHART.water, chippings: CHART.road, cobble: CHART.road, grass: CHART.green, park: CHART.green, lower: '#24292f', plaza: '#363d45',
+        asphalt: CHART.road, sett: CHART.road, fan: CHART.road, stream: CHART.water, river: CHART.water, chippings: CHART.road, cobble: CHART.road, grass: CHART.green, park: map.relief ? '#b08b5c' : CHART.green, gravel: '#b08b5c', earth: '#b08b5c', lower: '#24292f', plaza: '#363d45',
       };
       // Land first, streets after, so no seams show between the pieces
       for (const s of map.surfaces) if (!color[s.k]) fill(s.p, CHART.land);
@@ -1204,11 +1204,11 @@ export class City implements World {
         m.sea(horizon, 4000);
       }
     }
-    const levels: Partial<Record<CityMap['surfaces'][number]['k'], number>> = { asphalt: 0, sett: 0, fan: 0, stream: 0, river: 0, chippings: 0, cobble: 0, base: -0.06, backdrop: 0.05, lower: map.level.lowerQuay };
+    const levels: Partial<Record<CityMap['surfaces'][number]['k'], number>> = { asphalt: 0, sett: 0, fan: 0, stream: 0, river: 0, chippings: 0, cobble: 0, park: 0, gravel: 0, earth: 0, base: -0.06, backdrop: 0.05, lower: map.level.lowerQuay };
     for (const s of map.surfaces) {
       const y = levels[s.k] ?? KERB;
       const raised = (x: number, z: number) => (s.k === 'lower' || s.k === 'backdrop' ? y : y + ground.hump(x, z));
-      if (terrain) m.drape(s.k, s.p.map(pairs), s.under || s.k === 'stream' || s.k === 'river' ? bare! : terrain, y, WHITE);
+      if (terrain) m.drape(s.k === 'park' ? 'dirt' : s.k, s.p.map(pairs), s.under || s.k === 'stream' || s.k === 'river' ? bare! : terrain, y, WHITE);
       else m.face(s.k, s.p.map((r) => pairs(r).map(([x, z]): Point => [x, raised(x, z), z])), WHITE);
       if (s.k !== 'kerb') continue;
       for (const ring of s.p) {
@@ -1248,7 +1248,7 @@ export class City implements World {
           if (ground.kindAt(mid[0] + n[0] * 0.4, mid[1] + n[1] * 0.4) !== 7 || ground.kindAt(mid[0] - n[0] * 0.5, mid[1] - n[1] * 0.5) >= 7 || ground.decks?.covers(...mid)) continue;
           const node = Math.round((mid[1] + n[1] * 1.5 - relief.z0) / relief.step) * relief.columns + Math.round((mid[0] + n[0] * 1.5 - relief.x0) / relief.step);
           tint.copy(colors[relief.tints[node]] ?? WHITE);
-          const lift = (s.k === 'asphalt' || s.k === 'chippings' ? 0 : KERB) + 0.018;
+          const lift = (s.k === 'asphalt' || s.k === 'chippings' || s.k === 'park' || s.k === 'gravel' || s.k === 'earth' ? 0 : KERB) + 0.018;
           const spot = (o: Spot, out: number): Point => { const [x, z] = [o[0] + n[0] * out, o[1] + n[1] * out]; return [x, terrain.at(x, z) + (out > 0 ? 0.03 : lift), z]; };
           m.quad('verge', [spot(q, 0.12), spot(p, 0.12), spot(p, -0.55), spot(q, -0.55)], [(run + l / parts) / 4, 0, run / 4, 0, run / 4, 1, (run + l / parts) / 4, 1], tint);
         }
