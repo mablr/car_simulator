@@ -305,19 +305,28 @@ const SEARCHLIGHT_COLORS: readonly [number, number, number][] = [
   [0.06, 0.96, 0.98], // bright aqua cyan
 ];
 
+export type CyberSkyAtmosphere = 'night' | 'dusk';
+
 /**
  * Living Night City Skyline — TOTAL 3 DRAW CALLS, 0 shadows, 0 per-frame allocations (<0.06 ms GPU):
  * 1. 48 animated flying Cyberpunk AV / Spinner hulls cruising in 4 criss-crossing elevated lanes (95–260 m).
  * 2. 48 additive AV glow rigs (twin cyan headlights, under-nacelle hover glow, crimson thruster trails).
- * 3. 10 tall sweeping volumetric megacorp sky searchlights (450–700 m) cutting into the twilight clouds.
+ * 3. 10 tall sweeping volumetric megacorp sky searchlights (450–700 m) cutting into the midnight sky.
  */
 export class CyberSky {
   readonly group = new THREE.Group();
 
   private readonly avHullMesh: THREE.InstancedMesh;
+  private readonly avHullMat: THREE.MeshStandardMaterial;
   private readonly avGlowMesh: THREE.InstancedMesh;
+  private readonly avGlowMat: THREE.MeshBasicMaterial;
   private readonly searchlightMesh: THREE.InstancedMesh;
-  private readonly searchlightUniforms: { uTime: { value: number } };
+  private readonly searchlightUniforms: {
+    uTime: { value: number };
+    uIntensity: { value: number };
+    uNightMix: { value: number };
+  };
+  private atmosphere: CyberSkyAtmosphere = 'night';
 
   // Pre-allocated flat SoA arrays for all 48 AVs (zero GC, cache-friendly)
   private readonly avLane = new Uint8Array(AV_COUNT);
@@ -366,6 +375,7 @@ export class CyberSky {
       roughness: 0.28,
       fog: true,
     });
+    this.avHullMat = hullMat;
     this.avHullMesh = new THREE.InstancedMesh(hullGeo, hullMat, AV_COUNT);
     this.avHullMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     this.avHullMesh.castShadow = false;
@@ -381,12 +391,13 @@ export class CyberSky {
       vertexColors: true,
       blending: THREE.AdditiveBlending,
       transparent: true,
-      opacity: 0.92,
+      opacity: 1.0,
       depthWrite: false,
       side: THREE.DoubleSide,
       toneMapped: false,
       fog: false,
     });
+    this.avGlowMat = glowMat;
     this.avGlowMesh = new THREE.InstancedMesh(glowGeo, glowMat, AV_COUNT);
     this.avGlowMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     this.avGlowMesh.castShadow = false;
@@ -457,7 +468,11 @@ export class CyberSky {
     beamGeo.setAttribute('aColor', new THREE.InstancedBufferAttribute(beamColors, 3));
     beamGeo.setAttribute('aPhase', new THREE.InstancedBufferAttribute(beamPhases, 1));
 
-    this.searchlightUniforms = { uTime: { value: 0 } };
+    this.searchlightUniforms = {
+      uTime: { value: 0 },
+      uIntensity: { value: 1.48 },
+      uNightMix: { value: 1.0 },
+    };
     const beamMat = new THREE.ShaderMaterial({
       uniforms: this.searchlightUniforms,
       vertexShader: /* glsl */ `
@@ -488,6 +503,8 @@ export class CyberSky {
       `,
       fragmentShader: /* glsl */ `
         uniform float uTime;
+        uniform float uIntensity;
+        uniform float uNightMix;
         varying float vAlong;
         varying float vPhase;
         varying vec3 vColor;
@@ -496,12 +513,12 @@ export class CyberSky {
 
         void main() {
           float ndv = abs( dot( normalize( vNormalView + vec3( 0.0, 1e-5, 0.0 ) ), normalize( vViewDir + vec3( 0.0, 0.0, 1e-5 ) ) ) );
-          float edgeSoft = pow( max( ndv, 1e-4 ), 2.25 );
-          float coreBoost = 0.68 + 0.38 * pow( max( ndv, 1e-4 ), 4.5 );
+          float edgeSoft = pow( max( ndv, 1e-4 ), mix( 2.25, 2.05, uNightMix ) );
+          float coreBoost = mix( 0.68, 0.76, uNightMix ) + mix( 0.38, 0.56, uNightMix ) * pow( max( ndv, 1e-4 ), mix( 4.5, 3.8, uNightMix ) );
           float bottomFade = smoothstep( 0.0, 0.09, vAlong );
-          float topFade = pow( max( 1.0 - vAlong, 1e-4 ), 1.55 );
+          float topFade = pow( max( 1.0 - vAlong, 1e-4 ), mix( 1.55, 1.42, uNightMix ) );
           float shimmer = 0.88 + 0.12 * sin( vAlong * 8.5 - uTime * 0.65 + vPhase );
-          float alpha = edgeSoft * bottomFade * topFade * shimmer * 0.115;
+          float alpha = edgeSoft * bottomFade * topFade * shimmer * 0.115 * uIntensity;
           gl_FragColor = vec4( vColor * coreBoost, alpha );
         }
       `,
@@ -524,9 +541,33 @@ export class CyberSky {
 
     this.group.add(this.avHullMesh, this.avGlowMesh, this.searchlightMesh);
 
-    // Initialize valid matrices before first frame / precompile
+    // Default to Deep Night dramatic skyline gleam, then initialize valid matrices
+    this.setAtmosphere('night');
     this.update(0, 0, 0);
     this.anchored = false; // snap searchlights to real map start on first caller update()
+  }
+
+  get atmosphereMode(): CyberSkyAtmosphere {
+    return this.atmosphere;
+  }
+
+  /** Instant zero-allocation atmosphere switch for midnight vs dusk skyline luminance. */
+  setAtmosphere(mode: CyberSkyAtmosphere): void {
+    this.atmosphere = mode;
+    const isNight = mode === 'night';
+
+    // Crisp AV headlights & crimson-magenta contrails gleaming against starry midnight sky
+    this.avGlowMat.opacity = isNight ? 1.0 : 0.92;
+    if (isNight) this.avGlowMat.color.setRGB(1.16, 1.16, 1.24);
+    else this.avGlowMat.color.setRGB(1.0, 1.0, 1.0);
+
+    // Subtle midnight ambient silhouette sheen on dark AV armored hulls
+    this.avHullMat.emissive.setHex(isNight ? 0x091628 : 0x000000);
+    this.avHullMat.emissiveIntensity = isNight ? 0.25 : 0;
+
+    // Dramatic sweeping megacorp searchlights cutting through dark midnight clouds
+    this.searchlightUniforms.uIntensity.value = isNight ? 1.48 : 1.0;
+    this.searchlightUniforms.uNightMix.value = isNight ? 1.0 : 0.0;
   }
 
   /** Zero-allocation per-frame update of 48 flying AVs & 10 sweeping sky searchlights. */

@@ -352,13 +352,13 @@ class Bits {
 
 const about = (spread: number) => (Math.random() - 0.5) * spread;
 const DEBRIS_COLORS = [0x141d32, 0x101218, 0x4b778e, 0x8f9aa8].map((c) => new THREE.Color(c));
-/** Electric hot-amber, molten gold, white-hot arc, electric cyan & neon magenta sparks (toneMapped: false) */
+/** Electric hot-amber, molten orange, white-hot arc, electric cyan & neon magenta sparks (linear RGB, toneMapped: false) */
 const SPARK_COLORS = [
-  new THREE.Color(1.0, 0.72, 0.16),
-  new THREE.Color(1.0, 0.46, 0.08),
-  new THREE.Color(1.0, 0.96, 0.84),
-  new THREE.Color(0.06, 0.96, 1.0),
-  new THREE.Color(1.0, 0.16, 0.54),
+  new THREE.Color(1.0, 0.44, 0.04),
+  new THREE.Color(1.0, 0.18, 0.015),
+  new THREE.Color(1.0, 0.94, 0.82),
+  new THREE.Color(0.02, 0.92, 1.0),
+  new THREE.Color(1.0, 0.03, 0.32),
 ];
 const Z_AXIS = new THREE.Vector3(0, 0, 1);
 
@@ -391,7 +391,7 @@ class CyberSparks {
       toneMapped: false,
       blending: THREE.AdditiveBlending,
       transparent: true,
-      opacity: 0.95,
+      opacity: 0.98,
       depthWrite: false,
       fog: false,
     });
@@ -749,6 +749,7 @@ interface PuffSlot {
  */
 export class Steam {
   readonly group = new THREE.Group();
+  private readonly texture: THREE.CanvasTexture;
   private readonly puffs: PuffSlot[] = [];
   private due = 0;
   private driftDue = 0;
@@ -776,6 +777,7 @@ export class Steam {
       drawLobe(40, 35, 18, 0.28);
       drawLobe(30, 40, 17, 0.24);
     }, 1);
+    this.texture = map;
     for (let i = 0; i < 64; i++) {
       const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map, transparent: true, depthWrite: false }));
       sprite.visible = false;
@@ -813,7 +815,7 @@ export class Steam {
         carVelocity.y * 0.3 + Math.random() * 1.2,
         carVelocity.z * 0.3 + about(4),
       );
-      this.emitRgb(at, vel, 0.44, 0.42, 0.56, 1.5, 0.36, 0.32, 1.35);
+      this.emitRgb(at, vel, 0.14, 0.16, 0.26, 1.35, 0.30, 0.30, 1.25);
     }
   }
 
@@ -890,8 +892,8 @@ export class Steam {
         car.velocity.y * 0.25 + 1.1 + Math.random() * 0.5,
         car.velocity.z * 0.25 + about(1),
       );
-      if (smoking) this.emitRgb(this.tmpPos, this.tmpVel, 0.2, 0.17, 0.27, 2.0, 0.38, 0.3, 1.5);
-      else this.emitRgb(this.tmpPos, this.tmpVel, 0.66, 0.88, 0.98, 2.0, 0.36, 0.3, 1.45);
+      if (smoking) this.emitRgb(this.tmpPos, this.tmpVel, 0.07, 0.06, 0.11, 1.85, 0.36, 0.28, 1.4);
+      else this.emitRgb(this.tmpPos, this.tmpVel, 0.22, 0.46, 0.62, 1.85, 0.30, 0.28, 1.35);
     }
 
     if (bestWheel >= 0 && driftRate > 0) {
@@ -910,22 +912,22 @@ export class Steam {
           0.46 + Math.random() * 0.62 + neonDrift * 0.25,
           car.velocity.z * 0.18 + about(1.05),
         );
-        // Alternate electric cyan and hot neon magenta drift plumes when sliding hard (lean & zero-alloc)
+        // Sleek nocturnal neon-rimmed drift plumes (deep saturated linear RGB -> zero milky grey washout in Deep Night!)
         const cyanSide = (this.driftToggle & 1) === 0;
         const glow = 0.88 + Math.random() * 0.24;
-        const maxAge = 1.38 + 0.32 * neonDrift;
-        const maxOp = 0.23 + 0.10 * neonDrift;
-        const baseScale = 0.30 + 0.14 * neonDrift;
-        const growScale = 1.12 + 0.68 * neonDrift;
+        const maxAge = 1.18 + 0.28 * neonDrift;
+        const maxOp = 0.17 + 0.10 * neonDrift;
+        const baseScale = 0.26 + 0.12 * neonDrift;
+        const growScale = 0.96 + 0.56 * neonDrift;
         if (cyanSide) {
-          const r = (0.34 - 0.12 * neonDrift) * glow;
-          const g = (0.66 + 0.24 * neonDrift) * glow;
-          const b = (0.86 + 0.14 * neonDrift) * glow;
+          const r = (0.018 + 0.008 * (1 - neonDrift)) * glow;
+          const g = (0.18 + 0.34 * neonDrift) * glow;
+          const b = (0.32 + 0.44 * neonDrift) * glow;
           this.emitRgb(this.tmpPos, this.tmpVel, r, g, b, maxAge, maxOp, baseScale, growScale);
         } else {
-          const r = (0.60 + 0.36 * neonDrift) * glow;
-          const g = (0.36 - 0.12 * neonDrift) * glow;
-          const b = (0.78 - 0.06 * neonDrift) * glow;
+          const r = (0.28 + 0.46 * neonDrift) * glow;
+          const g = (0.022 + 0.012 * (1 - neonDrift)) * glow;
+          const b = (0.22 + 0.28 * neonDrift) * glow;
           this.emitRgb(this.tmpPos, this.tmpVel, r, g, b, maxAge, maxOp, baseScale, growScale);
         }
       }
@@ -951,6 +953,13 @@ export class Steam {
     }
     this.activeCount = alive;
     if (alive === 0) this.group.visible = false;
+  }
+
+  dispose(): void {
+    for (let i = 0; i < this.puffs.length; i++) {
+      this.puffs[i].sprite.material.dispose();
+    }
+    this.texture.dispose();
   }
 }
 
@@ -1409,7 +1418,7 @@ export class LightTrails {
       vertexColors: true,
       blending: THREE.AdditiveBlending,
       transparent: true,
-      opacity: 0.95,
+      opacity: 0.98,
       depthWrite: false,
       side: THREE.DoubleSide,
       toneMapped: false,
@@ -1904,7 +1913,7 @@ export class SpeedLines {
       this.mesh.setMatrixAt(i, this.mat);
 
       const endFade = smoothstep(SPEED_LINE_Z_FAR, SPEED_LINE_Z_FAR + 6.5, z) * smoothstep(SPEED_LINE_Z_NEAR, SPEED_LINE_Z_NEAR - 3.6, z);
-      const alpha = endFade * this.intensity * (boosting ? 0.68 : 0.48);
+      const alpha = endFade * this.intensity * (boosting ? 0.64 : 0.44);
       const tint = this.lineTint[i];
       if (tint === 3) {
         // Crisp ice-white streak (linear RGB)

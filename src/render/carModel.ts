@@ -11,6 +11,7 @@ import { curve, loft, type Point, Projector, range, type View } from './surface'
 import { drawn, lettering } from './texture';
 
 export type CarModelId = CarId;
+export type CarAtmosphereMode = 'night' | 'dusk';
 
 export interface CarLivery {
   readonly id: number;
@@ -645,9 +646,14 @@ interface ShellBuildResult {
   ownedTextures: THREE.Texture[];
 }
 
-const HEADLIGHT_SPOT_FULL = 36;
-const HEADLIGHT_SPOT_HALF = 20;
-const UNDERGLOW_BASE_OPACITY = 0.92;
+const HEADLIGHT_SPOT_FULL_NIGHT = 56;
+const HEADLIGHT_SPOT_HALF_NIGHT = 31;
+const HEADLIGHT_SPOT_FULL_DUSK = 36;
+const HEADLIGHT_SPOT_HALF_DUSK = 20;
+const HEADLIGHT_BEAM_OPACITY_NIGHT = 0.17;
+const HEADLIGHT_BEAM_OPACITY_DUSK = 0.11;
+const UNDERGLOW_BASE_OPACITY = 1.08;
+const UNDERGLOW_BASE_OPACITY_DUSK = 0.90;
 
 const mirrorX = (pts: Point[], s: number) => pts.map(([a, b]): Point => [a * s, b]);
 
@@ -1461,7 +1467,9 @@ export class CarModel {
   private readonly brakeLights: THREE.MeshStandardMaterial[];
   private readonly headlights: THREE.MeshStandardMaterial[];
   private readonly headlightFlares: THREE.Mesh[];
+  private readonly headlightFlareMat: THREE.MeshBasicMaterial;
   private readonly headlightBeams: THREE.Mesh[];
+  private readonly headlightBeamMat: THREE.ShaderMaterial;
   private readonly brakeGlows: THREE.Mesh[];
   private readonly brakeGlowMats: THREE.MeshBasicMaterial[];
   private readonly brakeRotorMats: THREE.MeshStandardMaterial[];
@@ -1489,6 +1497,7 @@ export class CarModel {
   private underglowBrake = 0;
   private underglowPhase = 0;
   private liveryId = 0;
+  private atmosphere: CarAtmosphereMode = 'night';
   private disposed = false;
 
   // Zero-allocation scratch objects for road-hugging neon underglow projection
@@ -1659,6 +1668,8 @@ export class CarModel {
     const beamLength = this.carId === 'urus' ? 16.0 : 14.0;
     const beamGeo = createHeadlightBeamGeometry(beamLength, 0.08, this.carId === 'urus' ? 1.56 : 1.42);
     const beamMat = createHeadlightBeamMaterial(beamLength);
+    this.headlightFlareMat = flareMat;
+    this.headlightBeamMat = beamMat;
     this.ownedGeometries.add(beamGeo);
     this.ownedMaterials.add(flareMat);
     this.ownedMaterials.add(beamMat);
@@ -1739,7 +1750,7 @@ export class CarModel {
     }
 
     // Single dynamic non-shadow SpotLight mounted on nose (target parented to shell -> 0 per-frame allocs!)
-    this.headlightSpot = new THREE.SpotLight(0xd2f6ff, HEADLIGHT_SPOT_FULL, 62, 0.68, 0.9, 1.65);
+    this.headlightSpot = new THREE.SpotLight(0xdff6ff, HEADLIGHT_SPOT_FULL_NIGHT, 72, 0.72, 0.86, 1.55);
     this.headlightSpot.castShadow = false;
     this.headlightSpot.position.set(...built.headlightSpotPos);
     this.headlightSpot.target.position.set(...built.headlightSpotTarget);
@@ -1845,10 +1856,55 @@ export class CarModel {
       const tyre = spin.children.find((c) => (c as THREE.Mesh).material === rubber) as THREE.Mesh;
       this.wheels.push({ hub, spin, tyre, whole: tyre.geometry });
     }
+
+    // Default to Deep Night high-beam & vivid cyber glow tuning
+    this.setAtmosphere('night');
   }
 
   get livery(): number {
     return this.liveryId;
+  }
+
+  get atmosphereMode(): CarAtmosphereMode {
+    return this.atmosphere;
+  }
+
+  /** Instant zero-allocation, zero-recompile atmosphere tuning for Deep Night vs Neon Dusk. */
+  setAtmosphere(mode: CarAtmosphereMode): void {
+    this.atmosphere = mode;
+    const isNight = mode === 'night';
+
+    // Dynamic non-shadow high-beam laser headlight SpotLight throw & punch
+    this.headlightSpot.color.setHex(isNight ? 0xdff6ff : 0xd2f6ff);
+    this.headlightSpot.distance = isNight ? 72 : 62;
+    this.headlightSpot.angle = isNight ? 0.72 : 0.68;
+    this.headlightSpot.penumbra = isNight ? 0.86 : 0.90;
+    this.headlightSpot.decay = isNight ? 1.55 : 1.65;
+    this.syncHeadlightIntensities();
+
+    // Volumetric headlight beam cones & front laser optic flares
+    this.headlightBeamMat.uniforms.uOpacity.value = isNight ? HEADLIGHT_BEAM_OPACITY_NIGHT : HEADLIGHT_BEAM_OPACITY_DUSK;
+    this.headlightFlareMat.opacity = isNight ? 0.96 : 0.86;
+
+    // Vivid glowing LED rim rings, calipers & livery neon body accents
+    const liv = CAR_LIVERIES[this.liveryId] ?? CAR_LIVERIES[0];
+    this.accentMat.emissiveIntensity = liv.accentIntensity * (isNight ? 1.18 : 1.0);
+    this.wheelMaterials.alloy.emissiveIntensity = isNight ? 2.65 : 2.15;
+    this.wheelMaterials.caliper.emissiveIntensity = isNight ? 0.96 : 0.72;
+  }
+
+  private syncHeadlightIntensities(): void {
+    const isNight = this.atmosphere === 'night';
+    const lampEmissive = isNight ? 4.1 : 3.4;
+    let intactHeadlights = 0;
+    for (let i = 0; i < this.headlights.length; i++) {
+      const broken = this.headlightBroken[i];
+      if (!broken) intactHeadlights++;
+      this.headlights[i].emissiveIntensity = broken ? 0 : lampEmissive;
+    }
+    const full = isNight ? HEADLIGHT_SPOT_FULL_NIGHT : HEADLIGHT_SPOT_FULL_DUSK;
+    const half = isNight ? HEADLIGHT_SPOT_HALF_NIGHT : HEADLIGHT_SPOT_HALF_DUSK;
+    this.headlightSpot.intensity = intactHeadlights === 2 ? full : intactHeadlights === 1 ? half : 0;
   }
 
   /** Instant zero-allocation, zero-recompile livery switch across all 5 Cyberpunk 2077 palettes. */
@@ -1863,7 +1919,7 @@ export class CarModel {
     this.paintMat.clearcoatRoughness = liv.clearcoatRoughness;
     this.accentMat.color.setHex(liv.accentBase);
     this.accentMat.emissive.setHex(liv.accent);
-    this.accentMat.emissiveIntensity = liv.accentIntensity;
+    this.accentMat.emissiveIntensity = liv.accentIntensity * (this.atmosphere === 'night' ? 1.18 : 1.0);
     this.wheelMaterials.caliper.color.setHex(liv.caliper);
     this.wheelMaterials.caliper.emissive.setHex(liv.caliperEmissive);
     this.wheelMaterials.alloy.emissive.setHex(liv.rimGlow);
@@ -2003,9 +2059,10 @@ export class CarModel {
     this.showLoose();
 
     // Tail-light LED blade + additive halos + brake-only crimson road wash PointLight
+    const isNight = this.atmosphere === 'night';
     const brakeAmt = smoothstep(0, 0.1, brake);
-    const brakeIntensity = 1.9 + 3.8 * brakeAmt;
-    const glowOpacity = 0.44 + 0.56 * brakeAmt;
+    const brakeIntensity = (isNight ? 2.45 : 1.9) + (isNight ? 4.3 : 3.8) * brakeAmt;
+    const glowOpacity = (isNight ? 0.54 : 0.44) + (isNight ? 0.46 : 0.56) * brakeAmt;
     const glowG = 0.09 + 0.14 * brakeAmt;
     const glowB = 0.33 - 0.07 * brakeAmt;
     let intactBrakes = 0;
@@ -2019,8 +2076,8 @@ export class CarModel {
         this.brakeGlowMats[i].color.setRGB(1, glowG, glowB);
       }
     }
-    this.brakePointLight.intensity = intactBrakes > 0 ? 11.5 * brakeAmt * (intactBrakes * 0.5) : 0;
-    this.reverseLights.emissiveIntensity = car.drivetrain.gear < 0 ? 2.4 : 0;
+    this.brakePointLight.intensity = intactBrakes > 0 ? (isNight ? 14.5 : 11.5) * brakeAmt * (intactBrakes * 0.5) : 0;
+    this.reverseLights.emissiveIntensity = car.drivetrain.gear < 0 ? (isNight ? 2.8 : 2.4) : 0;
 
     // Reactive color-shifting road-hugging neon underglow (zero allocations!)
     this.updateUnderglow(brake, dt);
@@ -2083,8 +2140,11 @@ export class CarModel {
     u.uCoreColor.value.setRGB(coreR, coreG, coreB);
     u.uEdgeColor.value.setRGB(edgeR, edgeG, edgeB);
     u.uBrakePulse.value = this.underglowBrake;
+    const isNight = this.atmosphere === 'night';
+    const baseOpacity = isNight ? UNDERGLOW_BASE_OPACITY : UNDERGLOW_BASE_OPACITY_DUSK;
+    const maxOpacity = isNight ? 1.35 : 1.20;
     const energy = 1 + 0.12 * d + b * (0.24 + 0.08 * pulse);
-    u.uOpacity.value = Math.min(1.22, UNDERGLOW_BASE_OPACITY * energy) * fade;
+    u.uOpacity.value = Math.min(maxOpacity, baseOpacity * energy) * fade;
 
     this.invQuat.copy(car.orientation).invert();
     this.localNormal.copy(g.normal).applyQuaternion(this.invQuat).normalize();
@@ -2149,19 +2209,15 @@ export class CarModel {
     this.brakeBroken[1] = this.lampBroken(1, this.brakeProbeZ);
     for (let i = 0; i < 2; i++) this.brakeGlows[i].visible = !this.brakeBroken[i];
 
-    let intactHeadlights = 0;
     for (let i = 0; i < this.headlights.length; i++) {
       const m = this.headlights[i];
       const broken = this.lampBroken(i, this.headlightProbeZ);
       this.headlightBroken[i] = broken;
-      if (!broken) intactHeadlights++;
-      m.emissiveIntensity = broken ? 0 : 3.4;
       m.color.setHex(broken ? 0x262c36 : 0xe6fbff);
       this.headlightFlares[i].visible = !broken;
       this.headlightBeams[i].visible = !broken;
     }
-    this.headlightSpot.intensity =
-      intactHeadlights === 2 ? HEADLIGHT_SPOT_FULL : intactHeadlights === 1 ? HEADLIGHT_SPOT_HALF : 0;
+    this.syncHeadlightIntensities();
 
     // The two side windows share a material, so either one breaking marks both.
     const s0 = this.car.bodywork.offsetNear(this.windows[0].at, 0.6, this.lampOff).lengthSq();
