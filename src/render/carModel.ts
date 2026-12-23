@@ -5,6 +5,7 @@ import { PANELS, type LoosePart } from '../physics/parts';
 import type { CarId, TireSpec } from '../physics/carSpec';
 import type { Vehicle } from '../physics/vehicle';
 import { clamp, smoothstep } from '../physics/util';
+import { Cockpit } from './cockpit';
 import { Deformer } from './deform';
 import { createGlowTexture, enhanceCarGlass, enhanceCarPaint } from './shaders';
 import { curve, loft, type Point, Projector, range, type View } from './surface';
@@ -574,8 +575,10 @@ function owners(mesh: THREE.Mesh, panelAt: PanelAtFn) {
   return list.map((_, t) => panelAt(middle(t, (i) => position.getX(i)), middle(t, (i) => position.getY(i)), middle(t, (i) => position.getZ(i))));
 }
 
+type CockpitHideFn = (x: number, y: number, z: number) => boolean;
+
 /** Join meshes that look the same: one draw call for each material instead of one for each detail. */
-function merged(meshes: THREE.Mesh[], panelAt: PanelAtFn) {
+function merged(meshes: THREE.Mesh[], panelAt: PanelAtFn, hideInCockpit?: CockpitHideFn) {
   const groups = new Map<string, THREE.Mesh[]>();
   for (const m of meshes) {
     const key = `${(m.material as THREE.Material).uuid}/${m.castShadow}`;
@@ -585,19 +588,77 @@ function merged(meshes: THREE.Mesh[], panelAt: PanelAtFn) {
     const { material, castShadow } = group[0];
     const hasMap = !!(material as THREE.MeshStandardMaterial).map;
     const sources: THREE.BufferGeometry[] = [];
-    const ownerList = Int8Array.from(group.flatMap((m) => [...owners(m, panelAt)]));
+    const perMeshHide: boolean[] = [];
+    const perMeshSkin: boolean[] = [];
+    const ownerChunks: Int8Array[] = [];
     for (const m of group) {
       m.removeFromParent();
       m.updateMatrix();
       m.geometry.applyMatrix4(m.matrix);
       if (!hasMap) m.geometry.deleteAttribute('uv');
+      ownerChunks.push(owners(m, panelAt));
+      perMeshHide.push(Boolean(m.userData.cockpitHide));
+      perMeshSkin.push(m.userData.panel === 'skin');
       sources.push(m.geometry);
     }
     const geometry = mergeGeometries(sources);
+    const triCounts = sources.map((s) => s.index!.count / 3);
     for (const src of sources) src.dispose();
+
+    const ownerList = Int8Array.from(ownerChunks.flatMap((c) => [...c]));
     const mesh = new THREE.Mesh(geometry, material);
     mesh.castShadow = castShadow;
-    mesh.userData.owners = ownerList;
+
+    // Partition exterior vs interior-obstructing triangles (glasshouse + hidden cabin-top skin deck)
+    // so setCockpitView() hides cabin backfaces in O(1) via setDrawRange with 0 extra draw calls & 0 shader recompiles!
+    const hasCockpitSplit = perMeshHide.some(Boolean) || (Boolean(hideInCockpit) && perMeshSkin.some(Boolean));
+    if (hasCockpitSplit && geometry.index) {
+      const srcIdx = geometry.index.array;
+      const pos = geometry.attributes.position;
+      const totalTris = ownerList.length;
+      const keepIdx: number[] = [];
+      const hideIdx: number[] = [];
+      const keepOwners: number[] = [];
+      const hideOwners: number[] = [];
+      let triCursor = 0;
+      for (let gi = 0; gi < triCounts.length; gi++) {
+        const count = triCounts[gi];
+        const forceHide = perMeshHide[gi];
+        const testSkin = !forceHide && perMeshSkin[gi] && Boolean(hideInCockpit);
+        for (let t = 0; t < count; t++) {
+          const globalT = triCursor + t;
+          const i0 = srcIdx[globalT * 3];
+          const i1 = srcIdx[globalT * 3 + 1];
+          const i2 = srcIdx[globalT * 3 + 2];
+          let hide = forceHide;
+          if (testSkin && hideInCockpit) {
+            const cx = (pos.getX(i0) + pos.getX(i1) + pos.getX(i2)) / 3;
+            const cy = (pos.getY(i0) + pos.getY(i1) + pos.getY(i2)) / 3;
+            const cz = (pos.getZ(i0) + pos.getZ(i1) + pos.getZ(i2)) / 3;
+            hide = hideInCockpit(cx, cy, cz);
+          }
+          if (hide) {
+            hideIdx.push(i0, i1, i2);
+            hideOwners.push(ownerList[globalT]);
+          } else {
+            keepIdx.push(i0, i1, i2);
+            keepOwners.push(ownerList[globalT]);
+          }
+        }
+        triCursor += count;
+      }
+      const nextIdx = srcIdx instanceof Uint32Array ? new Uint32Array(totalTris * 3) : new Uint16Array(totalTris * 3);
+      nextIdx.set(keepIdx, 0);
+      nextIdx.set(hideIdx, keepIdx.length);
+      geometry.setIndex(new THREE.BufferAttribute(nextIdx, 1));
+      const nextOwners = new Int8Array(totalTris);
+      nextOwners.set(keepOwners, 0);
+      nextOwners.set(hideOwners, keepOwners.length);
+      mesh.userData.owners = nextOwners;
+      mesh.userData.exteriorIndexCount = keepIdx.length;
+    } else {
+      mesh.userData.owners = ownerList;
+    }
     return mesh;
   });
 }
@@ -631,6 +692,7 @@ interface ShellBuildResult {
   headlightSpotTarget: [number, number, number];
   brakeLightPos: [number, number, number];
   panelAt: PanelAtFn;
+  hideInCockpit: CockpitHideFn;
   windowProbes: [number, number, number][];
   lampProbeX: number;
   lampProbeY: number;
@@ -755,7 +817,10 @@ function buildAlpineShell(car: Vehicle, shell: THREE.Group, mats: ShellMaterials
     const k = Math.min(1, Math.abs(x) / 0.8);
     return -0.3 * k * k * smoothstep(0.15, 1.12, z) + 0.26 * k * k * smoothstep(-0.4, -1.62, z);
   });
-  for (const geo of [skin, glasshouse]) add(geo, paint).userData.panel = 'skin';
+  add(skin, paint).userData.panel = 'skin';
+  const glasshouseMesh = add(glasshouse, paint);
+  glasshouseMesh.userData.panel = 'skin';
+  glasshouseMesh.userData.cockpitHide = true;
 
   const views = new Map<View, Projector>();
   const on = (view: View) => {
@@ -925,6 +990,7 @@ function buildAlpineShell(car: Vehicle, shell: THREE.Group, mats: ShellMaterials
     headlightSpotTarget: [0, -0.08, 21.0],
     brakeLightPos: [0, 0.56, back - 0.18],
     panelAt: alpinePanelAt,
+    hideInCockpit: (x, y, z) => y > 0.828 && z > -0.72 && z < 1.04 - 0.34 * x * x && Math.abs(x) < 0.78,
     windowProbes: [[0, 1.03, 0.75], [0, 1.03, -1.05], [0.7, 1.03, 0.1], [-0.7, 1.03, 0.1]],
     lampProbeX: 0.6,
     lampProbeY: 0.2,
@@ -1128,7 +1194,10 @@ function buildUrusShell(car: Vehicle, shell: THREE.Group, mats: ShellMaterials):
     const k = Math.min(1, Math.abs(x) / 0.88);
     return -0.28 * k * k * smoothstep(0.28, 1.22, z) + 0.24 * k * k * smoothstep(-0.85, -2.20, z);
   });
-  for (const geo of [skin, glasshouse]) add(geo, paint).userData.panel = 'skin';
+  add(skin, paint).userData.panel = 'skin';
+  const glasshouseMesh = add(glasshouse, paint);
+  glasshouseMesh.userData.panel = 'skin';
+  glasshouseMesh.userData.cockpitHide = true;
 
   // Projectors for crisp flush glazing, Y-lights, hex intakes, plates, and carbon arch flares
   const views = new Map<View, Projector>();
@@ -1430,6 +1499,7 @@ function buildUrusShell(car: Vehicle, shell: THREE.Group, mats: ShellMaterials):
     headlightSpotTarget: [0, -0.06, front + 20.5],
     brakeLightPos: [0, 0.74, back - 0.20],
     panelAt: urusPanelAt,
+    hideInCockpit: (x, y, z) => y > 1.042 && z > -1.35 && z < 1.11 - 0.34 * x * x && Math.abs(x) < 0.88,
     windowProbes: [[0, 1.32, 0.86], [0, 1.32, -1.78], [0.80, 1.32, -0.10], [-0.80, 1.32, -0.10]],
     lampProbeX: 0.72,
     lampProbeY: 0.18,
@@ -1457,12 +1527,17 @@ export class CarModel {
   readonly exhaustLocalPositions: readonly [number, number, number][];
   /** Exact left/right outer rear LED tail-light bar corners in car-root (CG) local space [right, left]. */
   readonly tailRibbonLocalPositions: readonly [number, number, number][];
+  /** Sculpted 3D animated 1st-person cockpit (hidden in 3rd-person -> 0 draw calls, 0 CPU!). */
+  readonly cockpit: Cockpit;
+  /** Exact left-hand driver-eye anchor in car-root (CG) local space (`+X` left, `+Y` up, `+Z` forward). */
+  readonly driverEyeLocal: readonly [number, number, number];
 
   private readonly shown = new Map<LoosePart, THREE.Object3D>();
   private readonly wheels: { hub: THREE.Group; spin: THREE.Group; tyre: THREE.Mesh; whole: THREE.BufferGeometry; torn?: THREE.BufferGeometry }[] = [];
   private readonly deformer: Deformer;
   private readonly paintMat: THREE.MeshPhysicalMaterial;
   private readonly accentMat: THREE.MeshStandardMaterial;
+  private readonly cockpitSplitMeshes: { mesh: THREE.Mesh; exteriorIndexCount: number }[] = [];
   /** Right (0), left (1) */
   private readonly brakeLights: THREE.MeshStandardMaterial[];
   private readonly headlights: THREE.MeshStandardMaterial[];
@@ -1498,6 +1573,8 @@ export class CarModel {
   private underglowPhase = 0;
   private liveryId = 0;
   private atmosphere: CarAtmosphereMode = 'night';
+  private _cockpitView = false;
+  private lastBrake = 0;
   private disposed = false;
 
   // Zero-allocation scratch objects for road-hugging neon underglow projection
@@ -1536,7 +1613,16 @@ export class CarModel {
     this.paintMat = paint;
 
     const windowMats = [0, 1, 2, 3].map(() =>
-      enhanceCarGlass(new THREE.MeshPhysicalMaterial({ color: 0x091620, metalness: 0.25, roughness: 0.04, clearcoat: 1 })),
+      enhanceCarGlass(new THREE.MeshPhysicalMaterial({
+        color: 0x091620,
+        metalness: 0.25,
+        roughness: 0.04,
+        clearcoat: 1,
+        transparent: true,
+        opacity: 1,
+        depthWrite: true,
+        side: THREE.DoubleSide,
+      })),
     );
     const black = new THREE.MeshStandardMaterial({ color: 0x090b11, roughness: 0.72 });
     const liner = new THREE.MeshStandardMaterial({ color: 0x05070c, roughness: 0.95, side: THREE.DoubleSide });
@@ -1645,13 +1731,23 @@ export class CarModel {
 
     // Merge shell bodywork by material + bind to crash Deformer
     this.deformer = new Deformer(car.bodywork, spec.cgHeight);
-    for (const part of merged(shell.children as THREE.Mesh[], built.panelAt)) {
+    for (const part of merged(shell.children as THREE.Mesh[], built.panelAt, built.hideInCockpit)) {
       part.matrixAutoUpdate = false;
       part.updateMatrix();
       shell.add(part);
       this.ownedGeometries.add(part.geometry);
       this.deformer.bind(part, part.userData.owners);
+      if (typeof part.userData.exteriorIndexCount === 'number') {
+        this.cockpitSplitMeshes.push({ mesh: part, exteriorIndexCount: part.userData.exteriorIndexCount });
+      }
     }
+
+    // Mount sculpted 3D 1st-person cockpit directly inside shell (inherits roll/pitch/suspension; 0 cost in 3rd-person!)
+    this.cockpit = new Cockpit(car, this.carId);
+    this.cockpit.setLiveryAccent(defaultLivery.accent);
+    shell.add(this.cockpit.group);
+    const [eyeX, eyeShellY, eyeZ] = this.cockpit.driverEyeShell;
+    this.driverEyeLocal = [eyeX, eyeShellY - spec.cgHeight, eyeZ];
 
     // --- Non-deforming Cyberpunk light optics attached to shell (AFTER merged() + deformer.bind())
     const flareMat = new THREE.MeshBasicMaterial({
@@ -1869,6 +1965,44 @@ export class CarModel {
     return this.atmosphere;
   }
 
+  get cockpitView(): boolean {
+    return this._cockpitView;
+  }
+
+  /**
+   * Toggle 1st-person cockpit interior visibility and crystal-clear windshield glass
+   * (zero shader recompiles, zero extra draw calls in 3rd-person!).
+   */
+  setCockpitView(active: boolean): void {
+    const next = Boolean(active);
+    if (this._cockpitView === next) return;
+    this._cockpitView = next;
+    this.cockpit.setVisible(next);
+
+    // Hide exterior cabin glasshouse & hidden cabin-top skin deck in 1st-person; restore full shell in 3rd-person
+    for (let i = 0; i < this.cockpitSplitMeshes.length; i++) {
+      const entry = this.cockpitSplitMeshes[i];
+      entry.mesh.geometry.setDrawRange(0, next ? entry.exteriorIndexCount : Infinity);
+    }
+
+    // Switch cabin glazing cleanly between ultra-clear rain-night windshield (1st-person) and dark cyber-visor (3rd-person)
+    for (let i = 0; i < this.windows.length; i++) {
+      const mat = this.windows[i].material;
+      if (next) {
+        mat.opacity = mat.flatShading ? 0.18 : 0.08;
+        mat.depthWrite = false;
+        mat.envMapIntensity = 0.50;
+      } else {
+        mat.opacity = 1.0;
+        mat.depthWrite = true;
+        mat.envMapIntensity = 2.15;
+      }
+    }
+
+    // Prime steering wheel & animated gauges immediately so the first cockpit frame is live!
+    if (next) this.cockpit.update(this.car, this.lastBrake, 0);
+  }
+
   /** Instant zero-allocation, zero-recompile atmosphere tuning for Deep Night vs Neon Dusk. */
   setAtmosphere(mode: CarAtmosphereMode): void {
     this.atmosphere = mode;
@@ -1923,6 +2057,7 @@ export class CarModel {
     this.wheelMaterials.caliper.color.setHex(liv.caliper);
     this.wheelMaterials.caliper.emissive.setHex(liv.caliperEmissive);
     this.wheelMaterials.alloy.emissive.setHex(liv.rimGlow);
+    this.cockpit.setLiveryAccent(liv.accent);
   }
 
   private buildWheel(
@@ -2081,6 +2216,10 @@ export class CarModel {
 
     // Reactive color-shifting road-hugging neon underglow (zero allocations!)
     this.updateUnderglow(brake, dt);
+
+    // Animated 3D cockpit interior (zero CPU / zero canvas redraws when not in cockpit view!)
+    this.lastBrake = brake;
+    if (this._cockpitView) this.cockpit.update(car, brake, dt);
   }
 
   private updateUnderglow(brake: number, dt: number) {
@@ -2236,6 +2375,7 @@ export class CarModel {
       material.roughness = broken ? 0.65 : 0.04;
       material.clearcoat = broken ? 0 : 1;
       material.flatShading = broken;
+      if (this._cockpitView) material.opacity = broken ? 0.18 : 0.08;
       material.needsUpdate = true;
     }
   }
@@ -2267,6 +2407,7 @@ export class CarModel {
     for (const tex of this.ownedTextures) tex.dispose();
     this.ownedTextures.clear();
 
+    this.cockpit.dispose();
     this.deformer.dispose();
     this.root.clear();
     this.loose.clear();

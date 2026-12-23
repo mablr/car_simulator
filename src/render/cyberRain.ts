@@ -17,7 +17,7 @@ const WIND_X = 1.65;
 const WIND_Z = 0.95;
 const VEL_TILT_SCALE = 0.26;
 const MAX_VEL_TILT = 19.0;
-const NEAR_CULL_SQ = 2.4 * 2.4;
+const DEFAULT_NEAR_CULL = 1.6;
 
 const ZERO_VEC = new THREE.Vector3(0, 0, 0);
 
@@ -51,6 +51,8 @@ export class CyberRain {
 
   private _enabled = true;
   private _intensity = 1.0;
+  private _nearCull = DEFAULT_NEAR_CULL;
+  private nearCullSq = DEFAULT_NEAR_CULL * DEFAULT_NEAR_CULL;
   private disposed = false;
 
   constructor() {
@@ -138,6 +140,17 @@ export class CyberRain {
 
   get intensity(): number {
     return this._intensity;
+  }
+
+  get nearCull(): number {
+    return this._nearCull;
+  }
+
+  /** Set spherical near-camera clearance radius in metres (e.g. ~3.2 m in 1st-person cockpit so rain stays outside the windshield). */
+  setNearCull(dist: number): void {
+    const d = Number.isFinite(dist) ? clamp(dist, 0, 12) : DEFAULT_NEAR_CULL;
+    this._nearCull = d;
+    this.nearCullSq = d * d;
   }
 
   setEnabled(on: boolean): void {
@@ -232,10 +245,10 @@ export class CyberRain {
       const hy = centerY + dy;
       const hz = cz + dz;
 
-      // Collapse streaks passing directly across the camera near-plane so they never flash clumsily over the lens
+      // Collapse streaks passing directly across the camera near-plane / cockpit cabin so rain stays outside the windshield
       const camDy = hy - cy;
       const o = i * 6;
-      if (dx * dx + camDy * camDy + dz * dz < NEAR_CULL_SQ) {
+      if (dx * dx + camDy * camDy + dz * dz < this.nearCullSq) {
         posBuf[o] = hx;
         posBuf[o + 1] = hy;
         posBuf[o + 2] = hz;
