@@ -1,6 +1,7 @@
 import { City } from './city';
 import type { World } from './kit';
 import { localMap } from './localMaps';
+import { loadLeaves } from '../render/foliage';
 import { ProvingGround } from './provingGround';
 
 declare global {
@@ -14,7 +15,7 @@ declare global {
 export const MAPS: { id: string; name: string; open(): World | Promise<World> }[] = [
   { id: 'cite', name: 'Île de la Cité', open: async () => City.open(await download(window.cityFile ?? fetch(`${import.meta.env.BASE_URL}maps/cite.bin`)), 'Île de la Cité') },
   { id: 'copacabana', name: 'Copacabana, Rio de Janeiro', open: async () => City.open(await download(fetch(`${import.meta.env.BASE_URL}maps/copacabana.bin`)), 'Copacabana, Rio de Janeiro') },
-  { id: 'test', name: 'Test track', open: () => new ProvingGround() },
+  { id: 'test', name: 'Test track', open: () => loadLeaves().then(() => new ProvingGround()) },
 ];
 
 /** The player's own maps have a number, so their names never show up in an address. */

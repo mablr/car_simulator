@@ -3,12 +3,14 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { Obstacle, ObstacleSet } from '../physics/obstacles';
 import { mirrorStreet } from '../render/reflections';
 import { enhanceBackdropMaterial } from '../render/shaders';
+import { loadLeaves } from '../render/foliage';
 import { readCity } from './cityFile';
 import { type BackdropBox, BREAK, type Bridge, type Building, CityGround, type CityMap, cityWalls, isShrub, KERB, pairs, PARAPET, solidBox } from './cityGround';
 import { BAY, cityMaterials, type CityMaterial, FLOOR, GROUND_FLOOR, LANCET, type Materials, PAINT, VARIANTS, WEST_FRONT } from './cityMaterials';
 import { CHART, type Chart, type World } from './kit';
 import { type Decks, outline } from './decks';
 import { type Spot, Terrain } from './relief';
+import { Trees } from './trees';
 import { addVillageBuilding, isVillage } from './village';
 
 export type Point = [x: number, y: number, z: number];
@@ -825,71 +827,13 @@ const WALL = 0.62;
 const CLIFF = 0.3;
 const ROCK = new THREE.Color(0xc4b49a);
 
-/** Side of the squares trees are drawn in, m */
-const GROVE = 160;
-const INV_GROVE = 1 / GROVE;
-/** Within this distance trees have all their leaves and throw shadows; shadows reach 170 m ahead at most */
-const GROVE_NEAR_SQ = 175 * 175;
-/** Beyond this a trunk is thinner than a pixel */
-const GROVE_TRUNK_SQ = 300 * 300;
+/** Within this distance parked cars throw shadows, which reach 170 m ahead at most */
+const SHADE_SQ = 175 * 175;
 const CAR_NEAR_SQ = 560 * 560;
 /** The furthest a building can stand and still throw its shadow into the shaded area: 170 m, and the length of a high-rise's shadow */
 const CAST_SQ = 290 * 290;
 /** Things further away than this cannot have been hit */
 const HIT_SQ = 90 * 90;
-
-/** Leaf cards spread through a ball of radius 1, lit as if it were solid */
-function crown(cards: number, scale: number) {
-  const position = new Float32Array(cards * 4 * 3);
-  const normal = new Float32Array(cards * 4 * 3);
-  const uv = new Float32Array(cards * 4 * 2);
-  const index = new Uint16Array(cards * 12);
-  const random = randomFrom(5);
-  const centre = new THREE.Vector3();
-  const q = new THREE.Quaternion();
-  const e = new THREE.Euler();
-  const p = new THREE.Vector3();
-  const n = new THREE.Vector3();
-  let vp = 0, vu = 0, vi = 0;
-  for (let i = 0; i < cards; i++) {
-    const y = 1 - (2 * (i + 0.5)) / cards;
-    const a = i * 2.39996;
-    const r = Math.sqrt(1 - y * y);
-    centre.set(Math.cos(a) * r, y, Math.sin(a) * r).multiplyScalar(0.45 + 0.37 * random());
-    e.set(random() * 6, random() * 6, random() * 6);
-    q.setFromEuler(e);
-    const size = (0.36 + random() * 0.14) * scale;
-    const corners: [number, number][] = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
-    for (let k = 0; k < 4; k++) {
-      const u = corners[k][0], v = corners[k][1];
-      p.set(u * size, v * size, 0).applyQuaternion(q).add(centre);
-      n.copy(p).normalize();
-      position[vp] = p.x;
-      position[vp + 1] = p.y;
-      position[vp + 2] = p.z;
-      normal[vp] = n.x;
-      normal[vp + 1] = n.y + 0.25;
-      normal[vp + 2] = n.z;
-      vp += 3;
-      uv[vu] = (u + 1) * 0.5;
-      uv[vu + 1] = (v + 1) * 0.5;
-      vu += 2;
-    }
-    const o = i * 4;
-    index[vi++] = o; index[vi++] = o + 1; index[vi++] = o + 2;
-    index[vi++] = o; index[vi++] = o + 2; index[vi++] = o + 3;
-    index[vi++] = o; index[vi++] = o + 2; index[vi++] = o + 1;
-    index[vi++] = o; index[vi++] = o + 3; index[vi++] = o + 2;
-  }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.BufferAttribute(position, 3));
-  g.setAttribute('normal', new THREE.BufferAttribute(normal, 3));
-  g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
-  g.setIndex(new THREE.BufferAttribute(index, 1));
-  g.computeBoundingBox();
-  g.computeBoundingSphere();
-  return g;
-}
 
 function lathe(profile: number[][], segments = 10, indexed = false) {
   const g = new THREE.LatheGeometry(profile.map(([r, y]) => new THREE.Vector2(r, y)), segments);
@@ -950,12 +894,6 @@ interface Fallen {
   angle: number;
   rate: number;
   slid: THREE.Vector3;
-}
-
-interface Grove extends Extent {
-  trunk: THREE.InstancedMesh;
-  near: THREE.InstancedMesh;
-  far?: THREE.InstancedMesh;
 }
 
 interface PropChunk extends Extent {
@@ -1104,8 +1042,7 @@ export class City implements World {
   private readonly extraMaterials: THREE.Material[] = [];
   private readonly extraGeometries: THREE.BufferGeometry[] = [];
   private readonly water?: THREE.MeshStandardMaterial;
-  /** Trees by map square: near ones have all their leaves + shadows */
-  private readonly groves: Grove[] = [];
+  private readonly trees?: Trees;
   private readonly casters: Caster[] = [];
   /** Where the car was when distances were last looked at */
   private readonly sorted = new THREE.Vector2(Infinity, Infinity);
@@ -1123,7 +1060,7 @@ export class City implements World {
   private readonly _v3 = new THREE.Vector3();
 
   static async open(file: Blob, name: string) {
-    const map = await readCity(file);
+    const [map] = await Promise.all([readCity(file), loadLeaves()]);
     return new City(map, map.name || name);
   }
 
@@ -1169,7 +1106,7 @@ export class City implements World {
     if (map.backdrop?.length) this.buildBackdrop(map.backdrop);
 
     this.obstacles.items.push(...cityWalls(map, this.ground));
-    this.trees(materials('leaves'), materials('bark'));
+    this.trees = this.plant();
     this.furniture(materials);
     this.parked();
 
@@ -1558,82 +1495,18 @@ export class City implements World {
     }
   }
 
-  private trees(leaves: THREE.Material, bark: THREE.Material) {
-    const { trees } = this.map;
-    if (!trees.length) return;
-    const random = randomFrom(3);
-    const stem = lathe([[0.2, 0], [0.15, 0.4], [0.11, 1], [0.03, 1.5]], 8, true);
-    // Metres round the trunk and up it, for one of middling height
-    const around = stem.attributes.uv;
-    for (let i = 0; i < around.count; i++) around.setXY(i, around.getX(i) * 0.9, stem.attributes.position.getY(i) * 5);
-    stem.computeBoundingBox();
-    stem.computeBoundingSphere();
-    const full = crown(64, 1);
-    const many = trees.length > 600;
-    const sparse = many ? crown(10, 2.15) : undefined;
-    this.extraGeometries.push(stem, full);
-    if (sparse) this.extraGeometries.push(sparse);
-
-    interface PlacedTree {
-      x: number;
-      z: number;
-      trunk: THREE.Matrix4;
-      top: THREE.Matrix4;
-      color: THREE.Color;
-    }
-    const pos = new THREE.Vector3();
-    const quat = new THREE.Quaternion();
-    const scl = new THREE.Vector3();
-    const squares = new Map<string, PlacedTree[]>();
-    for (let i = 0; i < trees.length; i++) {
-      const t = trees[i];
-      const x = t[0], y = t[1], z = t[2], h = t[3];
-      const base = y || KERB + this.ground.hump(x, z);
-      const r = Math.min(h * 0.3, isShrub(h) ? 1.5 : this.map.relief ? 5 : 3.4) * (0.9 + random() * 0.25);
-      const tall = h * (isShrub(h) ? 0.55 : 0.36);
-      const trunkMat = new THREE.Matrix4().makeScale(1 + h / 30, h * 0.5, 1 + h / 30).setPosition(x, base - 0.05, z);
-      const topMat = new THREE.Matrix4().compose(pos.set(x, base + h - tall, z), quat.setFromAxisAngle(UP, random() * 6), scl.set(r, tall, r));
-      const color = new THREE.Color().setHSL(0.2 + random() * 0.08, 0.25, 0.72 + random() * 0.2);
-      const key = `${Math.floor(x * INV_GROVE)}/${Math.floor(z * INV_GROVE)}`;
-      let list = squares.get(key);
-      if (!list) squares.set(key, (list = []));
-      list.push({ x, z, trunk: trunkMat, top: topMat, color });
-    }
-
-    for (const list of squares.values()) {
-      const n = list.length;
-      const trunk = new THREE.InstancedMesh(stem, bark, n);
-      const near = new THREE.InstancedMesh(full, leaves, n);
-      const far = sparse ? new THREE.InstancedMesh(sparse, leaves, n) : undefined;
-      for (let i = 0; i < n; i++) {
-        const t = list[i];
-        trunk.setMatrixAt(i, t.trunk);
-        near.setMatrixAt(i, t.top);
-        near.setColorAt(i, t.color);
-        if (far) {
-          far.setMatrixAt(i, t.top);
-          far.setColorAt(i, t.color);
-        }
-      }
-      trunk.castShadow = trunk.receiveShadow = true;
-      near.castShadow = near.receiveShadow = true;
-      finalizeInstanced(trunk);
-      finalizeInstanced(near);
-      this.group.add(trunk, near);
-      if (far) {
-        // Far crowns are only visible > 117 m away (strictly outside 110 m shadowReach)
-        far.castShadow = false;
-        far.receiveShadow = false;
-        finalizeInstanced(far);
-        this.group.add(far);
-      }
-      this.groves.push({
-        ...extentOf(list, 6),
-        trunk,
-        near,
-        far,
-      });
-    }
+  private plant() {
+    const { map, ground } = this;
+    if (!map.trees.length) return undefined;
+    const trunks = new Map(this.obstacles.items.filter((o) => !o.isBox).map((o) => [`${o.position.x}/${o.position.z}`, o]));
+    const planted = map.trees.map(([x, y, z, height]) => ({
+      x, z, y: y || KERB + ground.hump(x, z), height,
+      obstacle: y || isShrub(height) ? undefined : trunks.get(`${x}/${z}`),
+      soil: !ground.paved(x, z),
+    }));
+    const trees = new Trees(planted, this.obstacles, (x, z) => ground.hump(x, z), map.relief ? 5.2 : 3.8);
+    this.group.add(trees.group);
+    return trees;
   }
 
   /** Lamps, bollards, benches, railings and hoardings — spatially chunked and frustum-culled */
@@ -1850,20 +1723,6 @@ export class City implements World {
   private updateLOD(px: number, pz: number) {
     this.sorted.set(px, pz);
     for (const c of this.casters) c.mesh.castShadow = distanceSq(px, pz, c) < CAST_SQ;
-    for (let i = 0; i < this.groves.length; i++) {
-      const g = this.groves[i];
-      const d2 = distanceSq(px, pz, g);
-      if (g.far) {
-        const isNear = d2 < GROVE_NEAR_SQ;
-        g.near.visible = isNear;
-        g.far.visible = !isNear;
-        g.trunk.visible = d2 < GROVE_TRUNK_SQ;
-        g.trunk.castShadow = isNear;
-      } else {
-        g.near.castShadow = g.trunk.castShadow = d2 < GROVE_NEAR_SQ;
-        g.trunk.visible = d2 < GROVE_TRUNK_SQ;
-      }
-    }
     for (let i = 0; i < this.propChunks.length; i++) {
       const ch = this.propChunks[i];
       const vis = distanceSq(px, pz, ch) < ch.maxDistSq;
@@ -1875,11 +1734,11 @@ export class City implements World {
       const vis = ch.awakened || d2 < CAR_NEAR_SQ;
       for (let mi = 0; mi < ch.meshes.length; mi++) ch.meshes[mi].visible = vis;
       // The body's shadow holds those of the glass and the wheels
-      ch.meshes[0].castShadow = ch.awakened || d2 < GROVE_NEAR_SQ;
+      ch.meshes[0].castShadow = ch.awakened || d2 < SHADE_SQ;
     }
   }
 
-  update(carPos: THREE.Vector3, _carRot: THREE.Quaternion, _carVel: THREE.Vector3, dt: number) {
+  update(carPos: THREE.Vector3, _carRot: THREE.Quaternion, carVel: THREE.Vector3, dt: number) {
     if (this.water) {
       const drift = this.water.normalMap!.offset;
       drift.x = (drift.x + dt * 0.012) % 1;
@@ -1889,6 +1748,7 @@ export class City implements World {
     this.ground.decks?.follow(px, carPos.y, pz);
     // Two metres change nothing
     if ((px - this.sorted.x) ** 2 + (pz - this.sorted.y) ** 2 > 4) this.updateLOD(px, pz);
+    this.trees?.update(carPos, carVel, dt);
 
     for (let ci = 0; ci < this.carChunks.length; ci++) {
       const ch = this.carChunks[ci];
@@ -1940,12 +1800,23 @@ export class City implements World {
     }
   }
 
+  get stirring() {
+    return !!this.trees?.stirring;
+  }
+
+  thud() {
+    const hard = this.trees?.thud ?? 0;
+    if (hard) this.trees!.thud = 0;
+    return hard;
+  }
+
   lost(at: THREE.Vector3) {
     return at.y < (this.ground.terrain ? this.ground.hump(at.x, at.z) : 0) - 4;
   }
 
   reset() {
     this.obstacles.reset();
+    this.trees?.reset();
     this.falling.clear();
     for (let i = 0; i < this.fragile.length; i++) {
       const f = this.fragile[i];
@@ -1979,6 +1850,7 @@ export class City implements World {
   }
 
   dispose() {
+    this.trees?.dispose();
     const geos = new Set<THREE.BufferGeometry>(this.extraGeometries);
     this.group.traverse((obj) => {
       const mesh = obj as THREE.Mesh;

@@ -1,5 +1,6 @@
 #!/bin/sh
 # Packs CC0 photo materials from ambientCG into the two small files each surface needs.
+# The leaves of the trees have a script of their own, leaves.mjs.
 # Usage: scripts/textures.sh <folder of unpacked 1K-JPG downloads>   (needs ImageMagick and avifenc)
 #   <name>.avif     colour, with the shade in the crevices
 #   <name>.nr.avif  red, green: slope of the surface; blue: roughness
@@ -49,7 +50,7 @@ ashlar Bricks024 52 41
 tiles RoofingTiles014B
 flat-tile RoofingTiles015B
 planks Planks002
-bark Bark012 52 37
+bark Bark001 48 32
 metal CorrugatedSteel005
 brick Bricks094
 LIST

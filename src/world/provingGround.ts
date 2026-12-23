@@ -4,6 +4,8 @@ import { Obstacle, ObstacleSet } from '../physics/obstacles';
 import { clamp, smoothstep } from '../physics/util';
 import { photo } from '../render/photo';
 import { drawn, lettering } from '../render/texture';
+import { type Planted, Trees } from './trees';
+import { treeStrength, trunkRadius } from './treeShapes';
 import { CHART, type Chart, type Loose, noiseTexture, tumble, type World, worldUv } from './kit';
 
 /**
@@ -126,6 +128,7 @@ export class ProvingGround implements World {
   readonly ground = provingGround;
   readonly start = { x: 0, z: 0, heading: 0 };
   readonly shadowReach = 14;
+  private readonly trees: Trees;
   readonly chart: Chart = {
     bounds: [-140, -260, 320, 1440],
     background: CHART.green,
@@ -242,7 +245,7 @@ export class ProvingGround implements World {
     this.sign('SKIDPAD', 58, 10, 3, 0.8, '#1f6b45', post);
 
     this.crashArea(post);
-    this.trees();
+    this.trees = this.plant();
 
     // Slalom
     for (let i = 0; i < 12; i++) this.coneHome.push(new THREE.Vector3(-14, 0, 40 + i * 18));
@@ -319,48 +322,30 @@ export class ProvingGround implements World {
     this.sign('MOVABLE', -21, 40, 2.8, 0.8, '#9c2b20', post);
   }
 
-  private trees() {
-    const count = 1100;
-    const crown = new THREE.InstancedMesh(
-      new THREE.IcosahedronGeometry(1, 1),
-      new THREE.MeshStandardMaterial({ roughness: 1, flatShading: true }),
-      count * 2,
-    );
-    const trunk = new THREE.InstancedMesh(
-      new THREE.CylinderGeometry(0.16, 0.24, 1, 6).translate(0, 0.5, 0),
-      new THREE.MeshStandardMaterial({ color: 0x5a4532, roughness: 1 }),
-      count,
-    );
-    const m = new THREE.Matrix4();
-    const q = new THREE.Quaternion();
-    const color = new THREE.Color();
-    let n = 0;
-    while (n < count) {
+  private plant() {
+    const planted: Planted[] = [];
+    while (planted.length < 1100) {
       const x = -420 + Math.random() * 1000;
       const z = -480 + Math.random() * 2200;
       if (offRoad(x, z) < 35) continue;
-      const s = 0.8 + Math.random() * 0.8;
-      this.obstacles.items.push(new Obstacle({ kind: 'cylinder', radius: 0.22 * s, half: 2 }, new THREE.Vector3(x, 2, z)));
-      trunk.setMatrixAt(n, m.compose(new THREE.Vector3(x, -0.1, z), q, new THREE.Vector3(s, 3.2 * s, s)));
-      for (const [k, y, r] of [[0, 4.4, 2.3], [1, 6.4, 1.6]]) {
-        q.setFromEuler(new THREE.Euler(Math.random() * 3, Math.random() * 3, 0));
-        crown.setMatrixAt(n * 2 + k, m.compose(new THREE.Vector3(x + k * 0.4, y * s, z), q, new THREE.Vector3(r * s, r * s * 1.15, r * s)));
-        crown.setColorAt(n * 2 + k, color.setHSL(0.24 + Math.random() * 0.06, 0.33, 0.2 + Math.random() * 0.09));
-      }
-      q.identity();
-      n++;
+      const height = 5 + Math.random() ** 1.6 * 13;
+      const obstacle = new Obstacle({ kind: 'cylinder', radius: trunkRadius(height), half: 2 }, new THREE.Vector3(x, 2, z), { breakForce: treeStrength(height) });
+      this.obstacles.items.push(obstacle);
+      planted.push({ x, z, y: 0, height, obstacle, soil: true });
     }
-    crown.instanceMatrix.needsUpdate = true;
-    if (crown.instanceColor) crown.instanceColor.needsUpdate = true;
-    trunk.instanceMatrix.needsUpdate = true;
-    crown.computeBoundingBox();
-    crown.computeBoundingSphere();
-    trunk.computeBoundingBox();
-    trunk.computeBoundingSphere();
-    crown.matrixAutoUpdate = trunk.matrixAutoUpdate = false;
-    crown.updateMatrix();
-    trunk.updateMatrix();
-    this.group.add(crown, trunk);
+    const trees = new Trees(planted, this.obstacles, groundHeight, 5);
+    this.group.add(trees.group);
+    return trees;
+  }
+
+  get stirring() {
+    return this.trees.stirring;
+  }
+
+  thud() {
+    const hard = this.trees.thud;
+    this.trees.thud = 0;
+    return hard;
   }
 
   lost(at: THREE.Vector3) {
@@ -369,6 +354,7 @@ export class ProvingGround implements World {
 
   reset() {
     this.obstacles.reset();
+    this.trees.reset();
     for (const s of this.signs) {
       s.loose = null;
       s.group.position.set(s.obstacle.position.x, 0, s.obstacle.position.z);
@@ -386,6 +372,7 @@ export class ProvingGround implements World {
 
   /** Cones weigh nothing next to a car: they get thrown, the car does not notice. */
   update(carPos: THREE.Vector3, carRot: THREE.Quaternion, carVel: THREE.Vector3, dt: number) {
+    this.trees.update(carPos, carVel, dt);
     for (let i = 0; i < this.movable.length; i++) {
       const { obstacle, mesh } = this.movable[i];
       if (!obstacle.awake && dt > 0) continue;
@@ -447,6 +434,7 @@ export class ProvingGround implements World {
   }
 
   dispose() {
+    this.trees.dispose();
     const geos = new Set<THREE.BufferGeometry>();
     const mats = new Set<THREE.Material>();
     const texs = new Set<THREE.Texture>();

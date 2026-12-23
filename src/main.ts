@@ -230,6 +230,8 @@ function tick(dt: number) {
   wheelsLost = lost;
   smoke.update(car, rig.camera.position, dt);
   world.update(car.position, car.orientation, car.velocity, dt);
+  const thud = world.thud?.() ?? 0;
+  if (thud > 0) audio.impact(thud * 0.6);
   skids.update(car, dt);
   if (world.lost(car.position)) {
     restart();
@@ -252,7 +254,7 @@ function updateLighting(dt = 0) {
     car.position,
     rig.camera,
     car.orientation,
-    shadowHold > 0 || car.parts.loose.length > 0 || debris.moving,
+    shadowHold > 0 || car.parts.loose.length > 0 || debris.moving || !!world.stirring,
   );
 }
 

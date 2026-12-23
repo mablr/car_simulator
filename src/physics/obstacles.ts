@@ -28,6 +28,8 @@ export class Obstacle {
   readonly breakForce: number;
   /** Set once snapped off: the velocity of whatever hit it. It no longer collides. */
   broken: Vector3 | null = null;
+  /** Hardest push since somebody last looked, N; for things that shake without giving way */
+  jolt = 0;
   private _awake = false;
   private quiet = 0;
   protected readonly maxSpin: number = 40;
@@ -221,6 +223,7 @@ export class Obstacle {
     this.velocity.set(0, 0, 0);
     this.spin.set(0, 0, 0);
     this.broken = null;
+    this.jolt = 0;
     this.quiet = 0;
     this.awake = false;
   }

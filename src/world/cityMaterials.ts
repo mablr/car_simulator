@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { photo, type PhotoOptions } from '../render/photo';
-import { enhanceWaterMaterial, translucent } from '../render/shaders';
+import { enhanceWaterMaterial } from '../render/shaders';
 import { drawn } from '../render/texture';
 import type { Finish } from './cityGround';
 import { noiseTexture } from './kit';
@@ -317,44 +317,6 @@ function slabs(w: number, h: number, tone: number, warm: number) {
   return p.material({ vertexColors: false }, 1);
 }
 
-/** A clump of twigs. Leaves further back are darker, which gives the crown its depth. */
-function leaves() {
-  const map = drawn(512, 512, (ctx) => {
-    const twigs = Array.from({ length: 62 }, () => {
-      const a = Math.random() * 6.3;
-      const r = Math.sqrt(Math.random()) * 185;
-      return [256 + Math.cos(a) * r, 256 + Math.sin(a) * r, Math.random() * 6.3];
-    });
-    for (let layer = 0; layer < 3; layer++) {
-      for (const [x, y, lean] of twigs) {
-        for (let k = 0; k < 11; k++) {
-          const a = lean + layer * 2.1 + (Math.random() - 0.5) * 2.6;
-          const out = 7 + k * 4;
-          const v = 0.42 + layer * 0.24 + Math.random() * 0.22;
-          ctx.save();
-          ctx.translate(x + Math.cos(a) * out, y + Math.sin(a) * out);
-          ctx.rotate(a + (Math.random() - 0.5) * 1.6);
-          ctx.scale(0.55 + Math.random() * 0.2, 0.45 + Math.random() * 0.25);
-          ctx.fillStyle = `rgb(${96 * v + Math.random() * 14} ${128 * v + 6} ${46 * v})`;
-          ctx.beginPath();
-          ctx.moveTo(-15, 0);
-          ctx.quadraticCurveTo(-3, -11, 17, 0);
-          ctx.quadraticCurveTo(-3, 11, -15, 0);
-          ctx.fill();
-          ctx.strokeStyle = `rgb(${150 * v} ${172 * v} ${84 * v} / 0.7)`;
-          ctx.lineWidth = 1.2;
-          ctx.beginPath();
-          ctx.moveTo(-15, 0);
-          ctx.lineTo(14, 0);
-          ctx.stroke();
-          ctx.restore();
-        }
-      }
-    }
-  }, 4);
-  return translucent(new THREE.MeshStandardMaterial({ map, alphaTest: 0.42, roughness: 0.78 }));
-}
-
 /** The ragged edge of a road without a kerb: tufts and grit, denser away from the tarmac. u runs along it, v towards the road. */
 function verge() {
   const map = drawn(1024, 128, (ctx) => {
@@ -499,9 +461,7 @@ export function cityMaterials() {
     lower: cobbles,
     backdrop: () => ground([120, 118, 113], 20, 1, 9),
     base: () => new THREE.MeshStandardMaterial({ color: 0x6b6862, roughness: 1 }),
-    leaves: () => leaves(),
     water: () => enhanceWaterMaterial(new THREE.MeshStandardMaterial({ color: 0x3f4a37, roughness: 0.12, metalness: 0, normalMap: ripples(), normalScale: new THREE.Vector2(0.35, 0.35), envMapIntensity: 1.6 })),
-    bark: () => photo(ground([112, 99, 82], 30, 2, 1.4), 'bark', { replace: true, relief: 1.4 }),
     pole: () => photo(ground([128, 112, 92], 26, 1.5, 1), 'planks', { replace: true }),
     paint: () => new THREE.MeshStandardMaterial(PAINT),
     hedge: () => photo(ground([70, 92, 48], 60, 2, 3), 'grass', { replace: true, loose: true, relief: 1.6 }),

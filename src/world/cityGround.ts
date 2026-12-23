@@ -5,6 +5,7 @@ import { clamp, lerp } from '../physics/util';
 import { wallThickness } from './cityFile';
 import { type Deck, Decks, outline } from './decks';
 import { type Relief, Terrain } from './relief';
+import { treeStrength, trunkRadius } from './treeShapes';
 
 /** Rings of flat [x, z, x, z...] coordinates; the first is the outside, the rest are holes. */
 export type Rings = number[][];
@@ -495,6 +496,12 @@ export function pairs(ring: number[]) {
   return out;
 }
 
+/** What of a tree stops a car; nothing for shrubs and those out of reach */
+export function treeTrunk([x, y, z, h]: CityMap['trees'][number], ground: CityGround) {
+  if (y || isShrub(h)) return undefined;
+  return new Obstacle({ kind: 'cylinder', radius: trunkRadius(h), half: 2 }, new Vector3(x, ground.hump(x, z) + 2, z), { breakForce: treeStrength(h) });
+}
+
 /** Everything that never moves: house fronts, parapets, trees and the hoardings at the map's limit */
 export function cityWalls(map: CityMap, ground: CityGround) {
   const items: Obstacle[] = [];
@@ -550,7 +557,10 @@ export function cityWalls(map: CityMap, ground: CityGround) {
     }
   }
   for (const [x, z, heading] of map.hoardings) items.push(solidBox(x, z, heading, 0.4, 1.25, 2.1, ground.hump(x, z)));
-  for (const [x, y, z, h] of map.trees) if (!y && !isShrub(h)) items.push(new Obstacle({ kind: 'cylinder', radius: 0.2, half: 2 }, new Vector3(x, ground.hump(x, z) + 2, z)));
+  for (const t of map.trees) {
+    const o = treeTrunk(t, ground);
+    if (o) items.push(o);
+  }
   return items;
 }
 

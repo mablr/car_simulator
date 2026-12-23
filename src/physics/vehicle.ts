@@ -1093,6 +1093,7 @@ export class Vehicle {
 
     for (let i = 0; i < touchingCount; i++) {
       const o = touching[i];
+      if (this._touchingLoads[i] > o.jolt) o.jolt = this._touchingLoads[i];
       if (this._touchingLoads[i] > o.breakForce) o.broken = this.velocity.clone();
     }
     this.contacts = this._colContacts;

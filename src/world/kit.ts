@@ -32,6 +32,10 @@ export interface World {
   readonly shadowReach: number;
   update(carPos: THREE.Vector3, carRot: THREE.Quaternion, carVel: THREE.Vector3, dt: number): void;
   reset(): void;
+  /** Something large is moving, so shadows must follow */
+  readonly stirring?: boolean;
+  /** How hard something heavy has just come down, 0 to 1, told once */
+  thud?(): number;
   readonly chart: Chart;
   /** Whether the car has fallen out of the world */
   lost(at: THREE.Vector3): boolean;
