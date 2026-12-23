@@ -58,6 +58,22 @@ describe('smoke', () => {
     expect(smoke.mesh.visible).toBe(false);
   });
 
+  it('hangs where a fast slide made it, instead of spreading sideways', () => {
+    const [car, smoke] = [rolling(130), new Smoke(() => 0, 420, false)];
+    for (let i = 0; i < 70; i++) {
+      step(car, { handbrake: 1 });
+      smoke.update(car, eye, 0.016);
+    }
+    const at = smoke.mesh.geometry.attributes.puffAt as THREE.BufferAttribute;
+    const all = Array.from({ length: smoke.count }, (_, i) => new THREE.Vector3().fromBufferAttribute(at, i));
+    expect(all.length).toBeGreaterThan(40);
+    // A trail as long as the slide and hardly wider than the car
+    const z = all.map((p) => p.z);
+    expect(Math.min(...z)).toBeLessThan(car.position.z - 15);
+    const wide = all.map((p) => Math.abs(p.x - car.position.x)).sort((a, b) => a - b);
+    expect(wide[Math.floor(wide.length * 0.9)]).toBeLessThan(1.9);
+  });
+
   it('is swept aside and dragged along when the car drives through', () => {
     const cloud = (kmh: number) => {
       // The same cloud both times

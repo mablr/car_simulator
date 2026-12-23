@@ -52,6 +52,8 @@ interface Puff {
   heat: number;
   seed: number;
   floor: number;
+  /** Made by this car just now: it is behind the body, not in its way, s */
+  own: number;
   r: number;
   g: number;
   b: number;
@@ -88,7 +90,7 @@ export class Smoke {
 
   /** @param shadows whether the smoke lies in the shade of things */
   constructor(private readonly heightAt: (x: number, z: number) => number, private readonly max: number, shadows: boolean) {
-    this.puffs = Array.from({ length: max }, () => ({ p: new THREE.Vector3(), v: new THREE.Vector3(), age: 1, life: 0, from: 0, to: 0, alpha: 0, heat: 0, seed: 0, floor: 0, r: 1, g: 1, b: 1, far: 0 }));
+    this.puffs = Array.from({ length: max }, () => ({ p: new THREE.Vector3(), v: new THREE.Vector3(), age: 1, life: 0, from: 0, to: 0, alpha: 0, heat: 0, seed: 0, floor: 0, own: 0, r: 1, g: 1, b: 1, far: 0 }));
     const geo = new THREE.InstancedBufferGeometry();
     const quad = new THREE.PlaneGeometry(2, 2);
     geo.index = quad.index;
@@ -171,14 +173,14 @@ ${shader.fragmentShader}`
     this.mesh.visible = false;
   }
 
-  private emit(at: THREE.Vector3, v: THREE.Vector3, [r, g, b]: Tint, from: number, to: number, life: number, alpha: number, heat: number) {
+  private emit(at: THREE.Vector3, v: THREE.Vector3, [r, g, b]: Tint, from: number, to: number, life: number, alpha: number, heat: number, own = 0) {
     const p = this.puffs[this.next];
     this.next = (this.next + 1) % this.max;
     if (p.age >= p.life) this.live.push(p);
     p.p.copy(at);
     p.v.copy(v);
     p.floor = this.heightAt(at.x, at.z);
-    Object.assign(p, { age: 0, life, from, to, alpha, heat, seed: Math.random(), r, g, b });
+    Object.assign(p, { age: 0, life, from, to, alpha, heat, seed: Math.random(), own, r, g, b });
   }
 
   /** A cloud thrown up at once: a tyre letting go, or a wall being hit */
@@ -194,6 +196,8 @@ ${shader.fragmentShader}`
   private tyres(car: Vehicle, dt: number) {
     const { ahead, right, pos, vel } = this;
     const plenty = this.max / 420;
+    // At a standstill the smoke billows out from under the arches. On the move it is left where it was made.
+    const calm = 1 / (1 + (car.speed / 7) ** 2);
     for (let i = 0; i < 4; i++) {
       const w = car.wheels[i];
       const { tire } = w;
@@ -215,9 +219,10 @@ ${shader.fragmentShader}`
         pos.copy(w.contact).addScaledVector(ahead, Math.sign(-spin) * 0.18 + about(0.2)).addScaledVector(right, about(0.22) + 0.06);
         pos.addScaledVector(car.velocity, -Math.random() * dt);
         pos.y += 0.12 + Math.random() * 0.14;
-        vel.copy(car.velocity).multiplyScalar(0.28).addScaledVector(ahead, thrown).addScaledVector(right, 0.3 + Math.random() * 1.1);
+        vel.copy(car.velocity).multiplyScalar(0.03 + 0.25 * calm).addScaledVector(ahead, thrown * (0.35 + 0.65 * calm));
+        vel.addScaledVector(right, (0.3 + Math.random() * 1.1) * calm + about(0.5) * (1 - calm));
         vel.y += 0.35 + Math.random() * 0.9;
-        this.emit(pos, vel, soft ? DUST : RUBBER_SMOKE, 0.2 + 0.12 * thick, 0.8 + (1 + Math.random()) * 0.95 * thick, 1.7 + 3.8 * thick * (0.6 + 0.6 * Math.random()), 0.2 + 0.5 * thick, soft ? 0 : 0.5 + thick);
+        this.emit(pos, vel, soft ? DUST : RUBBER_SMOKE, 0.2 + 0.12 * thick, 0.8 + (1 + Math.random()) * 0.95 * thick, 1.7 + 3.8 * thick * (0.6 + 0.6 * Math.random()), 0.2 + 0.5 * thick, soft ? 0 : 0.5 + thick, 0.8 * (1 - calm));
       }
     }
   }
@@ -269,7 +274,9 @@ ${shader.fragmentShader}`
         const beside = Math.abs(x);
         let along = 0;
         let across = 0;
-        if (y < 1.5 && z < 2.7 && z > -2 && beside < 1 + size * 0.25) {
+        if (p.age < p.own && z > -2.4) {
+          // Fresh from under a moving tyre: it stands still and the car leaves it behind
+        } else if (y < 1.5 && z < 2.7 && z > -2 && beside < 1 + size * 0.25) {
           // In the way of the body: swept up, over and round it
           along = 0.5;
           across = out * (0.8 + 0.4 * fast);
@@ -278,15 +285,15 @@ ${shader.fragmentShader}`
         } else if (z <= -2 && z > -8 && beside < 1.9 && y < 2.4) {
           // The wake drags it along and rolls it over
           const w = (1 + (z + 2) / 6) * (1 - beside / 1.9);
-          along = 0.6 * w;
-          across = (Math.sin(p.age * 7 + p.seed * 40) * 0.28 - out * 0.12) * fast * w;
-          ay += (0.05 + 0.16 * Math.cos(p.age * 6 + p.seed * 40)) * fast * w;
+          along = 0.35 * w;
+          across = (Math.sin(p.age * 7 + p.seed * 40) * 0.28 - out * 0.12) * Math.min(fast, 7) * w;
+          ay += (0.05 + 0.16 * Math.cos(p.age * 6 + p.seed * 40)) * Math.min(fast, 12) * w;
           grip = 2.6 + fast * 0.35 * w;
           p.age += dt * fast * 0.03 * w; // torn apart sooner
         } else if (z > -2.2 && z < 2.6 && beside < 2.6 && y < 1.8) {
           const w = (2.6 - beside) / 1.6;
           along = 0.12 * w;
-          across = out * 0.13 * fast * w;
+          across = out * 0.13 * Math.min(fast, 7) * w;
           grip = 2.6 + fast * 0.15 * w;
         }
         ax += car.velocity.x * along + right.x * across;
