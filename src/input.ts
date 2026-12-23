@@ -122,11 +122,16 @@ export class Driver {
     const local = this.localVel.copy(car.velocity).applyQuaternion(this.invQuat.copy(car.orientation).invert());
     const v = Math.max(local.z, 0);
     const wheelbase = front.z - rear.z;
-    const limit = Math.min(steering.maxAngle, Math.atan((wheelbase * 9.5) / Math.max(v * v, 1)) + front.tire.peakSlipY * 1.05);
-    const slide = v > 5 ? clamp(Math.atan2(local.x, local.z), -0.5, 0.5) : 0;
-    const target = clamp((input * limit + slide * 0.75) / steering.maxAngle, -1, 1);
+    const onDirt = car.surfaceKind === 'dirt';
+    const slipMargin = onDirt ? 1.05 * 1.45 : 1.05;
+    const limit = Math.min(steering.maxAngle, Math.atan((wheelbase * 9.5) / Math.max(v * v, 1)) + front.tire.peakSlipY * slipMargin);
+    const slideCap = onDirt ? 0.62 : 0.5;
+    const slide = v > 5 ? clamp(Math.atan2(local.x, local.z), -slideCap, slideCap) : 0;
+    const counterGain = onDirt ? 0.75 + 0.12 : 0.75;
+    const target = clamp((input * limit + slide * counterGain) / steering.maxAngle, -1, 1);
     const returning = Math.abs(target) < Math.abs(controls.steer) || target * controls.steer < 0;
-    const rate = (analog ? 5 : returning ? 3.2 : 2) / (1 + v * 0.018);
+    const baseRate = onDirt ? (analog ? 5 : returning ? 3.6 : 1.85) : analog ? 5 : returning ? 3.2 : 2;
+    const rate = baseRate / (1 + v * 0.018);
     controls.steer = approach(controls.steer, target, rate * dt);
   }
 }

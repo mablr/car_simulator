@@ -1,5 +1,26 @@
 import { Vector3 } from 'three';
 
+export type GroundKind = 'asphalt' | 'cobbles' | 'grass' | 'dirt';
+
+export const SURFACE_ASPHALT = 0;
+export const SURFACE_COBBLES = 1;
+export const SURFACE_GRASS = 2;
+export const SURFACE_DIRT = 3;
+
+/** Zero-alloc surface kind to numeric code mapping for packed physics buffers. */
+export function surfaceCode(kind: GroundKind): number {
+  switch (kind) {
+    case 'dirt':
+      return SURFACE_DIRT;
+    case 'grass':
+      return SURFACE_GRASS;
+    case 'cobbles':
+      return SURFACE_COBBLES;
+    default:
+      return SURFACE_ASPHALT;
+  }
+}
+
 export interface GroundSample {
   height: number;
   normal: Vector3;
@@ -7,7 +28,7 @@ export interface GroundSample {
   grip: number;
   /** Rolling resistance multiplier */
   drag: number;
-  kind: 'asphalt' | 'cobbles' | 'grass';
+  kind: GroundKind;
   /** On hills, kerbs apart from the slope they stand on: how high, and how steep here */
   kerb?: { height: number; slope: number };
 }

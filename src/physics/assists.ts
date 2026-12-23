@@ -33,13 +33,24 @@ export class Abs {
    * @param pedal   0..1
    * @param coupled inertia of the engine as each rear wheel feels it through the gears, kg m²
    * @param buf     [0] = speed, m/s, [1] = dt
+   * @param onDirt  true on loose gravel/dirt for wider rally braking slip tolerance
    */
-  update(enabled: boolean, pedal: number, tires: readonly Tire[], aids: StabilityControl, tc: TractionControl, coupled: number, buf: Float64Array) {
+  update(
+    enabled: boolean,
+    pedal: number,
+    tires: readonly Tire[],
+    aids: StabilityControl,
+    tc: TractionControl,
+    coupled: number,
+    buf: Float64Array,
+    onDirt = false,
+  ) {
     const speed = buf[0];
     const dt = buf[1];
     const { cap, torque, spec } = this;
     const regulating = speed > CRAWL;
     const slowing = -(tires[0].fx + tires[1].fx + tires[2].fx + tires[3].fx) / spec.mass;
+    const slipScale = onDirt ? 1.45 : 1;
     for (let i = 0; i < 4; i++) {
       const tire = tires[i];
       const axle = i < 2 ? spec.front : spec.rear;
@@ -48,7 +59,7 @@ export class Abs {
       // Grip already spent on cornering is not available for braking, unless stability control
       // wants this wheel to pull the car round. The rear keeps some in reserve.
       const free = aids.brakes[i] > 0 ? 1 : 1 - tire.gripY * tire.gripY;
-      const aim = (i < 2 ? 1 : 0.88) * Math.sqrt(free > 0.4 ? free : 0.4) * aids.slip[i];
+      const aim = (i < 2 ? 1 : 0.88) * Math.sqrt(free > 0.4 ? free : 0.4) * aids.slip[i] * slipScale;
       // What the road gives back and what it takes to slow the wheel along with the car hold the
       // slip where it is; the rest moves it to the target.
       const push = tire.fx < 0 ? -tire.fx : tire.fx;
@@ -69,7 +80,7 @@ export class Abs {
       if (regulating && want > cap[i]) {
         if (enabled) {
           want = cap[i];
-          if (foot > want * 1.05 && tires[i].gripX < -0.6) active = true;
+          if (foot > want * 1.05 && tires[i].gripX < -0.6 * slipScale) active = true;
         } else if (extra > 0) {
           // Without anti-lock the pedal does what it likes, but the aids never lock a wheel by themselves
           want = foot > cap[i] ? foot : cap[i];
@@ -102,8 +113,18 @@ export class TractionControl {
    * @param ratio    overall, between crank and wheels
    * @param full     crank torque at full throttle, Nm
    * @param clutch   0 = open, 1 = closed
+   * @param onDirt   true on loose gravel/dirt for lively rally wheelspin leeway
    */
-  update(enabled: boolean, throttle: number, tires: readonly Tire[], ratio: number, full: number, clutch: number, buf: Float64Array) {
+  update(
+    enabled: boolean,
+    throttle: number,
+    tires: readonly Tire[],
+    ratio: number,
+    full: number,
+    clutch: number,
+    buf: Float64Array,
+    onDirt = false,
+  ) {
     const { brakes, spec } = this;
     brakes[0] = brakes[1] = 0;
     this.active = false;
@@ -122,7 +143,8 @@ export class TractionControl {
     const road = ((tires[2].fx + tires[3].fx) * way * tire.radius) / (g * spec.drivetrain.efficiency);
     // Taking engine and wheels up to speed with the car costs torque too, on top of the push itself
     const gaining = ((tires[2].fx + tires[3].fx) * way) / spec.mass;
-    const more = (inertia * (gaining + 12 * pace * tire.peakSlipX * (0.95 - (left + right) / 2))) / tire.radius;
+    const slipScale = onDirt ? 1.75 : 1;
+    const more = (inertia * (gaining + 12 * pace * tire.peakSlipX * (0.95 * slipScale - (left + right) / 2))) / tire.radius;
     // The clutch needs some revs to pull away
     const least = 0.45 * (1 - clutch);
     const wanted = clamp((road + more) / full, least, 1);
@@ -130,9 +152,11 @@ export class TractionControl {
     this.limit += clamp(wanted - this.limit, -25 * dt, 8 * dt);
 
     const apart = left - right;
-    if (apart > 0.4 && left > 0.8) brakes[0] = clamp((apart - 0.4) * 500, 0, 1000);
-    else if (apart < -0.4 && right > 0.8) brakes[1] = clamp((-apart - 0.4) * 500, 0, 1000);
-    this.active = this.limit < throttle - 0.05 && left + right > 1.4;
+    const apartThresh = 0.4 * slipScale;
+    const spinThresh = 0.8 * slipScale;
+    if (apart > apartThresh && left > spinThresh) brakes[0] = clamp((apart - apartThresh) * 500, 0, 1000);
+    else if (apart < -apartThresh && right > spinThresh) brakes[1] = clamp((-apart - apartThresh) * 500, 0, 1000);
+    this.active = this.limit < throttle - 0.05 && left + right > 1.4 * slipScale;
   }
 }
 
@@ -177,11 +201,12 @@ export class StabilityControl {
   }
 
   /**
-   * @param buf [0] = forward speed, m/s, [1] = dt, [2] = yaw rate, rad/s, positive left,
-   *            [3] = angle from nose to travel, rad, positive = travelling left of the nose,
-   *            [4] = mean front wheel angle, rad, [5] = grip of the ground
+   * @param buf    [0] = forward speed, m/s, [1] = dt, [2] = yaw rate, rad/s, positive left,
+   *               [3] = angle from nose to travel, rad, positive = travelling left of the nose,
+   *               [4] = mean front wheel angle, rad, [5] = grip of the ground
+   * @param onDirt true on loose gravel/dirt for generous rally drift leeway (+0.20 rad slide)
    */
-  update(enabled: boolean, buf: Float64Array) {
+  update(enabled: boolean, buf: Float64Array, onDirt = false) {
     const speed = buf[0];
     const dt = buf[1];
     const yawRate = buf[2];
@@ -205,22 +230,24 @@ export class StabilityControl {
       this.slide += ((atFront * front + atRear * rear) / (this.spec.mass * speed) - this.yaw) * dt;
 
       const turn = yawRate < 0 ? -1 : 1;
-      const spin = (yawRate - this.yaw) * turn - YAW_MARGIN;
-      const tail = (this.slide - slide) * turn - SLIDE_MARGIN;
-      const over = (spin > 0 ? spin : 0) + 2 * (tail > 0 ? tail : 0);
+      const yawMargin = onDirt ? YAW_MARGIN + 0.19 : YAW_MARGIN;
+      const slideMargin = onDirt ? SLIDE_MARGIN + 0.2 : SLIDE_MARGIN;
+      const spin = (yawRate - this.yaw) * turn - yawMargin;
+      const tail = (this.slide - slide) * turn - slideMargin;
+      const over = (spin > 0 ? spin : 0) + (onDirt ? 1.5 : 2) * (tail > 0 ? tail : 0);
       const side = this.yaw < 0 ? -1 : 1;
-      const under = (this.yaw - yawRate) * side - 0.15;
+      const under = (this.yaw - yawRate) * side - (onDirt ? 0.3 : 0.15);
       if (over > 0) {
         // Spinning: brake the outer front, and let the rear tyres spend their grip on holding the line
-        brakes[turn > 0 ? 1 : 0] = clamp(over * 7000, 0, 2400);
+        brakes[turn > 0 ? 1 : 0] = clamp(over * (onDirt ? 5000 : 7000), 0, 2400);
         slip[2] = slip[3] = clamp(1 - 2 * over, 0.4, 1);
         slip[turn > 0 ? 0 : 1] = clamp(1 - 2 * over, 0.4, 1);
-        cut = clamp(over * 4, 0, 1);
+        cut = clamp(over * (onDirt ? 2.4 : 4), 0, onDirt ? 0.85 : 1);
       } else if (under > 0) {
         // Pushing wide: brake the inner rear, and give the front tyres back their grip to steer
         brakes[side > 0 ? 2 : 3] = clamp(under * 1500, 0, 500);
         slip[0] = slip[1] = clamp(1 - under, 0.6, 1);
-        cut = clamp(under * 1.2, 0, 0.6);
+        cut = clamp(under * (onDirt ? 0.7 : 1.2), 0, onDirt ? 0.4 : 0.6);
       }
     } else {
       this.yaw = yawRate;

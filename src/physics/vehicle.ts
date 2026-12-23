@@ -4,7 +4,7 @@ import { Bodywork, CONTACT_STIFFNESS, CORE_STIFFNESS, type CrushNode } from './b
 import type { AxleSpec, CarSpec } from './carSpec';
 import { Damage } from './damage';
 import { Drivetrain } from './drivetrain';
-import { createGroundSample, type Ground, type GroundSample } from './ground';
+import { createGroundSample, SURFACE_ASPHALT, surfaceCode, type Ground, type GroundKind, type GroundSample } from './ground';
 import { ObstacleSet, type Obstacle } from './obstacles';
 import { Parts } from './parts';
 import { Timber } from './timber';
@@ -34,7 +34,9 @@ export class Wheel {
   sinceEdge = 1;
   /** With the tyre or the whole wheel gone: how fast bare metal scrapes over the road, m/s */
   scrape = 0;
-  surface: GroundSample['kind'] = 'asphalt';
+  surface: GroundKind = 'asphalt';
+  /** Per-wheel ground surface kind (mirrors `surface`, zero-alloc, used for dust/ruts telemetry) */
+  groundKind: GroundKind = 'asphalt';
   /** World-space contact point and tyre force, for rendering */
   readonly contact = new Vector3();
   readonly normal = new Vector3(0, 1, 0);
@@ -107,6 +109,13 @@ export class Vehicle {
   absEnabled = true;
   /** Traction and stability control */
   tcEnabled = true;
+
+  /** Dominant surface kind under grounded wheels ('dirt' if >= 2 wheels on dirt) */
+  surfaceKind: GroundKind = 'asphalt';
+  /** Smooth normalized dirt/gravel intensity, 0..1 (wheels on dirt × speed & slip) */
+  dirtIntensity = 0;
+  /** Sharp gravel stone-spray / roostertail intensity, 0..1 (wheelspin & hard slides on dirt) */
+  gravelSpray = 0;
 
   readonly bodywork: Bodywork;
   readonly damage: Damage;
@@ -272,9 +281,15 @@ export class Vehicle {
     for (let i = 0; i < 4; i++) {
       const w = this.wheels[i];
       w.travel = w.travelRate = 0;
+      w.surface = g.kind;
+      w.groundKind = g.kind;
       w.tire.slipX = w.tire.slipY = 0;
+      w.tire.plowingDrag = 0;
       w.tire.cool();
     }
+    this.surfaceKind = g.kind;
+    this.dirtIntensity = 0;
+    this.gravelSpray = 0;
     this.accumulator = 0;
     this._owed.set(0, 0, 0);
     this.sinceSearch = 0;
@@ -340,6 +355,14 @@ export class Vehicle {
 
     // Forces along the suspension axis on each wheel, resolved after the body accelerates.
     let footing = 0;
+    let groundedCount = 0;
+    let asphaltWheels = 0;
+    let cobblesWheels = 0;
+    let grassWheels = 0;
+    let dirtWheels = 0;
+    let dirtIntensitySum = 0;
+    let gravelSpraySum = 0;
+    let gravelSprayMax = 0;
     const wheelForce = this._wheelForce;
     const roadTorque = this._roadTorque;
     const axles = this._axles;
@@ -424,7 +447,15 @@ export class Vehicle {
       }
       wheel.load = load;
       wheel.onGround = load > 0;
+      if (load > 0) {
+        groundedCount++;
+        if (g.kind === 'dirt') dirtWheels++;
+        else if (g.kind === 'cobbles') cobblesWheels++;
+        else if (g.kind === 'grass') grassWheels++;
+        else asphaltWheels++;
+      }
       wheel.surface = g.kind;
+      wheel.groundKind = g.kind;
 
       const drop = clearance < axle.tire.radius ? clearance : axle.tire.radius;
       const cx = hx - nx * drop;
@@ -468,10 +499,42 @@ export class Vehicle {
       footing += g.grip;
       pack[6] = g.drag;
       pack[7] = harm.carcass;
-      pack[8] = g.kind === 'grass' ? 0.15 : g.grip;
+      pack[8] = g.kind === 'grass' ? 0.15 : g.kind === 'dirt' ? 0.42 : g.grip;
       pack[9] = dt;
+      pack[11] = surfaceCode(g.kind);
       tire.stepPacked(pack);
       roadTorque[index] = pack[10];
+
+      // Subtle symmetric multi-frequency gravel washboard feel & dirt/spray telemetry (zero-alloc)
+      let washboardForce = 0;
+      if (load > 0 && g.kind === 'dirt') {
+        const wSpeed = Math.sqrt(vLong * vLong + vLat * vLat);
+        const rollDirt = smoothstep(1.5, 22, wSpeed) * 0.72;
+        const slipDirt = smoothstep(0.6, 5.5, tire.slideSpeed) * 0.45;
+        const wheelDirt = rollDirt + slipDirt;
+        dirtIntensitySum += wheelDirt < 1 ? wheelDirt : 1;
+
+        const isDriven = index >= 2;
+        const spinOver = isDriven ? this.wheelSpeeds[index] * tire.radius - vLong : 0;
+        const spinSpray = spinOver > 0 ? smoothstep(1.2, 8.5, spinOver) : 0;
+        const slideSpray =
+          smoothstep(2.2, 9.5, tire.slideSpeed) *
+          smoothstep(0.65, 1.45, tire.rho) *
+          (isDriven ? 0.95 : 0.65);
+        const wSprayRaw = spinSpray + slideSpray * 0.75;
+        const wSpray = wSprayRaw < 1 ? wSprayRaw : 1;
+        gravelSpraySum += wSpray;
+        if (wSpray > gravelSprayMax) gravelSprayMax = wSpray;
+
+        const washSpeed = smoothstep(3, 18, wSpeed);
+        if (washSpeed > 0) {
+          const absHwx = hwx < 0 ? -hwx : hwx;
+          const wave =
+            0.65 * Math.sin(hwz * 3.8 + absHwx * 2.1) +
+            0.35 * Math.sin(hwz * 7.4 - absHwx * 4.3);
+          washboardForce = wave * washSpeed * wheel.sprungLoad * 0.075;
+        }
+      }
 
       const tfx = nx * load + fwdX * tire.fx + latX * tire.fy;
       const tfy = ny * load + fwdY * tire.fx + latY * tire.fy;
@@ -507,7 +570,7 @@ export class Vehicle {
       const jacking = sideLink * tire.fy + longLink * tire.fx;
       const rateSign = rate > 0 ? 1 : rate < 0 ? -1 : 0;
       const suspension = spring + bar + rateSign * damping;
-      wheelForce[index] = tfy + jacking - suspension;
+      wheelForce[index] = tfy + jacking - suspension + washboardForce;
 
       // In-plane tyre force goes through the links; vertical goes through the springs.
       forceX += tfx;
@@ -527,10 +590,33 @@ export class Vehicle {
       torqueZ += nz * align;
     }
 
+    // --- Dominant surface & dirt/gravel telemetry (zero-alloc)
+    if (groundedCount > 0) {
+      if (dirtWheels >= 2) {
+        this.surfaceKind = 'dirt';
+      } else if (dirtWheels > asphaltWheels && dirtWheels >= cobblesWheels && dirtWheels >= grassWheels) {
+        this.surfaceKind = 'dirt';
+      } else if (cobblesWheels > asphaltWheels && cobblesWheels >= grassWheels && cobblesWheels >= dirtWheels) {
+        this.surfaceKind = 'cobbles';
+      } else if (grassWheels > asphaltWheels && grassWheels > cobblesWheels && grassWheels >= dirtWheels) {
+        this.surfaceKind = 'grass';
+      } else {
+        this.surfaceKind = 'asphalt';
+      }
+    }
+    const targetDirt = clamp(dirtIntensitySum * 0.25, 0, 1);
+    this.dirtIntensity += (targetDirt - this.dirtIntensity) * (1 - Math.exp(-dt / 0.08));
+    if (this.dirtIntensity < 1e-4) this.dirtIntensity = 0;
+    const targetSpray = clamp(gravelSprayMax * 0.65 + gravelSpraySum * 0.2, 0, 1);
+    const sprayTau = targetSpray > this.gravelSpray ? 0.03 : 0.11;
+    this.gravelSpray += (targetSpray - this.gravelSpray) * (1 - Math.exp(-dt / sprayTau));
+    if (this.gravelSpray < 1e-4) this.gravelSpray = 0;
+
     // --- Brakes, engine and drivetrain
     const { engine } = this.drivetrain;
     const governor = spec.topSpeed ? clamp((spec.topSpeed + 1 - vbz) / 1.5, 0, 1) : 1;
     const pedal = controls.throttle * governor;
+    const onDirt = this.surfaceKind === 'dirt';
     const absVbz = vbz < 0 ? -vbz : vbz;
     pack[0] = vbz;
     pack[1] = dt;
@@ -538,12 +624,12 @@ export class Vehicle {
     pack[3] = Math.atan2(vbx, absVbz);
     pack[4] = (wheels[0].steerAngle + wheels[1].steerAngle) * 0.5;
     pack[5] = footing * 0.25;
-    this.esc.update(this.tcEnabled, pack);
+    this.esc.update(this.tcEnabled, pack, onDirt);
     pack[0] = absVbz;
     const ratio = this.drivetrain.ratio();
     const clutch = this.drivetrain.clutchEngagement;
-    this.tc.update(this.tcEnabled, pedal, this.tires, ratio, engine.fullThrottleTorque(engine.rpm), clutch, pack);
-    this.abs.update(this.absEnabled, controls.brake, this.tires, this.esc, this.tc, 0.5 * clutch * ratio * ratio * spec.engine.inertia, pack);
+    this.tc.update(this.tcEnabled, pedal, this.tires, ratio, engine.fullThrottleTorque(engine.rpm), clutch, pack, onDirt);
+    this.abs.update(this.absEnabled, controls.brake, this.tires, this.esc, this.tc, 0.5 * clutch * ratio * ratio * spec.engine.inertia, pack, onDirt);
 
     const brakeTorque = this._brakeTorque;
     const before = this._before;
@@ -730,6 +816,7 @@ export class Vehicle {
     wheel.force.set(0, 0, 0);
     this._pack.fill(0, 0, 9);
     this._pack[9] = FIXED_DT;
+    this._pack[11] = SURFACE_ASPHALT;
     wheel.tire.stepPacked(this._pack);
     const off = this.damage.wheels[wheel.index].offset;
     const ux = this._ux;
@@ -776,6 +863,7 @@ export class Vehicle {
     wheel.contact.y += depth;
     wheel.normal.set(gnx, gny, gnz);
     wheel.surface = g.kind;
+    wheel.groundKind = g.kind;
     const drag = (-0.45 * push) / (scrape > 0.1 ? scrape : 0.1);
     this.applyForce(nx * push + svx * drag, ny * push + svy * drag, nz * push + svz * drag, atX, atY, atZ);
   }
