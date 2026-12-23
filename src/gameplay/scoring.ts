@@ -1,7 +1,13 @@
 import type { Obstacle } from '../physics/obstacles';
 import type { Vehicle } from '../physics/vehicle';
 
-export type StuntKind = 'drift' | 'speed' | 'airtime' | 'nearmiss' | 'smash';
+export type StuntKind = 'drift' | 'speed' | 'airtime' | 'nearmiss' | 'smash' | 'sideflip';
+
+type FlightVehicle = Vehicle & {
+  flying?: boolean;
+  altitude?: number;
+  sideflipCount?: number;
+};
 
 export interface ScorePopup {
   /** Monotonically increasing id so HUD can diff without allocations */
@@ -133,6 +139,8 @@ export class ScoreSystem {
   private _lastPeakG = 0;
   private _lastCrashX = NaN;
   private _lastCrashZ = NaN;
+  private _lastSideflipCount = 0;
+  private _syncSideflip = false;
   private _initialized = false;
 
   constructor(loadPersisted = true) {
@@ -193,6 +201,7 @@ export class ScoreSystem {
     this._nearMissCooldown = 0;
     this._smashCooldown = 0;
     this._crashGrace = 0;
+    this._syncSideflip = true;
     this._initialized = false;
   }
 
@@ -245,12 +254,18 @@ export class ScoreSystem {
     if (this._crashGrace > 0) this._crashGrace = Math.max(0, this._crashGrace - dt);
 
     const speed = car.speed;
+    const fcar = car as FlightVehicle;
+    const sideflipCount = fcar.sideflipCount ?? 0;
     if (!this._initialized) {
       this._prevSpeed = speed;
       this._lastPeakG = car.crash.peakG;
       this._lastCrashX = car.crash.point.x;
       this._lastCrashZ = car.crash.point.z;
       this._initialized = true;
+    }
+    if (this._syncSideflip || sideflipCount < this._lastSideflipCount) {
+      this._lastSideflipCount = sideflipCount;
+      this._syncSideflip = false;
     }
 
     // 3. Detect frame impact G (supports either explicit impactG, live frameG, or peakG edge change)
@@ -292,9 +307,30 @@ export class ScoreSystem {
       return s;
     }
 
-    // 5. Compute grounded / airborne state
-    const airTime = car.airborneTime;
+    // 5. Compute grounded / airborne state & 360° SIDEFLIP / AERIAL ROLL scoring
+    const isFlying = Boolean(fcar.flying);
+    const airTime = isFlying ? 0 : car.airborneTime;
+    if (isFlying) this._peakAirTime = 0;
     let stuntActiveThisFrame = false;
+
+    if (sideflipCount > this._lastSideflipCount) {
+      const flips = sideflipCount - this._lastSideflipCount;
+      this._lastSideflipCount = sideflipCount;
+      const isAerial = isFlying || car.airborneTime > 0.35 || (fcar.altitude ?? 0) > 2.5;
+      const pts = (isAerial ? 800 : 600) * flips;
+      const label = isAerial ? 'AERIAL ROLL' : 'SIDEFLIP';
+      const prevTier = s.multiplierTier;
+      this.addComboPoints(pts, 'sideflip', label);
+      if (s.multiplierTier === prevTier && s.multiplierTier + 1 < MULTIPLIERS.length) {
+        s.multiplierTier++;
+        s.multiplier = MULTIPLIERS[s.multiplierTier];
+        s.liveTotal = Math.round(s.comboPoints * s.multiplier);
+      }
+      s.justMilestone = true;
+      stuntActiveThisFrame = true;
+      this.pushPopup('sideflip', label, pts, 1.8);
+      car.addNitro(0.18 * flips);
+    }
 
     // 6. AIRTIME / MEGA JUMP
     if (airTime > 0) {

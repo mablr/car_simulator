@@ -159,6 +159,10 @@ export interface HudSetup {
   onStopRace?(): void;
   onToggleRadio?(): boolean;
   onCameraChange?(view: View): void;
+  onToggleFlight?(): void;
+  onSideflip?(): void;
+  onSetAscend?(held: boolean): void;
+  onSetDescend?(held: boolean): void;
 }
 
 const PANES = ['garage', 'races', 'telemetry', 'damage', 'maps', 'menu'] as const;
@@ -177,6 +181,8 @@ const ICONS = {
   camera: icon('<path d="M3.5 8h3.5l1.5-2.5h7L17 8h3.5v11h-17z"/><circle cx="12" cy="13.5" r="3.4"/>'),
   maps: icon('<path d="M12 21 5.5 12.2a6.5 6.5 0 1 1 13 0z"/><circle cx="12" cy="10" r="2.3"/>'),
   menu: icon('<path d="M3.5 7h17M3.5 12h13M3.5 17h17"/>'),
+  flight: icon('<path d="M12 4 3 13l4.5 1 4.5-3.5L16.5 14 21 13z"/><path d="M7.5 18.5 12 14.5l4.5 4"/>'),
+  flip: icon('<path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4.5V10h-5.5"/>'),
 };
 
 /** Keys by position, named as printed on a US keyboard until the real layout is known */
@@ -223,6 +229,7 @@ interface PopupSlot {
 const DEFAULT_CARS: readonly HudCarOption[] = [
   { id: 'alpine', name: 'Alpine A110-2077', subtitle: 'RWD · Drift Coupe', drivetrain: 'RWD', power: '252 PS', weight: '1,103 kg' },
   { id: 'urus', name: 'Lamborghini Urus-2077', subtitle: 'AWD · Twin-Turbo V8 Cyber-SUV', drivetrain: 'AWD', power: '666 PS', weight: '2,150 kg' },
+  { id: 'cybercab', name: 'Tesla Cybercab-2077', subtitle: 'ELECTRIC VTOL · Folding Hover', drivetrain: 'AWD', power: '750 Nm', weight: '1,580 kg' },
 ];
 
 const DEFAULT_LIVERIES: readonly HudLiveryOption[] = [
@@ -231,7 +238,16 @@ const DEFAULT_LIVERIES: readonly HudLiveryOption[] = [
   { id: 2, name: 'Arasaka Crimson', bodyColor: '#8c0f28', accentColor: '#ff2a6d' },
   { id: 3, name: 'Kiroshi Chrome', bodyColor: '#7aa8c7', accentColor: '#00f0ff' },
   { id: 4, name: 'Synth Violet', bodyColor: '#2c124d', accentColor: '#ff2a6d' },
+  { id: 5, name: 'Cybercab Gold', bodyColor: '#c9ad6a', accentColor: '#00f0ff' },
 ];
+
+type FlightHudVehicle = Vehicle & {
+  flying?: boolean;
+  flightEnergy?: number;
+  altitude?: number;
+  sideflipActive?: boolean;
+  sideflipCooldown?: number;
+};
 
 export class Hud {
   private readonly root = document.getElementById('hud')!;
@@ -275,6 +291,16 @@ export class Hud {
   private readonly elNitroWrap: HTMLElement;
   private readonly elNitroFill: HTMLElement;
   private readonly elNitroVignette: HTMLElement;
+  private readonly elFlightWrap: HTMLElement;
+  private readonly elFlightFill: HTMLElement;
+  private readonly elFlightAlt: HTMLElement;
+  private readonly elFlightCluster: HTMLElement;
+  private readonly elFlightAltControls: HTMLElement;
+  private readonly elBtnFly: HTMLButtonElement;
+  private readonly elBtnFlip: HTMLButtonElement;
+  private readonly elFlipCdFill: HTMLElement;
+  private readonly elBtnFlyUp: HTMLButtonElement;
+  private readonly elBtnFlyDn: HTMLButtonElement;
   private readonly elStreet: HTMLElement;
   private readonly elSpeed: HTMLElement;
   private readonly elGear: HTMLElement;
@@ -329,6 +355,8 @@ export class Hud {
   private readonly onStopRace?: () => void;
   private readonly onToggleRadio?: () => boolean;
   private readonly onCameraChange?: (view: View) => void;
+  private readonly onSetAscend?: (held: boolean) => void;
+  private readonly onSetDescend?: (held: boolean) => void;
   private maxRpm = 7500;
   private dynoMaxTorque = 400;
   private dynoMaxPower = 280;
@@ -338,6 +366,16 @@ export class Hud {
   private lastNitro = -1;
   private lastBoosting = false;
   private lastNitroLow = false;
+  private lastFlightEnergy = -1;
+  private lastFlying = false;
+  private lastFlightRecharging = false;
+  private lastFlightLow = false;
+  private lastAirborne = false;
+  private lastAltM = -1;
+  private lastFlipBar = -1;
+  private lastFlipCooling = false;
+  private holdingAscend = false;
+  private holdingDescend = false;
   private lastStreet = '';
   private lastStreetX = NaN;
   private lastStreetZ = NaN;
@@ -408,6 +446,8 @@ export class Hud {
     this.onStopRace = setup.onStopRace;
     this.onToggleRadio = setup.onToggleRadio;
     this.onCameraChange = setup.onCameraChange;
+    this.onSetAscend = setup.onSetAscend;
+    this.onSetDescend = setup.onSetDescend;
     this.driver = driver;
     this.touch = touch;
     this.rig = rig;
@@ -475,8 +515,7 @@ export class Hud {
             ${cars.map((c) => `
               <button type="button" class="car-card" data-car="${c.id}" aria-pressed="${c.id === this.carId}">
                 <div class="car-card-head"><b>${c.name}</b><span class="car-badge">${c.drivetrain}</span></div>
-                <div class="car-sub">${c.subtitle}</div>
-                <div class="car-specs"><span>${c.power}</span><span>·</span><span>${c.weight}</span></div>
+                <div class="car-meta"><span class="car-sub">${c.subtitle}</span><span class="car-specs">${c.power} · ${c.weight}</span></div>
               </button>`).join('')}
           </div>
         </section>
@@ -579,6 +618,8 @@ export class Hud {
           <h2>Driving</h2>
           <dl class="keys for-touch">
             <dt>Nitro boost</dt><dd>Hold BOOST</dd>
+            <dt>VTOL Flight</dt><dd>Tap FLY · Hold ▲ UP / ▼ DN</dd>
+            <dt>360° Sideflip</dt><dd>Tap FLIP</dd>
             <dt>Reverse</dt><dd>Hold brake when stopped</dd>
             <dt>Look around</dt><dd>Drag the view</dd>
             <dt>Zoom</dt><dd>Pinch the view</dd>
@@ -588,21 +629,21 @@ export class Hud {
             <dt>Accelerate, brake</dt><dd>${key('KeyW', 'KeyS')} / <kbd>↑</kbd> <kbd>↓</kbd></dd>
             <dt>Steer</dt><dd>${key('KeyA', 'KeyD')} / <kbd>←</kbd> <kbd>→</kbd></dd>
             <dt>Nitro boost</dt><dd><kbd>Shift</kbd></dd>
-            <dt>Handbrake</dt><dd><kbd>Space</kbd></dd>
+            <dt>VTOL Flight</dt><dd>${key('KeyF')}</dd>
+            <dt>360° Sideflip</dt><dd>${key('KeyX')}</dd>
+            <dt>Up / Down (flight)</dt><dd><kbd>Space</kbd> / <kbd>Ctrl</kbd></dd>
+            <dt>Handbrake (ground)</dt><dd><kbd>Space</kbd></dd>
             <dt>Manual shift</dt><dd>${key('KeyQ', 'KeyE')} / <kbd>[</kbd> <kbd>]</kbd></dd>
-            <dt>Reverse</dt><dd>Hold brake when stopped</dd>
           </dl>
           <h2 class="for-keys">Cyberdeck</h2>
           <dl class="keys for-keys">
-            <dt>Camera loop (3rd/1st)</dt><dd>${key('KeyC')}</dd>
-            <dt>Quick 1st/3rd cockpit</dt><dd>${key('KeyV')}</dd>
+            <dt>Camera loop / 1st-3rd</dt><dd>${key('KeyC')} / ${key('KeyV')}</dd>
             <dt>Garage &amp; liveries</dt><dd>${key('KeyG')}</dd>
             <dt>Night / Dusk mode</dt><dd>${key('KeyN')}</dd>
             <dt>Street races</dt><dd>${key('KeyR')}</dd>
             <dt>Night FM radio</dt><dd>${key('KeyM')}</dd>
             <dt>Large map, teleport</dt><dd>Click radar</dd>
-            <dt>Telemetry</dt><dd>${key('KeyI')}</dd>
-            <dt>Maps</dt><dd>${key('KeyL')}</dd>
+            <dt>Telemetry / Maps</dt><dd>${key('KeyI')} / ${key('KeyL')}</dd>
             <dt>Menu</dt><dd>${key('KeyH')} or <kbd>Esc</kbd></dd>
           </dl>
           <div class="actions">
@@ -610,6 +651,22 @@ export class Hud {
             <button type="button" id="menu-repair" class="solid">Repair car ${key('KeyP')}</button>
           </div>
         </section>
+      </div>
+
+      <div id="flight-cluster" aria-label="Flight and trick controls">
+        <div id="flight-alt-controls" aria-hidden="true">
+          <button type="button" id="btn-fly-up" class="flight-btn flight-vert glass" title="Hold to climb [Space]"><b>▲ UP</b><kbd>SPC</kbd></button>
+          <button type="button" id="btn-fly-dn" class="flight-btn flight-vert glass" title="Hold to descend [Ctrl]"><b>▼ DN</b><kbd>CTRL</kbd></button>
+        </div>
+        <div class="flight-main-row">
+          <button type="button" id="btn-fly" class="flight-btn glass" aria-pressed="false" title="Toggle VTOL Flight [F]">
+            ${ICONS.flight}<b>FLY</b><kbd data-code="KeyF">F</kbd>
+          </button>
+          <button type="button" id="btn-flip" class="flight-btn glass" title="360° Barrel-Roll Sideflip [X]">
+            ${ICONS.flip}<b>SIDEFLIP</b><kbd data-code="KeyX">X</kbd>
+            <span class="flip-cd" aria-hidden="true"><i id="flip-cd-fill"></i></span>
+          </button>
+        </div>
       </div>
 
       <footer>
@@ -620,6 +677,13 @@ export class Hud {
           <div id="nitro-wrap">
             <div class="nitro-head"><span>NITRO</span><small>[SHIFT]</small></div>
             <div id="nitro-track"><i id="nitro-fill"></i></div>
+          </div>
+          <div id="flight-wrap">
+            <div class="flight-head">
+              <span>FLIGHT</span>
+              <span class="flight-meta"><small class="flight-key">[F]</small><b id="flight-alt">ALT 000m</b></span>
+            </div>
+            <div id="flight-track"><i id="flight-fill"></i></div>
           </div>
           <div id="where"><b id="street"></b><div class="lamps"><span id="l-tc">Traction</span><span id="l-esc">Stability</span><span id="l-abs">ABS</span><span id="l-hb">Handbrake</span></div></div>
           <div class="tabs">
@@ -657,6 +721,16 @@ export class Hud {
     this.elNitroWrap = this.el<HTMLElement>('nitro-wrap');
     this.elNitroFill = this.el<HTMLElement>('nitro-fill');
     this.elNitroVignette = this.el<HTMLElement>('nitro-vignette');
+    this.elFlightWrap = this.el<HTMLElement>('flight-wrap');
+    this.elFlightFill = this.el<HTMLElement>('flight-fill');
+    this.elFlightAlt = this.el<HTMLElement>('flight-alt');
+    this.elFlightCluster = this.el<HTMLElement>('flight-cluster');
+    this.elFlightAltControls = this.el<HTMLElement>('flight-alt-controls');
+    this.elBtnFly = this.el<HTMLButtonElement>('btn-fly');
+    this.elBtnFlip = this.el<HTMLButtonElement>('btn-flip');
+    this.elFlipCdFill = this.el<HTMLElement>('flip-cd-fill');
+    this.elBtnFlyUp = this.el<HTMLButtonElement>('btn-fly-up');
+    this.elBtnFlyDn = this.el<HTMLButtonElement>('btn-fly-dn');
     this.elStreet = this.el<HTMLElement>('street');
     this.elSpeed = this.el<HTMLElement>('speed');
     this.elGear = this.el<HTMLElement>('gear');
@@ -747,6 +821,47 @@ export class Hud {
     click('recentre', () => rig.recentre());
     click('camera', () => this.nextCamera());
     click('radio-toggle', () => this.toggleRadio());
+    click('btn-fly', () => setup.onToggleFlight?.());
+    click('btn-flip', () => setup.onSideflip?.());
+
+    const bindHold = (btn: HTMLButtonElement, kind: 'ascend' | 'descend') => {
+      const setHeld = (on: boolean) => {
+        if (kind === 'ascend') {
+          if (on === this.holdingAscend) return;
+          this.holdingAscend = on;
+          btn.classList.toggle('held', on);
+          this.onSetAscend?.(on);
+        } else {
+          if (on === this.holdingDescend) return;
+          this.holdingDescend = on;
+          btn.classList.toggle('held', on);
+          this.onSetDescend?.(on);
+        }
+      };
+      btn.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        try { btn.setPointerCapture(e.pointerId); } catch { /* synthetic event */ }
+        setHeld(true);
+      });
+      btn.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        setHeld(true);
+      });
+      const release = () => {
+        setHeld(false);
+        btn.blur();
+      };
+      btn.addEventListener('pointerup', release);
+      btn.addEventListener('pointercancel', release);
+      btn.addEventListener('lostpointercapture', release);
+      btn.addEventListener('mouseup', release);
+      btn.addEventListener('mouseleave', () => {
+        if (!btn.matches(':active')) setHeld(false);
+      });
+    };
+    bindHold(this.elBtnFlyUp, 'ascend');
+    bindHold(this.elBtnFlyDn, 'descend');
+    addEventListener('blur', () => this.releaseFlightHolds());
     click('race-stop', () => {
       this.onStopRace?.();
       this.toast('Street race aborted');
@@ -869,7 +984,9 @@ export class Hud {
     this.power = [];
     let maxT = 0;
     let maxP = 0;
-    for (let r = 800; r <= e.spec.limiterRpm; r += 50) {
+    const minRpm = Math.min(800, e.spec.idleRpm);
+    const step = e.spec.limiterRpm > 8500 ? 100 : 50;
+    for (let r = minRpm; r <= e.spec.limiterRpm; r += step) {
       const t = e.fullThrottleTorque(r);
       const p = (t * r) / RPM / 1000;
       if (t > maxT) maxT = t;
@@ -1024,6 +1141,86 @@ export class Hud {
     if (low !== this.lastNitroLow) {
       this.lastNitroLow = low;
       this.elNitroWrap.classList.toggle('low', low);
+    }
+  }
+
+  /** Value-diffed zero-reflow VTOL Flight gauge, ALT badge & Sideflip cooldown update (GPU scaleX/opacity only). */
+  updateFlight(
+    energy?: number,
+    flying?: boolean,
+    altitude?: number,
+    sideflipCooldown?: number,
+    sideflipActive?: boolean,
+  ) {
+    const fc = this.car as FlightHudVehicle;
+    const rawEnergy = energy ?? fc.flightEnergy ?? 1;
+    const isFlying = flying ?? Boolean(fc.flying);
+    const alt = altitude ?? fc.altitude ?? 0;
+    const cd = sideflipCooldown ?? fc.sideflipCooldown ?? 0;
+    const flipping = sideflipActive ?? Boolean(fc.sideflipActive);
+
+    const val = Math.round(clamp(rawEnergy, 0, 1) * 1000) / 1000;
+    if (val !== this.lastFlightEnergy) {
+      this.lastFlightEnergy = val;
+      this.elFlightFill.style.transform = `scaleX(${val.toFixed(3)})`;
+    }
+    if (isFlying !== this.lastFlying) {
+      this.lastFlying = isFlying;
+      this.elFlightWrap.classList.toggle('flying', isFlying);
+      this.elFlightAltControls.classList.toggle('flying', isFlying);
+      this.elFlightAltControls.setAttribute('aria-hidden', String(!isFlying));
+      this.elBtnFly.setAttribute('aria-pressed', String(isFlying));
+      document.body.classList.toggle('flying', isFlying);
+      this.touch.setFlying(isFlying);
+      if (!isFlying) this.releaseFlightHolds();
+    }
+    const recharging = !isFlying && val < 0.995;
+    if (recharging !== this.lastFlightRecharging) {
+      this.lastFlightRecharging = recharging;
+      this.elFlightWrap.classList.toggle('recharging', recharging);
+    }
+    const low = !isFlying && val < 0.18;
+    if (low !== this.lastFlightLow) {
+      this.lastFlightLow = low;
+      this.elFlightWrap.classList.toggle('low', low);
+    }
+    const airborne = alt > 1.5;
+    if (airborne !== this.lastAirborne) {
+      this.lastAirborne = airborne;
+      this.elFlightWrap.classList.toggle('airborne', airborne);
+    }
+    if (airborne) {
+      const altM = Math.max(0, Math.round(alt));
+      if (altM !== this.lastAltM) {
+        this.lastAltM = altM;
+        this.elFlightAlt.textContent =
+          altM < 10 ? `ALT 00${altM}m` : altM < 100 ? `ALT 0${altM}m` : `ALT ${altM}m`;
+      }
+    }
+
+    const readyRatio = flipping ? 0 : clamp(1 - cd / 1.15, 0, 1);
+    const bar = Math.round(readyRatio * 200) / 200;
+    if (bar !== this.lastFlipBar) {
+      this.lastFlipBar = bar;
+      this.elFlipCdFill.style.transform = `scaleX(${bar.toFixed(3)})`;
+    }
+    const cooling = flipping || cd > 0.02;
+    if (cooling !== this.lastFlipCooling) {
+      this.lastFlipCooling = cooling;
+      this.elBtnFlip.classList.toggle('cooling', cooling);
+    }
+  }
+
+  private releaseFlightHolds() {
+    if (this.holdingAscend) {
+      this.holdingAscend = false;
+      this.elBtnFlyUp.classList.remove('held');
+      this.onSetAscend?.(false);
+    }
+    if (this.holdingDescend) {
+      this.holdingDescend = false;
+      this.elBtnFlyDn.classList.remove('held');
+      this.onSetDescend?.(false);
     }
   }
 
@@ -1197,8 +1394,11 @@ export class Hud {
     const dCtx = context(this.dynoBg, 314, 158);
     dCtx.font = `600 9.5px ${PLOT_FONT}`;
     dCtx.textBaseline = 'alphabetic';
-    const x = (rpm: number) => 4 + (clamp(rpm, 0, 8200) / 8200) * 306;
+    const rpmAxisMax = this.maxRpm > 8500 ? Math.ceil(this.maxRpm / 1000) * 1000 : 8200;
+    const x = (rpm: number) => 4 + (clamp(rpm, 0, rpmAxisMax) / rpmAxisMax) * 306;
     const redX = x(this.car.drivetrain.engine.spec.redlineRpm);
+    const gridRpms = rpmAxisMax > 9000 ? [4000, 8000, 12000] : [2000, 4000, 6000];
+    const axisRpms = rpmAxisMax > 9000 ? [4000, 8000, 12000, rpmAxisMax] : [2000, 4000, 6000, 8000];
     const specs: [string, number, string, string][] = [
       ['Nm', this.dynoMaxTorque, '#00f0ff', 'rgba(0, 240, 255, 0.13)'],
       ['kW', this.dynoMaxPower, '#fcee0a', 'rgba(252, 238, 10, 0.11)'],
@@ -1219,7 +1419,7 @@ export class Hud {
       dCtx.strokeStyle = 'rgba(0, 240, 255, 0.11)';
       dCtx.lineWidth = 1;
       dCtx.beginPath();
-      for (const r of [2000, 4000, 6000]) {
+      for (const r of gridRpms) {
         const gx = Math.round(x(r)) + 0.5;
         dCtx.moveTo(gx, top);
         dCtx.lineTo(gx, top + h);
@@ -1273,9 +1473,10 @@ export class Hud {
       dCtx.stroke();
     }
     dCtx.fillStyle = '#8aa2be';
-    for (const r of [2000, 4000, 6000, 8000]) {
-      dCtx.textAlign = r === 8000 ? 'right' : 'center';
-      dCtx.fillText(r === 8000 ? '8000 RPM' : String(r), r === 8000 ? 310 : x(r), 152);
+    const lastTick = axisRpms[axisRpms.length - 1];
+    for (const r of axisRpms) {
+      dCtx.textAlign = r === lastTick ? 'right' : 'center';
+      dCtx.fillText(r === lastTick ? `${r} RPM` : String(r), r === lastTick ? 310 : x(r), 152);
     }
 
     // --- Damage Wireframe Kiroshi Diagnostics backdrop
@@ -1311,7 +1512,11 @@ export class Hud {
     wCtx.fillText('SYS // CHASSIS SCAN', 7, 12);
     wCtx.textAlign = 'right';
     wCtx.fillStyle = 'rgba(252, 238, 10, 0.62)';
-    wCtx.fillText(this.carId === 'urus' ? 'URUS-2077' : 'A110-2077', 219, 12);
+    wCtx.fillText(
+      this.carId === 'cybercab' ? 'CYBERCAB-77' : this.carId === 'urus' ? 'URUS-2077' : 'A110-2077',
+      219,
+      12,
+    );
   }
 
   /** Draw the top-down Kiroshi car wireframe only when diagnostic levels change. */
@@ -1326,9 +1531,11 @@ export class Hud {
     w3: number,
   ) {
     const isUrus = this.carId === 'urus';
+    const isCybercab = this.carId === 'cybercab';
+    const shapeCode = isCybercab ? 2 : isUrus ? 1 : 0;
     const sig = l0 | (l1 << 2) | (l2 << 4) | (l3 << 6) |
       (w0 << 8) | (w1 << 10) | (w2 << 12) | (w3 << 14) |
-      ((isUrus ? 1 : 0) << 16);
+      (shapeCode << 16);
     if (sig === this.lastWireSig) return;
     this.lastWireSig = sig;
 
@@ -1343,9 +1550,9 @@ export class Hud {
     const suspCol = WIRE_COLORS[l3];
 
     // Suspension wishbone linkages
-    const fx = isUrus ? 160 : 156;
-    const rx = isUrus ? 58 : 62;
-    const trackY = isUrus ? 29 : 26;
+    const fx = isUrus ? 160 : isCybercab ? 158 : 156;
+    const rx = isUrus ? 58 : isCybercab ? 60 : 62;
+    const trackY = isUrus ? 29 : isCybercab ? 27 : 26;
     ctx.strokeStyle = suspCol;
     ctx.lineWidth = 1.6;
     ctx.beginPath();
@@ -1359,9 +1566,23 @@ export class Hud {
     ctx.moveTo(rx, cy + trackY); ctx.lineTo(rx + 8, cy + 11);
     ctx.stroke();
 
-    // Top-down silhouette (angular Urus-2077 SUV vs sleek A110-2077 coupe)
+    // Top-down silhouette (Cybercab-2077 teardrop fastback, Urus-2077 angular SUV, or A110-2077 coupe)
     ctx.beginPath();
-    if (isUrus) {
+    if (isCybercab) {
+      ctx.moveTo(189, cy);
+      ctx.lineTo(184, cy - 14);
+      ctx.lineTo(164, cy - 24);
+      ctx.lineTo(116, cy - 26);
+      ctx.lineTo(64, cy - 24);
+      ctx.lineTo(34, cy - 18);
+      ctx.lineTo(30, cy - 11);
+      ctx.lineTo(30, cy + 11);
+      ctx.lineTo(34, cy + 18);
+      ctx.lineTo(64, cy + 24);
+      ctx.lineTo(116, cy + 26);
+      ctx.lineTo(164, cy + 24);
+      ctx.lineTo(184, cy + 14);
+    } else if (isUrus) {
       ctx.moveTo(190, cy - 12);
       ctx.lineTo(176, cy - 27);
       ctx.lineTo(42, cy - 27);
@@ -1392,7 +1613,18 @@ export class Hud {
 
     // Cabin / cockpit glass outline
     ctx.beginPath();
-    if (isUrus) {
+    if (isCybercab) {
+      // Sweeping panoramic teardrop canopy + slatted fastback rear hatch
+      ctx.moveTo(152, cy - 14);
+      ctx.lineTo(110, cy - 17);
+      ctx.lineTo(80, cy - 14);
+      ctx.lineTo(72, cy - 10);
+      ctx.lineTo(72, cy + 10);
+      ctx.lineTo(80, cy + 14);
+      ctx.lineTo(110, cy + 17);
+      ctx.lineTo(152, cy + 14);
+      ctx.quadraticCurveTo(162, cy, 152, cy - 14);
+    } else if (isUrus) {
       ctx.moveTo(134, cy - 18);
       ctx.lineTo(54, cy - 18);
       ctx.lineTo(44, cy - 13);
@@ -1415,12 +1647,36 @@ export class Hud {
     ctx.lineWidth = 1.1;
     ctx.stroke();
 
-    // Front cooling radiator (nose)
-    ctx.fillStyle = radCol;
-    ctx.fillRect(isUrus ? 178 : 172, cy - 11, 5, 22);
+    if (isCybercab) {
+      // Fastback rear deck slats + iconic full-width front/rear LED lightbars
+      ctx.strokeStyle = 'rgba(201, 173, 106, 0.48)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (const sx of [62, 54, 46, 38]) {
+        const hw = sx > 50 ? 12 : 10;
+        ctx.moveTo(sx, cy - hw);
+        ctx.lineTo(sx, cy + hw);
+      }
+      ctx.stroke();
+      ctx.strokeStyle = '#00f0ff';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(184, cy - 12);
+      ctx.lineTo(184, cy + 12);
+      ctx.stroke();
+      ctx.strokeStyle = '#ff2a6d';
+      ctx.beginPath();
+      ctx.moveTo(31, cy - 10);
+      ctx.lineTo(31, cy + 10);
+      ctx.stroke();
+    }
 
-    // Engine core (front V8 for Urus, mid-rear for Alpine)
-    const engX = isUrus ? 148 : 52;
+    // Front cooling radiator / thermal pack (nose)
+    ctx.fillStyle = radCol;
+    ctx.fillRect(isUrus ? 178 : isCybercab ? 174 : 172, cy - 11, 5, 22);
+
+    // Drive core (central-rear EV drive for Cybercab, front V8 for Urus, mid-rear for Alpine)
+    const engX = isUrus ? 148 : isCybercab ? 96 : 52;
     ctx.fillStyle = l1 === 2 ? 'rgba(255, 42, 109, 0.35)' : l1 === 1 ? 'rgba(252, 238, 10, 0.28)' : 'rgba(0, 240, 255, 0.24)';
     ctx.strokeStyle = engCol;
     ctx.lineWidth = 1.5;
@@ -1428,8 +1684,8 @@ export class Hud {
     ctx.strokeRect(engX, cy - 9, 24, 18);
 
     // Four wheels: [0: FL, 1: FR, 2: RL, 3: RR]
-    const wOff = isUrus ? 35 : 32;
-    const wPos = isUrus ? 24 : 22;
+    const wOff = isUrus ? 35 : isCybercab ? 33 : 32;
+    const wPos = isUrus ? 24 : isCybercab ? 23 : 22;
     const wheelPos: [number, number][] = [
       [fx - 10, cy - wOff],
       [fx - 10, cy + wPos],
@@ -1466,9 +1722,9 @@ export class Hud {
     ctx.font = `600 8px ${PLOT_FONT}`;
     ctx.textAlign = 'center';
     ctx.fillStyle = engCol;
-    ctx.fillText(isUrus ? 'V8' : 'ENG', engX + 12, cy + 3);
+    ctx.fillText(isCybercab ? 'EV' : isUrus ? 'V8' : 'ENG', engX + 12, cy + 3);
     ctx.fillStyle = radCol;
-    ctx.fillText('RAD', isUrus ? 202 : 196, cy + 3);
+    ctx.fillText('RAD', isUrus ? 202 : isCybercab ? 200 : 196, cy + 3);
   }
 
   /** Show the letters of the player's own keyboard, e.g. A instead of Q on a French one */
@@ -1485,7 +1741,7 @@ export class Hud {
     const n = this.el<HTMLElement>('toast');
     n.textContent = this.touch.shown
       ? this.touch.hint
-      : 'WASD / Arrows · Shift: Nitro · C: Cam Loop · V: 1st/3rd Cockpit · G: Garage · R: Races · N: Night/Dusk';
+      : 'WASD / Arrows · Shift: Nitro · F: Fly VTOL · X: Sideflip · Space/Ctrl: Up/Down in Flight · C/V: Cam · G: Garage';
     n.classList.add('show');
     this.toastTimer = Infinity;
   }
@@ -1652,6 +1908,9 @@ export class Hud {
     }
     this.elMap.hidden = !this.mapShown && !large;
     this.elMapToggle.setAttribute('aria-pressed', String(this.mapShown || large));
+    const tucked = this.pane !== null || large;
+    this.elFlightCluster.classList.toggle('tucked', tucked);
+    if (tucked) this.releaseFlightHolds();
     this.sizeMap();
     if (this.pane === 'damage' || this.pane === 'menu') this.slowTimer = 0;
     try {
@@ -1723,6 +1982,7 @@ export class Hud {
       this.lastRed = isRed;
       this.elRevs.classList.toggle('red', isRed);
     }
+    this.updateFlight();
     if (this.mapShown || this.minimap.large) this.minimap.draw(dt);
 
     // Digits at 15 Hz are readable; at 60 Hz they are noise.
@@ -1744,7 +2004,8 @@ export class Hud {
       }
     }
 
-    const speedStr = String(Math.round(Math.abs(car.forwardSpeed) * 3.6));
+    const speedVal = (car as FlightHudVehicle).flying ? car.speed : Math.abs(car.forwardSpeed);
+    const speedStr = String(Math.round(speedVal * 3.6));
     if (speedStr !== this.lastSpeed) {
       this.lastSpeed = speedStr;
       this.elSpeed.textContent = speedStr;
@@ -1995,7 +2256,8 @@ export class Hud {
     ctx.font = `700 10px ${PLOT_FONT}`;
     ctx.textBaseline = 'alphabetic';
     ctx.textAlign = 'left';
-    const xPos = 4 + (clamp(e.rpm, 0, 8200) / 8200) * 306;
+    const rpmAxisMax = this.maxRpm > 8500 ? Math.ceil(this.maxRpm / 1000) * 1000 : 8200;
+    const xPos = 4 + (clamp(e.rpm, 0, rpmAxisMax) / rpmAxisMax) * 306;
     const torque = Math.max(e.torque, 0);
     const powerKw = (torque * e.omega) / 1000;
     const isRed = e.rpm > e.spec.redlineRpm;

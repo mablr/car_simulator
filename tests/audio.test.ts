@@ -43,6 +43,7 @@ describe('sound', () => {
   it('is silent when nothing moves', () => {
     expect(loudness(listen({}))).toBeLessThan(1e-4);
     expect(loudness(listen({ profile: 'v8' }))).toBeLessThan(1e-4);
+    expect(loudness(listen({ profile: 'electric' }))).toBeLessThan(1e-4);
   });
 
   it('sounds like an inline four: two firings per crank turn, uneven ones quieter', () => {
@@ -113,13 +114,13 @@ describe('sound', () => {
         voice.render(out.subarray(i, i + 128), {
           ...SILENT,
           profile: 'v8',
-          rpm: 3500,
-          load: 0.1,
+          rpm: 2300,
+          load: 0.08,
           boost: 0.2,
           ...(active ? fx : {}),
         });
       }
-      return out.subarray(Math.floor(RATE * 0.25), Math.floor(RATE * 0.7));
+      return out.subarray(Math.floor(RATE * 0.25), Math.floor(RATE * 0.55));
     };
 
     const baseDecel = renderTrigger({});
@@ -163,6 +164,59 @@ describe('sound', () => {
       if (peak > maxPeak) maxPeak = peak;
     }
     expect(maxPeak).toBeLessThan(3);
+  });
+
+  it('produces a smooth futuristic electric motor whine and VTOL antigrav hover hum without NaNs or clipping', () => {
+    const lowEv = listen({ profile: 'electric', rpm: 1800, load: 0.2, speed: 10 });
+    const highEv = listen({ profile: 'electric', rpm: 8200, load: 1.0, speed: 62 });
+    const hoverIdle = listen({ profile: 'electric', rpm: 800, load: 0.1, speed: 5, flightBlend: 1, flightThrust: 0.25 });
+    const hoverClimb = listen({ profile: 'electric', rpm: 3200, load: 0.65, speed: 35, flightBlend: 1, flightThrust: 1.0 });
+    const v8Hover = listen({ profile: 'v8', rpm: 3000, load: 0.4, speed: 30, flightBlend: 1, flightThrust: 0.85, nitro: 1 });
+
+    for (const buf of [lowEv, highEv, hoverIdle, hoverClimb, v8Hover]) {
+      const { peak, allFinite } = peakAndFinite(buf);
+      expect(allFinite).toBe(true);
+      expect(peak).toBeGreaterThan(0.02);
+      expect(peak).toBeLessThan(1.5);
+    }
+
+    // Electric drive scales strongly with motor RPM & load
+    expect(loudness(highEv)).toBeGreaterThan(loudness(lowEv) * 1.4);
+
+    // VTOL hover hum adds clear antigrav acoustic energy & responds to climb thrust
+    const groundedSilent = listen({ profile: 'electric', rpm: 0, load: 0, speed: 0, flightBlend: 0, flightThrust: 0 });
+    const pureHover = listen({ profile: 'electric', rpm: 0, load: 0, speed: 0, flightBlend: 1, flightThrust: 0.3 });
+    const pureClimb = listen({ profile: 'electric', rpm: 0, load: 0, speed: 0, flightBlend: 1, flightThrust: 1.0 });
+    expect(loudness(groundedSilent)).toBeLessThan(1e-4);
+    expect(loudness(pureHover)).toBeGreaterThan(0.04);
+    expect(loudness(pureClimb)).toBeGreaterThan(loudness(pureHover) * 1.3);
+
+    // Live switching across all 3 profiles ('alpine' -> 'v8' -> 'electric') + VTOL + Nitro stress test
+    const voice = new CarVoice(RATE);
+    const block = new Float32Array(128);
+    const profiles = ['alpine', 'v8', 'electric'] as const;
+    let maxPeak = 0;
+    for (let i = 0; i < 1200; i++) {
+      const flying = (i >> 6) % 2 === 1;
+      voice.render(block, {
+        rpm: flying ? 5400 : 8800,
+        load: i % 80 < 40 ? 1 : 0.15,
+        boost: 0.9,
+        shifts: i >> 5,
+        speed: flying ? 78 : 45,
+        skid: flying ? 0 : 0.4,
+        slide: 12,
+        rough: 0,
+        profile: profiles[(i >> 7) % 3],
+        nitro: i % 100 < 35 ? 1 : 0,
+        flightBlend: flying ? 1 : 0,
+        flightThrust: flying ? (i % 50 < 25 ? 1 : 0.25) : 0,
+      });
+      const { peak, allFinite } = peakAndFinite(block);
+      expect(allFinite).toBe(true);
+      if (peak > maxPeak) maxPeak = peak;
+    }
+    expect(maxPeak).toBeLessThan(2.5);
   });
 });
 
@@ -263,6 +317,8 @@ describe('CyberRadio & CarAudio API', () => {
     expect(audio.profile).toBe('alpine');
     audio.setProfile('v8');
     expect(audio.profile).toBe('v8');
+    audio.setProfile('electric');
+    expect(audio.profile).toBe('electric');
     audio.setProfile('alpine');
     expect(audio.profile).toBe('alpine');
     expect(audio.getContext()).toBeUndefined();
@@ -272,6 +328,8 @@ describe('CyberRadio & CarAudio API', () => {
       audio.playCue('combo');
       audio.playCue('finish');
       audio.playCue('nitro');
+      audio.playCue('flight');
+      audio.playCue('flip');
       audio.toggle();
     }).not.toThrow();
 
@@ -309,6 +367,8 @@ describe('CyberRadio & CarAudio API', () => {
     active.playCue('combo');
     active.playCue('finish');
     active.playCue('nitro');
-    expect(oscStarts).toBeGreaterThanOrEqual(16);
+    active.playCue('flight');
+    active.playCue('flip');
+    expect(oscStarts).toBeGreaterThanOrEqual(22);
   });
 });

@@ -647,18 +647,31 @@ export class StuntRamps {
   }
 }
 
+type GroundWithSampleAt = Ground & {
+  sampleAt?(x: number, y: number, z: number, out?: GroundSample): GroundSample;
+};
+
 /**
  * Wrap any `Ground` with drivable `StuntRamps`.
  * 100% zero allocations per frame when called with a reusable `out` buffer;
- * outside ramp AABBs it is a single branch passthrough to `baseGround.sample()`.
+ * outside ramp AABBs it is a single branch passthrough to `baseGround.sample()` / `sampleAt()`.
  */
 export function wrapGroundWithRamps(baseGround: Ground, ramps: StuntRamps): Ground {
   if (ramps.defs.length === 0) return baseGround;
-  return {
+  const base = baseGround as GroundWithSampleAt;
+  const wrapped: GroundWithSampleAt = {
     sample(x: number, z: number, out?: GroundSample): GroundSample {
-      const res = baseGround.sample(x, z, out);
+      const res = base.sample(x, z, out);
       ramps.applySample(x, z, res);
       return res;
     },
   };
+  if (typeof base.sampleAt === 'function') {
+    wrapped.sampleAt = (x: number, y: number, z: number, out?: GroundSample): GroundSample => {
+      const res = base.sampleAt!(x, y, z, out);
+      ramps.applySample(x, z, res);
+      return res;
+    };
+  }
+  return wrapped;
 }

@@ -222,6 +222,7 @@ export class Minimap {
   private lastPinZ = NaN;
   private lastRaceGate = -2;
   private lastRaceCount = 0;
+  private lastFlying = false;
   large = false;
   /** Point picked on the large map */
   pin: { x: number; z: number } | null = null;
@@ -357,8 +358,12 @@ export class Minimap {
     const z1 = bounds[3];
     const q = car.orientation;
     const heading = Math.atan2(2 * (q.x * q.z + q.w * q.y), 1 - 2 * (q.x * q.x + q.y * q.y));
-    // See further ahead at speed
-    this.scale += (lerp(0.95, 0.5, clamp(car.speed / 45, 0, 1)) - this.scale) * (1 - Math.exp(-1.5 * dt));
+    const fcar = car as Vehicle & { flying?: boolean; altitude?: number };
+    const flying = Boolean(fcar.flying);
+    const altZoom = flying ? clamp((fcar.altitude ?? 0) / 140, 0, 1) * 0.16 : 0;
+    // See further ahead at speed and when soaring above the skyline
+    const targetScale = lerp(0.95, 0.5, clamp(car.speed / 45, 0, 1)) - altZoom;
+    this.scale += (targetScale - this.scale) * (1 - Math.exp(-1.5 * dt));
     const scale = large ? Math.min(w / (x1 - x0), h / (z1 - z0)) : this.scale;
     const carX = car.position.x;
     const carZ = car.position.z;
@@ -380,7 +385,8 @@ export class Minimap {
       (!hasPin || (pinX === this.lastPinX && pinZ === this.lastPinZ)) &&
       this.raceActiveGate === this.lastRaceGate &&
       this.raceGates.length === this.lastRaceCount &&
-      pulseStep === this.lastPulseStep
+      pulseStep === this.lastPulseStep &&
+      flying === this.lastFlying
     ) {
       const movePx = Math.hypot(carX - this.lastX, carZ - this.lastZ) * scale;
       const turnDiff = Math.abs(heading - this.lastHeading);
@@ -401,6 +407,7 @@ export class Minimap {
     this.lastRaceGate = this.raceActiveGate;
     this.lastRaceCount = this.raceGates.length;
     this.lastPulseStep = pulseStep;
+    this.lastFlying = flying;
 
     const dpr = Math.min(devicePixelRatio || 1, 2);
     const pw = Math.round(w * dpr);
@@ -697,11 +704,11 @@ export class Minimap {
     ctx.lineTo(0, 3.8);
     ctx.lineTo(-7.5, 8);
     ctx.closePath();
-    ctx.strokeStyle = '#060912';
-    ctx.lineWidth = 3.2;
+    ctx.strokeStyle = flying ? '#00f0ff' : '#060912';
+    ctx.lineWidth = flying ? 2.4 : 3.2;
     ctx.lineJoin = 'miter';
     ctx.stroke();
-    ctx.fillStyle = '#fcee0a';
+    ctx.fillStyle = flying ? '#fcee0a' : '#fcee0a';
     ctx.fill();
     ctx.restore();
   }

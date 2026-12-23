@@ -39,8 +39,11 @@ const scene = new THREE.Scene();
 
 const mapId = chosenMap();
 const initialCarParam = new URLSearchParams(location.search).get('car');
-let activeCarId: CarId = initialCarParam === 'urus' ? 'urus' : 'alpine';
-let activeLiveryId = 0;
+let activeCarId: CarId =
+  initialCarParam === 'urus' ? 'urus' : initialCarParam === 'cybercab' ? 'cybercab' : 'alpine';
+const CYBERCAB_GOLD_LIVERY = 5;
+let activeLiveryId = activeCarId === 'cybercab' ? Math.min(CYBERCAB_GOLD_LIVERY, CAR_LIVERIES.length - 1) : 0;
+let userPickedLivery = false;
 let activeDriveMode: DriveMode = 'sport';
 
 const loading = document.getElementById('loading')!;
@@ -149,11 +152,11 @@ const touch = new Touch();
 for (const type of ['pointerup', 'touchend', 'click']) addEventListener(type, () => audio.start());
 
 const options: Option[] = [
-  { label: 'Automatic gearbox', key: 'KeyX', get: () => driver.automatic, set: (on) => { driver.automatic = on; } },
+  { label: 'Automatic gearbox', key: 'KeyO', get: () => driver.automatic, set: (on) => { driver.automatic = on; } },
   { label: 'Traction and stability', key: 'KeyT', get: () => car.tcEnabled, set: (on) => { car.tcEnabled = on; } },
   { label: 'ABS', key: 'KeyB', get: () => car.absEnabled, set: (on) => { car.absEnabled = on; } },
   { label: 'Sound', key: 'KeyU', get: () => !audio.muted, set: (on) => { if (on === audio.muted) audio.toggle(); } },
-  { label: 'Tyre force arrows', key: 'KeyF', get: () => arrows.group.visible, set: (on) => { arrows.group.visible = on; } },
+  { label: 'Tyre force arrows', key: 'KeyY', get: () => arrows.group.visible, set: (on) => { arrows.group.visible = on; } },
 ];
 
 if (document.fullscreenEnabled && matchMedia('(any-pointer: coarse)').matches) {
@@ -193,7 +196,7 @@ function clearTransientFx() {
 
 const driver = new Driver(car, touch, (code) => {
   audio.start();
-  const option = options.find((o) => o.key === code);
+  const option = options.find((o) => o.key === code && !(code === 'KeyB' && car.flying));
   if (option) {
     option.set(!option.get());
     hud.toast(`${option.label} ${option.get() ? 'on' : 'off'}`);
@@ -216,7 +219,40 @@ const driver = new Driver(car, touch, (code) => {
 
 let wheelsLost = 0;
 let wasBoosting = false;
+let wasFlying = false;
+let lastSideflipCount = 0;
 let lastSeenPopupId = 0;
+
+function handleToggleFlight() {
+  audio.start();
+  const before = car.flying;
+  const after = driver.toggleFlight();
+  if (!before && !after && car.flightEnergy < 0.08) {
+    hud.toast('// FLIGHT ENERGY RECHARGING', 1.1);
+  }
+  return after;
+}
+
+function handleSideflip(dir?: number) {
+  audio.start();
+  return driver.triggerSideflip(dir);
+}
+
+driver.onFlightToggle = (flying) => {
+  wasFlying = flying;
+  audio.start();
+  audio.playCue('flight');
+  hud.updateFlight();
+  hud.toast(flying ? '// VTOL FLIGHT ENGAGED' : '// FLIGHT DISENGAGED', 1.3);
+};
+driver.onSideflip = () => {
+  lastSideflipCount = car.sideflipCount;
+  audio.start();
+  audio.playCue('flip');
+  hud.updateFlight();
+};
+touch.onToggleFlight = () => { handleToggleFlight(); };
+touch.onSideflip = () => { handleSideflip(); };
 
 function switchCar(nextId: CarId) {
   if (nextId === activeCarId) return;
@@ -232,6 +268,9 @@ function switchCar(nextId: CarId) {
   model.dispose();
 
   activeCarId = nextId;
+  if (!userPickedLivery) {
+    activeLiveryId = nextId === 'cybercab' ? Math.min(CYBERCAB_GOLD_LIVERY, CAR_LIVERIES.length - 1) : 0;
+  }
   car = new Vehicle(entry.spec, ground, world.obstacles);
   car.setDriveMode(activeDriveMode);
   car.reset(px, pz, heading);
@@ -262,19 +301,24 @@ function switchCar(nextId: CarId) {
   score.resetCombo();
   audio.setProfile(entry.audioProfile);
   hud.setCar(car, nextId);
+  hud.setLivery(activeLiveryId);
   hud.updateScore(score.getSnapshot());
   hud.updateNitro(car.nitro, car.boosting);
+  hud.updateFlight();
   rig.snap(car);
   rig.update(car, 0, model.driverEyeLocal);
   cyberRain.setNearCull(isCockpit ? 3.2 : 1.6);
 
   wheelsLost = 0;
   wasBoosting = false;
+  wasFlying = false;
+  lastSideflipCount = car.sideflipCount;
   lighting.markShadowDirty();
-  hud.toast(`${entry.name} // ${entry.drivetrain} ${entry.power}`);
+  hud.toast(`${entry.name} // ${entry.drivetrain} ${entry.id === 'cybercab' ? '750 Nm VTOL' : entry.power}`);
 }
 
 function setLivery(liveryId: number) {
+  userPickedLivery = true;
   activeLiveryId = liveryId;
   model.setLivery(liveryId);
   hud.setLivery(liveryId);
@@ -328,6 +372,7 @@ function startRace(routeId: string) {
   score.resetCombo();
   hud.updateScore(score.getSnapshot());
   hud.updateNitro(car.nitro, car.boosting);
+  hud.updateFlight();
   rig.snap(car);
   clearTransientFx();
   model.update(0, 0);
@@ -335,6 +380,8 @@ function startRace(routeId: string) {
   if (raceGuidanceArrow) raceGuidanceArrow.visible = rig.view !== 'cockpit';
   wheelsLost = 0;
   wasBoosting = false;
+  wasFlying = false;
+  lastSideflipCount = car.sideflipCount;
   lighting.markShadowDirty();
   hud.updateRace(state, races.gateMarkers(), buildRaceSummaries());
   audio.playCue('gate');
@@ -360,7 +407,7 @@ const hud = new Hud({
     name: c.name,
     subtitle: c.subtitle,
     drivetrain: c.drivetrain,
-    power: c.power,
+    power: c.id === 'cybercab' ? '750 Nm' : c.power,
     weight: c.weight,
   })),
   liveries: CAR_LIVERIES.map((l) => ({
@@ -389,10 +436,15 @@ const hud = new Hud({
     audio.start();
     return radio.toggle();
   },
+  onToggleFlight: () => { handleToggleFlight(); },
+  onSideflip: () => { handleSideflip(); },
+  onSetAscend: (held) => { driver.uiAscend = held; },
+  onSetDescend: (held) => { driver.uiDescend = held; },
 });
 hud.setStuntRamps(stuntRamps.rampMarkers());
 hud.updateScore(score.getSnapshot());
 hud.updateNitro(car.nitro, car.boosting);
+hud.updateFlight();
 rig.snap(car);
 
 function syncCameraMode(view: View) {
@@ -414,6 +466,7 @@ function restart() {
   score.resetCombo();
   hud.updateScore(score.getSnapshot());
   hud.updateNitro(car.nitro, car.boosting);
+  hud.updateFlight();
   rig.snap(car);
   clearTransientFx();
   world.reset();
@@ -421,6 +474,8 @@ function restart() {
   rig.update(car, 0, model.driverEyeLocal);
   wheelsLost = 0;
   wasBoosting = false;
+  wasFlying = false;
+  lastSideflipCount = car.sideflipCount;
   lighting.markShadowDirty();
 }
 
@@ -433,12 +488,15 @@ function go(to: Pose) {
   score.resetCombo();
   hud.updateScore(score.getSnapshot());
   hud.updateNitro(car.nitro, car.boosting);
+  hud.updateFlight();
   rig.snap(car);
   clearTransientFx();
   model.update(0, 0);
   rig.update(car, 0, model.driverEyeLocal);
   wheelsLost = 0;
   wasBoosting = false;
+  wasFlying = false;
+  lastSideflipCount = car.sideflipCount;
   lighting.markShadowDirty();
 }
 
@@ -481,6 +539,16 @@ function tick(dt: number) {
 
   if (car.boosting && !wasBoosting) audio.playCue('nitro');
   wasBoosting = car.boosting;
+  if (car.flying !== wasFlying) {
+    wasFlying = car.flying;
+    audio.playCue('flight');
+  }
+  if (car.sideflipCount > lastSideflipCount) {
+    lastSideflipCount = car.sideflipCount;
+    audio.playCue('flip');
+  } else if (car.sideflipCount < lastSideflipCount) {
+    lastSideflipCount = car.sideflipCount;
+  }
 
   if (scoreSnap.justBanked || scoreSnap.justMilestone) audio.playCue('combo');
   for (let i = 0; i < scoreSnap.popupCount; i++) {
@@ -498,6 +566,7 @@ function tick(dt: number) {
   }
   hud.updateScore(scoreSnap);
   hud.updateNitro(car.nitro, car.boosting);
+  hud.updateFlight(car.flightEnergy, car.flying, car.altitude, car.sideflipCooldown, car.sideflipActive);
 
   const raceState = races.update(car, dt);
   if (raceState.justFinished) {
@@ -644,6 +713,15 @@ if (import.meta.env.DEV) {
       scene,
       restart,
       switchCar,
+      flight(on?: boolean) {
+        if (on === undefined) return handleToggleFlight();
+        const prev = car.flying;
+        car.setFlying(on);
+        if (car.flying !== prev) driver.onFlightToggle?.(car.flying);
+        hud.updateFlight();
+        return car.flying;
+      },
+      sideflip: handleSideflip,
       setLivery,
       setDriveMode,
       setAtmosphere,

@@ -84,10 +84,10 @@ footer {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 12px;
-  width: min(1140px, 100%);
+  gap: 10px;
+  width: min(1210px, 100%);
   height: 68px;
-  padding: 6px 10px 0 16px;
+  padding: 6px 10px 0 14px;
   overflow: hidden;
   border-top-color: rgba(255, 42, 109, 0.52);
   border-bottom-color: rgba(0, 240, 255, 0.44);
@@ -187,9 +187,9 @@ footer {
 #nitro-wrap {
   display: grid;
   gap: 4px;
-  width: 108px;
+  width: 96px;
   flex-shrink: 0;
-  padding-right: 12px;
+  padding-right: 10px;
   border-right: 1px solid rgba(0, 240, 255, 0.25);
 }
 .nitro-head {
@@ -243,6 +243,243 @@ footer {
 }
 #nitro-wrap.low #nitro-fill {
   background: linear-gradient(90deg, #782040, #ff2a6d);
+}
+
+/* Cockpit VTOL FLIGHT Energy Gauge & ALT Readout (scaleX + opacity GPU-only, zero reflow) */
+#flight-wrap {
+  display: grid;
+  gap: 4px;
+  width: 118px;
+  flex-shrink: 0;
+  padding-right: 10px;
+  border-right: 1px solid rgba(0, 240, 255, 0.25);
+}
+.flight-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 4px;
+  font: 800 9.5px/1 var(--font-mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #e4c97a;
+}
+.flight-meta {
+  display: grid;
+  justify-items: end;
+  align-items: baseline;
+}
+.flight-meta > * {
+  grid-area: 1 / 1;
+  transition: opacity 0.14s ease-out;
+}
+.flight-key {
+  font: 700 8.5px/1 var(--font-mono);
+  color: var(--ink-2);
+  opacity: 1;
+}
+#flight-alt {
+  font: 800 9.5px/1 var(--font-mono);
+  letter-spacing: 0.04em;
+  color: var(--yellow);
+  text-shadow: 0 0 8px rgba(252, 238, 10, 0.55);
+  white-space: nowrap;
+  opacity: 0;
+}
+#flight-wrap.airborne .flight-key { opacity: 0; }
+#flight-wrap.airborne #flight-alt { opacity: 1; }
+#flight-track {
+  position: relative;
+  height: 9px;
+  background: rgba(201, 173, 106, 0.12);
+  border: 1px solid rgba(201, 173, 106, 0.5);
+  overflow: hidden;
+  clip-path: polygon(4px 0, 100% 0, 100% calc(100% - 4px), calc(100% - 4px) 100%, 0 100%, 0 4px);
+}
+#flight-track::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: repeating-linear-gradient(90deg, transparent 0 9px, rgba(5, 8, 15, 0.72) 9px 11px);
+  pointer-events: none;
+  z-index: 2;
+}
+#flight-fill {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, #c9ad6a 0%, #fcee0a 62%, #00f0ff 100%);
+  transform-origin: left;
+  transform: scaleX(1);
+  will-change: transform;
+  z-index: 1;
+}
+#flight-wrap.flying .flight-head {
+  color: var(--cyan);
+  text-shadow: 0 0 10px rgba(0, 240, 255, 0.85);
+}
+#flight-wrap.flying #flight-track {
+  border-color: var(--cyan);
+  box-shadow: 0 0 12px rgba(0, 240, 255, 0.65);
+}
+#flight-wrap.flying #flight-fill {
+  background: linear-gradient(90deg, #00f0ff 0%, #98fbff 50%, #fcee0a 100%);
+  animation: flightPulse 0.9s ease-in-out infinite alternate;
+}
+#flight-wrap.recharging #flight-track {
+  border-color: rgba(0, 240, 168, 0.72);
+}
+#flight-wrap.recharging #flight-fill {
+  background: linear-gradient(90deg, #00c48c 0%, #00f0ff 70%, #fcee0a 100%);
+}
+#flight-wrap.low #flight-fill {
+  background: linear-gradient(90deg, #782040, #ff2a6d);
+}
+@keyframes flightPulse {
+  from { opacity: 0.82; }
+  to { opacity: 1; }
+}
+
+/* --- Interactive Flight & Sideflip Action Cluster (bottom-right above #bar, auto-tucks when any pane opens) */
+#flight-cluster {
+  position: absolute;
+  right: var(--edge);
+  bottom: var(--above-bar);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  z-index: 2;
+  pointer-events: none;
+  transition: opacity 0.16s ease-out, transform 0.16s ease-out, visibility 0s linear 0s;
+  will-change: opacity, transform;
+}
+#flight-cluster.tucked {
+  opacity: 0;
+  transform: translateY(8px);
+  visibility: hidden;
+  transition: opacity 0.14s ease-out, transform 0.14s ease-out, visibility 0s linear 0.14s;
+}
+#flight-cluster.tucked button { pointer-events: none; }
+#flight-alt-controls {
+  display: flex;
+  gap: 6px;
+  opacity: 0;
+  transform: translateY(6px);
+  pointer-events: none;
+  visibility: hidden;
+  transition: opacity 0.16s ease-out, transform 0.16s ease-out, visibility 0s linear 0.16s;
+  will-change: opacity, transform;
+}
+#flight-alt-controls.flying {
+  opacity: 1;
+  transform: translateY(0);
+  visibility: visible;
+  transition: opacity 0.16s ease-out, transform 0.16s ease-out, visibility 0s linear 0s;
+}
+#flight-alt-controls.flying button { pointer-events: auto; }
+#flight-alt-controls:not(.flying) button { pointer-events: none; }
+.flight-main-row {
+  display: flex;
+  gap: 6px;
+}
+.flight-btn {
+  --cut: 8px;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 11px;
+  font: 800 11px/1 var(--font-mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink);
+  border-color: rgba(0, 240, 255, 0.44);
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.flight-btn svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: var(--cyan);
+  stroke-width: 1.9;
+  stroke-linecap: square;
+  stroke-linejoin: miter;
+  flex-shrink: 0;
+}
+.flight-btn kbd {
+  min-width: 18px;
+  padding: 0 4px;
+  font-size: 9.5px;
+  line-height: 15px;
+}
+.flight-btn:hover {
+  border-color: var(--cyan);
+  color: #fff;
+  box-shadow: inset 0 0 12px rgba(0, 240, 255, 0.24);
+}
+#btn-fly[aria-pressed="true"] {
+  border-color: var(--yellow);
+  color: var(--yellow);
+  box-shadow: inset 0 0 16px rgba(0, 240, 255, 0.34), 0 0 12px rgba(0, 240, 255, 0.35);
+}
+#btn-fly[aria-pressed="true"] svg {
+  stroke: var(--yellow);
+}
+#btn-fly[aria-pressed="true"] kbd {
+  background: var(--yellow);
+  border-color: var(--yellow);
+  color: #060912;
+}
+#btn-flip {
+  padding-bottom: 3px;
+}
+#btn-flip.cooling {
+  color: var(--ink-2);
+  border-color: rgba(255, 42, 109, 0.42);
+}
+#btn-flip.cooling svg {
+  stroke: var(--crimson);
+}
+.flip-cd {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: rgba(0, 240, 255, 0.14);
+}
+#flip-cd-fill {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, #00f0ff, #fcee0a);
+  transform-origin: left;
+  transform: scaleX(1);
+  will-change: transform;
+}
+#btn-flip.cooling #flip-cd-fill {
+  background: linear-gradient(90deg, #ff2a6d, #fcee0a);
+}
+.flight-vert {
+  height: 32px;
+  padding: 0 10px;
+  border-color: rgba(252, 238, 10, 0.48);
+  color: var(--cyan);
+}
+.flight-vert.held,
+.flight-vert:active {
+  background: var(--cyan);
+  border-color: var(--yellow);
+  color: #060912;
+}
+.flight-vert.held kbd,
+.flight-vert:active kbd {
+  background: rgba(6, 9, 18, 0.2);
+  border-color: rgba(6, 9, 18, 0.45);
+  color: #060912;
 }
 
 /* Lightweight Radial Neon Boost Edge Vignette (opacity-only, zero blur lag) */
@@ -1033,40 +1270,42 @@ body.racing #toast { top: 68px; }
   gap: 8px;
 }
 
-/* --- Garage & Customization Pane */
+/* --- Garage & Customization Pane (calibrated <= 520px at 1280x720 with 3 cars + 6 liveries, zero clipping) */
 #garage {
-  width: 364px;
-  padding: 12px 14px;
+  width: 376px;
+  padding: 10px 13px;
 }
 #garage h2 {
-  margin-bottom: 6px;
+  font-size: 10.5px;
+  margin-bottom: 5px;
 }
 #garage section + section {
-  margin-top: 9px;
-  padding-top: 9px;
+  margin-top: 7px;
+  padding-top: 7px;
   border-top: 1px solid var(--line);
 }
 #garage .choice {
   padding: 2px;
 }
 #garage .choice > * {
-  padding: 5px 8px;
+  padding: 4px 7px;
+  font-size: 10.5px;
 }
 .car-grid {
   display: grid;
-  gap: 6px;
+  gap: 5px;
 }
 .car-card {
   position: relative;
   display: grid;
   gap: 2px;
   width: 100%;
-  padding: 7px 10px;
+  padding: 5px 9px;
   text-align: left;
   background: rgba(0, 240, 255, 0.045);
   border: 1px solid rgba(0, 240, 255, 0.24);
   border-left: 3px solid rgba(0, 240, 255, 0.45);
-  clip-path: polygon(0 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%);
+  clip-path: polygon(0 0, 100% 0, 100% calc(100% - 7px), calc(100% - 7px) 100%, 0 100%);
 }
 .car-card:hover {
   background: rgba(0, 240, 255, 0.13);
@@ -1084,8 +1323,8 @@ body.racing #toast { top: 68px; }
   gap: 8px;
 }
 .car-card b {
-  font: 800 13px/1.15 var(--font-mono);
-  letter-spacing: 0.04em;
+  font: 800 12px/1.15 var(--font-mono);
+  letter-spacing: 0.03em;
   text-transform: uppercase;
   color: var(--ink);
 }
@@ -1093,49 +1332,60 @@ body.racing #toast { top: 68px; }
   color: var(--yellow);
 }
 .car-badge {
-  padding: 2px 6px;
+  padding: 1.5px 5px;
   background: rgba(0, 240, 255, 0.15);
   border: 1px solid rgba(0, 240, 255, 0.4);
-  font: 800 9px/1 var(--font-mono);
+  font: 800 8.5px/1 var(--font-mono);
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--cyan);
+  flex-shrink: 0;
 }
 .car-card[aria-pressed="true"] .car-badge {
   background: var(--yellow);
   border-color: var(--yellow);
   color: #060912;
 }
+.car-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
 .car-sub {
-  font: 600 10.5px/1.25 var(--font-mono);
+  font: 600 10px/1.2 var(--font-mono);
   color: var(--ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 .car-specs {
-  display: flex;
-  gap: 8px;
-  margin-top: 1px;
-  font: 700 10px/1.2 var(--font-mono);
+  flex-shrink: 0;
+  white-space: nowrap;
+  font: 700 9.5px/1.2 var(--font-mono);
   color: var(--cyan);
 }
 #drive-mode-desc {
-  margin: 5px 0 0;
-  font: 500 10.5px/1.3 var(--font-mono);
+  margin: 4px 0 0;
+  font: 500 10px/1.25 var(--font-mono);
   color: var(--ink-2);
 }
 .livery-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 5px;
+  gap: 4px;
 }
 .livery-btn {
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 5px 7px;
+  gap: 6px;
+  padding: 4px 7px;
   background: rgba(3, 6, 12, 0.78);
   border: 1px solid rgba(0, 240, 255, 0.24);
   text-align: left;
-  font: 700 10px/1.15 var(--font-mono);
+  font: 700 9.5px/1.15 var(--font-mono);
   color: var(--ink-2);
   clip-path: polygon(5px 0, 100% 0, 100% calc(100% - 5px), calc(100% - 5px) 100%, 0 100%, 0 5px);
 }
@@ -1151,8 +1401,8 @@ body.racing #toast { top: 68px; }
 }
 .livery-swatch {
   position: relative;
-  width: 20px;
-  height: 14px;
+  width: 19px;
+  height: 13px;
   flex-shrink: 0;
   border: 1px solid rgba(255, 255, 255, 0.32);
   background: var(--body, #111828);
@@ -1169,17 +1419,17 @@ body.racing #toast { top: 68px; }
 }
 .atmo-stack {
   display: grid;
-  gap: 5px;
+  gap: 4px;
 }
 .rain-pill {
   display: flex;
   align-items: center;
   justify-content: space-between;
   width: 100%;
-  padding: 6px 10px;
+  padding: 5px 9px;
   background: rgba(3, 6, 12, 0.78);
   border: 1px solid rgba(0, 240, 255, 0.24);
-  font: 700 10.5px/1.15 var(--font-mono);
+  font: 700 10px/1.15 var(--font-mono);
   letter-spacing: 0.06em;
   text-transform: uppercase;
   color: var(--ink-2);
@@ -1436,19 +1686,22 @@ body.racing #toast { top: 68px; }
 [hidden] { display: none !important; }
 
 @media (max-width: 1040px) {
-  #bar { gap: 8px; padding: 6px 8px 0 12px; }
-  .tabs button { min-width: 42px; padding: 6px 4px 5px; }
+  #bar { gap: 7px; padding: 6px 8px 0 10px; }
+  .tabs button { min-width: 40px; padding: 6px 4px 5px; }
   .tabs span { font-size: 8px; }
-  #nitro-wrap { width: 84px; padding-right: 8px; }
+  #nitro-wrap { width: 78px; padding-right: 7px; }
+  #flight-wrap { width: 104px; padding-right: 7px; }
+  .flight-head, #flight-alt { font-size: 8.5px; }
 }
 @media (max-width: 760px) {
-  #bar { gap: 8px; padding: 6px 6px 0 10px; }
-  .tabs span, .gear small, .nitro-head small { display: none; }
+  #bar { gap: 7px; padding: 6px 6px 0 10px; }
+  .tabs span, .gear small, .nitro-head small, .flight-key { display: none; }
   .tabs button { min-width: 34px; padding: 7px 4px; }
   .tabs [data-level]::after { right: 5px !important; }
   .speed { padding-right: 8px; }
   .speed b { font-size: 26px; min-width: 46px; }
-  #nitro-wrap { width: 62px; padding-right: 8px; }
+  #nitro-wrap { width: 58px; padding-right: 7px; }
+  #flight-wrap { width: 68px; padding-right: 7px; }
   #map:not(.large) { width: 144px; height: 144px; }
   #menu { grid-template-columns: 1fr; gap: 18px; }
   #race-bar { gap: 8px; padding: 6px 10px; }
@@ -1457,10 +1710,12 @@ body.racing #toast { top: 68px; }
 @media (max-width: 520px) {
   #where { display: none; }
   .speed { border-right: 0; padding-right: 4px; }
-  #nitro-wrap { width: 54px; border-right: 0; padding-right: 2px; }
+  #nitro-wrap { width: 50px; border-right: 0; padding-right: 2px; }
+  #flight-wrap { width: 54px; border-right: 0; padding-right: 2px; }
   .tabs { flex: 1; gap: 0; }
   .tabs button { flex: 1; min-width: 0; padding: 7px 0; }
   #garage, #races { width: calc(100% - 2 * var(--edge)); }
+  .flight-btn { height: 32px; padding: 0 8px; font-size: 10px; }
 }
 
 /* --- Touch: thumbs own the lower corners, so everything else moves to the top */
@@ -1563,6 +1818,36 @@ body.touch {
 #t-gears b { width: 44px; height: 40px; font-size: 20px; }
 #t-gears b:active { background: var(--yellow); color: #060912; }
 
+/* Touch VTOL Flight & Sideflip Pads (left side above steering, never collides with right pedals) */
+#t-fly, #t-flip, #t-up, #t-dn {
+  width: var(--pad);
+  height: 40px;
+  font-size: 10px !important;
+}
+#t-fly {
+  left: var(--left);
+  bottom: calc(var(--low) + var(--pad) + 8px);
+  border-color: rgba(252, 238, 10, 0.7);
+  color: var(--yellow);
+}
+#t-flip {
+  left: calc(var(--left) + var(--pad) + 8px);
+  bottom: calc(var(--low) + var(--pad) + 8px);
+  border-color: rgba(0, 240, 255, 0.72);
+  color: var(--cyan);
+}
+#t-flip:active { background: var(--cyan); color: #060912; }
+#t-up, #t-dn {
+  display: none !important;
+  bottom: calc(var(--low) + var(--pad) + 56px);
+  border-color: rgba(0, 240, 255, 0.78);
+  color: var(--cyan);
+}
+#t-up { left: var(--left); }
+#t-dn { left: calc(var(--left) + var(--pad) + 8px); }
+.flying #t-up, .flying #t-dn { display: grid !important; }
+.touch #flight-cluster { display: none; }
+
 /* Buttons: one pad in two halves, so the thumb can roll across */
 [data-steering="buttons"] #t-steer {
   left: var(--left);
@@ -1641,8 +1926,9 @@ body.touch {
 }
 .touch #bar { width: min(760px, 100%); height: 54px; gap: 8px; padding: 6px 4px 0 10px; }
 .touch .gear b { min-width: 28px; height: 28px; font-size: 19px; }
-.touch #nitro-wrap { width: 58px; padding-right: 6px; gap: 2px; }
-.touch .nitro-head small { display: none; }
+.touch #nitro-wrap { width: 54px; padding-right: 6px; gap: 2px; }
+.touch #flight-wrap { width: 64px; padding-right: 6px; gap: 2px; }
+.touch .nitro-head small, .touch .flight-key { display: none; }
 .touch .tabs button { min-width: 36px; height: 42px; place-content: center; padding: 0; }
 .touch .tabs span { display: none; }
 .touch .tabs button:not([aria-expanded="true"]):hover { background: none; border-color: transparent; }

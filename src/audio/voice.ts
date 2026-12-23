@@ -1,4 +1,4 @@
-export type EngineProfile = 'alpine' | 'v8';
+export type EngineProfile = 'alpine' | 'v8' | 'electric';
 
 /** What the car is doing, as far as the ear is concerned */
 export interface SoundState {
@@ -16,7 +16,7 @@ export interface SoundState {
   slide: number;
   /** Share of the wheels on cobbles or grass, 0..1 */
   rough: number;
-  /** Active engine profile: 'alpine' (turbo inline-4) or 'v8' (4.0L twin-turbo cross-plane V8) */
+  /** Active engine profile: 'alpine' (turbo inline-4), 'v8' (4.0L twin-turbo V8), or 'electric' (dual-motor Cybercab EV) */
   profile?: EngineProfile;
   /** Exhaust backfire impulse / intensity from physics, 0..1 */
   backfire?: number;
@@ -24,6 +24,10 @@ export interface SoundState {
   bov?: number;
   /** Nitro overdrive jet surge intensity, 0..1 */
   nitro?: number;
+  /** VTOL antigrav hover engagement blend, 0..1 */
+  flightBlend?: number;
+  /** Live vertical VTOL thrust output, 0..1 */
+  flightThrust?: number;
 }
 
 export const SILENT: SoundState = {
@@ -39,6 +43,8 @@ export const SILENT: SoundState = {
   backfire: 0,
   bov: 0,
   nitro: 0,
+  flightBlend: 0,
+  flightThrust: 0,
 };
 
 const noise = () => Math.random() * 2 - 1;
@@ -171,6 +177,13 @@ class EngineVoice {
   private nitroTurbine = 0;
   private nitroSubPhase = 0;
 
+  // Dual-motor Cyberpunk electric powertrain oscillators (zero-GC)
+  private evPhaseA = 0;
+  private evPhaseB = 0;
+  private evPhaseSub = 0;
+  private evPhaseInv = 0;
+  private evSpeed = 0;
+
   // Cylinder & collector buffers (pre-allocated, zero GC)
   private readonly strength4 = new Float64Array([1, 1, 1, 1]);
   private readonly cylGain4 = new Float64Array(4);
@@ -223,13 +236,15 @@ class EngineVoice {
   private readonly v8Rumble: Filter;
   private readonly v8Sub: Filter;
 
-  // FX filter chains (backfire crackle/boom, BOV metallic flutter, Nitro jet surge)
+  // FX filter chains (backfire crackle/boom, BOV metallic flutter, Nitro jet surge, EV harmonic sheen)
   private readonly backfireBand: Filter;
   private readonly backfireLow: Filter;
   private readonly bovFilter0: Filter;
   private readonly bovFilter1: Filter;
   private readonly nitroRoar: Filter;
   private readonly nitroJet: Filter;
+  private readonly evTone: Filter;
+  private readonly evResonance: Filter;
 
   constructor(rate: number) {
     this.invRate = 1 / rate;
@@ -304,11 +319,14 @@ class EngineVoice {
     this.bovFilter1 = new Filter(rate, 3850, 5.0);
     this.nitroRoar = new Filter(rate, 210, 0.9);
     this.nitroJet = new Filter(rate, 2600, 1.2);
+    this.evTone = new Filter(rate, 900, 0.9);
+    this.evResonance = new Filter(rate, 420, 1.8);
   }
 
   /** Slow-moving parts, once per block */
   prepare(s: SoundState, dt: number) {
-    const nextProfile: EngineProfile = s.profile === 'v8' ? 'v8' : 'alpine';
+    const nextProfile: EngineProfile =
+      s.profile === 'v8' ? 'v8' : s.profile === 'electric' ? 'electric' : 'alpine';
     if (nextProfile !== this.profile) {
       this.profile = nextProfile;
       this.collector.fill(0);
@@ -316,23 +334,32 @@ class EngineVoice {
     }
 
     const isV8 = this.profile === 'v8';
+    const isElectric = this.profile === 'electric';
     if (s.shifts !== this.shifts) {
       this.shifts = s.shifts;
-      if (s.load > 0.4) this.pop = 1; // the bark between gears
+      if (!isElectric && s.load > 0.4) this.pop = 1; // the bark between gears
     }
     this.heat += (s.load - this.heat) * (1 - Math.exp(-dt / (s.load > this.heat ? 0.5 : 1.3)));
-    const spin = s.boost * limit((s.rpm - (isV8 ? 1050 : 1200)) / (isV8 ? 2700 : 3200));
+    const spin = isElectric ? 0 : s.boost * limit((s.rpm - (isV8 ? 1050 : 1200)) / (isV8 ? 2700 : 3200));
     this.spool += (spin - this.spool) * (1 - Math.exp(-dt / (isV8 ? 0.22 : 0.3)));
 
     // Lifting off leaves the turbo pushing against a closed throttle: the valve lets it out
-    if (s.load > 0.6) this.armed = true;
-    else if (this.armed && s.load < 0.2) {
-      this.armed = false;
-      if (this.spool > 0.3) this.dump = this.spool;
+    if (!isElectric) {
+      if (s.load > 0.6) this.armed = true;
+      else if (this.armed && s.load < 0.2) {
+        this.armed = false;
+        if (this.spool > 0.3) this.dump = this.spool;
+      }
     }
     this.dump *= Math.exp(-dt / 0.13);
 
-    if (isV8) {
+    if (isElectric) {
+      const rpmNorm = limit(s.rpm / 11000);
+      const speedNorm = limit(s.speed / 85);
+      this.evSpeed += (s.speed - this.evSpeed) * (1 - Math.exp(-dt / 0.05));
+      this.evTone.tune(480 + 2100 * rpmNorm + 1350 * this.load + 600 * speedNorm, 0.95);
+      this.evResonance.tune(220 + 620 * rpmNorm + 340 * this.load, 1.85);
+    } else if (isV8) {
       this.v8Muffler.tune(mix(720, 1650, limit(s.rpm / 6800)) + 4800 * this.load);
       this.whoosh.tune(1250 + 2900 * this.spool);
     } else {
@@ -399,6 +426,7 @@ class EngineVoice {
 
   fill(out: Float32Array, s: SoundState) {
     if (this.profile === 'v8') this.fillV8(out, s);
+    else if (this.profile === 'electric') this.fillElectric(out, s);
     else this.fillAlpine(out, s);
   }
 
@@ -837,6 +865,225 @@ class EngineVoice {
     this.nitroTurbine = nitroTurbine;
     this.nitroSubPhase = nitroSubPhase;
   }
+
+  /**
+   * Futuristic Dual-Motor Cyberpunk Electric Powertrain (Tesla Cybercab-2077).
+   * Smooth harmonic sine + soft-filtered triangle inverter sweep scaling cleanly with motor RPM & speed,
+   * paired with warm cyber power-bus sub-resonance — zero harsh buzz or aliasing.
+   */
+  private fillElectric(out: Float32Array, s: SoundState) {
+    const {
+      invRate,
+      rpmAlpha,
+      loadAlpha,
+      switchFadeStep,
+      evTone,
+      evResonance,
+      nitroRoar,
+      nitroJet,
+    } = this;
+    const targetRpm = s.rpm;
+    const targetLoad = s.load;
+    const speedNorm = limit(this.evSpeed / 85);
+    const nitroEnv = this.nitroEnv;
+    const nitroIgnite = this.nitroIgnite;
+    const hasNitro = nitroEnv > 0.002 || nitroIgnite > 0.002;
+
+    let time = this.time;
+    let rpm = this.rpm;
+    let load = this.load;
+    let switchFade = this.switchFade;
+    let phaseA = this.evPhaseA;
+    let phaseB = this.evPhaseB;
+    let phaseSub = this.evPhaseSub;
+    let phaseInv = this.evPhaseInv;
+    let nitroTurbine = this.nitroTurbine;
+    let nitroSubPhase = this.nitroSubPhase;
+
+    for (let k = 0; k < out.length; k++) {
+      time += invRate;
+      rpm += (targetRpm - rpm) * rpmAlpha;
+      load += (targetLoad - load) * loadAlpha;
+
+      const rpmNorm = limit(rpm / 11000);
+      // Silent when stationary and motor RPM is zero; smoothly awakens with rotation or speed
+      const gate = limit(Math.max(rpm / 420, speedNorm * 16));
+      if (switchFade < 1) {
+        switchFade += switchFadeStep;
+        if (switchFade > 1) switchFade = 1;
+      }
+
+      // Dual slightly-detuned motor carriers (front + rear AWD inverters) create silky futuristic warmth
+      const baseFreq = 92 + 560 * rpmNorm + 240 * speedNorm;
+      const rearFreq = baseFreq * 1.0075;
+      const subFreq = 48 + 78 * rpmNorm + 24 * load;
+      const invFreq = 920 + 2450 * rpmNorm + 580 * speedNorm;
+
+      phaseA += baseFreq * invRate;
+      if (phaseA >= 1) phaseA -= Math.floor(phaseA);
+      phaseB += rearFreq * invRate;
+      if (phaseB >= 1) phaseB -= Math.floor(phaseB);
+      phaseSub += subFreq * invRate;
+      if (phaseSub >= 1) phaseSub -= Math.floor(phaseSub);
+      phaseInv += invFreq * invRate;
+      if (phaseInv >= 1) phaseInv -= Math.floor(phaseInv);
+
+      // Soft triangle wave: 1 - 4 * |p - 0.5| (smooth odd harmonics, zero harsh square edge)
+      const triA = 1 - 4 * Math.abs(phaseA - 0.5);
+      const triB = 1 - 4 * Math.abs(phaseB - 0.5);
+      const sinA = Math.sin(phaseA * TWO_PI);
+      const sinB = Math.sin(phaseB * TWO_PI);
+      const fifth = Math.sin(phaseA * TWO_PI * 1.5);
+      const octave = Math.sin(phaseB * TWO_PI * 2);
+
+      // Torque demand opens harmonic fifth/octave singing + resonant cyber power-bus warmth
+      const driveLevel = 0.16 + 0.52 * load + 0.32 * rpmNorm;
+      const rawMotor =
+        (sinA + sinB) * 0.28 +
+        (triA + triB) * (0.12 + 0.18 * load) +
+        fifth * (0.09 + 0.16 * load) +
+        octave * (0.05 + 0.11 * load);
+
+      evTone.run(rawMotor);
+      const smoothMotor = evTone.low * 0.84 + evResonance.run(rawMotor) * (0.18 + 0.24 * load);
+      const powerSub = Math.sin(phaseSub * TWO_PI) * (0.14 + 0.34 * load) * (0.35 + 0.65 * rpmNorm);
+      const inverterShimmer = Math.sin(phaseInv * TWO_PI) * (0.014 + 0.032 * load) * (0.2 + 0.8 * rpmNorm);
+
+      let evOut = Math.tanh((smoothMotor * driveLevel + powerSub + inverterShimmer) * 1.15) * 0.66 * gate * switchFade;
+
+      if (hasNitro) {
+        const turbFreq = 760 + 1280 * nitroEnv + 520 * rpmNorm + 400 * nitroIgnite;
+        nitroTurbine += turbFreq * invRate;
+        if (nitroTurbine >= 1) nitroTurbine -= Math.floor(nitroTurbine);
+        const nSubFreq = 48 + 28 * nitroEnv + 46 * nitroIgnite;
+        nitroSubPhase += nSubFreq * invRate;
+        if (nitroSubPhase >= 1) nitroSubPhase -= Math.floor(nitroSubPhase);
+        const n = noise();
+        const whine =
+          (Math.sin(nitroTurbine * TWO_PI) * 0.65 + Math.sin(nitroTurbine * TWO_PI * 1.5) * 0.32) * 0.18 * nitroEnv;
+        const subRoar =
+          Math.sin(nitroSubPhase * TWO_PI) * (0.24 * nitroEnv + 0.3 * nitroIgnite) +
+          nitroRoar.run(n) * (0.34 * nitroEnv + 0.38 * nitroIgnite);
+        const plasma = nitroJet.run(n) * (0.26 * nitroEnv + 0.3 * nitroIgnite);
+        evOut = Math.tanh(evOut + (whine + subRoar + plasma) * 0.72) * 0.94;
+      }
+
+      out[k] = evOut;
+    }
+
+    this.time = time;
+    this.rpm = rpm;
+    this.load = load;
+    this.switchFade = switchFade;
+    this.evPhaseA = phaseA;
+    this.evPhaseB = phaseB;
+    this.evPhaseSub = phaseSub;
+    this.evPhaseInv = phaseInv;
+    this.nitroTurbine = nitroTurbine;
+    this.nitroSubPhase = nitroSubPhase;
+  }
+}
+
+/**
+ * VTOL Antigrav Hover Hum & Vertical Ion-Thrust Voice (zero-GC, active for all cars in flight).
+ * Early-outs at 0 CPU cost whenever grounded (`flightBlend === 0`).
+ */
+class FlightVoice {
+  private blend = 0;
+  private thrust = 0;
+  private speed = 0;
+  private nitro = 0;
+  private phaseCore = 0;
+  private phaseFifth = 0;
+  private phaseJet = 0;
+  private lfo = 0;
+  private readonly invRate: number;
+  private readonly blendAlpha: number;
+  private readonly thrustAlpha: number;
+  private readonly humFilter: Filter;
+  private readonly airFilter: Filter;
+
+  constructor(rate: number) {
+    this.invRate = 1 / rate;
+    this.blendAlpha = 28 / rate;
+    this.thrustAlpha = 36 / rate;
+    this.humFilter = new Filter(rate, 260, 1.4);
+    this.airFilter = new Filter(rate, 760, 1.3);
+  }
+
+  prepare(s: SoundState, dt: number) {
+    const targetBlend = limit(s.flightBlend ?? 0);
+    const targetThrust = limit(s.flightThrust ?? 0);
+    if (this.blend < 1e-4 && targetBlend < 1e-4) {
+      this.blend = 0;
+      return;
+    }
+    const ease = 1 - Math.exp(-dt / 0.055);
+    this.speed += (s.speed - this.speed) * ease;
+    this.nitro += (limit(s.nitro ?? 0) - this.nitro) * ease;
+    const pace = limit(this.speed / 95);
+    this.humFilter.tune(140 + 280 * targetThrust + 120 * pace + 110 * this.nitro, 1.5);
+    this.airFilter.tune(420 + 1350 * targetThrust + 650 * pace + 500 * this.nitro, 1.25);
+  }
+
+  add(out: Float32Array, s: SoundState) {
+    const targetBlend = limit(s.flightBlend ?? 0);
+    if (this.blend < 1e-4 && targetBlend < 1e-4) return;
+
+    const targetThrust = limit(s.flightThrust ?? 0);
+    const pace = limit(this.speed / 95);
+    const nitro = this.nitro;
+    const { invRate, blendAlpha, thrustAlpha, humFilter, airFilter } = this;
+
+    let blend = this.blend;
+    let thrust = this.thrust;
+    let phaseCore = this.phaseCore;
+    let phaseFifth = this.phaseFifth;
+    let phaseJet = this.phaseJet;
+    let lfo = this.lfo;
+
+    for (let k = 0; k < out.length; k++) {
+      blend += (targetBlend - blend) * blendAlpha;
+      thrust += (targetThrust - thrust) * thrustAlpha;
+      if (blend < 1e-5) continue;
+
+      // Deep resonant antigrav hover pulse + rising climb turbine sweep
+      const coreFreq = 56 + 38 * thrust + 18 * pace + 16 * nitro;
+      const fifthFreq = coreFreq * 1.498;
+      const jetFreq = 210 + 490 * thrust + 280 * pace + 220 * nitro;
+
+      phaseCore += coreFreq * invRate;
+      if (phaseCore >= 1) phaseCore -= Math.floor(phaseCore);
+      phaseFifth += fifthFreq * invRate;
+      if (phaseFifth >= 1) phaseFifth -= Math.floor(phaseFifth);
+      phaseJet += jetFreq * invRate;
+      if (phaseJet >= 1) phaseJet -= Math.floor(phaseJet);
+      lfo += (3.8 + 4.4 * thrust) * invRate;
+      if (lfo >= 1) lfo -= Math.floor(lfo);
+
+      const pulse = 0.84 + 0.16 * Math.sin(lfo * TWO_PI);
+      const triCore = 1 - 4 * Math.abs(phaseCore - 0.5);
+      const hoverHarm =
+        Math.sin(phaseCore * TWO_PI) * 0.44 +
+        triCore * 0.22 +
+        Math.sin(phaseFifth * TWO_PI) * (0.24 + 0.18 * thrust);
+      humFilter.run(hoverHarm);
+      const deepHum = (humFilter.low * 0.78 + hoverHarm * 0.22) * pulse;
+
+      const thrustSweep = Math.sin(phaseJet * TWO_PI) * (0.07 + 0.16 * thrust + 0.08 * pace);
+      const ionAir = airFilter.run(noise()) * (0.1 + 0.26 * thrust + 0.12 * nitro);
+
+      const hoverSample = (deepHum * (0.34 + 0.28 * thrust) + thrustSweep + ionAir) * blend;
+      out[k] = Math.tanh(out[k] + hoverSample) * 0.98;
+    }
+
+    this.blend = blend;
+    this.thrust = thrust;
+    this.phaseCore = phaseCore;
+    this.phaseFifth = phaseFifth;
+    this.phaseJet = phaseJet;
+    this.lfo = lfo;
+  }
 }
 
 /** Tyres on the road, and air over the body */
@@ -845,6 +1092,7 @@ class RoadVoice {
   private speed = 0;
   private slide = 0;
   private rough = 0;
+  private flightBlend = 0;
   private wander = 0;
   private flutter = 0;
   private gust = 0;
@@ -878,6 +1126,7 @@ class RoadVoice {
     this.slide += (s.slide - this.slide) * ease;
     this.rough += (s.rough - this.rough) * ease;
     this.speed += (s.speed - this.speed) * ease;
+    this.flightBlend += (limit(s.flightBlend ?? 0) - this.flightBlend) * ease;
     this.wander += (noise() - this.wander) * (1 - Math.exp(-dt / 0.06));
     this.gust += (noise() - this.gust) * (1 - Math.exp(-dt / 0.4));
     const pitch = (640 + 18 * Math.min(this.slide, 18)) * (1 + 0.5 * this.wander);
@@ -892,8 +1141,9 @@ class RoadVoice {
   add(out: Float32Array) {
     const { skid, speed, rough, squealPitch, invRate } = this;
     const pace = Math.min(speed / 60, 1.2);
-    const rollGain = 0.2 * pace ** 0.8 * (1 + rough);
-    const stoneGain = 0.55 * rough * Math.min(speed / 9, 1);
+    const groundMix = 1 - 0.88 * this.flightBlend;
+    const rollGain = 0.2 * pace ** 0.8 * (1 + rough) * groundMix;
+    const stoneGain = 0.55 * rough * Math.min(speed / 9, 1) * groundMix;
     const windGain = 0.6 * pace * pace * (1 + 0.8 * this.gust);
     const cycleStep = speed * this.cycleScale;
     const squeal = skid > 0.002;
@@ -935,18 +1185,22 @@ class RoadVoice {
 export class CarVoice {
   private readonly engine: EngineVoice;
   private readonly road: RoadVoice;
+  private readonly flight: FlightVoice;
 
   constructor(private readonly rate: number) {
     this.engine = new EngineVoice(rate);
     this.road = new RoadVoice(rate);
+    this.flight = new FlightVoice(rate);
   }
 
   render(out: Float32Array, state: SoundState) {
     const dt = out.length / this.rate;
     this.engine.prepare(state, dt);
     this.road.prepare(state, dt);
+    this.flight.prepare(state, dt);
     this.engine.fill(out, state);
     this.road.add(out);
+    this.flight.add(out, state);
   }
 }
 

@@ -4,13 +4,15 @@ import { burst, crash, type EngineProfile, type SoundState } from './voice';
 import workletUrl from './worklet?worker&url';
 
 export type { EngineProfile };
-export type AudioCueKind = 'gate' | 'combo' | 'finish' | 'nitro';
+export type AudioCueKind = 'gate' | 'combo' | 'finish' | 'nitro' | 'flight' | 'flip';
 
 /** Optional live FX overrides for `CarAudio.update()`; read from `car` automatically when omitted. */
 export interface CarAudioUpdateExtras {
   backfire?: number;
   bovPulse?: number;
   boosting?: boolean;
+  flightBlend?: number;
+  flightThrust?: number;
 }
 
 const VOLUME = 0.8;
@@ -22,8 +24,16 @@ export class CarAudio {
   private car?: AudioWorkletNode;
   private crashes: AudioBuffer[] = [];
   private pop?: AudioBuffer;
+  private whoosh?: AudioBuffer;
   private lastImpact = 0;
-  private readonly lastCueTime: Record<AudioCueKind, number> = { gate: -1, combo: -1, finish: -1, nitro: -1 };
+  private readonly lastCueTime: Record<AudioCueKind, number> = {
+    gate: -1,
+    combo: -1,
+    finish: -1,
+    nitro: -1,
+    flight: -1,
+    flip: -1,
+  };
   private shifts = 0;
   private shifting = false;
   private _profile: EngineProfile = 'alpine';
@@ -40,6 +50,8 @@ export class CarAudio {
     backfire: 0,
     bov: 0,
     nitro: 0,
+    flightBlend: 0,
+    flightThrust: 0,
   };
   muted = false;
 
@@ -99,6 +111,15 @@ export class CarAudio {
     };
     this.crashes = [0, 1, 2].map(() => record(crash(ctx.sampleRate)));
     this.pop = record(burst(ctx.sampleRate));
+    // Short pink-ish air-whoosh noise buffer for 360° Sideflip barrel-roll cue
+    const whooshLen = Math.round(ctx.sampleRate * 0.42);
+    const whooshData = new Float32Array(whooshLen);
+    let lp = 0;
+    for (let i = 0; i < whooshLen; i++) {
+      lp += (Math.random() * 2 - 1 - lp) * 0.35;
+      whooshData[i] = lp * 1.45;
+    }
+    this.whoosh = record(whooshData);
     document.addEventListener('visibilitychange', () => (document.hidden ? ctx.suspend() : ctx.resume()));
     void this.load(ctx);
   }
@@ -207,6 +228,67 @@ export class CarAudio {
       osc.start(now);
       osc.stop(now + 0.21);
       this.playTone(ctx, 1174.66, now + 0.04, 0.14, 0.09, 'sine');
+    } else if (kind === 'flight') {
+      // Crisp sci-fi VTOL antigrav thruster engage chime + rising turbine swell
+      const swell = ctx.createOscillator();
+      const swellFilt = ctx.createBiquadFilter();
+      const swellEnv = ctx.createGain();
+      swell.type = 'sawtooth';
+      swell.frequency.setValueAtTime(115, now);
+      swell.frequency.exponentialRampToValueAtTime(420, now + 0.24);
+      swellFilt.type = 'lowpass';
+      swellFilt.Q.value = 2.6;
+      swellFilt.frequency.setValueAtTime(340, now);
+      swellFilt.frequency.exponentialRampToValueAtTime(2400, now + 0.22);
+      swellEnv.gain.setValueAtTime(0.0001, now);
+      swellEnv.gain.linearRampToValueAtTime(0.14, now + 0.03);
+      swellEnv.gain.exponentialRampToValueAtTime(0.0001, now + 0.28);
+      swell.connect(swellFilt).connect(swellEnv).connect(this.master);
+      swell.start(now);
+      swell.stop(now + 0.3);
+      // Shimmering cyber triad ping: C5 -> G5 -> C6
+      this.playTone(ctx, 523.25, now, 0.14, 0.11, 'triangle');
+      this.playTone(ctx, 783.99, now + 0.055, 0.16, 0.12, 'triangle');
+      this.playTone(ctx, 1046.5, now + 0.11, 0.22, 0.1, 'sine');
+    } else if (kind === 'flip') {
+      // Exhilarating 360° barrel-roll air-whoosh + sleek gyro harmonic whip
+      if (this.whoosh && typeof ctx.createBufferSource === 'function') {
+        const src = ctx.createBufferSource();
+        src.buffer = this.whoosh;
+        const bp = ctx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.Q.value = 1.6;
+        bp.frequency.setValueAtTime(320, now);
+        bp.frequency.exponentialRampToValueAtTime(1950, now + 0.16);
+        bp.frequency.exponentialRampToValueAtTime(280, now + 0.36);
+        const wEnv = ctx.createGain();
+        wEnv.gain.setValueAtTime(0.0001, now);
+        wEnv.gain.linearRampToValueAtTime(0.32, now + 0.09);
+        wEnv.gain.exponentialRampToValueAtTime(0.0001, now + 0.38);
+        src.connect(bp).connect(wEnv).connect(this.master);
+        src.start(now);
+        src.stop(now + 0.4);
+      }
+      // Harmonic gyro spin sweep (up-and-over arc matching the 360° roll)
+      const gyro = ctx.createOscillator();
+      const gyroFilt = ctx.createBiquadFilter();
+      const gyroEnv = ctx.createGain();
+      gyro.type = 'triangle';
+      gyro.frequency.setValueAtTime(260, now);
+      gyro.frequency.exponentialRampToValueAtTime(880, now + 0.15);
+      gyro.frequency.exponentialRampToValueAtTime(340, now + 0.32);
+      gyroFilt.type = 'bandpass';
+      gyroFilt.Q.value = 1.8;
+      gyroFilt.frequency.setValueAtTime(600, now);
+      gyroFilt.frequency.exponentialRampToValueAtTime(2200, now + 0.16);
+      gyroFilt.frequency.exponentialRampToValueAtTime(520, now + 0.32);
+      gyroEnv.gain.setValueAtTime(0.0001, now);
+      gyroEnv.gain.linearRampToValueAtTime(0.18, now + 0.04);
+      gyroEnv.gain.exponentialRampToValueAtTime(0.0001, now + 0.34);
+      gyro.connect(gyroFilt).connect(gyroEnv).connect(this.master);
+      gyro.start(now);
+      gyro.stop(now + 0.36);
+      this.playTone(ctx, 1318.51, now + 0.05, 0.15, 0.075, 'sine');
     }
   }
 
@@ -263,6 +345,8 @@ export class CarAudio {
     const backfire = extras?.backfire ?? telemetry.backfire ?? 0;
     const bov = extras?.bovPulse ?? telemetry.bovPulse ?? 0;
     const boosting = extras?.boosting ?? telemetry.boosting ?? false;
+    const flightBlend = extras?.flightBlend ?? telemetry.flightBlend ?? 0;
+    const flightThrust = extras?.flightThrust ?? telemetry.flightThrust ?? 0;
 
     const m = this.msg;
     m.rpm = engine.rpm;
@@ -277,6 +361,8 @@ export class CarAudio {
     m.backfire = backfire > 0 ? backfire : 0;
     m.bov = bov > 0 ? bov : 0;
     m.nitro = boosting ? 1 : 0;
+    m.flightBlend = clamp(flightBlend, 0, 1);
+    m.flightThrust = clamp(flightThrust, 0, 1);
     this.car.port.postMessage(m);
   }
 }

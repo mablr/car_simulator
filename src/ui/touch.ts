@@ -41,17 +41,19 @@ export function slideSteer(x: number, middle: number) {
 }
 
 interface Finger {
-  on: 'steer' | 'pedals' | 'handbrake' | 'nitro';
+  on: 'steer' | 'pedals' | 'handbrake' | 'nitro' | 'ascend' | 'descend';
   x: number;
   y: number;
 }
 
 /** On-screen controls. They appear with the first touch and make way for a keyboard. */
 export class Touch {
-  readonly state = { gas: 0, brake: 0, handbrake: 0, nitro: 0, steer: 0, analog: false };
+  readonly state = { gas: 0, brake: 0, handbrake: 0, nitro: 0, steer: 0, analog: false, ascend: 0, descend: 0 };
   steering: Steering = 'buttons';
   shown = false;
   onShift = (_step: number) => {};
+  onToggleFlight = () => {};
+  onSideflip = () => {};
   onChange = () => {};
   onProblem = (_text: string) => {};
   private readonly root = document.createElement('div');
@@ -70,6 +72,9 @@ export class Touch {
   private lastBrakeOn = false;
   private lastHbOn = false;
   private lastNitroOn = false;
+  private lastUpOn = false;
+  private lastDnOn = false;
+  private lastFlying = false;
   private lastWay = '';
   private lastThumb = false;
   private lastMiddle = NaN;
@@ -80,6 +85,10 @@ export class Touch {
     this.root.id = 'touch';
     this.root.innerHTML = `
       <div id="t-steer" data-on="steer"><div class="slide"><i></i></div><b class="left">${arrow('m16 5-7 7 7 7M11 8l-4 4 4 4')}</b><b class="right">${arrow('m8 5 7 7-7 7M13 8l4 4-4 4')}</b></div>
+      <b id="t-fly" data-action="fly" aria-label="Toggle VTOL Flight">Fly</b>
+      <b id="t-flip" data-action="flip" aria-label="360 Sideflip">Flip</b>
+      <b id="t-up" data-on="ascend" aria-label="Climb">▲ Up</b>
+      <b id="t-dn" data-on="descend" aria-label="Descend">▼ Dn</b>
       <div id="t-gears"><b data-shift="-1">−</b><b data-shift="1">+</b></div>
       <b id="t-nitro" data-on="nitro" aria-label="Nitro boost">Boost</b>
       <b id="t-handbrake" data-on="handbrake">Hand&shy;brake</b>
@@ -89,9 +98,11 @@ export class Touch {
     for (const n of this.root.querySelectorAll<HTMLElement>('[id]')) this.nodes[n.id.slice(2)] = n;
 
     this.root.addEventListener('pointerdown', (e) => {
-      const n = (e.target as Element).closest<HTMLElement>('[data-on], [data-shift]');
+      const n = (e.target as Element).closest<HTMLElement>('[data-on], [data-shift], [data-action]');
       if (!n) return;
       if (n.dataset.shift) return this.onShift(Number(n.dataset.shift));
+      if (n.dataset.action === 'fly') return this.onToggleFlight();
+      if (n.dataset.action === 'flip') return this.onSideflip();
       const on = n.dataset.on as Finger['on'];
       if (on === 'steer') this.middle = e.clientX;
       this.fingers.set(e.pointerId, { on, x: e.clientX, y: e.clientY });
@@ -196,6 +207,23 @@ export class Touch {
     this.read();
   }
 
+  /** Sync touch FLY button glow and release climb/descend holds when flight turns off. */
+  setFlying(on: boolean) {
+    if (on === this.lastFlying) return;
+    this.lastFlying = on;
+    this.nodes.fly?.classList.toggle('on', on);
+    if (!on) {
+      let dropped = false;
+      for (const [id, f] of this.fingers) {
+        if (f.on === 'ascend' || f.on === 'descend') {
+          this.fingers.delete(id);
+          dropped = true;
+        }
+      }
+      if (dropped) this.read();
+    }
+  }
+
   private measureControls() {
     const steer = this.nodes.steer.getBoundingClientRect();
     const gas = this.nodes.gas.getBoundingClientRect();
@@ -212,6 +240,8 @@ export class Touch {
     state.brake = 0;
     state.handbrake = 0;
     state.nitro = 0;
+    state.ascend = 0;
+    state.descend = 0;
     state.steer = 0;
     state.analog = false;
     let thumb = false;
@@ -219,6 +249,8 @@ export class Touch {
     for (const f of this.fingers.values()) {
       if (f.on === 'handbrake') state.handbrake = 1;
       else if (f.on === 'nitro') state.nitro = 1;
+      else if (f.on === 'ascend') state.ascend = 1;
+      else if (f.on === 'descend') state.descend = 1;
       else if (f.on === 'steer') {
         thumb = true;
         if (this.steering === 'buttons') {
@@ -249,6 +281,10 @@ export class Touch {
     if (hbOn !== this.lastHbOn) { this.lastHbOn = hbOn; nodes.handbrake.classList.toggle('on', hbOn); }
     const nitroOn = state.nitro > 0;
     if (nitroOn !== this.lastNitroOn) { this.lastNitroOn = nitroOn; nodes.nitro.classList.toggle('on', nitroOn); }
+    const upOn = state.ascend > 0;
+    if (upOn !== this.lastUpOn) { this.lastUpOn = upOn; nodes.up?.classList.toggle('on', upOn); }
+    const dnOn = state.descend > 0;
+    if (dnOn !== this.lastDnOn) { this.lastDnOn = dnOn; nodes.dn?.classList.toggle('on', dnOn); }
     const way = state.steer > 0 ? 'left' : state.steer < 0 ? 'right' : '';
     if (way !== this.lastWay) { this.lastWay = way; nodes.steer.dataset.way = way; }
     if (thumb !== this.lastThumb) { this.lastThumb = thumb; nodes.steer.classList.toggle('held', thumb); }
