@@ -41,14 +41,14 @@ export function slideSteer(x: number, middle: number) {
 }
 
 interface Finger {
-  on: 'steer' | 'pedals' | 'handbrake';
+  on: 'steer' | 'pedals' | 'handbrake' | 'nitro';
   x: number;
   y: number;
 }
 
 /** On-screen controls. They appear with the first touch and make way for a keyboard. */
 export class Touch {
-  readonly state = { gas: 0, brake: 0, handbrake: 0, steer: 0, analog: false };
+  readonly state = { gas: 0, brake: 0, handbrake: 0, nitro: 0, steer: 0, analog: false };
   steering: Steering = 'buttons';
   shown = false;
   onShift = (_step: number) => {};
@@ -69,6 +69,7 @@ export class Touch {
   private lastGasOn = false;
   private lastBrakeOn = false;
   private lastHbOn = false;
+  private lastNitroOn = false;
   private lastWay = '';
   private lastThumb = false;
   private lastMiddle = NaN;
@@ -80,6 +81,7 @@ export class Touch {
     this.root.innerHTML = `
       <div id="t-steer" data-on="steer"><div class="slide"><i></i></div><b class="left">${arrow('m16 5-7 7 7 7M11 8l-4 4 4 4')}</b><b class="right">${arrow('m8 5 7 7-7 7M13 8l4 4-4 4')}</b></div>
       <div id="t-gears"><b data-shift="-1">−</b><b data-shift="1">+</b></div>
+      <b id="t-nitro" data-on="nitro" aria-label="Nitro boost">Boost</b>
       <b id="t-handbrake" data-on="handbrake">Hand&shy;brake</b>
       <b id="t-brake" data-on="pedals" aria-label="Brake and reverse">${arrow('m5 8 7 7 7-7M8 13l4 4 4-4')}</b>
       <b id="t-gas" data-on="pedals" aria-label="Accelerate">${arrow('m5 16 7-7 7 7M8 11l4-4 4 4')}</b>`;
@@ -209,12 +211,14 @@ export class Touch {
     state.gas = 0;
     state.brake = 0;
     state.handbrake = 0;
+    state.nitro = 0;
     state.steer = 0;
     state.analog = false;
     let thumb = false;
     if (this.fingers.size > 0 && this.rectsDirty) this.measureControls();
     for (const f of this.fingers.values()) {
       if (f.on === 'handbrake') state.handbrake = 1;
+      else if (f.on === 'nitro') state.nitro = 1;
       else if (f.on === 'steer') {
         thumb = true;
         if (this.steering === 'buttons') {
@@ -243,6 +247,8 @@ export class Touch {
     if (brakeOn !== this.lastBrakeOn) { this.lastBrakeOn = brakeOn; nodes.brake.classList.toggle('on', brakeOn); }
     const hbOn = state.handbrake > 0;
     if (hbOn !== this.lastHbOn) { this.lastHbOn = hbOn; nodes.handbrake.classList.toggle('on', hbOn); }
+    const nitroOn = state.nitro > 0;
+    if (nitroOn !== this.lastNitroOn) { this.lastNitroOn = nitroOn; nodes.nitro.classList.toggle('on', nitroOn); }
     const way = state.steer > 0 ? 'left' : state.steer < 0 ? 'right' : '';
     if (way !== this.lastWay) { this.lastWay = way; nodes.steer.dataset.way = way; }
     if (thumb !== this.lastThumb) { this.lastThumb = thumb; nodes.steer.classList.toggle('held', thumb); }

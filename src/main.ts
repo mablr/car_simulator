@@ -1,14 +1,19 @@
 import * as THREE from 'three';
 import { CarAudio } from './audio/carAudio';
+import { CyberRadio } from './audio/cyberRadio';
+import { RaceManager } from './gameplay/races';
+import { ScoreSystem } from './gameplay/scoring';
+import { StuntRamps, wrapGroundWithRamps } from './gameplay/stunts';
 import { Driver } from './input';
-import { ALPINE_A110 } from './physics/carSpec';
+import { CAR_CATALOG, type CarId, getCarEntry } from './physics/carSpec';
 import { createGroundSample } from './physics/ground';
-import { Vehicle } from './physics/vehicle';
+import { type DriveMode, Vehicle } from './physics/vehicle';
 import { CameraRig } from './render/cameras';
-import { CarModel } from './render/carModel';
-import { Debris, ForceArrows, Shreds, SkidMarks, Steam } from './render/effects';
+import { CAR_LIVERIES, CarModel } from './render/carModel';
+import { CyberSky } from './render/cyberSky';
+import { Debris, ForceArrows, LightTrails, NitroFlames, Shreds, SkidMarks, SpeedLines, Steam } from './render/effects';
 import { setupLighting } from './render/lighting';
-import { Hud, NAMES, type Option } from './ui/hud';
+import { Hud, type HudRaceRouteInfo, NAMES, type Option } from './ui/hud';
 import { Touch } from './ui/touch';
 import type { Pose } from './world/landing';
 import { chosenMap, openMap } from './world/maps';
@@ -32,6 +37,11 @@ renderer.shadowMap.autoUpdate = false;
 const scene = new THREE.Scene();
 
 const mapId = chosenMap();
+const initialCarParam = new URLSearchParams(location.search).get('car');
+let activeCarId: CarId = initialCarParam === 'urus' ? 'urus' : 'alpine';
+let activeLiveryId = 0;
+let activeDriveMode: DriveMode = 'sport';
+
 const loading = document.getElementById('loading')!;
 const status = loading.querySelector('p')!;
 /** Say what is going on, and give the browser time to show it. No frames come while the page is hidden. */
@@ -54,7 +64,7 @@ const world = await openMap(mapId, (name) => {
 });
 await say('Starting the engine');
 
-// --- Sky, sun, aerial perspective and reflections
+// --- Sky, sun, aerial perspective, reflections & living Night City skyline
 const lighting = setupLighting(renderer, scene, {
   shadowReach: world.shadowReach,
   haze: world.haze,
@@ -62,22 +72,56 @@ const lighting = setupLighting(renderer, scene, {
 });
 let shadowHold = 0;
 
-// --- World and car
-const car = new Vehicle(ALPINE_A110, world.ground, world.obstacles);
+// --- Gameplay systems: neon stunt ramps (wrapped ground), street races, style scoring
+const stuntRamps = new StuntRamps(mapId, world.ground);
+const ground = wrapGroundWithRamps(world.ground, stuntRamps);
+const races = new RaceManager(mapId, ground);
+const score = new ScoreSystem();
+const cyberSky = new CyberSky();
+
+// --- Car, visual model, and zero-alloc FX pools
+const initialEntry = getCarEntry(activeCarId);
+let car = new Vehicle(initialEntry.spec, ground, world.obstacles);
+car.setDriveMode(activeDriveMode);
 const toStart = () => car.reset(world.start.x, world.start.z, world.start.heading);
 toStart();
-const model = new CarModel(car);
+
+let model = new CarModel(car, activeCarId);
+model.setLivery(activeLiveryId);
+
 const skids = new SkidMarks();
 const arrows = new ForceArrows();
 const groundScratch = createGroundSample();
-const heightAt = (x: number, z: number) => world.ground.sample(x, z, groundScratch).height;
+const heightAt = (x: number, z: number) => ground.sample(x, z, groundScratch).height;
 const debris = new Debris(heightAt);
 const shreds = new Shreds(heightAt);
 const steam = new Steam();
-scene.add(world.group, model.root, model.loose, skids.mesh, arrows.group, debris.mesh, debris.sparksMesh, shreds.mesh, steam.group);
+const nitroFlames = new NitroFlames(model.exhaustLocalPositions);
+const lightTrails = new LightTrails(model.tailRibbonLocalPositions);
+const speedLines = new SpeedLines();
+
+scene.add(
+  world.group,
+  cyberSky.group,
+  stuntRamps.group,
+  races.group,
+  model.root,
+  model.loose,
+  skids.mesh,
+  arrows.group,
+  debris.mesh,
+  debris.sparksMesh,
+  shreds.mesh,
+  steam.group,
+  nitroFlames.mesh,
+  lightTrails.mesh,
+  speedLines.mesh,
+);
 
 const rig = new CameraRig(canvas);
 const audio = new CarAudio();
+audio.setProfile(initialEntry.audioProfile);
+const radio = new CyberRadio(audio);
 const touch = new Touch();
 // Phones allow sound only once a tap has ended
 for (const type of ['pointerup', 'touchend', 'click']) addEventListener(type, () => audio.start());
@@ -105,6 +149,26 @@ async function fillScreen() {
   } catch { /* still playable without */ }
 }
 
+function buildRaceSummaries(): HudRaceRouteInfo[] {
+  return races.routes.map((r) => ({
+    id: r.id,
+    name: r.name,
+    gateCount: r.gates.length,
+    description: r.subtitle,
+    bestTime: races.getBestTime(r.id),
+  }));
+}
+
+function clearTransientFx() {
+  skids.clear();
+  debris.clear();
+  shreds.clear();
+  steam.clear();
+  nitroFlames.clear();
+  lightTrails.clear();
+  speedLines.clear();
+}
+
 const driver = new Driver(car, touch, (code) => {
   audio.start();
   const option = options.find((o) => o.key === code);
@@ -114,39 +178,164 @@ const driver = new Driver(car, touch, (code) => {
   }
   switch (code) {
     case 'KeyC': hud.nextCamera(); break;
-    case 'KeyR': restart(); break;
+    case 'KeyG': hud.toggle('garage'); break;
+    case 'KeyR': hud.toggle('races'); break;
+    case 'KeyM': hud.toggleRadio(); break;
+    case 'KeyI': hud.toggle('telemetry'); break;
     case 'KeyP': repair(); break;
     case 'KeyV': hud.enlargeMap(); break;
-    case 'KeyG': hud.toggle('telemetry'); break;
     case 'KeyL': hud.toggle('maps'); break;
     case 'KeyH': hud.toggle('menu'); break;
+    case 'Backspace': restart(); break;
     case 'Escape': hud.escape(); break;
   }
 });
-const hud = new Hud({ car, driver, touch, rig, world, map: mapId, options, onRepair: repair, onRestart: restart, onGo: go });
+
+let wheelsLost = 0;
+let wasBoosting = false;
+let lastSeenPopupId = 0;
+
+function switchCar(nextId: CarId) {
+  if (nextId === activeCarId) return;
+  const entry = getCarEntry(nextId);
+  const px = car.position.x;
+  const pz = car.position.z;
+  const q = car.orientation;
+  const heading = Math.atan2(2 * (q.x * q.z + q.w * q.y), 1 - 2 * (q.x * q.x + q.y * q.y));
+  const savedNitro = car.nitro;
+
+  scene.remove(model.root, model.loose);
+  model.dispose();
+
+  activeCarId = nextId;
+  car = new Vehicle(entry.spec, ground, world.obstacles);
+  car.setDriveMode(activeDriveMode);
+  car.reset(px, pz, heading);
+  car.nitro = savedNitro;
+
+  model = new CarModel(car, nextId);
+  model.setLivery(activeLiveryId);
+  scene.add(model.root, model.loose);
+  model.update(0, 0);
+  renderer.compile(scene, rig.camera);
+
+  driver.setCar(car);
+  nitroFlames.setExhausts(model.exhaustLocalPositions);
+  lightTrails.setAnchors(model.tailRibbonLocalPositions);
+  clearTransientFx();
+  audio.setProfile(entry.audioProfile);
+  hud.setCar(car, nextId);
+  rig.snap(car);
+
+  wheelsLost = 0;
+  wasBoosting = false;
+  lighting.markShadowDirty();
+  hud.toast(`${entry.name} // ${entry.drivetrain} ${entry.power}`);
+}
+
+function setLivery(liveryId: number) {
+  activeLiveryId = liveryId;
+  model.setLivery(liveryId);
+  hud.setLivery(liveryId);
+  const liv = CAR_LIVERIES[liveryId];
+  if (liv) hud.toast(`Livery: ${liv.name}`);
+}
+
+function setDriveMode(mode: DriveMode) {
+  activeDriveMode = mode;
+  car.setDriveMode(mode);
+  hud.setDriveMode(mode);
+  hud.toast(`Drive mode: ${mode.toUpperCase()}`);
+}
+
+function startRace(routeId: string) {
+  if (car.damage.wheels.some((w) => w.lost)) car.repair();
+  const state = races.start(routeId, car, true);
+  car.nitro = 1;
+  score.resetCombo();
+  rig.snap(car);
+  clearTransientFx();
+  wheelsLost = 0;
+  wasBoosting = false;
+  lighting.markShadowDirty();
+  hud.updateRace(state, races.gateMarkers(), buildRaceSummaries());
+  audio.playCue('gate');
+  hud.toast(`${state.routeName} — GO!`, 2.0);
+}
+
+function stopRace() {
+  races.stop();
+  hud.updateRace(races.getState(), races.gateMarkers(), buildRaceSummaries());
+}
+
+const hud = new Hud({
+  car,
+  driver,
+  touch,
+  rig,
+  world,
+  map: mapId,
+  options,
+  carId: activeCarId,
+  cars: CAR_CATALOG.map((c) => ({
+    id: c.id,
+    name: c.name,
+    subtitle: c.subtitle,
+    drivetrain: c.drivetrain,
+    power: c.power,
+    weight: c.weight,
+  })),
+  liveries: CAR_LIVERIES.map((l) => ({
+    id: l.id,
+    name: l.name,
+    bodyColor: l.swatch,
+    accentColor: l.accentSwatch,
+  })),
+  liveryId: activeLiveryId,
+  driveMode: activeDriveMode,
+  races: buildRaceSummaries(),
+  radioEnabled: radio.enabled,
+  onRepair: repair,
+  onRestart: restart,
+  onGo: go,
+  onSwitchCar: (id) => switchCar(id as CarId),
+  onSetLivery: setLivery,
+  onSetDriveMode: setDriveMode,
+  onStartRace: startRace,
+  onStopRace: stopRace,
+  onToggleRadio: () => {
+    audio.start();
+    return radio.toggle();
+  },
+});
+hud.setStuntRamps(stuntRamps.rampMarkers());
+hud.updateScore(score.getSnapshot());
+hud.updateNitro(car.nitro, car.boosting);
 rig.snap(car);
 
 function restart() {
+  if (races.getState().active) stopRace();
   if (car.damage.wheels.some((w) => w.lost)) car.repair(); // it could not drive away
   toStart();
+  score.resetCombo();
   rig.snap(car);
-  skids.clear();
+  clearTransientFx();
   world.reset();
-  debris.clear();
-  shreds.clear();
-  steam.clear();
+  wheelsLost = 0;
+  wasBoosting = false;
   lighting.markShadowDirty();
 }
 
 /** To a spot picked on the map, in the state the car is in unless it could not drive on */
 function go(to: Pose) {
+  if (races.getState().active) stopRace();
   if (car.damage.wheels.some((w) => w.lost)) car.repair();
   car.reset(to.x, to.z, to.heading);
+  score.resetCombo();
   rig.snap(car);
-  skids.clear();
-  debris.clear();
-  shreds.clear();
-  steam.clear();
+  clearTransientFx();
+  wheelsLost = 0;
+  wasBoosting = false;
   lighting.markShadowDirty();
 }
 
@@ -155,6 +344,7 @@ function repair() {
   debris.clear();
   shreds.clear();
   steam.clear();
+  wheelsLost = 0;
   lighting.markShadowDirty();
   hud.toast('Car repaired');
 }
@@ -168,18 +358,55 @@ function resize() {
 addEventListener('resize', resize);
 resize();
 
-let wheelsLost = 0;
 function tick(dt: number) {
   driver.update(dt);
   car.update(driver.controls, dt);
-  if (car.crash.frameG > 2) {
-    const strength = Math.min(car.crash.frameG / 35, 1);
+
+  const frameG = car.crash.frameG;
+  if (frameG > 2) {
+    const strength = Math.min(frameG / 35, 1);
     audio.impact(strength);
+    rig.addShake(strength);
     if (strength > 0.15) debris.burst(car.crash.point, car.velocity, strength);
     else debris.burstSparks(car.crash.point, car.velocity, strength);
     shadowHold = 2.5;
   }
+
+  // Evaluate style scoring BEFORE zeroing car.crash.frameG so smash & crash-break read peak G
+  const scoreSnap = score.update(car, dt, frameG);
   car.crash.frameG = 0;
+
+  if (car.boosting && !wasBoosting) audio.playCue('nitro');
+  wasBoosting = car.boosting;
+
+  if (scoreSnap.justBanked || scoreSnap.justMilestone) audio.playCue('combo');
+  for (let i = 0; i < scoreSnap.popupCount; i++) {
+    const p = scoreSnap.popups[i];
+    if (p.id > lastSeenPopupId) {
+      lastSeenPopupId = p.id;
+      const tone = p.kind === 'bank' ? 'bank' : p.kind === 'break' ? 'fail' : 'stunt';
+      const text = p.kind === 'break'
+        ? p.label
+        : p.points > 0
+          ? `${p.label} +${Math.round(p.points).toLocaleString('en-US')}`
+          : p.label;
+      hud.pushScorePopup(text, tone, p.duration);
+    }
+  }
+  hud.updateScore(scoreSnap);
+  hud.updateNitro(car.nitro, car.boosting);
+
+  const raceState = races.update(car, dt);
+  if (raceState.justFinished) {
+    audio.playCue('finish');
+    hud.updateRace(raceState, races.gateMarkers(), buildRaceSummaries());
+  } else if (raceState.justPassedGate) {
+    audio.playCue('gate');
+    hud.updateRace(raceState, races.gateMarkers());
+  } else if (raceState.active) {
+    hud.updateRace(raceState, races.gateMarkers());
+  }
+
   debris.sparks(car, dt);
   debris.update(dt);
   const burst = shreds.shed(car);
@@ -194,7 +421,9 @@ function tick(dt: number) {
   for (let i = 0; i < dmgWheels.length; i++) if (dmgWheels[i].lost) lost++;
   if (lost > wheelsLost) hud.toast(`${lost > 1 ? `${lost} wheels` : 'Wheel'} torn off. Repair to drive on`);
   wheelsLost = lost;
+
   steam.update(car, dt);
+  stuntRamps.update(dt);
   world.update(car.position, car.orientation, car.velocity, dt);
   skids.update(car);
   if (world.lost(car.position)) {
@@ -215,10 +444,11 @@ function updateLighting(dt = 0) {
 }
 
 // Pre-compile all shader programs behind the loading screen (including initially hidden effects,
-// cyberpunk emissive/glow/wet-road materials, and LOD chunks) so driving, braking, skidding,
-// crashing, or approaching distant groves never triggers mid-drive shader stalls.
+// NitroFlames, LightTrails, SpeedLines, RaceManager gates/arrows, StuntRamps, CyberSky, and
+// cyberpunk emissive/glow/wet-road materials) so driving or boosting never triggers shader stalls.
 model.update(0, 0);
 rig.update(car, 0);
+cyberSky.update(0, car.position.x, car.position.z);
 updateLighting(0);
 const hiddenDuringCompile: THREE.Object3D[] = [];
 scene.traverse((obj) => {
@@ -262,9 +492,14 @@ function frame(now: number) {
 
   tick(dt);
   model.update(driver.controls.brake, dt);
+  nitroFlames.update(car, dt);
+  lightTrails.update(car, dt);
   arrows.update(car);
   audio.update(car);
+  if (radio.enabled) radio.setIntensity(Math.min(car.speed / 70, 1), car.boosting);
   rig.update(car, dt);
+  speedLines.update(car, rig.camera, dt);
+  cyberSky.update(dt, car.position.x, car.position.z);
   updateLighting(dt);
   hud.update(dt);
   renderer.render(scene, rig.camera);
@@ -279,4 +514,34 @@ requestAnimationFrame((now) => {
 });
 
 // Handle for poking at the simulation from the console during development
-if (import.meta.env.DEV) Object.assign(window, { game: { hud, car, driver, rig, tick, world, renderer, scene, restart } });
+if (import.meta.env.DEV) {
+  Object.assign(window, {
+    game: {
+      get car() { return car; },
+      get model() { return model; },
+      get carId() { return activeCarId; },
+      hud,
+      driver,
+      rig,
+      tick,
+      world,
+      renderer,
+      scene,
+      restart,
+      switchCar,
+      setLivery,
+      setDriveMode,
+      startRace,
+      stopRace,
+      races,
+      score,
+      stuntRamps,
+      cyberSky,
+      nitroFlames,
+      lightTrails,
+      speedLines,
+      audio,
+      radio,
+    },
+  });
+}

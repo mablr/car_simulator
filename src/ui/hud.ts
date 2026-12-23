@@ -5,7 +5,7 @@ import type { World } from '../world/kit';
 import { addMap, forget, localMaps, pickFile } from '../world/localMaps';
 import { localId, MAPS } from '../world/maps';
 import { landing, type Pose } from '../world/landing';
-import { Minimap } from './minimap';
+import { Minimap, type MinimapGateMarker, type MinimapRampMarker } from './minimap';
 import { HINTS, STEERING, type Steering, type Touch } from './touch';
 import type { Vehicle } from '../physics/vehicle';
 import { clamp, G, RPM } from '../physics/util';
@@ -14,11 +14,87 @@ export const NAMES = ['Front left', 'Front right', 'Rear left', 'Rear right'];
 
 const PLOT_FONT = '"JetBrains Mono", "SF Mono", ui-monospace, monospace';
 const WIRE_COLORS = ['#00f0ff', '#fcee0a', '#ff2a6d'] as const;
+const EMPTY_GATES: readonly MinimapGateMarker[] = [];
+
+export type HudDriveMode = 'sport' | 'drift' | 'pro';
+
+export interface HudCarOption {
+  readonly id: string;
+  readonly name: string;
+  readonly subtitle: string;
+  readonly drivetrain: string;
+  readonly power: string;
+  readonly weight: string;
+}
+
+export interface HudLiveryOption {
+  readonly id: number;
+  readonly name: string;
+  readonly bodyColor: string;
+  readonly accentColor: string;
+}
+
+export interface HudRaceRouteInfo {
+  readonly id: string;
+  readonly name: string;
+  readonly gateCount: number;
+  readonly description?: string;
+  readonly bestTime?: number | null;
+}
+
+export interface HudRaceSnapshot {
+  readonly active: boolean;
+  readonly routeId?: string | null;
+  readonly routeName: string;
+  readonly gateIndex: number;
+  readonly gateCount: number;
+  readonly elapsed: number;
+  readonly bestTime: number | null;
+  readonly finished: boolean;
+  readonly isNewRecord?: boolean;
+  readonly finishTime?: number;
+}
+
+export interface HudScorePopup {
+  readonly id: number;
+  readonly text: string;
+  readonly tone?: 'stunt' | 'bank' | 'fail';
+}
+
+export interface HudScoreSnapshot {
+  readonly totalEdds: number;
+  readonly bestCombo: number;
+  readonly comboPoints: number;
+  readonly multiplier: number;
+  readonly comboTimerRatio: number;
+  readonly activeLabel: string;
+  readonly liveTotal: number;
+}
+
+const DRIVE_MODE_INFO: Record<HudDriveMode, { label: string; desc: string }> = {
+  sport: { label: 'SPORT', desc: 'Planted Night City grip with progressive, controllable tail-out slides.' },
+  drift: { label: 'DRIFT', desc: 'Relaxed stability assists and smooth countersteer for wide smoky drifts.' },
+  pro: { label: 'PRO', desc: 'Pure raw simulation — traction control and stability assists disabled.' },
+};
 
 /** Fixed decimals with an explicit sign, and no sign on zero */
 function signed(v: number, digits: number) {
   const text = Math.abs(v).toFixed(digits);
   return Number(text) === 0 ? text : (v > 0 ? '+' : '−') + text;
+}
+
+/** Format elapsed seconds as MM:SS.cc for the Night City street race chrono. */
+export function formatRaceTime(seconds: number | null | undefined): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return '--:--.--';
+  const totalCs = Math.round(seconds * 100);
+  const mins = Math.floor(totalCs / 6000);
+  const secs = Math.floor((totalCs % 6000) / 100);
+  const cs = totalCs % 100;
+  return `${mins < 10 ? '0' : ''}${mins}:${secs < 10 ? '0' : ''}${secs}.${cs < 10 ? '0' : ''}${cs}`;
+}
+
+function formatInt(n: number): string {
+  return Math.round(n).toLocaleString('en-US');
 }
 
 function context(canvas: HTMLCanvasElement, w: number, h: number) {
@@ -50,18 +126,34 @@ export interface HudSetup {
   onRepair(): void;
   onRestart(): void;
   onGo(to: Pose): void;
+  carId?: string;
+  cars?: readonly HudCarOption[];
+  liveries?: readonly HudLiveryOption[];
+  liveryId?: number;
+  driveMode?: HudDriveMode;
+  races?: readonly HudRaceRouteInfo[];
+  radioEnabled?: boolean;
+  onSwitchCar?(carId: string): void;
+  onSetLivery?(liveryId: number): void;
+  onSetDriveMode?(mode: HudDriveMode): void;
+  onStartRace?(routeId: string): void;
+  onStopRace?(): void;
+  onToggleRadio?(): boolean;
 }
 
-const PANES = ['telemetry', 'damage', 'maps', 'menu'] as const;
+const PANES = ['garage', 'races', 'telemetry', 'damage', 'maps', 'menu'] as const;
 type Pane = (typeof PANES)[number];
 /** Panes to stop and read, rather than to glance at while driving */
-const covers = (pane: Pane | null) => pane === 'menu' || pane === 'maps';
+const covers = (pane: Pane | null) => pane === 'menu' || pane === 'maps' || pane === 'garage' || pane === 'races';
 
 const icon = (path: string) => `<svg viewBox="0 0 24 24" aria-hidden="true">${path}</svg>`;
 const ICONS = {
   map: icon('<path d="m9 4-6 2.5v13L9 17l6 3 6-2.5v-13L15 7z"/><path d="M9 4v13M15 7v13"/>'),
+  garage: icon('<path d="M3 15v-3l2.2-5h13.6L21 12v3z"/><path d="M3 12h18M7 15v2.5M17 15v2.5M7 9.5h2M15 9.5h2"/>'),
+  races: icon('<path d="M5 4v16"/><path d="M5 5h13l-2.5 4.5L18 14H5"/>'),
+  radio: icon('<path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/>'),
   telemetry: icon('<path d="M2.5 12h4l3-8 4 16 3-8h5"/>'),
-  damage: icon('<path d="M4 16v-4l2.4-5.5h11.2L20 12v4zM4 12h16"/><path d="M6.5 16v2.5M17.5 16v2.5"/>'),
+  damage: icon('<path d="M12 3 4 7v5c0 4.8 3.4 8.2 8 9 4.6-.8 8-4.2 8-9V7z"/><path d="M12 8v5M12 16h.01"/>'),
   camera: icon('<path d="M3.5 8h3.5l1.5-2.5h7L17 8h3.5v11h-17z"/><circle cx="12" cy="13.5" r="3.4"/>'),
   maps: icon('<path d="M12 21 5.5 12.2a6.5 6.5 0 1 1 13 0z"/><circle cx="12" cy="10" r="2.3"/>'),
   menu: icon('<path d="M3.5 7h17M3.5 12h13M3.5 17h17"/>'),
@@ -73,6 +165,7 @@ const key = (...codes: string[]) => codes.map((c) => `<kbd data-code="${c}">${c.
 const STORE = 'car-simulator-ui';
 const LEVEL_COLORS = ['var(--good)', 'var(--warn)', 'var(--bad)'] as const;
 const TRAIL_MAX = 14;
+const POPUP_SLOTS = 3;
 
 interface WheelCache {
   state: HTMLElement;
@@ -101,9 +194,32 @@ interface LampNode {
   lastText: string;
 }
 
+interface PopupSlot {
+  el: HTMLElement;
+  ttl: number;
+  active: boolean;
+}
+
+const DEFAULT_CARS: readonly HudCarOption[] = [
+  { id: 'alpine', name: 'Alpine A110-2077', subtitle: 'RWD · Drift Coupe', drivetrain: 'RWD', power: '252 PS', weight: '1,103 kg' },
+  { id: 'urus', name: 'Lamborghini Urus-2077', subtitle: 'AWD · Twin-Turbo V8 Cyber-SUV', drivetrain: 'AWD', power: '666 PS', weight: '2,150 kg' },
+];
+
+const DEFAULT_LIVERIES: readonly HudLiveryOption[] = [
+  { id: 0, name: 'Night Obsidian', bodyColor: '#111828', accentColor: '#00f0ff' },
+  { id: 1, name: 'Cyber Mantis', bodyColor: '#fcee0a', accentColor: '#00f0ff' },
+  { id: 2, name: 'Arasaka Crimson', bodyColor: '#8c0f28', accentColor: '#ff2a6d' },
+  { id: 3, name: 'Kiroshi Chrome', bodyColor: '#7aa8c7', accentColor: '#00f0ff' },
+  { id: 4, name: 'Synth Violet', bodyColor: '#2c124d', accentColor: '#ff2a6d' },
+];
+
 export class Hud {
   private readonly root = document.getElementById('hud')!;
-  private readonly car: Vehicle;
+  private car: Vehicle;
+  private carId: string;
+  private liveryId: number;
+  private driveMode: HudDriveMode;
+  private radioEnabled: boolean;
   private readonly driver: Driver;
   private readonly touch: Touch;
   private readonly rig: CameraRig;
@@ -128,9 +244,13 @@ export class Hud {
   private readonly elMap: HTMLElement;
   private readonly elMapSize: HTMLElement;
   private readonly elMapToggle: HTMLElement;
+  private readonly elRadioToggle: HTMLElement;
   private readonly elGo: HTMLElement;
   private readonly elRevs: HTMLElement;
   private readonly elRevsBar: HTMLElement;
+  private readonly elNitroWrap: HTMLElement;
+  private readonly elNitroFill: HTMLElement;
+  private readonly elNitroVignette: HTMLElement;
   private readonly elStreet: HTMLElement;
   private readonly elSpeed: HTMLElement;
   private readonly elGear: HTMLElement;
@@ -145,6 +265,31 @@ export class Hud {
   private readonly elRoll: HTMLElement;
   private readonly elPitch: HTMLElement;
   private readonly elDrift: HTMLElement;
+  private readonly elEddsVal: HTMLElement;
+  private readonly elComboCard: HTMLElement;
+  private readonly elComboPts: HTMLElement;
+  private readonly elComboMult: HTMLElement;
+  private readonly elComboTag: HTMLElement;
+  private readonly elComboBar: HTMLElement;
+  private readonly popupSlots: PopupSlot[];
+  private popupCursor = 0;
+  private readonly elRaceBar: HTMLElement;
+  private readonly elRaceTitle: HTMLElement;
+  private readonly elRaceGate: HTMLElement;
+  private readonly elRaceTime: HTMLElement;
+  private readonly elRaceBest: HTMLElement;
+  private readonly elRaceFinish: HTMLElement;
+  private readonly elFinishRoute: HTMLElement;
+  private readonly elFinishTime: HTMLElement;
+  private readonly elFinishRecord: HTMLElement;
+  private readonly elFinishMeta: HTMLElement;
+  private readonly elRaceList: HTMLElement;
+  private readonly elRaceEdds: HTMLElement;
+  private readonly elRaceBestCombo: HTMLElement;
+  private readonly elDriveModeDesc: HTMLElement;
+  private readonly carBtns: HTMLElement[];
+  private readonly liveryBtns: HTMLElement[];
+  private readonly driveModeBtns: HTMLElement[];
   private readonly lamps: { tc: LampNode; esc: LampNode; abs: LampNode; hb: LampNode };
   private readonly paneEls: Record<Pane, HTMLElement>;
   private readonly paneTabs: Record<Pane, HTMLElement>;
@@ -153,10 +298,18 @@ export class Hud {
   private readonly menuViewBtns: HTMLElement[];
   private readonly localVel = new Vector3();
   private readonly invQuat = new Quaternion();
-  private readonly maxRpm: number;
+  private readonly onStartRace?: (routeId: string) => void;
+  private readonly onStopRace?: () => void;
+  private readonly onToggleRadio?: () => boolean;
+  private maxRpm = 7500;
+  private dynoMaxTorque = 400;
+  private dynoMaxPower = 280;
 
   private lastRevs = -1;
   private lastRed = false;
+  private lastNitro = -1;
+  private lastBoosting = false;
+  private lastNitroLow = false;
   private lastStreet = '';
   private lastStreetX = NaN;
   private lastStreetZ = NaN;
@@ -177,6 +330,28 @@ export class Hud {
   private cachedCrush = 0;
   private lastWireSig = -1;
 
+  // Score diff cache
+  private lastEdds = -1;
+  private lastBestCombo = -1;
+  private lastComboActive = false;
+  private lastComboPts = -1;
+  private lastComboMult = -1;
+  private lastComboTag = '';
+  private lastComboBar = -1;
+
+  // Race diff cache
+  private raceRoutes: readonly HudRaceRouteInfo[];
+  private raceActive = false;
+  private activeRaceRouteId: string | null = null;
+  private lastFinishRouteId: string | null = null;
+  private lastRaceActive = false;
+  private lastRaceTitle = '';
+  private lastRaceGate = '';
+  private lastRaceTime = '';
+  private lastRaceBest = '';
+  private lastRaceFinished = false;
+  private finishBannerTimer = 0;
+
   private pane: Pane | null = null;
   private mapShown = true;
   private adding = false;
@@ -185,32 +360,120 @@ export class Hud {
   private driven = false;
   private toastTimer = 0;
   private slowTimer = 0;
-  private readonly power: number[][];
+  private power: number[][] = [];
   private readonly world: World;
   private readonly map: string;
 
   constructor(setup: HudSetup) {
     const { car, driver, touch, rig, world, map, options } = setup;
     this.car = car;
+    this.carId = setup.carId ?? 'alpine';
+    this.liveryId = setup.liveryId ?? 0;
+    this.driveMode = setup.driveMode ?? 'sport';
+    this.radioEnabled = setup.radioEnabled ?? false;
+    this.raceRoutes = setup.races ?? [];
+    this.onStartRace = setup.onStartRace;
+    this.onStopRace = setup.onStopRace;
+    this.onToggleRadio = setup.onToggleRadio;
     this.driver = driver;
     this.touch = touch;
     this.rig = rig;
     this.options = options;
     this.world = world;
     this.map = map;
-    const { redlineRpm, limiterRpm } = car.drivetrain.engine.spec;
-    this.maxRpm = Math.max(7500, Math.ceil(limiterRpm / 500) * 500 + 500);
+
+    const cars = setup.cars ?? DEFAULT_CARS;
+    const liveries = setup.liveries ?? DEFAULT_LIVERIES;
+    this.computeEngineCurves();
+    const { redlineRpm } = car.drivetrain.engine.spec;
     const tab = (id: Pane, label: string) => `<button type="button" data-pane="${id}" aria-expanded="false" aria-controls="${id}">${ICONS[id]}<span>${label}</span></button>`;
 
     this.root.innerHTML = `
+      <div id="nitro-vignette" aria-hidden="true"></div>
       <div id="toast" class="glass" role="status"></div>
       <button type="button" id="recentre" class="glass" hidden>Back behind the car</button>
+
+      <div id="race-bar" class="glass" hidden>
+        <span id="race-title">STREET RACE</span>
+        <i class="race-sep" aria-hidden="true"></i>
+        <span id="race-gate">GATE 01 / 12</span>
+        <i class="race-sep" aria-hidden="true"></i>
+        <b id="race-time">00:00.00</b>
+        <span id="race-best">BEST --:--.--</span>
+        <button type="button" id="race-stop">Stop [ESC]</button>
+      </div>
+
+      <div id="race-finish" class="glass" hidden>
+        <div class="finish-kicker">NIGHT CITY STREET RUN // COMPLETE</div>
+        <div id="finish-route">COPACABANA NEON RUN</div>
+        <div id="finish-time">00:41.12</div>
+        <div id="finish-record" hidden>NEW RECORD!</div>
+        <div id="finish-meta"></div>
+        <div class="finish-actions">
+          <button type="button" id="finish-again" class="solid">Race again</button>
+          <button type="button" id="finish-close" class="soft">Close</button>
+        </div>
+      </div>
+
+      <div id="score-hud" aria-live="off">
+        <div id="edds-pill" class="glass"><small>€$ EDDS</small><b id="edds-val">0</b></div>
+        <div id="combo-card" class="glass">
+          <div class="combo-top"><b id="combo-pts">+0</b><span id="combo-mult">x1</span></div>
+          <div id="combo-tag">DRIFT</div>
+          <div id="combo-timer"><i></i></div>
+        </div>
+        <div id="score-popups">
+          <div class="score-pop"></div>
+          <div class="score-pop"></div>
+          <div class="score-pop"></div>
+        </div>
+      </div>
 
       <figure id="map" class="glass">
         <canvas id="map-canvas" aria-label="Map"></canvas>
         <button type="button" id="map-size" aria-label="Enlarge the map"></button>
         <button type="button" id="go" class="solid" hidden>Go here</button>
       </figure>
+
+      <div class="pane glass" id="garage" hidden>
+        <section>
+          <h2>Cyber Garage ${key('KeyG')}</h2>
+          <div class="car-grid">
+            ${cars.map((c) => `
+              <button type="button" class="car-card" data-car="${c.id}" aria-pressed="${c.id === this.carId}">
+                <div class="car-card-head"><b>${c.name}</b><span class="car-badge">${c.drivetrain}</span></div>
+                <div class="car-sub">${c.subtitle}</div>
+                <div class="car-specs"><span>${c.power}</span><span>·</span><span>${c.weight}</span></div>
+              </button>`).join('')}
+          </div>
+        </section>
+        <section>
+          <h2>Drive Mode</h2>
+          <div class="choice">
+            ${(['sport', 'drift', 'pro'] as const).map((m) => `<button type="button" data-drive-mode="${m}" aria-pressed="${m === this.driveMode}">${DRIVE_MODE_INFO[m].label}</button>`).join('')}
+          </div>
+          <p id="drive-mode-desc">${DRIVE_MODE_INFO[this.driveMode].desc}</p>
+        </section>
+        <section>
+          <h2>Cyber Livery</h2>
+          <div class="livery-grid">
+            ${liveries.map((l) => `
+              <button type="button" class="livery-btn" data-livery="${l.id}" aria-pressed="${l.id === this.liveryId}">
+                <span class="livery-swatch" style="--body:${l.bodyColor};--trim:${l.accentColor}"></span>
+                <span>${l.name}</span>
+              </button>`).join('')}
+          </div>
+        </section>
+      </div>
+
+      <div class="pane glass" id="races" hidden>
+        <h2>Night City Races ${key('KeyR')}</h2>
+        <div id="race-list" class="race-list"></div>
+        <div class="race-stats-foot">
+          <span>BANKED: <b id="race-edds">€$ 0</b></span>
+          <span>BEST COMBO: <b id="race-best-combo">0</b></span>
+        </div>
+      </div>
 
       <div class="pane glass" id="telemetry" hidden>
         <section><h2>Tyres and suspension</h2><div class="wheels">
@@ -269,28 +532,32 @@ export class Hud {
         <section>
           <h2>Driving</h2>
           <dl class="keys for-touch">
+            <dt>Nitro boost</dt><dd>Hold BOOST</dd>
             <dt>Reverse</dt><dd>Hold brake when stopped</dd>
             <dt>Look around</dt><dd>Drag the view</dd>
             <dt>Zoom</dt><dd>Pinch the view</dd>
             <dt>Go somewhere</dt><dd>Open the map, tap a place</dd>
           </dl>
           <dl class="keys for-keys">
-            <dt>Accelerate, brake</dt><dd><kbd>↑</kbd> <kbd>↓</kbd></dd>
-            <dt>Steer</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd>
+            <dt>Accelerate, brake</dt><dd>${key('KeyW', 'KeyS')} / <kbd>↑</kbd> <kbd>↓</kbd></dd>
+            <dt>Steer</dt><dd>${key('KeyA', 'KeyD')} / <kbd>←</kbd> <kbd>→</kbd></dd>
+            <dt>Nitro boost</dt><dd><kbd>Shift</kbd></dd>
             <dt>Handbrake</dt><dd><kbd>Space</kbd></dd>
-            <dt>Shift down, up</dt><dd>${key('KeyQ', 'KeyE')}</dd>
+            <dt>Manual shift</dt><dd>${key('KeyQ', 'KeyE')} / <kbd>[</kbd> <kbd>]</kbd></dd>
             <dt>Reverse</dt><dd>Hold brake when stopped</dd>
           </dl>
-          <h2 class="for-keys">View</h2>
+          <h2 class="for-keys">Cyberdeck</h2>
           <dl class="keys for-keys">
-            <dt>Look around, zoom</dt><dd>Drag, scroll</dd>
-            <dt>Large map, click to go there</dt><dd>${key('KeyV')}</dd>
-            <dt>Telemetry</dt><dd>${key('KeyG')}</dd>
+            <dt>Garage &amp; liveries</dt><dd>${key('KeyG')}</dd>
+            <dt>Street races</dt><dd>${key('KeyR')}</dd>
+            <dt>Night FM radio</dt><dd>${key('KeyM')}</dd>
+            <dt>Large map, teleport</dt><dd>${key('KeyV')}</dd>
+            <dt>Telemetry</dt><dd>${key('KeyI')}</dd>
             <dt>Maps</dt><dd>${key('KeyL')}</dd>
             <dt>Menu</dt><dd>${key('KeyH')} or <kbd>Esc</kbd></dd>
           </dl>
           <div class="actions">
-            <button type="button" id="restart" class="solid">Back to start ${key('KeyR')}</button>
+            <button type="button" id="restart" class="solid">Back to start <kbd>⌫</kbd></button>
             <button type="button" id="menu-repair" class="solid">Repair car ${key('KeyP')}</button>
           </div>
         </section>
@@ -301,12 +568,19 @@ export class Hud {
           <div id="revs" style="--red:${((redlineRpm / this.maxRpm) * 100).toFixed(2)}%" aria-hidden="true"><i></i></div>
           <div class="gear"><b id="gear"></b><small id="mode"></small></div>
           <div class="speed"><b id="speed">0</b><small>km/h</small></div>
+          <div id="nitro-wrap">
+            <div class="nitro-head"><span>NITRO</span><small>[SHIFT]</small></div>
+            <div id="nitro-track"><i id="nitro-fill"></i></div>
+          </div>
           <div id="where"><b id="street"></b><div class="lamps"><span id="l-tc">Traction</span><span id="l-esc">Stability</span><span id="l-abs">ABS</span><span id="l-hb">Handbrake</span></div></div>
           <div class="tabs">
-            <button type="button" id="map-toggle" aria-pressed="true">${ICONS.map}<span>Minimap</span></button>
-            ${tab('telemetry', 'Telemetry')}
+            <button type="button" id="map-toggle" aria-pressed="true">${ICONS.map}<span>Radar</span></button>
+            ${tab('garage', 'Garage')}
+            ${tab('races', 'Races')}
+            <button type="button" id="radio-toggle" aria-pressed="${this.radioEnabled}">${ICONS.radio}<span>Radio</span></button>
+            ${tab('telemetry', 'Telem')}
             ${tab('damage', 'Damage')}
-            <button type="button" id="camera">${ICONS.camera}<span>Camera</span></button>
+            <button type="button" id="camera">${ICONS.camera}<span>Cam</span></button>
             ${tab('maps', 'Maps')}
             ${tab('menu', 'Menu')}
           </div>
@@ -325,9 +599,13 @@ export class Hud {
     this.elMap = this.el<HTMLElement>('map');
     this.elMapSize = this.el<HTMLElement>('map-size');
     this.elMapToggle = this.el<HTMLElement>('map-toggle');
+    this.elRadioToggle = this.el<HTMLElement>('radio-toggle');
     this.elGo = this.el<HTMLElement>('go');
     this.elRevs = this.el<HTMLElement>('revs');
     this.elRevsBar = this.elRevs.querySelector<HTMLElement>('i')!;
+    this.elNitroWrap = this.el<HTMLElement>('nitro-wrap');
+    this.elNitroFill = this.el<HTMLElement>('nitro-fill');
+    this.elNitroVignette = this.el<HTMLElement>('nitro-vignette');
     this.elStreet = this.el<HTMLElement>('street');
     this.elSpeed = this.el<HTMLElement>('speed');
     this.elGear = this.el<HTMLElement>('gear');
@@ -342,15 +620,44 @@ export class Hud {
     this.elRoll = this.el<HTMLElement>('roll');
     this.elPitch = this.el<HTMLElement>('pitch');
     this.elDrift = this.el<HTMLElement>('drift');
+    this.elEddsVal = this.el<HTMLElement>('edds-val');
+    this.elComboCard = this.el<HTMLElement>('combo-card');
+    this.elComboPts = this.el<HTMLElement>('combo-pts');
+    this.elComboMult = this.el<HTMLElement>('combo-mult');
+    this.elComboTag = this.el<HTMLElement>('combo-tag');
+    this.elComboBar = this.el<HTMLElement>('combo-timer').querySelector<HTMLElement>('i')!;
+    this.popupSlots = [...this.root.querySelectorAll<HTMLElement>('#score-popups .score-pop')].map((el) => ({ el, ttl: 0, active: false }));
+    this.elRaceBar = this.el<HTMLElement>('race-bar');
+    this.elRaceTitle = this.el<HTMLElement>('race-title');
+    this.elRaceGate = this.el<HTMLElement>('race-gate');
+    this.elRaceTime = this.el<HTMLElement>('race-time');
+    this.elRaceBest = this.el<HTMLElement>('race-best');
+    this.elRaceFinish = this.el<HTMLElement>('race-finish');
+    this.elFinishRoute = this.el<HTMLElement>('finish-route');
+    this.elFinishTime = this.el<HTMLElement>('finish-time');
+    this.elFinishRecord = this.el<HTMLElement>('finish-record');
+    this.elFinishMeta = this.el<HTMLElement>('finish-meta');
+    this.elRaceList = this.el<HTMLElement>('race-list');
+    this.elRaceEdds = this.el<HTMLElement>('race-edds');
+    this.elRaceBestCombo = this.el<HTMLElement>('race-best-combo');
+    this.elDriveModeDesc = this.el<HTMLElement>('drive-mode-desc');
+    this.carBtns = [...this.root.querySelectorAll<HTMLElement>('[data-car]')];
+    this.liveryBtns = [...this.root.querySelectorAll<HTMLElement>('[data-livery]')];
+    this.driveModeBtns = [...this.root.querySelectorAll<HTMLElement>('[data-drive-mode]')];
+
     const makeLamp = (id: string): LampNode => ({ el: this.el<HTMLElement>(id), lastClass: '\0', lastText: '' });
     this.lamps = { tc: makeLamp('l-tc'), esc: makeLamp('l-esc'), abs: makeLamp('l-abs'), hb: makeLamp('l-hb') };
     this.paneEls = {
+      garage: this.el<HTMLElement>('garage'),
+      races: this.el<HTMLElement>('races'),
       telemetry: this.el<HTMLElement>('telemetry'),
       damage: this.el<HTMLElement>('damage'),
       maps: this.el<HTMLElement>('maps'),
       menu: this.el<HTMLElement>('menu'),
     };
     this.paneTabs = {
+      garage: this.root.querySelector<HTMLElement>('[data-pane="garage"]')!,
+      races: this.root.querySelector<HTMLElement>('[data-pane="races"]')!,
       telemetry: this.root.querySelector<HTMLElement>('[data-pane="telemetry"]')!,
       damage: this.elDamageTab,
       maps: this.root.querySelector<HTMLElement>('[data-pane="maps"]')!,
@@ -385,6 +692,20 @@ export class Hud {
     click('restart', setup.onRestart);
     click('recentre', () => rig.recentre());
     click('camera', () => this.nextCamera());
+    click('radio-toggle', () => this.toggleRadio());
+    click('race-stop', () => {
+      this.onStopRace?.();
+      this.toast('Street race aborted');
+    });
+    click('finish-again', () => {
+      this.elRaceFinish.hidden = true;
+      this.finishBannerTimer = 0;
+      if (this.lastFinishRouteId) this.onStartRace?.(this.lastFinishRouteId);
+    });
+    click('finish-close', () => {
+      this.elRaceFinish.hidden = true;
+      this.finishBannerTimer = 0;
+    });
     click('maps-add', async () => this.load(await pickFile()));
     click('problem-copy', () => this.copy(`The game could not load the map you made. Please fix the file and give it to me again.\n\n${this.el('maps-problem').querySelector('p')!.textContent}`));
     click('ai-copy', async () => {
@@ -419,6 +740,25 @@ export class Hud {
       b.addEventListener('click', () => o.set(!o.get()));
     }
     for (const b of this.root.querySelectorAll<HTMLElement>('[data-steering]')) b.addEventListener('click', () => touch.choose(b.dataset.steering as Steering));
+    for (const b of this.carBtns) {
+      b.addEventListener('click', () => {
+        const id = b.dataset.car!;
+        if (id !== this.carId) setup.onSwitchCar?.(id);
+      });
+    }
+    for (const b of this.liveryBtns) {
+      b.addEventListener('click', () => {
+        const id = Number(b.dataset.livery);
+        setup.onSetLivery?.(id);
+      });
+    }
+    for (const b of this.driveModeBtns) {
+      b.addEventListener('click', () => {
+        const mode = b.dataset.driveMode as HudDriveMode;
+        setup.onSetDriveMode?.(mode);
+      });
+    }
+
     touch.onProblem = (text) => this.toast(text, 4);
     touch.onChange = () => this.driven || this.hint();
     // Browsers make a click only of the first finger down, but one is usually on the gas
@@ -444,16 +784,283 @@ export class Hud {
       this.mapShown = saved.map ?? true;
       if (saved.pane === 'telemetry' || saved.pane === 'damage') this.pane = saved.pane;
     } catch { /* nothing saved, or not allowed to */ }
+    this.renderRaceList();
     this.show();
-
-    const e = car.drivetrain.engine;
-    this.power = [];
-    for (let r = 800; r <= e.spec.limiterRpm; r += 50) {
-      const t = e.fullThrottleTorque(r);
-      this.power.push([r, t, (t * r) / RPM / 1000]);
-    }
     this.renderStaticPlots();
     this.hint();
+  }
+
+  /** Recompute engine dyno curves & axis ceilings for the active car. */
+  private computeEngineCurves() {
+    const e = this.car.drivetrain.engine;
+    this.maxRpm = Math.max(7500, Math.ceil(e.spec.limiterRpm / 500) * 500 + 500);
+    this.power = [];
+    let maxT = 0;
+    let maxP = 0;
+    for (let r = 800; r <= e.spec.limiterRpm; r += 50) {
+      const t = e.fullThrottleTorque(r);
+      const p = (t * r) / RPM / 1000;
+      if (t > maxT) maxT = t;
+      if (p > maxP) maxP = p;
+      this.power.push([r, t, p]);
+    }
+    this.dynoMaxTorque = Math.max(400, Math.ceil((maxT * 1.15) / 100) * 100);
+    this.dynoMaxPower = Math.max(280, Math.ceil((maxP * 1.15) / 50) * 50);
+  }
+
+  /** Live zero-reload rebind when switching between Alpine A110-2077 and Lamborghini Urus-2077. */
+  setCar(car: Vehicle, carId: string) {
+    this.car = car;
+    this.carId = carId;
+    this.minimap.setCar(car);
+    this.computeEngineCurves();
+    const { redlineRpm } = car.drivetrain.engine.spec;
+    this.elRevs.style.setProperty('--red', `${((redlineRpm / this.maxRpm) * 100).toFixed(2)}%`);
+    this.lastRevs = -1;
+    this.lastRed = false;
+    this.lastBodyVersion = -1;
+    this.lastWireSig = -1;
+    this.lastWorstDamage = -1;
+    this.lastIntact = null;
+    this.trailCount = 0;
+    this.trailHead = 0;
+    this.renderStaticPlots();
+    for (let i = 0; i < this.carBtns.length; i++) {
+      const b = this.carBtns[i];
+      b.setAttribute('aria-pressed', String(b.dataset.car === carId));
+    }
+  }
+
+  setLivery(liveryId: number) {
+    this.liveryId = liveryId;
+    for (let i = 0; i < this.liveryBtns.length; i++) {
+      const b = this.liveryBtns[i];
+      b.setAttribute('aria-pressed', String(Number(b.dataset.livery) === liveryId));
+    }
+  }
+
+  setDriveMode(mode: HudDriveMode) {
+    this.driveMode = mode;
+    this.elDriveModeDesc.textContent = DRIVE_MODE_INFO[mode].desc;
+    for (let i = 0; i < this.driveModeBtns.length; i++) {
+      const b = this.driveModeBtns[i];
+      b.setAttribute('aria-pressed', String(b.dataset.driveMode === mode));
+    }
+  }
+
+  toggleRadio() {
+    if (!this.onToggleRadio) return;
+    const on = this.onToggleRadio();
+    this.setRadioEnabled(on);
+    this.toast(on ? 'NIGHT FM // Online' : 'NIGHT FM // Muted');
+  }
+
+  setRadioEnabled(on: boolean) {
+    if (on === this.radioEnabled) return;
+    this.radioEnabled = on;
+    this.elRadioToggle.setAttribute('aria-pressed', String(on));
+  }
+
+  setStuntRamps(ramps: readonly MinimapRampMarker[]) {
+    this.minimap.setRamps(ramps);
+  }
+
+  /** Update race catalogue + personal best times shown in the RACES overlay. */
+  setRaces(routes: readonly HudRaceRouteInfo[], activeRouteId: string | null = this.activeRaceRouteId) {
+    this.raceRoutes = routes;
+    this.activeRaceRouteId = activeRouteId;
+    this.renderRaceList();
+  }
+
+  private renderRaceList() {
+    if (!this.raceRoutes.length) {
+      this.elRaceList.innerHTML = '<p style="margin:0;color:var(--ink-2);font:600 11px/1.4 var(--font-mono)">No curated races on this custom map yet — free roam &amp; build style combos!</p>';
+      return;
+    }
+    this.elRaceList.replaceChildren(...this.raceRoutes.map((route) => {
+      const running = this.raceActive && this.activeRaceRouteId === route.id;
+      const card = document.createElement('div');
+      card.className = running ? 'race-card running' : 'race-card';
+
+      const top = document.createElement('div');
+      top.className = 'race-card-top';
+      const title = document.createElement('b');
+      title.textContent = route.name;
+      const gatesTag = document.createElement('span');
+      gatesTag.className = 'race-gates-tag';
+      gatesTag.textContent = `${route.gateCount} GATES`;
+      top.append(title, gatesTag);
+
+      const meta = document.createElement('div');
+      meta.className = 'race-card-meta';
+      const desc = document.createElement('span');
+      desc.textContent = route.description ?? 'Night City Checkpoint Sprint';
+      const best = document.createElement('strong');
+      best.textContent = route.bestTime != null ? `BEST ${formatRaceTime(route.bestTime)}` : 'NO RECORD';
+      meta.append(desc, best);
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = running ? 'soft' : 'solid';
+      btn.textContent = running ? 'Abort active race' : 'Launch race';
+      btn.addEventListener('click', () => {
+        if (running) {
+          this.onStopRace?.();
+          this.toast('Street race aborted');
+        } else {
+          this.pane = null;
+          this.elRaceFinish.hidden = true;
+          this.finishBannerTimer = 0;
+          this.show();
+          this.onStartRace?.(route.id);
+        }
+      });
+
+      card.append(top, meta, btn);
+      return card;
+    }));
+  }
+
+  /** Value-diffed zero-reflow Nitro energy & boost vignette update (call each frame). */
+  updateNitro(nitro: number, boosting: boolean) {
+    const val = Math.round(clamp(nitro, 0, 1) * 1000) / 1000;
+    if (val !== this.lastNitro) {
+      this.lastNitro = val;
+      this.elNitroFill.style.transform = `scaleX(${val.toFixed(3)})`;
+    }
+    if (boosting !== this.lastBoosting) {
+      this.lastBoosting = boosting;
+      this.elNitroWrap.classList.toggle('boosting', boosting);
+      this.elNitroVignette.classList.toggle('active', boosting);
+    }
+    const low = !boosting && val < 0.18;
+    if (low !== this.lastNitroLow) {
+      this.lastNitroLow = low;
+      this.elNitroWrap.classList.toggle('low', low);
+    }
+  }
+
+  /** Push a crisp auto-fading Cyberpunk stunt/score popup into the fixed 3-slot DOM pool. */
+  pushScorePopup(text: string, tone: 'stunt' | 'bank' | 'fail' = 'stunt', seconds = 1.65) {
+    let slot = this.popupSlots[this.popupCursor];
+    // Prefer an inactive slot if available so simultaneous popups stack cleanly
+    for (let i = 0; i < POPUP_SLOTS; i++) {
+      const candidate = this.popupSlots[(this.popupCursor + i) % POPUP_SLOTS];
+      if (!candidate.active) {
+        slot = candidate;
+        this.popupCursor = (this.popupCursor + i + 1) % POPUP_SLOTS;
+        break;
+      }
+    }
+    if (slot.active) this.popupCursor = (this.popupCursor + 1) % POPUP_SLOTS;
+    slot.active = true;
+    slot.ttl = seconds;
+    slot.el.textContent = text;
+    slot.el.className = tone === 'bank' ? 'score-pop show bank' : tone === 'fail' ? 'score-pop show fail' : 'score-pop show';
+  }
+
+  /** Value-diffed Style Score & Combo HUD update (zero per-frame allocations). */
+  updateScore(snap: HudScoreSnapshot) {
+    const edds = Math.round(snap.totalEdds);
+    if (edds !== this.lastEdds) {
+      this.lastEdds = edds;
+      const formatted = formatInt(edds);
+      this.elEddsVal.textContent = formatted;
+      this.elRaceEdds.textContent = `€$ ${formatted}`;
+    }
+    const bestCombo = Math.round(snap.bestCombo);
+    if (bestCombo !== this.lastBestCombo) {
+      this.lastBestCombo = bestCombo;
+      this.elRaceBestCombo.textContent = formatInt(bestCombo);
+    }
+
+    const active = snap.comboPoints > 0 && snap.comboTimerRatio > 0;
+    if (active !== this.lastComboActive) {
+      this.lastComboActive = active;
+      this.elComboCard.classList.toggle('active', active);
+    }
+    if (!active) return;
+
+    const pts = Math.round(snap.comboPoints);
+    if (pts !== this.lastComboPts) {
+      this.lastComboPts = pts;
+      this.elComboPts.textContent = `+${formatInt(pts)}`;
+    }
+    const mult = Math.max(1, Math.round(snap.multiplier));
+    if (mult !== this.lastComboMult) {
+      this.lastComboMult = mult;
+      this.elComboMult.textContent = `x${mult}`;
+      this.elComboMult.classList.toggle('hot', mult >= 4);
+    }
+    if (snap.activeLabel !== this.lastComboTag) {
+      this.lastComboTag = snap.activeLabel;
+      this.elComboTag.textContent = snap.activeLabel || 'STYLE COMBO';
+    }
+    const bar = Math.round(clamp(snap.comboTimerRatio, 0, 1) * 200) / 200;
+    if (bar !== this.lastComboBar) {
+      this.lastComboBar = bar;
+      this.elComboBar.style.transform = `scaleX(${bar.toFixed(3)})`;
+    }
+  }
+
+  /** Value-diffed Race Chrono Bar, Minimap Checkpoint overlay & Celebratory Finish Banner update. */
+  updateRace(state: HudRaceSnapshot, gates: readonly MinimapGateMarker[], routes?: readonly HudRaceRouteInfo[]) {
+    this.raceActive = state.active;
+    if (state.active) this.activeRaceRouteId = state.routeId ?? this.activeRaceRouteId;
+
+    let activeIdx = -1;
+    if (state.active && gates.length > 0) {
+      for (let i = 0; i < gates.length; i++) {
+        if (gates[i].active) { activeIdx = i; break; }
+      }
+      if (activeIdx < 0) activeIdx = state.gateIndex < gates.length ? state.gateIndex : 0;
+    }
+    this.minimap.setRaceGates(state.active ? gates : EMPTY_GATES, activeIdx);
+
+    if (state.active !== this.lastRaceActive) {
+      this.lastRaceActive = state.active;
+      this.elRaceBar.hidden = !state.active;
+      document.body.classList.toggle('racing', state.active);
+      if (routes) this.setRaces(routes, state.active ? (state.routeId ?? null) : null);
+    }
+
+    if (state.active) {
+      if (state.routeName !== this.lastRaceTitle) {
+        this.lastRaceTitle = state.routeName;
+        this.elRaceTitle.textContent = state.routeName;
+      }
+      const curGate = Math.min(state.gateIndex + 1, state.gateCount);
+      const gateText = `GATE ${curGate < 10 ? '0' : ''}${curGate} / ${state.gateCount < 10 ? '0' : ''}${state.gateCount}`;
+      if (gateText !== this.lastRaceGate) {
+        this.lastRaceGate = gateText;
+        this.elRaceGate.textContent = gateText;
+      }
+      const timeText = formatRaceTime(state.elapsed);
+      if (timeText !== this.lastRaceTime) {
+        this.lastRaceTime = timeText;
+        this.elRaceTime.textContent = timeText;
+      }
+      const bestText = state.bestTime != null ? `BEST ${formatRaceTime(state.bestTime)}` : 'BEST --:--.--';
+      if (bestText !== this.lastRaceBest) {
+        this.lastRaceBest = bestText;
+        this.elRaceBest.textContent = bestText;
+      }
+    }
+
+    if (state.finished && !this.lastRaceFinished) {
+      const finishTime = state.finishTime ?? state.elapsed;
+      this.lastFinishRouteId = state.routeId ?? this.activeRaceRouteId;
+      this.elFinishRoute.textContent = state.routeName;
+      this.elFinishTime.textContent = formatRaceTime(finishTime);
+      this.elFinishRecord.hidden = !state.isNewRecord;
+      this.elFinishMeta.textContent = state.bestTime != null
+        ? `PERSONAL BEST: ${formatRaceTime(state.bestTime)}`
+        : 'FIRST RECORDED RUN';
+      this.elRaceFinish.hidden = false;
+      this.finishBannerTimer = 7.5;
+      if (routes) this.setRaces(routes, null);
+    }
+    this.lastRaceFinished = state.finished;
   }
 
   /** Pre-render static Kiroshi Optics axes, radar rings, dyno curves & chassis grid once into offscreen canvases. */
@@ -507,8 +1114,8 @@ export class Hud {
     const x = (rpm: number) => 4 + (clamp(rpm, 0, 8200) / 8200) * 306;
     const redX = x(this.car.drivetrain.engine.spec.redlineRpm);
     const specs: [string, number, string, string][] = [
-      ['Nm', 400, '#00f0ff', 'rgba(0, 240, 255, 0.13)'],
-      ['kW', 280, '#fcee0a', 'rgba(252, 238, 10, 0.11)'],
+      ['Nm', this.dynoMaxTorque, '#00f0ff', 'rgba(0, 240, 255, 0.13)'],
+      ['kW', this.dynoMaxPower, '#fcee0a', 'rgba(252, 238, 10, 0.11)'],
     ];
     for (let k = 0; k < 2; k++) {
       const [unit, max, stroke, fill] = specs[k];
@@ -618,7 +1225,7 @@ export class Hud {
     wCtx.fillText('SYS // CHASSIS SCAN', 7, 12);
     wCtx.textAlign = 'right';
     wCtx.fillStyle = 'rgba(252, 238, 10, 0.62)';
-    wCtx.fillText('A110-2077', 219, 12);
+    wCtx.fillText(this.carId === 'urus' ? 'URUS-2077' : 'A110-2077', 219, 12);
   }
 
   /** Draw the top-down Kiroshi car wireframe only when diagnostic levels change. */
@@ -629,8 +1236,10 @@ export class Hud {
     l3: 0 | 1 | 2,
     wheelStates: [number, number, number, number],
   ) {
+    const isUrus = this.carId === 'urus';
     const sig = l0 | (l1 << 2) | (l2 << 4) | (l3 << 6) |
-      (wheelStates[0] << 8) | (wheelStates[1] << 10) | (wheelStates[2] << 12) | (wheelStates[3] << 14);
+      (wheelStates[0] << 8) | (wheelStates[1] << 10) | (wheelStates[2] << 12) | (wheelStates[3] << 14) |
+      ((isUrus ? 1 : 0) << 16);
     if (sig === this.lastWireSig) return;
     this.lastWireSig = sig;
 
@@ -644,35 +1253,47 @@ export class Hud {
     const radCol = WIRE_COLORS[l2];
     const suspCol = WIRE_COLORS[l3];
 
-    // Suspension wishbone linkages (front x=156, rear x=62)
+    // Suspension wishbone linkages
+    const fx = isUrus ? 160 : 156;
+    const rx = isUrus ? 58 : 62;
+    const trackY = isUrus ? 29 : 26;
     ctx.strokeStyle = suspCol;
     ctx.lineWidth = 1.6;
     ctx.beginPath();
-    // Front axle links
-    ctx.moveTo(156, cy - 26); ctx.lineTo(148, cy - 11);
-    ctx.moveTo(156, cy + 26); ctx.lineTo(148, cy + 11);
-    ctx.moveTo(156, cy - 26); ctx.lineTo(164, cy - 11);
-    ctx.moveTo(156, cy + 26); ctx.lineTo(164, cy + 11);
-    // Rear axle links
-    ctx.moveTo(62, cy - 26); ctx.lineTo(54, cy - 11);
-    ctx.moveTo(62, cy + 26); ctx.lineTo(54, cy + 11);
-    ctx.moveTo(62, cy - 26); ctx.lineTo(70, cy - 11);
-    ctx.moveTo(62, cy + 26); ctx.lineTo(70, cy + 11);
+    ctx.moveTo(fx, cy - trackY); ctx.lineTo(fx - 8, cy - 11);
+    ctx.moveTo(fx, cy + trackY); ctx.lineTo(fx - 8, cy + 11);
+    ctx.moveTo(fx, cy - trackY); ctx.lineTo(fx + 8, cy - 11);
+    ctx.moveTo(fx, cy + trackY); ctx.lineTo(fx + 8, cy + 11);
+    ctx.moveTo(rx, cy - trackY); ctx.lineTo(rx - 8, cy - 11);
+    ctx.moveTo(rx, cy + trackY); ctx.lineTo(rx - 8, cy + 11);
+    ctx.moveTo(rx, cy - trackY); ctx.lineTo(rx + 8, cy - 11);
+    ctx.moveTo(rx, cy + trackY); ctx.lineTo(rx + 8, cy + 11);
     ctx.stroke();
 
-    // Sleek A110-2077 top-down coupe silhouette (nose right at x=186, tail left at x=32)
+    // Top-down silhouette (angular Urus-2077 SUV vs sleek A110-2077 coupe)
     ctx.beginPath();
-    ctx.moveTo(186, cy);
-    ctx.quadraticCurveTo(185, cy - 17, 168, cy - 22);
-    ctx.lineTo(132, cy - 24);
-    ctx.lineTo(84, cy - 24);
-    ctx.lineTo(44, cy - 22);
-    ctx.quadraticCurveTo(32, cy - 19, 32, cy);
-    ctx.quadraticCurveTo(32, cy + 19, 44, cy + 22);
-    ctx.lineTo(84, cy + 24);
-    ctx.lineTo(132, cy + 24);
-    ctx.lineTo(168, cy + 22);
-    ctx.quadraticCurveTo(185, cy + 17, 186, cy);
+    if (isUrus) {
+      ctx.moveTo(190, cy - 12);
+      ctx.lineTo(176, cy - 27);
+      ctx.lineTo(42, cy - 27);
+      ctx.lineTo(28, cy - 20);
+      ctx.lineTo(28, cy + 20);
+      ctx.lineTo(42, cy + 27);
+      ctx.lineTo(176, cy + 27);
+      ctx.lineTo(190, cy + 12);
+    } else {
+      ctx.moveTo(186, cy);
+      ctx.quadraticCurveTo(185, cy - 17, 168, cy - 22);
+      ctx.lineTo(132, cy - 24);
+      ctx.lineTo(84, cy - 24);
+      ctx.lineTo(44, cy - 22);
+      ctx.quadraticCurveTo(32, cy - 19, 32, cy);
+      ctx.quadraticCurveTo(32, cy + 19, 44, cy + 22);
+      ctx.lineTo(84, cy + 24);
+      ctx.lineTo(132, cy + 24);
+      ctx.lineTo(168, cy + 22);
+      ctx.quadraticCurveTo(185, cy + 17, 186, cy);
+    }
     ctx.closePath();
     ctx.fillStyle = l0 === 2 ? 'rgba(255, 42, 109, 0.14)' : l0 === 1 ? 'rgba(252, 238, 10, 0.10)' : 'rgba(0, 240, 255, 0.08)';
     ctx.fill();
@@ -682,13 +1303,24 @@ export class Hud {
 
     // Cabin / cockpit glass outline
     ctx.beginPath();
-    ctx.moveTo(138, cy - 14);
-    ctx.lineTo(94, cy - 15);
-    ctx.lineTo(74, cy - 11);
-    ctx.lineTo(74, cy + 11);
-    ctx.lineTo(94, cy + 15);
-    ctx.lineTo(138, cy + 14);
-    ctx.quadraticCurveTo(146, cy, 138, cy - 14);
+    if (isUrus) {
+      ctx.moveTo(134, cy - 18);
+      ctx.lineTo(54, cy - 18);
+      ctx.lineTo(44, cy - 13);
+      ctx.lineTo(44, cy + 13);
+      ctx.lineTo(54, cy + 18);
+      ctx.lineTo(134, cy + 18);
+      ctx.lineTo(142, cy + 12);
+      ctx.lineTo(142, cy - 12);
+    } else {
+      ctx.moveTo(138, cy - 14);
+      ctx.lineTo(94, cy - 15);
+      ctx.lineTo(74, cy - 11);
+      ctx.lineTo(74, cy + 11);
+      ctx.lineTo(94, cy + 15);
+      ctx.lineTo(138, cy + 14);
+      ctx.quadraticCurveTo(146, cy, 138, cy - 14);
+    }
     ctx.closePath();
     ctx.strokeStyle = 'rgba(0, 240, 255, 0.48)';
     ctx.lineWidth = 1.1;
@@ -696,45 +1328,48 @@ export class Hud {
 
     // Front cooling radiator (nose)
     ctx.fillStyle = radCol;
-    ctx.fillRect(172, cy - 10, 5, 20);
+    ctx.fillRect(isUrus ? 178 : 172, cy - 11, 5, 22);
 
-    // Mid-rear engine core
+    // Engine core (front V8 for Urus, mid-rear for Alpine)
+    const engX = isUrus ? 148 : 52;
     ctx.fillStyle = l1 === 2 ? 'rgba(255, 42, 109, 0.35)' : l1 === 1 ? 'rgba(252, 238, 10, 0.28)' : 'rgba(0, 240, 255, 0.24)';
     ctx.strokeStyle = engCol;
     ctx.lineWidth = 1.5;
-    ctx.fillRect(52, cy - 9, 24, 18);
-    ctx.strokeRect(52, cy - 9, 24, 18);
+    ctx.fillRect(engX, cy - 9, 24, 18);
+    ctx.strokeRect(engX, cy - 9, 24, 18);
 
-    // Four wheels: [0: FL, 1: FR, 2: RL, 3: RR] -> nose right, so Left is UP (cy-31), Right is DOWN (cy+21)
+    // Four wheels: [0: FL, 1: FR, 2: RL, 3: RR]
+    const wOff = isUrus ? 35 : 32;
+    const wPos = isUrus ? 24 : 22;
     const wheelPos: [number, number][] = [
-      [146, cy - 32], // FL
-      [146, cy + 22], // FR
-      [52, cy - 32],  // RL
-      [52, cy + 22],  // RR
+      [fx - 10, cy - wOff],
+      [fx - 10, cy + wPos],
+      [rx - 10, cy - wOff],
+      [rx - 10, cy + wPos],
     ];
     for (let i = 0; i < 4; i++) {
       const [wx, wy] = wheelPos[i];
-      const st = wheelStates[i]; // 0 ok, 1 worn, 2 burst, 3 lost
+      const st = wheelStates[i];
       if (st === 3) {
         ctx.save();
         ctx.setLineDash([2, 2]);
         ctx.strokeStyle = '#ff2a6d';
         ctx.lineWidth = 1.3;
-        ctx.strokeRect(wx, wy, 20, 10);
+        ctx.strokeRect(wx, wy, 22, 11);
         ctx.restore();
         ctx.strokeStyle = '#ff2a6d';
         ctx.lineWidth = 1.4;
         ctx.beginPath();
-        ctx.moveTo(wx + 3, wy + 2); ctx.lineTo(wx + 17, wy + 8);
-        ctx.moveTo(wx + 17, wy + 2); ctx.lineTo(wx + 3, wy + 8);
+        ctx.moveTo(wx + 3, wy + 2); ctx.lineTo(wx + 19, wy + 9);
+        ctx.moveTo(wx + 19, wy + 2); ctx.lineTo(wx + 3, wy + 9);
         ctx.stroke();
       } else {
         const col = WIRE_COLORS[st as 0 | 1 | 2];
         ctx.fillStyle = st === 2 ? 'rgba(255, 42, 109, 0.42)' : st === 1 ? 'rgba(252, 238, 10, 0.32)' : 'rgba(0, 240, 255, 0.25)';
         ctx.strokeStyle = col;
         ctx.lineWidth = 1.6;
-        ctx.fillRect(wx, wy, 20, 10);
-        ctx.strokeRect(wx, wy, 20, 10);
+        ctx.fillRect(wx, wy, 21, 10);
+        ctx.strokeRect(wx, wy, 21, 10);
       }
     }
 
@@ -742,9 +1377,9 @@ export class Hud {
     ctx.font = `600 8px ${PLOT_FONT}`;
     ctx.textAlign = 'center';
     ctx.fillStyle = engCol;
-    ctx.fillText('ENG', 64, cy + 3);
+    ctx.fillText(isUrus ? 'V8' : 'ENG', engX + 12, cy + 3);
     ctx.fillStyle = radCol;
-    ctx.fillText('RAD', 196, cy + 3);
+    ctx.fillText('RAD', isUrus ? 202 : 196, cy + 3);
   }
 
   /** Show the letters of the player's own keyboard, e.g. A instead of Q on a French one */
@@ -758,9 +1393,10 @@ export class Hud {
   }
 
   private hint() {
-    const name = (code: string) => this.root.querySelector(`kbd[data-code="${code}"]`)?.textContent ?? '';
     const n = this.el<HTMLElement>('toast');
-    n.textContent = this.touch.shown ? this.touch.hint : `Drive with the arrow keys. Drag to look around. ${name('KeyH')} for the menu.`;
+    n.textContent = this.touch.shown
+      ? this.touch.hint
+      : 'WASD / Arrows to drive · Shift: Nitro · Space: Handbrake · G: Garage · R: Races · M: Radio';
     n.classList.add('show');
     this.toastTimer = Infinity;
   }
@@ -821,14 +1457,22 @@ export class Hud {
   toggle(pane: Pane) {
     this.pane = this.pane === pane ? null : pane;
     if (this.pane === 'maps') void this.listMaps();
+    if (this.pane === 'races') this.renderRaceList();
     if (this.pane) this.minimap.large = false;
     this.show();
   }
 
-  /** Esc: close whatever is open, or open the menu */
+  /** Esc: close open overlay/map, abort active race, or toggle menu */
   escape() {
     if (this.minimap.large) this.enlargeMap();
-    else this.toggle(this.pane ?? 'menu');
+    else if (this.pane) this.toggle(this.pane);
+    else if (!this.elRaceFinish.hidden) {
+      this.elRaceFinish.hidden = true;
+      this.finishBannerTimer = 0;
+    } else if (this.raceActive) {
+      this.onStopRace?.();
+      this.toast('Street race aborted');
+    } else this.toggle('menu');
   }
 
   toggleMap() {
@@ -874,7 +1518,7 @@ export class Hud {
   private show() {
     const { large } = this.minimap;
     if (!large) this.target = this.minimap.pin = null;
-    // Nothing to press by accident behind the menu
+    // Nothing to press by accident behind modal panes
     document.body.classList.toggle('covered', covers(this.pane) || large);
     if (covers(this.pane) || large) this.touch.release();
     for (const id of PANES) {
@@ -886,7 +1530,8 @@ export class Hud {
     this.sizeMap();
     if (this.pane === 'damage' || this.pane === 'menu') this.slowTimer = 0;
     try {
-      localStorage.setItem(STORE, JSON.stringify({ map: this.mapShown, pane: this.pane }));
+      const persistPane = this.pane === 'telemetry' || this.pane === 'damage' ? this.pane : null;
+      localStorage.setItem(STORE, JSON.stringify({ map: this.mapShown, pane: persistPane }));
     } catch { /* private window */ }
   }
 
@@ -929,6 +1574,17 @@ export class Hud {
       if (this.toastTimer === Infinity) this.toastTimer = 0.5;
     }
     if (this.toastTimer > 0 && (this.toastTimer -= dt) <= 0) this.elToast.classList.remove('show');
+    if (this.finishBannerTimer > 0 && (this.finishBannerTimer -= dt) <= 0) this.elRaceFinish.hidden = true;
+
+    for (let i = 0; i < POPUP_SLOTS; i++) {
+      const slot = this.popupSlots[i];
+      if (!slot.active) continue;
+      slot.ttl -= dt;
+      if (slot.ttl <= 0) {
+        slot.active = false;
+        slot.el.classList.remove('show');
+      }
+    }
 
     const { engine } = car.drivetrain;
     const revsVal = Math.round(clamp(engine.rpm / this.maxRpm, 0, 1) * 1000) / 1000;
@@ -1228,7 +1884,7 @@ export class Hud {
     ctx.stroke();
 
     // Torque
-    const ty = 62 - (torque / 400) * 46;
+    const ty = 62 - clamp(torque / this.dynoMaxTorque, 0, 1) * 46;
     ctx.fillStyle = '#00f0ff';
     ctx.fillText(`TORQUE  ${torque.toFixed(0)} Nm`, 4, 12);
     ctx.fillStyle = isRed ? '#ff2a6d' : '#fcee0a';
@@ -1241,7 +1897,7 @@ export class Hud {
     ctx.fill();
 
     // Power
-    const py = 136 - (powerKw / 280) * 46;
+    const py = 136 - clamp(powerKw / this.dynoMaxPower, 0, 1) * 46;
     ctx.fillStyle = '#fcee0a';
     ctx.fillText(`POWER   ${powerKw.toFixed(0)} kW`, 4, 86);
     ctx.fillStyle = isRed ? '#ff2a6d' : '#00f0ff';

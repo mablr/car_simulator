@@ -174,6 +174,18 @@ function createHeadingCone(): HTMLCanvasElement {
   return c;
 }
 
+export interface MinimapRampMarker {
+  readonly x: number;
+  readonly z: number;
+  readonly heading: number;
+}
+
+export interface MinimapGateMarker {
+  readonly x: number;
+  readonly z: number;
+  readonly active?: boolean;
+}
+
 /** Small tactical GPS radar that turns with the car; opened up, the whole sector with north at the top. */
 export class Minimap {
   private readonly picture = document.createElement('canvas');
@@ -186,6 +198,14 @@ export class Minimap {
   private readonly takenX: Float32Array;
   private readonly takenY: Float32Array;
   private readonly takenD: Float32Array;
+  private ramps: readonly MinimapRampMarker[] = [];
+  private raceGates: readonly MinimapGateMarker[] = [];
+  private raceActiveGate = -1;
+  private raceGateLen = 0;
+  private lastGate0X = NaN;
+  private lastGate0Z = NaN;
+  private pulsePhase = 0;
+  private lastPulseStep = -1;
   private scale = 0.9;
   private cssW = 0;
   private cssH = 0;
@@ -200,11 +220,13 @@ export class Minimap {
   private lastHasPin = false;
   private lastPinX = NaN;
   private lastPinZ = NaN;
+  private lastRaceGate = -2;
+  private lastRaceCount = 0;
   large = false;
   /** Point picked on the large map */
   pin: { x: number; z: number } | null = null;
 
-  constructor(private readonly canvas: HTMLCanvasElement, private readonly chart: Chart, private readonly car: Vehicle) {
+  constructor(private readonly canvas: HTMLCanvasElement, private readonly chart: Chart, private car: Vehicle) {
     this.ctx = canvas.getContext('2d')!;
     this.bgColor = mapBackground(chart.background);
     this.coneSprite = createHeadingCone();
@@ -256,6 +278,39 @@ export class Minimap {
 
   invalidate() {
     this.dirty = true;
+  }
+
+  /** Rebind the tracked vehicle on live car swaps. */
+  setCar(car: Vehicle) {
+    this.car = car;
+    this.dirty = true;
+  }
+
+  /** Set static stunt ramp markers to render on the tactical radar. */
+  setRamps(ramps: readonly MinimapRampMarker[]) {
+    this.ramps = ramps;
+    this.dirty = true;
+  }
+
+  /** Set active street-race checkpoint markers (pass empty array or negative gate index when idle). */
+  setRaceGates(gates: readonly MinimapGateMarker[], activeGate: number) {
+    const ag = activeGate >= 0 && activeGate < gates.length ? gates[activeGate] : null;
+    const gx = ag ? ag.x : NaN;
+    const gz = ag ? ag.z : NaN;
+    if (
+      gates !== this.raceGates ||
+      activeGate !== this.raceActiveGate ||
+      gates.length !== this.raceGateLen ||
+      gx !== this.lastGate0X ||
+      gz !== this.lastGate0Z
+    ) {
+      this.raceGates = gates;
+      this.raceActiveGate = activeGate;
+      this.raceGateLen = gates.length;
+      this.lastGate0X = gx;
+      this.lastGate0Z = gz;
+      this.dirty = true;
+    }
   }
 
   /** Size of the large map that keeps the area's proportions within the given space */
@@ -311,15 +366,21 @@ export class Minimap {
     const hasPin = large && pin !== null;
     const pinX = hasPin ? pin.x : 0;
     const pinZ = hasPin ? pin.z : 0;
+    const raceActive = this.raceGates.length > 0 && this.raceActiveGate >= 0 && this.raceActiveGate < this.raceGates.length;
+    if (raceActive) this.pulsePhase += dt * 4.5;
+    const pulseStep = raceActive ? Math.floor(this.pulsePhase * 4) : -1;
 
-    // Skip repainting the 2D canvas when the car, zoom, size, and pin are visually unchanged
+    // Skip repainting the 2D canvas when the car, zoom, size, pin, and race state are visually unchanged
     if (
       !this.dirty &&
       large === this.lastLarge &&
       w === this.lastW &&
       h === this.lastH &&
       hasPin === this.lastHasPin &&
-      (!hasPin || (pinX === this.lastPinX && pinZ === this.lastPinZ))
+      (!hasPin || (pinX === this.lastPinX && pinZ === this.lastPinZ)) &&
+      this.raceActiveGate === this.lastRaceGate &&
+      this.raceGates.length === this.lastRaceCount &&
+      pulseStep === this.lastPulseStep
     ) {
       const movePx = Math.hypot(carX - this.lastX, carZ - this.lastZ) * scale;
       const turnDiff = Math.abs(heading - this.lastHeading);
@@ -337,6 +398,9 @@ export class Minimap {
     this.lastHasPin = hasPin;
     this.lastPinX = pinX;
     this.lastPinZ = pinZ;
+    this.lastRaceGate = this.raceActiveGate;
+    this.lastRaceCount = this.raceGates.length;
+    this.lastPulseStep = pulseStep;
 
     const dpr = Math.min(devicePixelRatio || 1, 2);
     const pw = Math.round(w * dpr);
@@ -419,6 +483,139 @@ export class Minimap {
         takenCount++;
         ctx.strokeText(l.text, x, y);
         ctx.fillText(l.text, x, y);
+      }
+    }
+
+    // Stunt ramp chevron icons on tactical radar
+    const ramps = this.ramps;
+    for (let i = 0; i < ramps.length; i++) {
+      const r = ramps[i];
+      const ru = -(r.x - mx) * scale;
+      const rv = -(r.z - mz) * scale;
+      const rx = cx + ru * c - rv * s;
+      const ry = cy + ru * s + rv * c;
+      if (rx < -14 || rx > w + 14 || ry < -14 || ry > h + 14) continue;
+      ctx.save();
+      ctx.translate(rx, ry);
+      ctx.rotate(turn - r.heading);
+      ctx.fillStyle = 'rgba(6, 9, 18, 0.9)';
+      ctx.strokeStyle = '#00f0ff';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(0, -7);
+      ctx.lineTo(6.5, 5);
+      ctx.lineTo(0, 2.5);
+      ctx.lineTo(-6.5, 5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.strokeStyle = '#fcee0a';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(-3.2, 0.5);
+      ctx.lineTo(0, -3.5);
+      ctx.lineTo(3.2, 0.5);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Active street race checkpoint gates, upcoming route trace & pulsing target reticle
+    if (raceActive) {
+      const gates = this.raceGates;
+      const activeIdx = this.raceActiveGate;
+      const pulse = 0.5 + 0.5 * Math.sin(this.pulsePhase);
+
+      // Subtle glowing route guide polyline from current gate through remaining gates
+      ctx.save();
+      ctx.strokeStyle = 'rgba(0, 240, 255, 0.35)';
+      ctx.lineWidth = large ? 2.2 : 1.7;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      for (let i = activeIdx; i < gates.length; i++) {
+        const g = gates[i];
+        const gu = -(g.x - mx) * scale;
+        const gv = -(g.z - mz) * scale;
+        const gx = cx + gu * c - gv * s;
+        const gy = cy + gu * s + gv * c;
+        if (i === activeIdx) ctx.moveTo(gx, gy);
+        else ctx.lineTo(gx, gy);
+      }
+      ctx.stroke();
+      ctx.restore();
+
+      // Upcoming checkpoints
+      for (let i = activeIdx + 1; i < gates.length; i++) {
+        const g = gates[i];
+        const gu = -(g.x - mx) * scale;
+        const gv = -(g.z - mz) * scale;
+        const gx = cx + gu * c - gv * s;
+        const gy = cy + gu * s + gv * c;
+        if (gx < -14 || gx > w + 14 || gy < -14 || gy > h + 14) continue;
+        const isNext = i === activeIdx + 1;
+        const isFinish = i === gates.length - 1;
+        ctx.beginPath();
+        ctx.arc(gx, gy, isNext ? 5.5 : 3.5, 0, Math.PI * 2);
+        ctx.fillStyle = isNext ? 'rgba(255, 42, 109, 0.25)' : 'rgba(0, 240, 255, 0.16)';
+        ctx.fill();
+        ctx.strokeStyle = isFinish ? '#fcee0a' : isNext ? '#ff2a6d' : 'rgba(0, 240, 255, 0.55)';
+        ctx.lineWidth = isNext ? 1.8 : 1.2;
+        ctx.stroke();
+      }
+
+      // Active target gate — pulsing electric cyan + cyber yellow concentric rings
+      const ag = gates[activeIdx];
+      const agu = -(ag.x - mx) * scale;
+      const agv = -(ag.z - mz) * scale;
+      const agx = cx + agu * c - agv * s;
+      const agy = cy + agu * s + agv * c;
+      const inView = agx >= 8 && agx <= w - 8 && agy >= 8 && agy <= h - 8;
+      if (inView) {
+        ctx.beginPath();
+        ctx.arc(agx, agy, 8 + pulse * 5, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(0, 240, 255, ${(0.85 - pulse * 0.45).toFixed(2)})`;
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(agx, agy, 6, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(252, 238, 10, 0.28)';
+        ctx.fill();
+        ctx.strokeStyle = '#fcee0a';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(agx, agy, 2.3, 0, Math.PI * 2);
+        ctx.fillStyle = '#00f0ff';
+        ctx.fill();
+      } else {
+        // Clamp pulsing directional rim beacon when active gate is beyond radar view
+        const dx = agx - cx;
+        const dy = agy - cy;
+        const len = Math.hypot(dx, dy) || 1;
+        const ux = dx / len;
+        const uy = dy / len;
+        const pad = 12;
+        const tx = ux > 1e-4 ? (w - pad - cx) / ux : ux < -1e-4 ? (pad - cx) / ux : 1e9;
+        const ty = uy > 1e-4 ? (h - pad - cy) / uy : uy < -1e-4 ? (pad - cy) / uy : 1e9;
+        const t = Math.min(tx, ty);
+        const bx = cx + ux * t;
+        const by = cy + uy * t;
+        ctx.save();
+        ctx.translate(bx, by);
+        ctx.rotate(Math.atan2(uy, ux) + Math.PI * 0.5);
+        ctx.beginPath();
+        ctx.moveTo(0, -7 - pulse * 2);
+        ctx.lineTo(5.5, 5);
+        ctx.lineTo(0, 2.5);
+        ctx.lineTo(-5.5, 5);
+        ctx.closePath();
+        ctx.fillStyle = '#fcee0a';
+        ctx.fill();
+        ctx.strokeStyle = '#00f0ff';
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+        ctx.restore();
       }
     }
 
