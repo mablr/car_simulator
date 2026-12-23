@@ -560,8 +560,8 @@ export const PAINT: THREE.MeshStandardMaterialParameters = {
   emissiveIntensity: 0.46,
   roughness: 0.48,
   polygonOffset: true,
-  polygonOffsetFactor: -2,
-  polygonOffsetUnits: -8,
+  polygonOffsetFactor: -3,
+  polygonOffsetUnits: -12,
 };
 
 export function cityMaterials() {

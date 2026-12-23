@@ -1,9 +1,13 @@
 import * as THREE from 'three';
 import { Vector3 } from 'three';
-import { describe, expect, it } from 'vitest';
-import { createGroundSample } from '../src/physics/ground';
+import { describe, expect, it, vi } from 'vitest';
+import { AutoShifter } from '../src/physics/automatic';
+import { ALPINE_A110 } from '../src/physics/carSpec';
+import { createGroundSample, FLAT, type Ground, type GroundSample } from '../src/physics/ground';
 import { ObstacleSet } from '../src/physics/obstacles';
-import { createGlowTexture } from '../src/render/shaders';
+import { Vehicle, type Controls } from '../src/physics/vehicle';
+import { setupLighting } from '../src/render/lighting';
+import { createGlowTexture, DEFAULT_SUN_DIRECTION, resetAerialPerspective } from '../src/render/shaders';
 import { build, type Carmap, problems } from '../src/world/carmap';
 import { City, Mesher } from '../src/world/city';
 import { cityFrom, encode, readCity } from '../src/world/cityFile';
@@ -458,5 +462,295 @@ describe('world optimizations & backdrop/horizon support', () => {
     } finally {
       (globalThis as Record<string, unknown>).document = prevDocument;
     }
+  });
+
+  it('enforces Perf Pass #2 draw-call & shadow-triangle budgets on Copacabana and Paris with live shadow-caster LOD', async () => {
+    const prevDocument = (globalThis as Record<string, unknown>).document;
+    const noop = () => {};
+    const makeGrad = () => ({ addColorStop: noop });
+    const makeCtx = (canvas: { width: number; height: number }) => ({
+      canvas, fillStyle: '#000', strokeStyle: '#000', lineWidth: 1, globalAlpha: 1, font: '',
+      textAlign: 'left', textBaseline: 'alphabetic', shadowColor: '', shadowBlur: 0,
+      setTransform: noop, save: noop, restore: noop, beginPath: noop, closePath: noop,
+      moveTo: noop, lineTo: noop, quadraticCurveTo: noop, arc: noop, ellipse: noop,
+      rect: noop, roundRect: noop, clip: noop, fill: noop, stroke: noop, fillRect: noop,
+      clearRect: noop, strokeRect: noop, fillText: noop,
+      createLinearGradient: makeGrad, createRadialGradient: makeGrad,
+      createImageData: (w: number, h: number) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+      getImageData: (_x: number, _y: number, w: number, h: number) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+      putImageData: noop,
+    });
+    (globalThis as Record<string, unknown>).document = {
+      createElement: () => {
+        const canvas = { width: 64, height: 64, getContext: () => null as unknown };
+        const ctx = makeCtx(canvas);
+        canvas.getContext = () => ctx;
+        return canvas;
+      },
+    };
+
+    try {
+      const statsFor = (city: City) => {
+        let meshes = 0, visible = 0, shadowCasters = 0, shadowTris = 0;
+        city.group.traverse((obj) => {
+          const m = obj as THREE.Mesh;
+          if (!m.isMesh) return;
+          meshes++;
+          if (m.visible) visible++;
+          if (m.castShadow) {
+            shadowCasters++;
+            const g = m.geometry;
+            const tris = g.index ? g.index.count / 3 : g.attributes.position.count / 3;
+            shadowTris += tris * (m instanceof THREE.InstancedMesh ? m.count : 1);
+          }
+        });
+        return { meshes, visible, shadowCasters, shadowTris };
+      };
+
+      const copa = await City.open(new Blob([readFileSync(new URL('../public/maps/copacabana.bin', import.meta.url))]), 'copacabana.bin');
+      expect(copa.shadowReach).toBe(72);
+      const copaStats = statsFor(copa);
+      expect(copaStats.meshes).toBeLessThan(650);
+      expect(copaStats.visible).toBeLessThan(420);
+      expect(copaStats.shadowCasters).toBeGreaterThan(5);
+      expect(copaStats.shadowCasters).toBeLessThan(70);
+      // Down from 3.485M shadow triangles!
+      expect(copaStats.shadowTris).toBeLessThan(250_000);
+
+      // Driving 750 m away shifts active shadow-casting building & parked-car chunks seamlessly
+      const movedPos = new THREE.Vector3(copa.start.x + 600, 0, copa.start.z - 500);
+      copa.update(movedPos, new THREE.Quaternion(), new THREE.Vector3(), 0.016);
+      const movedStats = statsFor(copa);
+      expect(movedStats.shadowCasters).toBeLessThan(80);
+      expect(movedStats.shadowTris).toBeLessThan(350_000);
+      copa.reset();
+      copa.dispose();
+
+      const cite = await City.open(new Blob([readFileSync(new URL('../public/maps/cite.bin', import.meta.url))]), 'cite.bin');
+      expect(cite.shadowReach).toBe(72);
+      const citeStats = statsFor(cite);
+      expect(citeStats.meshes).toBeLessThan(320);
+      expect(citeStats.shadowCasters).toBeGreaterThan(10);
+      expect(citeStats.shadowCasters).toBeLessThan(80);
+      // Down from 973k shadow triangles!
+      expect(citeStats.shadowTris).toBeLessThan(300_000);
+      cite.dispose();
+    } finally {
+      (globalThis as Record<string, unknown>).document = prevDocument;
+    }
+  });
+
+  it('snaps directional shadow target to light-space texels, throttles steady-speed shadow refreshes, and stays matrix-synced', () => {
+    const pmremSpy = vi.spyOn(THREE.PMREMGenerator.prototype, 'fromScene').mockImplementation(
+      () => ({ texture: new THREE.Texture() }) as ReturnType<THREE.PMREMGenerator['fromScene']>,
+    );
+    const pmremDisposeSpy = vi.spyOn(THREE.PMREMGenerator.prototype, 'dispose').mockImplementation(() => {});
+    const fakeRenderer = {
+      toneMapping: THREE.NoToneMapping,
+      toneMappingExposure: 1,
+      shadowMap: { enabled: false, autoUpdate: false, needsUpdate: false },
+      capabilities: { isWebGL2: true },
+    } as unknown as THREE.WebGLRenderer;
+    const scene = new THREE.Scene();
+
+    try {
+      const rig = setupLighting(fakeRenderer, scene, { shadowReach: 72 });
+      const cam = new THREE.PerspectiveCamera(58, 16 / 9, 0.25, 10000);
+      cam.position.set(0, 3, -7);
+      cam.lookAt(0, 1, 20);
+      cam.updateMatrixWorld();
+
+      const pos = new THREE.Vector3(12.34, 1.23, -45.67);
+      const rot = new THREE.Quaternion();
+
+      // Frame 1: initial dirty refresh snaps all 3 light-space axes to world texels
+      expect(rig.update(0.016, pos, cam, rot, false)).toBe(true);
+      expect(fakeRenderer.shadowMap.needsUpdate).toBe(true);
+      const sunTurnInv = new THREE.Quaternion()
+        .setFromRotationMatrix(new THREE.Matrix4().lookAt(DEFAULT_SUN_DIRECTION, new THREE.Vector3(), new THREE.Vector3(0, 1, 0)))
+        .invert();
+      const texel = (2 * 72) / 2048;
+      const inLight = rig.sun.target.position.clone().applyQuaternion(sunTurnInv);
+      expect(Math.abs(inLight.x / texel - Math.round(inLight.x / texel))).toBeLessThan(1e-4);
+      expect(Math.abs(inLight.y / texel - Math.round(inLight.y / texel))).toBeLessThan(1e-4);
+      expect(Math.abs(inLight.z / texel - Math.round(inLight.z / texel))).toBeLessThan(1e-4);
+
+      // Parked / tiny 1 cm vibration: zero shadow refreshes
+      fakeRenderer.shadowMap.needsUpdate = false;
+      const lockedTarget = rig.sun.target.position.clone();
+      pos.z += 0.01;
+      expect(rig.update(0.016, pos, cam, rot, false)).toBe(false);
+      expect(fakeRenderer.shadowMap.needsUpdate).toBe(false);
+      expect(rig.sun.target.position.distanceTo(lockedTarget)).toBe(0);
+
+      // Smooth slow driving at 60 FPS (0.18 m/frame): skips frames instead of rasterizing 60x/s,
+      // and pins sun.target.position on skipped frames so shadow matrix never slides!
+      let refreshes = 0;
+      for (let f = 0; f < 20; f++) {
+        fakeRenderer.shadowMap.needsUpdate = false;
+        const prevTarget = rig.sun.target.position.clone();
+        pos.z += 0.18;
+        const did = rig.update(1 / 60, pos, cam, rot, false);
+        if (did) {
+          refreshes++;
+          expect(fakeRenderer.shadowMap.needsUpdate).toBe(true);
+        } else {
+          expect(fakeRenderer.shadowMap.needsUpdate).toBe(false);
+          expect(rig.sun.target.position.distanceTo(prevTarget)).toBe(0);
+        }
+      }
+      expect(refreshes).toBeGreaterThanOrEqual(4);
+      expect(refreshes).toBeLessThanOrEqual(11);
+
+      // Moving >= 0.9 m in one step immediately triggers refresh
+      fakeRenderer.shadowMap.needsUpdate = false;
+      pos.z += 0.95;
+      expect(rig.update(0.016, pos, cam, rot, false)).toBe(true);
+      expect(fakeRenderer.shadowMap.needsUpdate).toBe(true);
+
+      // setMode() marks shadow dirty so mode flips never hold stale shadow state
+      fakeRenderer.shadowMap.needsUpdate = false;
+      rig.setMode('dusk');
+      expect(rig.update(0.016, pos, cam, rot, false)).toBe(true);
+      expect(fakeRenderer.shadowMap.needsUpdate).toBe(true);
+
+      rig.dispose();
+    } finally {
+      pmremSpy.mockRestore();
+      pmremDisposeSpy.mockRestore();
+      resetAerialPerspective();
+    }
+  });
+
+  it('prevents AutoShifter hill/post-boost gear hunting and fires snappy corner-braking downshifts', () => {
+    const DT = 0.001;
+    const idle: Controls = { throttle: 0, brake: 0, steer: 0, handbrake: 0, nitro: 0 };
+
+    // 1) Steep 12% uphill climb (like Ladeira dos Tabajaras) at part throttle: zero rapid 1<->2 hunting
+    const slope = 0.12;
+    const invN = 1 / Math.hypot(0, 1, slope);
+    const hill: Ground = {
+      sample(_x: number, z: number, out?: GroundSample): GroundSample {
+        const res = out ?? createGroundSample();
+        res.height = z * slope;
+        res.normal.set(0, invN, -slope * invN);
+        res.grip = 1;
+        res.drag = 1;
+        res.kind = 'asphalt';
+        res.kerb = undefined;
+        return res;
+      },
+    };
+    const hillCar = new Vehicle(ALPINE_A110, hill);
+    const auto = new AutoShifter();
+    let gearChanges = 0;
+    let prevGear = hillCar.drivetrain.gear;
+    for (let i = 0; i < 10_000; i++) {
+      const c: Controls = { ...idle, throttle: 0.42 };
+      auto.update(hillCar, c.throttle, c.brake, DT);
+      hillCar.step(c, DT);
+      if (hillCar.drivetrain.gear >= 1 && hillCar.drivetrain.gear !== prevGear) {
+        gearChanges++;
+        prevGear = hillCar.drivetrain.gear;
+      }
+    }
+    expect(gearChanges).toBeLessThanOrEqual(3);
+
+    // 2) Coming off Nitro Boost holds gear cleanly instead of snapping up & hunting back down
+    const boostCar = new Vehicle(ALPINE_A110, FLAT);
+    const boostAuto = new AutoShifter();
+    for (let i = 0; i < 3200; i++) {
+      const c: Controls = { ...idle, throttle: 1, nitro: 1 };
+      boostAuto.update(boostCar, c.throttle, c.brake, DT);
+      boostCar.step(c, DT);
+    }
+    const gearAtRelease = boostCar.drivetrain.gear;
+    let postReleaseShifts = 0;
+    let lastG = gearAtRelease;
+    for (let i = 0; i < 500; i++) {
+      const c: Controls = { ...idle, throttle: 0.15, nitro: 0 };
+      boostAuto.update(boostCar, c.throttle, c.brake, DT);
+      boostCar.step(c, DT);
+      if (boostCar.drivetrain.gear >= 1 && boostCar.drivetrain.gear !== lastG) {
+        postReleaseShifts++;
+        lastG = boostCar.drivetrain.gear;
+      }
+    }
+    expect(postReleaseShifts).toBe(0);
+
+    // 3) Hard braking from ~160 km/h into a corner executes snappy downshifts
+    const brakeCar = new Vehicle(ALPINE_A110, FLAT);
+    const brakeAuto = new AutoShifter();
+    for (let i = 0; i < 8500; i++) {
+      const c: Controls = { ...idle, throttle: 1 };
+      brakeAuto.update(brakeCar, c.throttle, c.brake, DT);
+      brakeCar.step(c, DT);
+    }
+    const gearBeforeBrake = brakeCar.drivetrain.gear;
+    expect(gearBeforeBrake).toBeGreaterThanOrEqual(4);
+    for (let i = 0; i < 2000; i++) {
+      const c: Controls = { ...idle, brake: 1 };
+      brakeAuto.update(brakeCar, c.throttle, c.brake, DT);
+      brakeCar.step(c, DT);
+    }
+    expect(brakeCar.drivetrain.gear).toBeLessThanOrEqual(2);
+  });
+
+  it('guards lastLandingImpact behind >= 0.18 s airtime, clears airtime on repair, and climbs oblique kerbs smoothly', () => {
+    const DT = 0.001;
+    const idle: Controls = { throttle: 0, brake: 0, steer: 0, handbrake: 0 };
+
+    // 1) Tiny 0.08 m hop (airtime < 0.18 s) must NOT fire false lastLandingImpact
+    const car = new Vehicle(ALPINE_A110, FLAT);
+    car.position.y = ALPINE_A110.cgHeight + 0.08;
+    let peakHopImpact = 0;
+    for (let i = 0; i < 600; i++) {
+      car.step(idle, DT);
+      if (car.lastLandingImpact > peakHopImpact) peakHopImpact = car.lastLandingImpact;
+    }
+    expect(peakHopImpact).toBe(0);
+
+    // 2) Real jump (0.9 m drop -> airtime > 0.35 s) DOES record lastLandingImpact
+    car.reset();
+    car.position.y = ALPINE_A110.cgHeight + 0.9;
+    let peakJumpImpact = 0;
+    for (let i = 0; i < 1200; i++) {
+      car.step(idle, DT);
+      if (car.lastLandingImpact > peakJumpImpact) peakJumpImpact = car.lastLandingImpact;
+    }
+    expect(peakJumpImpact).toBeGreaterThan(2.5);
+
+    // 3) repair() mid-air clears stale airtime so touchdown does not trigger phantom impact
+    car.reset();
+    car.position.y = ALPINE_A110.cgHeight + 2.0;
+    for (let i = 0; i < 300; i++) car.step(idle, DT);
+    expect(car.airborneTime).toBeGreaterThan(0.2);
+    car.repair();
+    expect(car.airborneTime).toBe(0);
+    expect(car.lastLandingImpact).toBe(0);
+
+    // 4) Oblique minor sidewalk kerb climb (20 deg at 45 km/h) stays smooth without violent yaw snag or punctures
+    const kerbGround = new CityGround({
+      bounds: [-60, -60, 60, 60],
+      surfaces: [
+        { k: 'walk', p: [[-60, -60, 60, -60, 60, 60, -60, 60]] },
+        { k: 'asphalt', p: [[-60, -60, 60, -60, 60, 8, -60, 8]] },
+      ],
+      bridges: [],
+      level: { water: -6, lowerQuay: -3 },
+    } as unknown as ConstructorParameters<typeof CityGround>[0]);
+    const oblique = new Vehicle(ALPINE_A110, kerbGround);
+    const heading = (70 * Math.PI) / 180; // 20 deg oblique into kerb running along X
+    oblique.reset(0, 4, heading);
+    const speed = 45 / 3.6;
+    oblique.velocity.set(Math.sin(heading) * speed, 0, Math.cos(heading) * speed);
+    let maxYawRate = 0;
+    for (let i = 0; i < 1500; i++) {
+      oblique.step(idle, DT);
+      maxYawRate = Math.max(maxYawRate, Math.abs(oblique.angularVelocity.y));
+    }
+    expect(oblique.damage.wheels.every((w) => !w.punctured)).toBe(true);
+    expect(maxYawRate).toBeLessThan(0.65);
+    expect(oblique.position.y).toBeGreaterThan(ALPINE_A110.cgHeight + 0.05);
   });
 });

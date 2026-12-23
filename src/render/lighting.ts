@@ -616,7 +616,7 @@ export function configureSunLight(
   sun.shadow.camera.far = wide ? 480 : 90;
   sun.shadow.camera.updateProjectionMatrix();
   sun.shadow.bias = -0.00035;
-  sun.shadow.normalBias = wide ? 0.065 : 0.022;
+  sun.shadow.normalBias = wide ? Math.max(0.042, shadowReach * 0.00058) : 0.022;
 
   return { shadowRes, wide, sunDistance };
 }
@@ -758,10 +758,14 @@ export function setupLighting(
   const sunTurnInv = sunTurn.clone().invert();
   const sunTexel = (2 * shadowReach) / shadowRes;
   const camAhead = new THREE.Vector3();
+  const snapTarget = new THREE.Vector3();
   const prevShadowTarget = new THREE.Vector3(NaN, NaN, NaN);
   const prevShadowCarPos = new THREE.Vector3(NaN, NaN, NaN);
-  const prevShadowCarRot = new THREE.Quaternion(NaN, NaN, NaN, NaN);
+  const prevShadowCarRot = new THREE.Quaternion(0, 0, 0, 1);
+  let hasPrevCarRot = false;
   let shadowDirty = true;
+  let framesSinceShadow = 0;
+  let timeSinceShadow = 0;
 
   const getMode = (): AtmosphereMode => activeMode;
 
@@ -798,6 +802,8 @@ export function setupLighting(
       preset.sunScatterColor,
       preset.nightFactor,
     );
+    // Refresh shadow matrices & map cleanly on mode switch so no stale state lingers
+    shadowDirty = true;
   };
 
   const setHaze = (nextHaze: readonly [number, number], nextColor?: THREE.ColorRepresentation) => {
@@ -832,39 +838,68 @@ export function setupLighting(
       if (skyTime) skyTime.value = SHARED_TIME_UNIFORM.value;
     }
 
-    const middle = sun.target.position.copy(carPos);
-    if (wide) {
-      if (camera) {
-        camera.getWorldDirection(camAhead).setY(0);
-        if (camAhead.lengthSq() > 1e-8) {
-          camAhead.normalize();
-          middle.addScaledVector(camAhead, shadowReach * 0.55);
-        }
+    const middle = snapTarget.copy(carPos);
+    if (wide && camera) {
+      camera.getWorldDirection(camAhead).setY(0);
+      if (camAhead.lengthSq() > 1e-8) {
+        camAhead.normalize();
+        middle.addScaledVector(camAhead, shadowReach * 0.55);
       }
-      middle.applyQuaternion(sunTurnInv);
-      middle.set(
-        Math.round(middle.x / sunTexel) * sunTexel,
-        Math.round(middle.y / sunTexel) * sunTexel,
-        middle.z,
-      ).applyQuaternion(sunTurn);
     }
-    sun.position.copy(middle).addScaledVector(sunDirection, sunDistance);
+    // Snap all 3 light-space axes to world-space shadow texels to eliminate edge shimmer on every map
+    middle.applyQuaternion(sunTurnInv);
+    middle.set(
+      Math.round(middle.x / sunTexel) * sunTexel,
+      Math.round(middle.y / sunTexel) * sunTexel,
+      Math.round(middle.z / sunTexel) * sunTexel,
+    ).applyQuaternion(sunTurn);
+
     sky.position.copy(camera ? camera.position : carPos);
 
-    const rotChanged = carRot ? Math.abs(carRot.dot(prevShadowCarRot)) < 0.999999 : false;
+    framesSinceShadow++;
+    if (dt > 0) timeSinceShadow += dt;
+
+    const carMoveSq = carPos.distanceToSquared(prevShadowCarPos);
+    const targetMoveSq = middle.distanceToSquared(prevShadowTarget);
+    const rotDot = carRot && hasPrevCarRot ? Math.abs(carRot.dot(prevShadowCarRot)) : 1;
+
+    // Smart shadow-map cadence:
+    // - Immediate refresh on explicit dirty flag, dynamic crash/debris casters, >= 0.9 m travel,
+    //   sharp yaw rotation (~6.3 deg), or large camera look-ahead sweep.
+    // - When driving smoothly above 30 FPS (dt < 1/30), throttle to at most every 2nd moving frame (>= 0.25 m).
+    // - Slow-creep fallback (~4.5 Hz) keeps the car shadow smoothly anchored without 60 Hz idle re-renders.
+    const significantMove = carMoveSq >= 0.81; // 0.9 m²
+    const significantTurn = rotDot < 0.9985;
+    const cameraSweep = targetMoveSq >= (shadowReach * 0.12) * (shadowReach * 0.12);
+    const slightMotion = carMoveSq > 0.0016 || rotDot < 0.99985;
+    const highFpsCadence = dt > 0 && dt < 1 / 30 && framesSinceShadow >= 2 && (carMoveSq >= 0.0625 || rotDot < 0.9995);
+    const creepRefresh = slightMotion && timeSinceShadow >= 0.22;
+
     const moved =
       shadowDirty ||
-      middle.distanceToSquared(prevShadowTarget) > 1e-6 ||
-      carPos.distanceToSquared(prevShadowCarPos) > 2.5e-5 ||
-      rotChanged ||
-      dynamicCastersActive;
+      dynamicCastersActive ||
+      significantMove ||
+      significantTurn ||
+      cameraSweep ||
+      highFpsCadence ||
+      creepRefresh;
 
     if (moved) {
+      // Only move sun & shadow target when refreshing the shadow map so sun.shadow.matrix never drifts out of sync
+      sun.target.position.copy(middle);
+      sun.position.copy(middle).addScaledVector(sunDirection, sunDistance);
+      sun.target.updateMatrixWorld();
+      sun.updateMatrixWorld();
       if (!renderer.shadowMap.autoUpdate) renderer.shadowMap.needsUpdate = true;
       prevShadowTarget.copy(middle);
       prevShadowCarPos.copy(carPos);
-      if (carRot) prevShadowCarRot.copy(carRot);
+      if (carRot) {
+        prevShadowCarRot.copy(carRot);
+        hasPrevCarRot = true;
+      }
       shadowDirty = false;
+      framesSinceShadow = 0;
+      timeSinceShadow = 0;
     }
     return moved;
   };

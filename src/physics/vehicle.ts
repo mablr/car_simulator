@@ -465,15 +465,28 @@ export class Vehicle {
       const clearance = (hwy - g.height) * gny;
       const squash = axle.tire.radius - harm.sag - clearance;
       const sidewall = axle.tire.radius - axle.tire.rimRadius;
-      wheel.sinceEdge = squash > 0 && (g.kerb ? g.kerb.slope > STEEP : gny < EDGE) ? 0 : wheel.sinceEdge + dt;
+      const isKerbEdge = g.kerb ? g.kerb.slope > STEEP : gny < EDGE;
+      wheel.sinceEdge = squash > 0 && isKerbEdge ? 0 : wheel.sinceEdge + dt;
       // Worn through, or cut between a kerb and the rim
       if (tire.wear >= 1 || (!harm.punctured && squash > PINCH * sidewall && wheel.sinceEdge < 0.05 && this.kerbSpeed(hwx, hwz) > KERB_SPEED)) {
         harm.punctured = true;
       }
       if (harm.punctured) this.deflate(wheel, sidewall, dt);
+      // Pneumatic tyre enveloping on oblique minor kerb climbs: softens sudden horizontal kerb-lip snagging
+      // while keeping vertical climb, smooth hillside reactions, and head-on kerb impacts 100% faithful.
+      let kerbEnvelop = 1;
+      if (squash > 0 && isKerbEdge && ny > 0.84) {
+        const nhSq = nx * nx + nz * nz;
+        const vhSq = hvx * hvx + hvz * hvz;
+        if (nhSq > 1e-6 && vhSq > 1) {
+          const cosGlance = Math.abs(hvx * nx + hvz * nz) / Math.sqrt(nhSq * vhSq);
+          kerbEnvelop = 0.38 + 0.62 * smoothstep(0.15, 0.72, cosGlance);
+        }
+      }
       let load = 0;
       if (squash > 0) {
-        const rawLoad = axle.tire.verticalStiffness * squash - axle.tire.verticalDamping * (hvx * nx + hvy * ny + hvz * nz);
+        const vn = hvy * ny + (hvx * nx + hvz * nz) * kerbEnvelop;
+        const rawLoad = axle.tire.verticalStiffness * squash - axle.tire.verticalDamping * vn;
         if (rawLoad > 0) load = rawLoad;
       }
       wheel.load = load;
@@ -527,9 +540,9 @@ export class Vehicle {
       tire.stepPacked(pack);
       roadTorque[index] = pack[10];
 
-      const tfx = nx * load + fwdX * tire.fx + latX * tire.fy;
+      const tfx = nx * load * kerbEnvelop + fwdX * tire.fx + latX * tire.fy;
       const tfy = ny * load + fwdY * tire.fx + latY * tire.fy;
-      const tfz = nz * load + fwdZ * tire.fx + latZ * tire.fy;
+      const tfz = nz * load * kerbEnvelop + fwdZ * tire.fx + latZ * tire.fy;
 
       wheel.contact.x = px + ux * cx + vx * cy + wx * cz;
       wheel.contact.y = py + uy * cx + vy * cy + wy * cz;
@@ -593,7 +606,8 @@ export class Vehicle {
       this.wasAirborne = true;
     } else {
       if (this.wasAirborne) {
-        if (this.airborneTime > 0.12 && this.airPeakFallSpeed > 1.2) {
+        // Require real airtime (>= 0.18 s) and meaningful fall speed so minor kerb/road seams never fire false impacts
+        if (this.airborneTime >= 0.18 && this.airPeakFallSpeed > 1.5) {
           this.lastLandingImpact = this.airPeakFallSpeed;
         }
         this.wasAirborne = false;
@@ -1340,6 +1354,9 @@ export class Vehicle {
     this.brakeHeat[0] = this.brakeHeat[1] = this.brakeHeat[2] = this.brakeHeat[3] = 0;
     this.backfire = 0;
     this.bovPulse = 0;
+    this.airborneTime = 0;
+    this.wasAirborne = false;
+    this.airPeakFallSpeed = 0;
     this.lastLandingImpact = 0;
     this.boosting = false;
     this.wasBoosting = false;

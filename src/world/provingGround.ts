@@ -806,7 +806,7 @@ export class ProvingGround implements World {
     board.position.set(0, 1.6, 0);
     const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 1.3), post);
     pole.position.set(0, 0.65, 0);
-    board.castShadow = pole.castShadow = true;
+    board.castShadow = pole.castShadow = false;
     const group = new THREE.Group();
     group.add(board, pole);
     group.position.set(x, 0, z);
