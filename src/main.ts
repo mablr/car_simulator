@@ -175,6 +175,7 @@ function tick(dt: number) {
   if (car.crash.frameG > 2) {
     const strength = Math.min(car.crash.frameG / 35, 1);
     audio.impact(strength);
+    rig.crash(car.crash.frameG);
     if (strength > 0.15) debris.burst(car.crash.point, car.velocity, strength);
     shadowHold = 2.5;
   }
@@ -260,6 +261,7 @@ function frame(now: number) {
 
   tick(dt);
   model.update(driver.controls.brake);
+  model.sit(rig.view === 'cockpit', now / 1000);
   arrows.update(car);
   audio.update(car);
   rig.update(car, dt);

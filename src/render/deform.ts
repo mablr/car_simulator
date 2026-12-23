@@ -97,6 +97,11 @@ export class Deformer {
     this.skins.push({ geometry, rest, normals: (geometry.attributes.normal.array as Float32Array).slice(), nodes, weights, owners, index: geometry.index!.array.slice(), material: mesh.material as THREE.Material });
   }
 
+  /** Have the next update shape everything again */
+  touch() {
+    this.seen = -1;
+  }
+
   /** Returns true when the shape changed. */
   update() {
     if (this.seen === this.body.version) return false;

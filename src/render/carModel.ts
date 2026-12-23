@@ -5,6 +5,7 @@ import type { TireSpec } from '../physics/carSpec';
 import type { Vehicle } from '../physics/vehicle';
 import { smoothstep } from '../physics/util';
 import { Deformer } from './deform';
+import { Interior } from './interior';
 import { enhanceCarGlass, enhanceCarPaint } from './shaders';
 import { curve, loft, type Point, Projector, range, type View } from './surface';
 import { drawn, lettering } from './texture';
@@ -39,6 +40,13 @@ function tattered(whole: THREE.BufferGeometry, rim: number) {
   g.computeVertexNormals();
   return g;
 }
+
+/** Windows: the screens as seen from above, a side window from the side */
+const SCREEN: Point[] = [[0, 1.115], [0.4, 1.06], [0.66, 0.92], [0.735, 0.815], [0.68, 0.66], [0.575, 0.42], [0.5, 0.365], [0.25, 0.42], [0, 0.435], [-0.25, 0.42], [-0.5, 0.365], [-0.575, 0.42], [-0.68, 0.66], [-0.735, 0.815], [-0.66, 0.92], [-0.4, 1.06]];
+const REAR: Point[] = [[0, -0.7], [0.36, -0.69], [0.52, -0.71], [0.6, -0.86], [0.655, -1.03], [0.6, -1.13], [0.4, -1.24], [0, -1.29], [-0.4, -1.24], [-0.6, -1.13], [-0.655, -1.03], [-0.6, -0.86], [-0.52, -0.71], [-0.36, -0.69]];
+const SIDE: Point[] = [[0.79, 0.872], [0.3, 0.872], [-0.2, 0.882], [-0.55, 0.9], [-0.63, 0.94], [-0.56, 1.01], [-0.4, 1.068], [-0.1, 1.108], [0.15, 1.108], [0.35, 1.068], [0.58, 0.975]];
+/** Bodywork the driver sits inside of; from the driver's seat the interior takes its place */
+const encloses = (x: number, y: number, z: number) => y > 0.828 && Math.abs(x) < 0.8 && z < 1.04 - 0.34 * x * x && z > -1.32 + 0.35 * x * x;
 
 const BONNET = curve([[1.12, 0.72], [1.4, 0.66], [1.72, 0.52], [1.9, 0.3], [1.95, 0]]);
 const PANEL = Object.fromEntries(PANELS.map((p, i) => [p.name, i]));
@@ -84,7 +92,20 @@ function merged(meshes: THREE.Mesh[]) {
     }));
     const mesh = new THREE.Mesh(geometry, material);
     mesh.castShadow = castShadow;
-    mesh.userData.owners = Int8Array.from(group.flatMap((m) => [...owners(m)]));
+    // What surrounds the driver comes last in the list, so that it can be left out
+    const { array } = geometry.index!;
+    const { position } = geometry.attributes;
+    const owner = group.flatMap((m) => [...owners(m)]);
+    const inside = group.flatMap((m) => Array<boolean>(m.geometry.index!.count / 3).fill(!!m.userData.cabin));
+    const order = owner.map((_, t) => t);
+    const hidden = order.map((t) => {
+      const [x, y, z] = [0, 1, 2].map((c) => [0, 1, 2].reduce((sum, k) => sum + position.getComponent(array[t * 3 + k], c), 0) / 3);
+      return inside[t] || encloses(x, y, z);
+    });
+    order.sort((a, b) => +hidden[a] - +hidden[b]);
+    geometry.setIndex(order.flatMap((t) => [array[t * 3], array[t * 3 + 1], array[t * 3 + 2]]));
+    mesh.userData.owners = Int8Array.from(order, (t) => owner[t]);
+    mesh.userData.outside = hidden.filter((h) => !h).length * 3;
     return mesh;
   });
 }
@@ -103,6 +124,11 @@ export class CarModel {
   private readonly headlights: THREE.MeshStandardMaterial[];
   /** Windscreen, rear window, side windows, each with the point that decides when it shatters */
   private readonly windows: { material: THREE.MeshPhysicalMaterial; at: THREE.Vector3 }[];
+  private readonly skins: THREE.Mesh[] = [];
+  private readonly makeInterior: () => Interior;
+  private interior?: Interior;
+  private screenBroken = false;
+  private seated = false;
   private readonly reverseLights: THREE.MeshStandardMaterial;
   private readonly brakeBroken = [false, false];
   private readonly lampPt = new THREE.Vector3();
@@ -225,11 +251,20 @@ export class CarModel {
       const side = (t: number, inset = 0): Point => [x(base + h * t) - inset, base + h * t];
       return [side(0), side(0.25), side(0.5), side(0.68), side(0.78, 0.008), side(0.86, 0.028), side(0.92, 0.065), side(0.96, 0.13), [0.33, base + h * 0.985], [0.16, base + h * 0.997], [0, base + h]];
     };
-    const glasshouse = loft(range(-1.62, 1.12, 110), cabin, (x, z) => {
+    const wrap = (x: number, z: number) => {
       const k = Math.min(1, Math.abs(x) / 0.8);
       return -0.3 * k * k * smoothstep(0.15, 1.12, z) + 0.26 * k * k * smoothstep(-0.4, -1.62, z);
-    });
-    for (const geo of [skin, glasshouse]) add(geo, paint).userData.panel = 'skin';
+    };
+    const glasshouse = loft(range(-1.62, 1.12, 110), cabin, wrap);
+    for (const geo of [skin, glasshouse]) add(geo, paint).userData = { panel: 'skin', cabin: geo === glasshouse };
+    this.makeInterior = () => {
+      // A little inside the body, and with finer steps, as the eye is so close
+      const lining = (z: number) => cabin(z).flatMap(([x, y], i, all): Point[] => {
+        const [a, b] = all[i + 1] ?? [x, y];
+        return i === all.length - 1 ? [[x, y]] : [0, 1 / 3, 2 / 3].map((t): Point => [x + (a - x) * t, y + (b - y) * t]);
+      });
+      return new Interior(car, { glasshouse: loft(range(-1.62, 1.12, 200), lining, wrap), paint, screen: SCREEN, rear: REAR, side: SIDE });
+    };
 
     // --- Details laid onto the skins
     const views = new Map<View, Projector>();
@@ -256,8 +291,8 @@ export class CarModel {
     };
 
     const [screen, rearGlass, sideGlass] = this.windows.map((w) => w.material);
-    flat(cabinSide.get('top')!.patch([[0, 1.115], [0.4, 1.06], [0.66, 0.92], [0.735, 0.815], [0.68, 0.66], [0.575, 0.42], [0.5, 0.365], [0.25, 0.42], [0, 0.435], [-0.25, 0.42], [-0.5, 0.365], [-0.575, 0.42], [-0.68, 0.66], [-0.735, 0.815], [-0.66, 0.92], [-0.4, 1.06]], 0.004, { rings: 9, steps: 80 }), screen);
-    flat(cabinSide.get('top')!.patch([[0, -0.7], [0.36, -0.69], [0.52, -0.71], [0.6, -0.86], [0.655, -1.03], [0.6, -1.13], [0.4, -1.24], [0, -1.29], [-0.4, -1.24], [-0.6, -1.13], [-0.655, -1.03], [-0.6, -0.86], [-0.52, -0.71], [-0.36, -0.69]], 0.004, { rings: 9, steps: 80 }), rearGlass);
+    flat(cabinSide.get('top')!.patch(SCREEN, 0.004, { rings: 9, steps: 80 }), screen);
+    flat(cabinSide.get('top')!.patch(REAR, 0.004, { rings: 9, steps: 80 }), rearGlass);
     // Slats over the engine, at the foot of the rear window
     for (const z of [-1.33, -1.385, -1.44]) {
       flat(on('top').ribbon([[0.47, z + 0.09], [0.3, z + 0.03], [0, z], [-0.3, z + 0.03], [-0.47, z + 0.09]], 0.03, 0.007, true), gloss);
@@ -304,7 +339,7 @@ export class CarModel {
       flat(on('rear').patch(mirrorX([[0.42, 0.435], [0.55, 0.435], [0.54, 0.457], [0.43, 0.457]], s), 0.005, { round: false, rings: 2 }), this.reverseLights);
 
       // Flank: glass, door, handle, badges
-      flat(cabinSide.get(s > 0 ? 'left' : 'right')!.patch([[0.79, 0.872], [0.3, 0.872], [-0.2, 0.882], [-0.55, 0.9], [-0.63, 0.94], [-0.56, 1.01], [-0.4, 1.068], [-0.1, 1.108], [0.15, 1.108], [0.35, 1.068], [0.58, 0.975]], 0.004, { rings: 8, steps: 80 }), sideGlass);
+      flat(cabinSide.get(s > 0 ? 'left' : 'right')!.patch(SIDE, 0.004, { rings: 8, steps: 80 }), sideGlass);
       flat(flank.ribbon([[0.86, 0.83], [0.89, 0.6], [0.87, 0.23], [0.3, 0.2], [-0.24, 0.23], [-0.42, 0.5], [-0.42, 0.88]], 0.005, 0.0015, true), gap);
       flat(flank.patch([[-0.13, 0.675], [-0.33, 0.68], [-0.33, 0.71], [-0.13, 0.705]], 0.012, { rings: 2 }), paint);
       flat(flank.ribbon([[-0.12, 0.665], [-0.34, 0.67]], 0.006, 0.006), gap);
@@ -316,11 +351,13 @@ export class CarModel {
       flat(flank.ribbon([[0.9, 0.205], [0, 0.2], [-0.62, 0.205]], 0.05, 0.004), black);
 
       // Mirrors
-      const mirror = add(new THREE.SphereGeometry(1, 24, 16), paint, s * 0.905, 0.94, 0.6);
-      mirror.scale.set(0.088, 0.058, 0.075);
-      mirror.rotation.y = -s * 0.2;
-      const glass = add(new THREE.CircleGeometry(1, 24).rotateY(Math.PI), gloss, s * 0.905, 0.94, 0.532);
-      glass.scale.set(0.07, 0.045, 1);
+      const cut = 0.62 * Math.PI;
+      const mirror = add(new THREE.SphereGeometry(1, 24, 14, 0, Math.PI * 2, 0, cut).rotateX(Math.PI / 2), paint, s * 0.905, 0.94, 0.6);
+      const glass = add(new THREE.CircleGeometry(Math.sin(cut), 24).rotateY(Math.PI).translate(0, 0, Math.cos(cut)), gloss, s * 0.905, 0.94, 0.6);
+      for (const m of [mirror, glass]) {
+        m.scale.set(0.088, 0.058, 0.075);
+        m.rotation.y = -s * 0.2;
+      }
       const arm = add(new THREE.BoxGeometry(0.13, 0.022, 0.05), gloss, s * 0.83, 0.888, 0.62);
       arm.rotation.z = s * 0.35;
       for (const m of [mirror, glass, arm]) m.userData.panel = PANEL[s > 0 ? 'left mirror' : 'right mirror'];
@@ -332,9 +369,9 @@ export class CarModel {
     }
 
     // --- Underbody
-    for (const a of arches) add(new THREE.BoxGeometry(1.02, 0.46, 0.76, 6, 1, 6), black, 0, 0.47, a.z);
-    add(new THREE.BoxGeometry(1.06, 0.4, 3.5, 6, 1, 24), black, 0, 0.38, 0.12);
-    add(new THREE.BoxGeometry(1.6, 0.4, 1.56, 6, 1, 14), black, 0, 0.37, 0.15);
+    for (const a of arches) add(new THREE.BoxGeometry(1.02, 0.46, 0.76, 6, 1, 6), black, 0, 0.47, a.z).userData.cabin = true;
+    add(new THREE.BoxGeometry(1.06, 0.4, 3.5, 6, 1, 24), black, 0, 0.38, 0.12).userData.cabin = true;
+    add(new THREE.BoxGeometry(1.6, 0.4, 1.56, 6, 1, 14), black, 0, 0.37, 0.15).userData.cabin = true;
 
     // --- What shows once panels are gone: bumper beams, radiator, luggage tub, engine, door frames
     const metal = new THREE.MeshStandardMaterial({ color: 0x8b9096, metalness: 0.8, roughness: 0.45 });
@@ -355,6 +392,7 @@ export class CarModel {
       part.updateMatrix();
       shell.add(part);
       this.deformer.bind(part, part.userData.owners);
+      this.skins.push(part);
     }
     shell.matrixAutoUpdate = false;
     shell.updateMatrix();
@@ -422,6 +460,24 @@ export class CarModel {
     const caliper = mesh(new THREE.BoxGeometry(0.07, 0.15, 0.08), caliperMat, hub);
     caliper.position.set(side * 0.01, 0.02, -discR * 0.86);
     return rubber;
+  }
+
+  /** From the driver's seat: the interior instead of the roof and windows around it */
+  sit(inside: boolean, now: number) {
+    if (inside) {
+      if (!this.interior) {
+        const { group, frame } = (this.interior = this.makeInterior());
+        this.body.children[0].add(group);
+        this.deformer.bind(frame, new Int8Array(frame.geometry.index!.count / 3).fill(-1));
+        // Take on the dents so far
+        this.deformer.touch();
+      }
+      this.interior.update(now, this.screenBroken);
+    }
+    if (!this.interior || this.seated === inside) return;
+    this.seated = inside;
+    this.interior.group.visible = inside;
+    for (const { geometry, userData } of this.skins) geometry.setDrawRange(0, inside ? userData.outside : Infinity);
   }
 
   update(brake: number) {
@@ -511,6 +567,7 @@ export class CarModel {
       this.car.bodywork.offsetNear(this.windows[3].at, 0.6, this.lampOff).lengthSq(),
     );
     const threshSq = 0.035 * 0.035;
+    this.screenBroken = s0 > threshSq;
     for (let i = 0; i < 4; i++) {
       const { material } = this.windows[i];
       const strainSq = i === 0 ? s0 : i === 1 ? s1 : s2;

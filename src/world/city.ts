@@ -41,7 +41,40 @@ class Part {
   private color = new Uint8Array(this.size * 4);
   private idx = new Uint32Array(1024);
   private idxCount = 0;
-  constructor(readonly material: CityMaterial, readonly isHorizon = false) {}
+  constructor(readonly material: CityMaterial, readonly cx: number, readonly cz: number, readonly isHorizon = false) {}
+
+  get vertices() {
+    return this.count;
+  }
+
+  /** Several parts in one, so that they are drawn in one go */
+  static merge(parts: Part[], tinted: boolean) {
+    if (parts.length === 1) return parts[0].geometry(tinted);
+    const corners = parts.reduce((n, p) => n + p.count, 0);
+    const position = new Float32Array(corners * 3);
+    const normal = new Int8Array(corners * 4);
+    const uv = new Float32Array(corners * 2);
+    const color = new Uint8Array(tinted ? corners * 4 : 0);
+    const index = new (corners <= 65535 ? Uint16Array : Uint32Array)(parts.reduce((n, p) => n + p.idxCount, 0));
+    let [v, i] = [0, 0];
+    for (const p of parts) {
+      position.set(p.position.subarray(0, p.count * 3), v * 3);
+      normal.set(p.normal.subarray(0, p.count * 4), v * 4);
+      uv.set(p.uv.subarray(0, p.count * 2), v * 2);
+      if (tinted) color.set(p.color.subarray(0, p.count * 4), v * 4);
+      for (let k = 0; k < p.idxCount; k++) index[i++] = p.idx[k] + v;
+      v += p.count;
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(position, 3));
+    g.setAttribute('normal', new THREE.BufferAttribute(normal, 4, true));
+    g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    if (tinted) g.setAttribute('color', new THREE.BufferAttribute(color, 4, true));
+    g.setIndex(new THREE.BufferAttribute(index, 1));
+    g.computeBoundingBox();
+    g.computeBoundingSphere();
+    return g;
+  }
 
   /** Returns the corner's number */
   corner(x: number, y: number, z: number, nx: number, ny: number, nz: number, u: number, v: number, tint: THREE.Color, shade = 1, paint = 255) {
@@ -159,7 +192,7 @@ export class Mesher {
     const cz = Math.floor(z * inv);
     const key = horizon ? `h/${material}/${cx}/${cz}` : `${material}/${cx}/${cz}`;
     let p = this.parts.get(key);
-    if (!p) this.parts.set(key, (p = new Part(material, horizon)));
+    if (!p) this.parts.set(key, (p = new Part(material, cx, cz, horizon)));
     return p;
   }
 
@@ -393,10 +426,27 @@ export class Mesher {
   }
 
   /** The hills themselves, except where `hidden` holds all over a triangle */
-  hills(terrain: Terrain, hidden: (x: number, z: number) => boolean, hideBox?: [number, number, number, number]) {
+  hills(terrain: Terrain, hidden: (x: number, z: number) => boolean, hideBox?: [number, number, number, number], shore?: { bounds: CityMap['bounds']; horizon: Terrain }) {
     const { x0, z0, step, columns, h } = terrain;
-    const { tints, palette } = terrain.relief;
+    const { palette } = terrain.relief;
     const colors = palette.map((c) => new THREE.Color(c));
+    let { tints } = terrain.relief;
+    if (shore) {
+      // Between the edge of the map and the land around it, the sea is sea too
+      const { bounds, horizon } = shore;
+      const sea = horizon.relief.palette.findIndex((c) => isWater(new THREE.Color(c)));
+      if (sea >= 0) {
+        colors.push(new THREE.Color(horizon.relief.palette[sea]));
+        tints = tints.map((tint, k) => {
+          const x = x0 + (k % columns) * step, z = z0 + Math.floor(k / columns) * step;
+          const { r, b } = colors[tint];
+          if (h[k] > 0.5 || r - b > 0.14 || (x > bounds[0] + 3 && x < bounds[2] - 3 && z > bounds[1] + 3 && z < bounds[3] - 3)) return tint;
+          const i = Math.floor((x - horizon.x0) / horizon.step), j = Math.floor((z - horizon.z0) / horizon.step);
+          const near = [0, 1, horizon.columns, horizon.columns + 1].map((o) => horizon.relief.tints[j * horizon.columns + i + o]);
+          return near.some((t) => t !== undefined && isWater(new THREE.Color(horizon.relief.palette[t]))) ? colors.length - 1 : tint;
+        });
+      }
+    }
     const isHorizon = step >= 20;
     const corners = new Map<Part, Map<number, number>>();
     const hb0 = hideBox ? hideBox[0] : 0;
@@ -477,6 +527,38 @@ export class Mesher {
     });
   }
 
+  /** Carries the sea on from the edges of the land around until the haze hides it */
+  sea(terrain: Terrain, reach: number) {
+    const { x0, z0, step, columns, rows, h } = terrain;
+    const { tints, palette } = terrain.relief;
+    const colors = palette.map((c) => new THREE.Color(c));
+    const [x1, z1] = [x0 + (columns - 1) * step, z0 + (rows - 1) * step];
+    const wet = (i: number, j: number) => h[j * columns + i] < 0.5 && isWater(colors[tints[j * columns + i]]);
+    const lay = (a: number, b: number, c: number, d: number, i: number, j: number) => {
+      const part = this.part('field', (a + c) / 2, (b + d) / 2, true);
+      const k = j * columns + i;
+      const [p, q, r, s] = [[a, b], [a, d], [c, d], [c, b]].map(([x, z]) => part.corner(x, h[k], z, 0, 1, 0, x, -z, colors[tints[k]]));
+      part.tri(p, q, r);
+      part.tri(p, r, s);
+    };
+    // Along each edge, whole stretches of water at a time
+    const along = (n: number, at: (k: number) => [i: number, j: number], strip: (from: number, to: number, i: number, j: number) => void) => {
+      for (let k = 0; k < n; k++) {
+        const from = k;
+        while (k < n && wet(...at(k))) k++;
+        if (k - from > 1) strip(from * step, (k - 1) * step, ...at(from));
+      }
+    };
+    along(rows, (k) => [0, k], (a, b, i, j) => lay(x0 - reach, z0 + a, x0, z0 + b, i, j));
+    along(rows, (k) => [columns - 1, k], (a, b, i, j) => lay(x1, z0 + a, x1 + reach, z0 + b, i, j));
+    along(columns, (k) => [k, 0], (a, b, i, j) => lay(x0 + a, z0 - reach, x0 + b, z0, i, j));
+    along(columns, (k) => [k, rows - 1], (a, b, i, j) => lay(x0 + a, z1, x0 + b, z1 + reach, i, j));
+    if (wet(0, 0)) lay(x0 - reach, z0 - reach, x0, z0, 0, 0);
+    if (wet(columns - 1, 0)) lay(x1, z0 - reach, x1 + reach, z0, columns - 1, 0);
+    if (wet(0, rows - 1)) lay(x0 - reach, z1, x0, z1 + reach, 0, rows - 1);
+    if (wet(columns - 1, rows - 1)) lay(x1, z1, x1 + reach, z1 + reach, columns - 1, rows - 1);
+  }
+
   /** Upright box standing on y0. `w` runs along `heading`'s right, `d` along `heading`. */
   box(material: CityMaterial, x: number, y0: number, z: number, w: number, h: number, d: number, heading: number, tint: THREE.Color) {
     const s = Math.sin(heading), c = Math.cos(heading);
@@ -490,29 +572,74 @@ export class Mesher {
     this.quad(material, [at(-1, y1, 1), at(1, y1, 1), at(1, y1, -1), at(-1, y1, -1)], [0, 0, w, 0, w, d, 0, d], tint);
   }
 
-  build(materials: Materials, group: THREE.Group, shadowBounds?: [number, number, number, number]) {
+  /** `casters` collects what throws shadows */
+  build(materials: Materials, group: THREE.Group, shadowBounds: CityMap['bounds'] = [-1e9, -1e9, 1e9, 1e9], casters: Caster[] = []) {
+    const kinds = new Map<string, Part[]>();
     for (const p of this.parts.values()) {
-      const mat = materials(p.material);
-      const geo = p.geometry(mat.vertexColors);
-      const mesh = new THREE.Mesh(geo, mat);
-      let recv = true;
-      if (p.isHorizon && shadowBounds && geo.boundingBox) {
-        const bb = geo.boundingBox;
-        // Outside directional shadow reach around the driveable bounds -> skip shadow PCF lookups
+      if (!p.vertices) continue;
+      const key = `${p.isHorizon}/${p.material}`;
+      kinds.set(key, [...(kinds.get(key) ?? []), p]);
+    }
+    for (const parts of kinds.values()) {
+      const { material, isHorizon } = parts[0];
+      const mat = materials(material);
+      const casts = !isHorizon && !FLAT_MATERIALS.has(material) && material !== 'rail';
+      for (const square of gather(parts, isHorizon ? 16000 : casts ? 6000 : 13500)) {
+        const geo = Part.merge(square, mat.vertexColors);
+        const mesh = new THREE.Mesh(geo, mat);
+        const box = spread(geo.boundingBox!);
         const pad = 160;
-        if (bb.max.x < shadowBounds[0] - pad || bb.min.x > shadowBounds[2] + pad || bb.max.z < shadowBounds[1] - pad || bb.min.z > shadowBounds[3] + pad) {
-          recv = false;
-        }
+        // The far hills lie beyond the reach of shadows
+        mesh.receiveShadow = !(isHorizon && (box.x1 < shadowBounds[0] - pad || box.x0 > shadowBounds[2] + pad || box.z1 < shadowBounds[1] - pad || box.z0 > shadowBounds[3] + pad));
+        mesh.castShadow = casts;
+        mesh.matrixAutoUpdate = false;
+        mesh.updateMatrix();
+        group.add(mesh);
+        if (casts) casters.push({ ...box, mesh });
       }
-      mesh.receiveShadow = recv;
-      mesh.castShadow = !p.isHorizon && !FLAT_MATERIALS.has(p.material) && p.material !== 'rail';
-      mesh.frustumCulled = true;
-      mesh.matrixAutoUpdate = false;
-      mesh.updateMatrix();
-      group.add(mesh);
     }
     this.parts.clear();
   }
+}
+
+const isWater = ({ r, g, b }: THREE.Color) => b - Math.max(r, g * 0.85) > 0.04;
+
+/** Ground covered by something, and how far a spot is from it */
+interface Extent { x0: number; x1: number; z0: number; z1: number }
+interface Caster extends Extent { mesh: THREE.Mesh }
+const spread = (b: THREE.Box3): Extent => ({ x0: b.min.x, x1: b.max.x, z0: b.min.z, z1: b.max.z });
+const extentOf = (at: { x: number; z: number }[], margin: number): Extent => ({
+  x0: at.reduce((v, p) => Math.min(v, p.x), Infinity) - margin, x1: at.reduce((v, p) => Math.max(v, p.x), -Infinity) + margin,
+  z0: at.reduce((v, p) => Math.min(v, p.z), Infinity) - margin, z1: at.reduce((v, p) => Math.max(v, p.z), -Infinity) + margin,
+});
+function distanceSq(px: number, pz: number, e: Extent) {
+  const dx = px < e.x0 ? e.x0 - px : px > e.x1 ? px - e.x1 : 0;
+  const dz = pz < e.z0 ? e.z0 - pz : pz > e.z1 ? pz - e.z1 : 0;
+  return dx * dx + dz * dz;
+}
+
+/** Join neighbouring squares, two by two, as long as they stay small enough to be worth skipping out of view */
+function gather(parts: Part[], most: number): Part[][] {
+  const left = Math.min(...parts.map((p) => p.cx));
+  const low = Math.min(...parts.map((p) => p.cz));
+  let squares = parts.map((p) => ({ x: p.cx - left, z: p.cz - low, vertices: p.vertices, parts: [p] }));
+  for (let round = 0; round < 3; round++) {
+    const next = new Map<string, typeof squares>();
+    for (const s of squares.sort((a, b) => a.vertices - b.vertices)) {
+      s.x >>= 1;
+      s.z >>= 1;
+      const key = `${s.x}/${s.z}`;
+      const there = next.get(key) ?? [];
+      next.set(key, there);
+      const last = there[there.length - 1];
+      if (last && last.vertices + s.vertices <= most) {
+        last.vertices += s.vertices;
+        last.parts.push(...s.parts);
+      } else there.push(s);
+    }
+    squares = [...next.values()].flat();
+  }
+  return squares.map((s) => s.parts);
 }
 
 const WHITE = new THREE.Color(1, 1, 1);
@@ -657,7 +784,7 @@ function addBuilding(m: Mesher, b: Building & { s: CityStyle }, detailed: boolea
   }
 }
 
-function addBridge(b: Bridge, water: number, material: THREE.Material, group: THREE.Group) {
+function bridgeShape(b: Bridge, water: number) {
   const length = Math.hypot(b.b[0] - b.a[0], b.b[1] - b.a[1]);
   const top = (t: number) => b.rise * Math.sin(Math.PI * t) ** 2 - 0.12;
   const bottom = water - 1;
@@ -684,26 +811,25 @@ function addBridge(b: Bridge, water: number, material: THREE.Material, group: TH
   g.applyMatrix4(new THREE.Matrix4().makeBasis(dir, UP, side).setPosition(b.a[0] - (side.x * b.width) / 2, 0, b.a[1] - (side.z * b.width) / 2));
   const color = [...QUAY.toArray().map((v) => Math.round(v * 255)), 255];
   g.setAttribute('color', new THREE.BufferAttribute(new Uint8Array(g.attributes.position.count * 4).map((_, i) => color[i % 4]), 4, true));
-  g.computeBoundingBox();
-  g.computeBoundingSphere();
-  const mesh = new THREE.Mesh(g, material);
-  mesh.receiveShadow = mesh.castShadow = true;
-  mesh.matrixAutoUpdate = false;
-  mesh.updateMatrix();
-  group.add(mesh);
+  return g;
 }
 
 /** Upward part of a normal below which a slope is a wall */
 const WALL = 0.62;
 const ROCK = new THREE.Color(0xc4b49a);
 
-/** Side of the squares trees are drawn in, m (160 m cuts draw calls 3x vs 90 m while keeping tight culling) */
+/** Side of the squares trees are drawn in, m */
 const GROVE = 160;
 const INV_GROVE = 1 / GROVE;
-/** Distance from grove centre within which trees use full 64-card crowns + shadows (> 110 m shadowReach + 113 m half-diag) */
-const GROVE_NEAR_SQ = 230 * 230;
-/** Distance beyond which thin tree trunks are sub-pixel and hidden */
-const GROVE_TRUNK_SQ = 380 * 380;
+/** Within this distance trees have all their leaves and throw shadows; shadows reach 170 m ahead at most */
+const GROVE_NEAR_SQ = 175 * 175;
+/** Beyond this a trunk is thinner than a pixel */
+const GROVE_TRUNK_SQ = 300 * 300;
+const CAR_NEAR_SQ = 560 * 560;
+/** The furthest a building can stand and still throw its shadow into the shaded area: 170 m, and the length of a high-rise's shadow */
+const CAST_SQ = 290 * 290;
+/** Things further away than this cannot have been hit */
+const HIT_SQ = 90 * 90;
 
 /** Leaf cards spread through a ball of radius 1, lit as if it were solid */
 function crown(cards: number, scale: number) {
@@ -819,25 +945,19 @@ interface Fallen {
   slid: THREE.Vector3;
 }
 
-interface Grove {
-  x: number;
-  z: number;
+interface Grove extends Extent {
   trunk: THREE.InstancedMesh;
   near: THREE.InstancedMesh;
   far?: THREE.InstancedMesh;
 }
 
-interface PropChunk {
-  x: number;
-  z: number;
+interface PropChunk extends Extent {
   maxDistSq: number;
   meshes: THREE.InstancedMesh[];
   fragile: Fallen[];
 }
 
-interface CarChunk {
-  x: number;
-  z: number;
+interface CarChunk extends Extent {
   meshes: THREE.InstancedMesh[];
   cars: { obstacle: Obstacle; index: number }[];
   awakened: boolean;
@@ -979,6 +1099,9 @@ export class City implements World {
   private readonly water?: THREE.MeshStandardMaterial;
   /** Trees by map square: near ones have all their leaves + shadows */
   private readonly groves: Grove[] = [];
+  private readonly casters: Caster[] = [];
+  /** Where the car was when distances were last looked at */
+  private readonly sorted = new THREE.Vector2(Infinity, Infinity);
   private readonly propChunks: PropChunk[] = [];
   private readonly fragile: Fallen[] = [];
   private readonly falling = new Set<Fallen>();
@@ -1018,16 +1141,16 @@ export class City implements World {
     this.westFront(m);
     for (const line of map.hedge) this.hedge(m, line);
     this.markings(m);
-    m.build(materials, this.group, map.bounds);
-    for (const b of map.bridges) addBridge(b, map.level.water, materials('stone'), this.group);
+    m.build(materials, this.group, map.bounds, this.casters);
+    this.bridges(materials('stone'));
 
     if (!map.relief) {
       this.water = materials('water');
-      const riverGeo = new THREE.PlaneGeometry(3400, 3400).rotateX(-Math.PI / 2).translate(0, map.level.water, 0);
+      const riverGeo = new THREE.PlaneGeometry(6800, 6800).rotateX(-Math.PI / 2).translate(0, map.level.water, 0);
       riverGeo.computeBoundingBox();
       riverGeo.computeBoundingSphere();
       const river = new THREE.Mesh(riverGeo, this.water);
-      this.water.normalMap!.repeat.set(180, 180);
+      this.water.normalMap!.repeat.set(360, 360);
       river.receiveShadow = true;
       river.matrixAutoUpdate = false;
       river.updateMatrix();
@@ -1050,8 +1173,11 @@ export class City implements World {
     const { terrain, horizon } = ground;
     if (terrain) {
       // Leave out what streets hide
-      m.hills(terrain, (x, z) => ground.paved(x, z));
-      if (horizon) m.hills(horizon, (x, z) => terrain.covers(x, z), [terrain.x0, terrain.z0, terrain.x1, terrain.z1]);
+      m.hills(terrain, (x, z) => ground.paved(x, z), undefined, horizon && { bounds: map.bounds, horizon });
+      if (horizon) {
+        m.hills(horizon, (x, z) => terrain.covers(x, z), [terrain.x0, terrain.z0, terrain.x1, terrain.z1]);
+        m.sea(horizon, 4000);
+      }
     }
     const levels: Partial<Record<CityMap['surfaces'][number]['k'], number>> = { asphalt: 0, sett: 0, base: -0.06, backdrop: 0.05, lower: map.level.lowerQuay };
     for (const s of map.surfaces) {
@@ -1070,6 +1196,27 @@ export class City implements World {
           m.quad('kerb', [[c[0], yc - KERB, c[1]], [a[0], ya - KERB, a[1]], [a[0], ya, a[1]], [c[0], yc, c[1]]], [0, 0, l, 0, l, KERB, 0, KERB], WHITE);
         });
       }
+    }
+  }
+
+  /** All bridges of a square kilometre in one */
+  private bridges(stone: THREE.Material) {
+    const squares = new Map<string, THREE.BufferGeometry[]>();
+    for (const b of this.map.bridges) {
+      const key = `${Math.floor(b.a[0] / 640)}/${Math.floor(b.a[1] / 640)}`;
+      squares.set(key, [...(squares.get(key) ?? []), bridgeShape(b, this.map.level.water)]);
+    }
+    for (const list of squares.values()) {
+      const g = mergeGeometries(list)!;
+      for (const part of list) part.dispose();
+      g.computeBoundingBox();
+      g.computeBoundingSphere();
+      const mesh = new THREE.Mesh(g, stone);
+      mesh.receiveShadow = mesh.castShadow = true;
+      mesh.matrixAutoUpdate = false;
+      mesh.updateMatrix();
+      this.group.add(mesh);
+      this.casters.push({ ...spread(g.boundingBox!), mesh });
     }
   }
 
@@ -1396,8 +1543,7 @@ export class City implements World {
         this.group.add(far);
       }
       this.groves.push({
-        x: (Math.floor(list[0].x * INV_GROVE) + 0.5) * GROVE,
-        z: (Math.floor(list[0].z * INV_GROVE) + 0.5) * GROVE,
+        ...extentOf(list, 6),
         trunk,
         near,
         far,
@@ -1456,9 +1602,7 @@ export class City implements World {
           finalizeInstanced(mesh, 4);
           this.group.add(mesh);
         }
-        const cx = (Math.floor(list[0][0] * INV_PROP_CHUNK) + 0.5) * PROP_CHUNK;
-        const cz = (Math.floor(list[0][1] * INV_PROP_CHUNK) + 0.5) * PROP_CHUNK;
-        this.propChunks.push({ x: cx, z: cz, maxDistSq, meshes, fragile: chunkFragile });
+        this.propChunks.push({ ...extentOf(list.map(([x, z]) => ({ x, z })), 2), maxDistSq, meshes, fragile: chunkFragile });
       }
     };
     const post = (radius: number, height: number, breakForce: number) => (x: number, y: number, z: number) =>
@@ -1535,8 +1679,8 @@ export class City implements World {
 
     const parts: [THREE.BufferGeometry, THREE.Material, boolean][] = [
       [shape.paint, paint, true],
-      [shape.glass, glassMat, true],
-      [shape.trim, trimMat, true],
+      [shape.glass, glassMat, false],
+      [shape.trim, trimMat, false],
     ];
     const colors = [0xe9e9e6, 0x2a2c2f, 0x8c9196, 0x55595e, 0x27364f, 0x7a1f1f, 0xb9bcbe, 0x1c1d1f];
     const col = new THREE.Color();
@@ -1575,9 +1719,7 @@ export class City implements World {
         finalizeInstanced(mesh);
         this.group.add(mesh);
       }
-      const cx = (Math.floor(list[0].x * INV_PROP_CHUNK) + 0.5) * PROP_CHUNK;
-      const cz = (Math.floor(list[0].z * INV_PROP_CHUNK) + 0.5) * PROP_CHUNK;
-      this.carChunks.push({ x: cx, z: cz, meshes, cars: chunkCars, awakened: false });
+      this.carChunks.push({ ...extentOf(list, 2.5), meshes, cars: chunkCars, awakened: false });
     }
   }
 
@@ -1599,10 +1741,11 @@ export class City implements World {
   }
 
   private updateLOD(px: number, pz: number) {
+    this.sorted.set(px, pz);
+    for (const c of this.casters) c.mesh.castShadow = distanceSq(px, pz, c) < CAST_SQ;
     for (let i = 0; i < this.groves.length; i++) {
       const g = this.groves[i];
-      const dx = g.x - px, dz = g.z - pz;
-      const d2 = dx * dx + dz * dz;
+      const d2 = distanceSq(px, pz, g);
       if (g.far) {
         const isNear = d2 < GROVE_NEAR_SQ;
         g.near.visible = isNear;
@@ -1610,21 +1753,22 @@ export class City implements World {
         g.trunk.visible = d2 < GROVE_TRUNK_SQ;
         g.trunk.castShadow = isNear;
       } else {
+        g.near.castShadow = g.trunk.castShadow = d2 < GROVE_NEAR_SQ;
         g.trunk.visible = d2 < GROVE_TRUNK_SQ;
       }
     }
     for (let i = 0; i < this.propChunks.length; i++) {
       const ch = this.propChunks[i];
-      const dx = ch.x - px, dz = ch.z - pz;
-      const vis = dx * dx + dz * dz < ch.maxDistSq;
+      const vis = distanceSq(px, pz, ch) < ch.maxDistSq;
       for (let mi = 0; mi < ch.meshes.length; mi++) ch.meshes[mi].visible = vis;
     }
-    const carMaxSq = 720 * 720;
     for (let i = 0; i < this.carChunks.length; i++) {
       const ch = this.carChunks[i];
-      const dx = ch.x - px, dz = ch.z - pz;
-      const vis = ch.awakened || dx * dx + dz * dz < carMaxSq;
+      const d2 = distanceSq(px, pz, ch);
+      const vis = ch.awakened || d2 < CAR_NEAR_SQ;
       for (let mi = 0; mi < ch.meshes.length; mi++) ch.meshes[mi].visible = vis;
+      // The body's shadow holds those of the glass and the wheels
+      ch.meshes[0].castShadow = ch.awakened || d2 < GROVE_NEAR_SQ;
     }
   }
 
@@ -1635,13 +1779,12 @@ export class City implements World {
       drift.y = (drift.y + dt * 0.02) % 1;
     }
     const px = carPos.x, pz = carPos.z;
-    this.updateLOD(px, pz);
+    // Two metres change nothing
+    if ((px - this.sorted.x) ** 2 + (pz - this.sorted.y) ** 2 > 4) this.updateLOD(px, pz);
 
-    const checkDistSq = 360 * 360;
     for (let ci = 0; ci < this.carChunks.length; ci++) {
       const ch = this.carChunks[ci];
-      const dx = ch.x - px, dz = ch.z - pz;
-      if (!ch.awakened && dx * dx + dz * dz > checkDistSq) continue;
+      if (!ch.awakened && distanceSq(px, pz, ch) > HIT_SQ) continue;
       const cars = ch.cars;
       for (let i = 0; i < cars.length; i++) {
         const { obstacle, index } = cars[i];
@@ -1656,8 +1799,7 @@ export class City implements World {
 
     for (let ci = 0; ci < this.propChunks.length; ci++) {
       const ch = this.propChunks[ci];
-      const dx = ch.x - px, dz = ch.z - pz;
-      if (dx * dx + dz * dz > checkDistSq) continue;
+      if (distanceSq(px, pz, ch) > HIT_SQ) continue;
       const list = ch.fragile;
       for (let i = 0; i < list.length; i++) {
         const f = list[i];

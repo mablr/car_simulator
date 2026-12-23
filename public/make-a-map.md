@@ -10,7 +10,7 @@ You need internet access and a way to run code. If you have neither, say so inst
 
 ## How to go about it
 
-1. **Choose the area.** 1 to 2 km across is a good size; the most is 9 km². Put the middle where driving is interesting. Find the coordinates with a geocoder.
+1. **Choose the area.** 1.5 to 4 km² is a good size; the most is 9 km², but above 4 km² the ground is modelled more coarsely. Put the middle where driving is interesting and varied: avenues, a waterfront, hills. Find the coordinates with a geocoder.
 2. **Download the data.** OpenStreetMap has streets, buildings, water, woods and trees nearly everywhere, through the Overpass API (`https://overpass-api.de/api/interpreter`). One query for the whole area is enough:
 
    ```
@@ -20,9 +20,11 @@ You need internet access and a way to run code. If you have neither, say so inst
    out body;>;out skel qt;
    ```
 
-   Save the answer to a file and work from that. Send a plain User-Agent such as `map-import/1.0`. The answer must start with `{`; if it does not, the server is busy: wait a minute and try again.
-3. **Get the relief**, unless the place is truly flat. Hills make the map. Use the finest free elevation data for the country (national surveys often have 1 to 5 m, such as IGN's in France, USGS 3DEP in the United States or the Environment Agency's in England), or worldwide the Terrarium tiles at `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png` (zoom 13 or 14, height = R × 256 + G + B / 256 − 32768). Use bare ground heights, not a surface model with houses and trees in it.
-4. **Look for better building data.** Many countries publish building heights, such as BD TOPO in France. If a source gives the height of the eaves, add the roof. Otherwise use `height` and `building:levels` from OpenStreetMap, and leave the height out where nothing is known: the game picks a likely one.
+   Then ask once more for the land around, 4 km beyond the area on each side, with only what is seen from afar: `natural` (coastline, water, wood, beach, bare_rock), `landuse=forest` and large `waterway=riverbank`.
+
+   Save the answers to files and work from those. Send a plain User-Agent such as `map-import/1.0`. An answer must start with `{`; if it does not, the server is busy: wait a minute and try again.
+3. **Get the relief**, unless the place is truly flat. Hills make the map. Use the finest free elevation data for the country (national surveys often have 1 to 5 m, such as IGN's in France, USGS 3DEP in the United States or the Environment Agency's in England), or worldwide the Terrarium tiles at `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png` (zoom 13 or 14, height = R × 256 + G + B / 256 − 32768). Use bare ground heights (a DTM), never a surface model (DSM) with houses and trees in it: streets would run over the roofs. The worldwide tiles can have pits along coasts: set the sea to 0.
+4. **Look for better building data.** Many countries and cities publish building heights, such as BD TOPO in France, or 3D and lidar data on a city's own map server. If a source gives the height of the eaves, add the roof. Otherwise use `height` and `building:levels` from OpenStreetMap, and leave the height out where nothing is known: the game picks a likely one.
 5. **Look at the place.** Read about it or look at photos to learn the usual wall colours, roof material and street surfaces, and set them. Do not copy images into the file.
 6. **Write a script** that turns the data into the file, so that you can fix something and run it again.
 7. **Check it** as described at the end, then hand over the file.
@@ -115,6 +117,8 @@ Churches get arched windows but no steeple. Give a tower as a building of its ow
 
 From OpenStreetMap: `forest` is `wood`; `orchard`, `vineyard` and `scrub` are `meadow`; `cemetery`, `pitch` and `garden` are `grass`. Leave out `residential`, `commercial` and the like.
 
+Water, woods, rock, sand and fields also colour the land around, up to 4 km beyond the area: give them there too, roughly drawn. On a coast, make the sea a closed `water` outline from the `natural=coastline` ways: in OpenStreetMap the land lies on their left and the sea on their right.
+
 ### `barriers`
 
 `{ "kind", "line", "height" }` with `wall`, `hedge` or `fence`. Height is optional. Town walls and retaining walls are a `wall`; for a retaining wall give only what stands above the upper side, about 1 m. The game goes on inventing garden walls and hedges elsewhere, unless `extras` is `false`.
@@ -126,10 +130,20 @@ From OpenStreetMap: `forest` is `wood`; `orchard`, `vineyard` and `scrub` are `m
 ```
 
 - A grid of heights in metres above sea level: row by row from north to south, each row from west to east. The first height is the north-west corner of `area`, the last one the south-east corner. `heights` holds exactly `columns` × `rows` numbers.
-- `relief` must cover the map's whole `area`. Aim for a point every 3 to 10 m, up to about 500,000 points, rounded to 0.1 m.
-- `horizon` is a second grid of the same form for the land around, seen from afar: 3 km beyond the map on each side, a point every 40 to 100 m.
+- `relief` must cover the map's whole `area`, better 80 to 100 m more on each side. Aim for a point every 3 to 10 m, up to about 500,000 points, rounded to 0.1 m.
+- `horizon` is a second grid of the same form for the land around, seen from afar: 4 km beyond the map on each side, a point every 40 to 80 m.
 - The outer points lie exactly on the edges of `area`. Map servers usually return the middle of pixels instead: ask for a box half a pixel wider on each side.
 - Fill gaps in the data. If it comes in steps or whole metres, smooth it.
+
+### `backdrop`
+
+Buildings in the distance, outside `area`, up to 4 km away: plain boxes that cannot be driven to, so that the town does not end at the edge of the map. Up to about 5,000 are drawn cheaply.
+
+```json
+"backdrop": [{ "at": [4.09, 45.02], "w": 18, "d": 12, "h": 15, "yaw": 35, "color": "#d8cdb8", "roof": "#8f4d32" }]
+```
+
+`at` is the middle, `w`, `d` and `h` are width, depth and height, `yaw` is the heading. Only `at`, `w`, `d` and `h` are required. The box is placed on the ground by the game. Take them from the outlines of the real buildings there.
 
 ## Mistakes that spoil a map
 
@@ -137,6 +151,9 @@ From OpenStreetMap: `forest` is `wood`; `orchard`, `vineyard` and `scrub` are `m
 - **Swapped coordinates.** Longitude comes first.
 - **Relief upside down.** The first row is the northern one. Compare the height at a hill and at a river with what you know.
 - **Streets that do not meet.** Do not simplify or cut lines apart from each other.
+- **Modern blocks with old roofs.** With `"look": "city"` a building without a roof shape gets a mansard, as in Paris. Set `"roof": { "shape": "flat" }` on modern ones.
+- **Floating roofs.** `base` adds no columns underneath: use it for real passages over streets, not for a kiosk.
+- **Streams across a beach or a street.** Leave out drains, culverts and streams that run dry.
 - **Houses standing on streets.** A street under a building ends up blocked. Leave that part of the building out or give it a `base` of 3.5 or more.
 - **An empty map.** Compare the number of buildings and streets with what you expect of the place.
 - **All houses alike.** Set colours and roof materials that fit the region.

@@ -75,3 +75,37 @@ describe('chase camera', () => {
     expect(rig.camera.position.z).toBeGreaterThan(-3.5);
   });
 });
+
+describe('crash jolt', () => {
+  it('shakes the picture in a crash, not over bumps, and then settles', () => {
+    const { car, rig, run } = setup();
+    run(1);
+    const still = rig.camera.position.clone();
+    rig.crash(3);
+    run(0.1);
+    expect(rig.camera.position.distanceTo(still)).toBeLessThan(0.001);
+    rig.crash(25);
+    let most = 0;
+    for (let i = 0; i < 12; i++) {
+      rig.update(car, DT);
+      most = Math.max(most, rig.camera.position.distanceTo(still));
+    }
+    expect(most).toBeGreaterThan(0.02);
+    expect(most).toBeLessThan(0.4);
+    run(1);
+    expect(rig.camera.position.distanceTo(still)).toBeLessThan(0.001);
+  });
+});
+
+describe('cockpit', () => {
+  it('puts the eyes behind the windscreen, on the left, looking ahead', () => {
+    const { car, rig, run } = setup();
+    rig.show('cockpit');
+    run(1);
+    const eye = rig.camera.position.clone().sub(car.position).applyQuaternion(car.orientation.clone().invert());
+    expect(eye.x).toBeCloseTo(0.36, 1);
+    expect(eye.y + car.spec.cgHeight).toBeCloseTo(1.075, 2);
+    const ahead = rig.camera.getWorldDirection(eye).applyQuaternion(car.orientation.clone().invert());
+    expect(ahead.z).toBeGreaterThan(0.95);
+  });
+});

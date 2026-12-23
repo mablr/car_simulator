@@ -2,8 +2,9 @@ import * as THREE from 'three';
 import { createGroundSample } from '../physics/ground';
 import type { Obstacle } from '../physics/obstacles';
 import type { Vehicle } from '../physics/vehicle';
+import { EYE } from './interior';
 
-export const VIEWS = { chase: 'Behind', hood: 'Bonnet', wheel: 'Front wheel' } as const;
+export const VIEWS = { chase: 'Behind', cockpit: 'Cockpit', hood: 'Bonnet', wheel: 'Front wheel' } as const;
 export type View = keyof typeof VIEWS;
 const VIEW_LIST = Object.keys(VIEWS) as View[];
 
@@ -31,6 +32,11 @@ export class CameraRig {
   private height = 0;
   private lag = 0;
   private distance = 5.5;
+  /** How hard a crash still shakes the picture, and the time in that shake */
+  private jolt = 0;
+  private joltTime = 0;
+  /** The driver's head gives way to the forces, and looks into bends */
+  private readonly head = { x: 0, z: 0, turn: 0 };
 
   // Reusable scratch objects (zero per-frame allocations)
   private readonly fwd = new THREE.Vector3();
@@ -122,7 +128,7 @@ export class CameraRig {
   snap(car: Vehicle) {
     const f = this.fwd.set(0, 0, 1).applyQuaternion(car.orientation);
     this.heading = Math.atan2(f.x, f.z);
-    this.turnRate = this.lag = 0;
+    this.turnRate = this.lag = this.jolt = 0;
     this.height = car.position.y;
     this.distance = 5.5;
     this.look.yaw = this.look.pitch = 0;
@@ -185,6 +191,24 @@ export class CameraRig {
     return wanted;
   }
 
+  /** A crash jolts the camera, from a hard knock at 4 g to a wall at full speed */
+  crash(g: number) {
+    if (g > 4) this.jolt = Math.max(this.jolt, THREE.MathUtils.clamp(g / 30, 0.25, 1.2));
+  }
+
+  /** Dies away within half a second */
+  private shake(dt: number) {
+    if (!this.jolt || !(dt > 0)) return;
+    this.joltTime += dt * 44;
+    const t = this.joltTime;
+    const amount = this.jolt ** 2 * (this.view === 'chase' ? 1 : 0.45);
+    const cam = this.camera;
+    cam.translateX((Math.sin(t * 1.13) * 0.65 + Math.sin(t * 2.71 + 1.1) * 0.35) * 0.13 * amount);
+    cam.translateY((Math.sin(t * 1.47 + 2.3) * 0.6 + Math.cos(t * 3.17) * 0.4) * 0.1 * amount);
+    cam.rotateZ(Math.sin(t * 1.83 + 0.7) * 0.014 * amount);
+    this.jolt = Math.max(0, this.jolt - dt * 2.6);
+  }
+
   private toWorld(car: Vehicle, x: number, y: number, z: number, out: THREE.Vector3) {
     return out.set(x, y, z).applyQuaternion(car.orientation).add(car.position);
   }
@@ -198,7 +222,21 @@ export class CameraRig {
     this.settleLook(car, dt);
     this.follow(car, dt);
 
-    if (this.view === 'hood') {
+    if (this.view === 'cockpit') {
+      const { clamp, smoothstep } = THREE.MathUtils;
+      const { head } = this;
+      const settle = 1 - Math.exp(-7 * dt);
+      head.x += (clamp(-car.acceleration.x * 0.0035, -0.045, 0.045) - head.x) * settle;
+      head.z += (clamp(-car.acceleration.z * 0.003, -0.03, 0.04) - head.z) * settle;
+      head.turn += (((car.wheels[0].steerAngle + car.wheels[1].steerAngle) / 2) * 0.35 * smoothstep(car.forwardSpeed, 1, 10) - head.turn) * settle;
+      const [x, y, z] = [EYE[0] + head.x, EYE[1] - car.spec.cgHeight, EYE[2] + head.z];
+      const yaw = clamp(look.yaw + head.turn, -2.2, 2.2);
+      const pitch = clamp(-0.1 - look.pitch, -0.9, 0.5);
+      cam.position.copy(this.toWorld(car, x, y, z, this.tmpPos));
+      cam.up.applyQuaternion(car.orientation);
+      cam.lookAt(this.toWorld(car, x + Math.sin(yaw) * Math.cos(pitch), y + Math.sin(pitch), z + Math.cos(yaw) * Math.cos(pitch), this.tmpLook));
+      fov = 62;
+    } else if (this.view === 'hood') {
       cam.position.copy(this.toWorld(car, 0, 0.66, 0.9, this.tmpPos));
       cam.up.applyQuaternion(car.orientation);
       const tilt = -0.02 - look.pitch * 0.6;
@@ -229,6 +267,7 @@ export class CameraRig {
       cam.lookAt(focus.x + Math.sin(this.heading) * ahead, focus.y + 0.35, focus.z + Math.cos(this.heading) * ahead);
       fov = 58 + Math.min(speed * 0.2, 14);
     }
+    this.shake(dt);
     // On an upright phone, see enough of the road to either side
     if (cam.aspect < 1) fov = Math.max(fov, (2 * Math.atan(0.4 / cam.aspect) * 180) / Math.PI);
     if (Math.abs(cam.fov - fov) > 0.01) {
