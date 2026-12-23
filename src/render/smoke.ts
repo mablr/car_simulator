@@ -65,6 +65,9 @@ const RUBBER_SMOKE: Tint = [0.62, 0.63, 0.65];
 const STEAM: Tint = [0.95, 0.95, 0.95];
 const BURNT: Tint = [0.13, 0.13, 0.14];
 export const DUST: Tint = [0.52, 0.47, 0.4];
+/** Warm sunlit Portuguese golden-ochre gravel dust (#c9a675 / #b48d59 sunlit linear range) */
+export const GRAVEL_DUST: Tint = [0.66, 0.49, 0.28];
+const GRAVEL_DUST_DEEP: Tint = [0.50, 0.34, 0.17];
 const about = (spread: number) => (Math.random() - 0.5) * spread;
 
 /**
@@ -87,6 +90,7 @@ export class Smoke {
   private readonly ahead = new THREE.Vector3();
   private readonly nose = new THREE.Vector3();
   private readonly probe = new THREE.Vector3(0, 0.3, 1.9);
+  private readonly dustTint: [number, number, number] = [GRAVEL_DUST[0], GRAVEL_DUST[1], GRAVEL_DUST[2]];
 
   /** @param shadows whether the smoke lies in the shade of things */
   constructor(private readonly heightAt: (x: number, z: number) => number, private readonly max: number, shadows: boolean) {
@@ -203,6 +207,43 @@ ${shader.fragmentShader}`
       const { tire } = w;
       const harm = car.damage.wheels[i];
       if (!w.onGround || harm.lost || (harm.punctured && harm.carcass === 0)) continue;
+      const dirt = w.groundKind === 'dirt';
+      if (dirt) {
+        const roll = 0.42 * smoothstep(5.5, 28, car.speed);
+        const slide = 0.72 * smoothstep(1.2, 8.5, tire.slideSpeed) * clamp(w.load / 2600, 0.35, 1.25) + 0.25 * car.gravelSpray;
+        const thick = clamp(Math.max(roll, slide) + 0.2 * Math.min(roll, slide), 0, 1);
+        if (thick < 0.02) continue;
+        const axleBias = i >= 2 ? 1.1 : 0.35;
+        this.due[i] = Math.min(this.due[i] + (6 + 22 * thick + 0.42 * car.speed * Math.min(1, thick * 2.5)) * axleBias * plenty * dt, 5);
+        ahead.set(Math.sin(w.steerAngle), 0, Math.cos(w.steerAngle)).applyQuaternion(car.orientation);
+        right.set(w.side, 0, 0).applyQuaternion(car.orientation);
+        const spin = car.wheelSpeed(i) * tire.radius - car.velocity.dot(ahead);
+        for (; this.due[i] >= 1; this.due[i]--) {
+          const thrown = -clamp(spin, -14, 14) * (0.12 + 0.2 * Math.random());
+          pos.copy(w.contact).addScaledVector(ahead, -0.32 + about(0.18)).addScaledVector(right, about(0.2) + 0.04);
+          pos.addScaledVector(car.velocity, -Math.random() * dt);
+          pos.y += 0.20 + Math.random() * 0.18;
+          vel.copy(car.velocity).multiplyScalar(0.04 + 0.2 * calm).addScaledVector(ahead, thrown * (0.35 + 0.65 * calm));
+          vel.addScaledVector(right, (0.3 + Math.random() * 0.9) * calm + about(0.45) * (1 - calm));
+          vel.y += 0.45 + 0.50 * thick + Math.random() * 0.60;
+          const depth = Math.random() * 0.65 + 0.35 * thick;
+          this.dustTint[0] = GRAVEL_DUST[0] + (GRAVEL_DUST_DEEP[0] - GRAVEL_DUST[0]) * depth;
+          this.dustTint[1] = GRAVEL_DUST[1] + (GRAVEL_DUST_DEEP[1] - GRAVEL_DUST[1]) * depth;
+          this.dustTint[2] = GRAVEL_DUST[2] + (GRAVEL_DUST_DEEP[2] - GRAVEL_DUST[2]) * depth;
+          this.emit(
+            pos,
+            vel,
+            this.dustTint,
+            0.26 + 0.14 * thick,
+            0.95 + (0.95 + 0.85 * Math.random()) * thick,
+            1.6 + (1.7 + 1.3 * Math.random()) * (0.35 + 0.65 * thick),
+            0.18 + 0.24 * thick,
+            0.15 + 0.22 * thick,
+            0.8 * (1 - calm),
+          );
+        }
+        continue;
+      }
       const soft = w.surface === 'grass';
       // What the slide turns into heat, W; a hot tyre smokes far more, and goes on for a moment
       const power = Math.hypot(tire.fx, tire.fy) * tire.slideSpeed;

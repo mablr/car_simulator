@@ -17,7 +17,9 @@ export class CarAudio {
   private lastImpact = 0;
   private shifts = 0;
   private shifting = false;
-  private readonly msg: SoundState = { rpm: 0, load: 0, boost: 0, shifts: 0, speed: 0, skid: 0, slide: 0, rough: 0 };
+  private readonly msg: SoundState = {
+    rpm: 0, load: 0, boost: 0, shifts: 0, speed: 0, skid: 0, slide: 0, rough: 0, dirtIntensity: 0, gravelSpray: 0,
+  };
   muted = false;
 
   start() {
@@ -126,9 +128,13 @@ export class CarAudio {
     for (let i = 0; i < wheels.length; i++) {
       const w = wheels[i];
       if (!w.onGround) continue;
-      if (w.surface !== 'asphalt') rough += 0.25;
+      const onDirt = w.groundKind === 'dirt';
+      if (w.surface !== 'asphalt' && !onDirt) rough += 0.25;
       rough += 0.6 * w.tire.flat; // thumping along on the rim
-      if (w.surface === 'grass') continue;
+      if (w.surface === 'grass' || onDirt) {
+        if (onDirt && w.tire.slideSpeed > slide) slide = w.tire.slideSpeed;
+        continue;
+      }
       skid += clamp((w.tire.rho - 0.85) * 0.6, 0, 1) * clamp(w.tire.slideSpeed / 3, 0, 1) * clamp(w.load / 4000, 0, 1.5);
       if (w.tire.slideSpeed > slide) slide = w.tire.slideSpeed;
     }
@@ -141,6 +147,8 @@ export class CarAudio {
     m.skid = clamp(skid * 0.5, 0, 1);
     m.slide = slide;
     m.rough = rough;
+    m.dirtIntensity = clamp(car.dirtIntensity, 0, 1);
+    m.gravelSpray = clamp(car.gravelSpray, 0, 1);
     this.car.port.postMessage(m);
   }
 }

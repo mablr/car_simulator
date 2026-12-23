@@ -232,6 +232,7 @@ function tick(dt: number) {
   sparks.scrape(car, dt);
   sparks.update(dt);
   const burst = debris.shed(car);
+  debris.gravel(car, dt);
   debris.update(car, dt);
   for (let i = 0; i < burst.length; i++) smoke.burst(car.wheels[burst[i]].contact, car.velocity, DUST, 0.3);
   if (burst.length) {

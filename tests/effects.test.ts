@@ -1,20 +1,35 @@
 import * as THREE from 'three';
 import { describe, expect, it, vi } from 'vitest';
 import { ALPINE_A110 } from '../src/physics/carSpec';
-import { FLAT } from '../src/physics/ground';
+import { FLAT, type Ground, type GroundSample } from '../src/physics/ground';
 import { ObstacleSet } from '../src/physics/obstacles';
 import { Vehicle, type Controls } from '../src/physics/vehicle';
 import { Debris } from '../src/render/debris';
 import { lining } from '../src/render/deform';
-import { SkidMarks } from '../src/render/skidMarks';
-import { DUST, Smoke } from '../src/render/smoke';
+import { GRAVEL, SkidMarks } from '../src/render/skidMarks';
+import { DUST, GRAVEL_DUST, Smoke } from '../src/render/smoke';
+
+const FLAT_DIRT: Ground = {
+  sample(_x: number, _z: number, out?: GroundSample): GroundSample {
+    if (out) {
+      out.height = 0;
+      out.normal.set(0, 1, 0);
+      out.grip = 0.72;
+      out.drag = 2.1;
+      out.kind = 'dirt';
+      out.kerb = undefined;
+      return out;
+    }
+    return { height: 0, normal: new THREE.Vector3(0, 1, 0), grip: 0.72, drag: 2.1, kind: 'dirt' };
+  },
+};
 
 const idle: Controls = { throttle: 0, brake: 0, steer: 0, handbrake: 0 };
-function rolling(kmh: number) {
-  const car = new Vehicle(ALPINE_A110, FLAT);
+function rolling(kmh: number, ground: Ground = FLAT) {
+  const car = new Vehicle(ALPINE_A110, ground);
   car.reset(0, 0, 0);
   car.velocity.set(0, 0, kmh / 3.6);
-  for (let i = 0; i < 4; i++) (car as unknown as { wheelSpeeds: Float64Array }).wheelSpeeds[i] = kmh / 3.6 / 0.317;
+  for (let i = 0; i < 4; i++) (car as unknown as { wheelSpeeds: number[] }).wheelSpeeds[i] = kmh / 3.6 / 0.317;
   car.drivetrain.gear = car.drivetrain.targetGear = 0;
   return car;
 }
@@ -51,6 +66,21 @@ describe('skid marks', () => {
     const { position } = marks.mesh.geometry.attributes;
     const newest = Math.max(...Array.from({ length: 48 }, (_, i) => position.getZ(i)));
     expect(newest).toBeGreaterThan(car.position.z - 3);
+  });
+
+  it('carves warm gravel ruts on dirt instead of black asphalt rubber streaks', () => {
+    const [parked, parkedMarks] = [rolling(0, FLAT_DIRT), new SkidMarks()];
+    for (let i = 0; i < 20; i++) { step(parked); parkedMarks.update(parked, 0.016); }
+    expect(quads(parkedMarks)).toBe(0);
+
+    const [car, marks] = [rolling(55, FLAT_DIRT), new SkidMarks()];
+    for (let i = 0; i < 45; i++) { step(car, { steer: 0.45, throttle: 0.4 }); marks.update(car, 0.016); }
+    const count = quads(marks);
+    expect(count).toBeGreaterThan(15);
+    const markAttr = marks.mesh.geometry.attributes.mark;
+    for (let i = 0; i < count * 4; i++) {
+      expect(markAttr.getW(i)).toBe(GRAVEL);
+    }
   });
 });
 
@@ -106,6 +136,44 @@ describe('smoke', () => {
     expect(stirred.ahead).toBeGreaterThan(still.ahead + 1);
     expect(stirred.high).toBeGreaterThan(still.high);
   });
+
+  it('billows sunlit golden-ochre dust clouds when rolling fast or sliding on dirt', () => {
+    let n = 17;
+    const random = vi.spyOn(Math, 'random').mockImplementation(() => (n = (n * 16807) % 2147483647) / 2147483647);
+    try {
+      // Crawling slowly without slip produces no dust
+      const [slow, slowSmoke] = [rolling(12, FLAT_DIRT), new Smoke(() => 0, 200, false)];
+      for (let i = 0; i < 20; i++) { step(slow); slowSmoke.update(slow, eye, 0.016); }
+      expect(slowSmoke.count).toBe(0);
+
+      // Rolling above 6 m/s on dirt raises a trailing golden-ochre dust plume
+      const [fast, rollSmoke] = [rolling(60, FLAT_DIRT), new Smoke(() => 0, 420, false)];
+      for (let i = 0; i < 40; i++) { step(fast); rollSmoke.update(fast, eye, 0.016); }
+      expect(rollSmoke.count).toBeGreaterThan(12);
+
+      // Sliding sideways on dirt builds a denser trailing warm-ochre plume
+      const [drifter, driftSmoke] = [rolling(75, FLAT_DIRT), new Smoke(() => 0, 420, false)];
+      for (let i = 0; i < 55; i++) { step(drifter, { steer: 0.7, throttle: 0.9 }); driftSmoke.update(drifter, eye, 0.016); }
+      expect(driftSmoke.count).toBeGreaterThan(rollSmoke.count);
+
+      const tint = driftSmoke.mesh.geometry.attributes.puffTint as THREE.BufferAttribute;
+      const at = driftSmoke.mesh.geometry.attributes.puffAt as THREE.BufferAttribute;
+      let trailing = 0;
+      for (let i = 0; i < driftSmoke.count; i++) {
+        const r = tint.getX(i);
+        const g = tint.getY(i);
+        const b = tint.getZ(i);
+        // Warm sunlit golden-ochre (R > G > B), distinct from neutral grey rubber smoke
+        expect(r).toBeGreaterThan(g * 1.3);
+        expect(g).toBeGreaterThan(b * 1.5);
+        expect(r).toBeLessThanOrEqual(GRAVEL_DUST[0] + 1e-4);
+        if (at.getZ(i) < drifter.position.z - 2) trailing++;
+      }
+      expect(trailing).toBeGreaterThan(driftSmoke.count * 0.4);
+    } finally {
+      random.mockRestore();
+    }
+  });
 });
 
 describe('debris', () => {
@@ -145,5 +213,55 @@ describe('debris', () => {
       }
     }
     expect([...uses.values()].every((n) => n === 2)).toBe(true);
+  });
+
+  it('kicks up flying ochre/granite gravel pebbles during dirt slides with zero extra draw calls', () => {
+    let n = 99;
+    const random = vi.spyOn(Math, 'random').mockImplementation(() => (n = (n * 16807) % 2147483647) / 2147483647);
+    try {
+      const debris = new Debris(FLAT_DIRT, new ObstacleSet([]), 30, false);
+      // 4 shards + 1 strips + 1 chips + 1 splinters + 1 dice = 8 draw calls (0 extra meshes)
+      expect(debris.group.children.length).toBe(8);
+
+      // No gravel pebbles on asphalt
+      const asphaltCar = rolling(75, FLAT);
+      for (let i = 0; i < 30; i++) {
+        step(asphaltCar, { handbrake: 1 });
+        debris.gravel(asphaltCar, 0.016);
+        debris.update(asphaltCar, 0.016);
+      }
+      expect(debris.gravelCount).toBe(0);
+
+      // Hard slide on dirt raises gravelSpray > 0.12 and sprays solid pebbles via chips InstancedMesh
+      const dirtCar = rolling(70, FLAT_DIRT);
+      let maxSpray = 0;
+      let maxPebbles = 0;
+      for (let i = 0; i < 45; i++) {
+        step(dirtCar, { steer: 0.75, throttle: 1 });
+        maxSpray = Math.max(maxSpray, dirtCar.gravelSpray);
+        debris.gravel(dirtCar, 0.016);
+        debris.update(dirtCar, 0.016);
+        maxPebbles = Math.max(maxPebbles, debris.gravelCount);
+      }
+      expect(maxSpray).toBeGreaterThan(0.12);
+      expect(maxPebbles).toBeGreaterThan(10);
+      const chipsMesh = debris.group.children[5] as THREE.InstancedMesh;
+      expect(chipsMesh.visible).toBe(true);
+      expect(chipsMesh.count).toBeGreaterThanOrEqual(debris.gravelCount);
+
+      // Coexists cleanly with stone wall crumble chunks and expires cleanly after stopping
+      debris.crumble(new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 1, 0), 0.3);
+      dirtCar.reset(200, 0, 0);
+      for (let i = 0; i < 120; i++) debris.update(dirtCar, 0.016);
+      expect(debris.gravelCount).toBe(0);
+      expect(chipsMesh.count).toBeGreaterThan(0); // wall chunks still preserved
+
+      debris.clear();
+      expect(debris.gravelCount).toBe(0);
+      expect(chipsMesh.count).toBe(0);
+      expect(chipsMesh.visible).toBe(false);
+    } finally {
+      random.mockRestore();
+    }
   });
 });

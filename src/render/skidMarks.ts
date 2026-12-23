@@ -8,6 +8,7 @@ const RUBBER = 0;
 const METAL = 1;
 const EARTH = 2;
 const BLOT = 3;
+export const GRAVEL = 4;
 
 const LOOK = /* glsl */ `
 	float across = vMark.x;
@@ -28,6 +29,15 @@ const LOOK = /* glsl */ `
 		float ragged = 1.0 - smoothstep( 0.55, 1.0, rim + 0.5 * ( markNoise( vec2( across * 3.0, along * 9.0 ) ) - 0.5 ) );
 		ink = ragged * strength * ( 0.55 + 0.6 * grain );
 		diffuseColor.rgb = mix( vec3( 0.05, 0.032, 0.018 ), vec3( 0.13, 0.088, 0.05 ), streaks );
+	} else if ( kind == ${GRAVEL} ) {
+		// Compacted dark-ochre gravel rut with coarse pebble grain and soft displaced shoulders
+		float edge = 1.0 - smoothstep( 0.62, 1.0, rim + 0.32 * ( markNoise( vec2( across * 4.0, along * 7.0 ) ) - 0.5 ) );
+		float tread = 0.8 + 0.2 * smoothstep( 0.04, 0.12, abs( rim - 0.44 ) );
+		float shoulder = smoothstep( 0.58, 0.9, rim );
+		ink = edge * strength * tread * ( 0.68 + 0.42 * grain );
+		vec3 packed = mix( vec3( 0.11, 0.068, 0.030 ), vec3( 0.19, 0.125, 0.058 ), streaks * 0.65 + grain * 0.35 );
+		vec3 berm = vec3( 0.29, 0.19, 0.092 );
+		diffuseColor.rgb = mix( packed, berm, shoulder * 0.45 );
 	} else {
 		// The ribs of the tread print first, and fill in as the tyre slides harder. The shoulders press most.
 		float grooves = smoothstep( 0.03, 0.09, abs( rim - 0.46 ) ) * smoothstep( 0.02, 0.07, rim );
@@ -154,6 +164,11 @@ ${shader.fragmentShader}`
         if (w.surface === 'grass') {
           kind = EARTH;
           strength = clamp(slideSpeed / 3 - 0.2, 0, 0.85) * pressed;
+        } else if (w.groundKind === 'dirt') {
+          kind = GRAVEL;
+          const roll = 0.22 * clamp((car.speed - 2.5) / 14, 0, 1);
+          const slip = clamp(slideSpeed / 2.2, 0, 0.9) * 0.78 + clamp((rho - 0.5) * 0.75, 0, 0.45);
+          strength = clamp(Math.max(roll, slip), 0, 0.92) * pressed;
         } else strength = clamp((rho - 1.05) * 1.1, 0, 0.9) * clamp(slideSpeed / 2.2, 0, 1) * pressed;
       }
       if (l.active && l.kind !== kind) l.active = false;

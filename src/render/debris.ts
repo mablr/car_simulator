@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { createGroundSample, type Ground } from '../physics/ground';
 import { Obstacle, type ObstacleSet } from '../physics/obstacles';
 import { PANES } from '../physics/damage';
+import { clamp } from '../physics/util';
 import type { Vehicle } from '../physics/vehicle';
 import { lump } from '../world/breakage';
 
@@ -85,15 +86,18 @@ class Pieces {
   readonly mesh: THREE.InstancedMesh;
   readonly bits: (Bit | undefined)[];
   private readonly size = new THREE.Vector3();
+  private readonly maxInstances: number;
   private next = 0;
+  private rigidCount = 0;
   private readonly matrix = new THREE.Matrix4();
   private readonly scale = new THREE.Vector3();
 
-  constructor(geometry: THREE.BufferGeometry, material: THREE.Material, max: number, shadows: boolean) {
+  constructor(geometry: THREE.BufferGeometry, material: THREE.Material, max: number, shadows: boolean, extra = 0) {
     this.bits = Array.from({ length: max });
+    this.maxInstances = max + extra;
     geometry.computeBoundingBox();
     geometry.boundingBox!.getSize(this.size).multiplyScalar(0.5);
-    this.mesh = new THREE.InstancedMesh(geometry, material, max);
+    this.mesh = new THREE.InstancedMesh(geometry, material, this.maxInstances);
     this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     // Made up front, so the shader is ready before the first crash
     this.mesh.setColorAt(0, new THREE.Color(1, 1, 1));
@@ -104,9 +108,18 @@ class Pieces {
     this.clear();
   }
 
+  get count() {
+    return this.rigidCount;
+  }
+
+  get capacity() {
+    return this.maxInstances;
+  }
+
   clear() {
     this.bits.fill(undefined);
     this.next = 0;
+    this.rigidCount = 0;
     this.mesh.count = 0;
     this.mesh.visible = false;
   }
@@ -122,16 +135,19 @@ class Pieces {
     body.airDrag = 0.05;
     body.awake = true;
     this.bits[i] = { body, scale, others: [], still: 0 };
+    this.mesh.setMatrixAt(i, this.matrix.compose(body.position, body.rotation, this.scale.setScalar(scale)));
+    this.mesh.instanceMatrix.needsUpdate = true;
     this.mesh.setColorAt(i, color);
     this.mesh.instanceColor!.needsUpdate = true;
-    this.mesh.count = Math.max(this.mesh.count, i + 1);
+    this.rigidCount = Math.max(this.rigidCount, i + 1);
+    this.mesh.count = Math.max(this.mesh.count, this.rigidCount);
     this.mesh.visible = true;
   }
 
   /** @returns whether anything still moves */
   update(steps: number, search: boolean, ground: Ground, obstacles: ObstacleSet, car: Vehicle) {
     let moving = false;
-    for (let i = 0; i < this.mesh.count; i++) {
+    for (let i = 0; i < this.rigidCount; i++) {
       const bit = this.bits[i];
       if (!bit) continue;
       const { body, scale, others } = bit;
@@ -184,6 +200,8 @@ function sweep(body: Obstacle, car: Vehicle) {
 
 const [BLUE, BLACK, CLEAR, RED] = [0x0053a6, 0x1b1d20, 0xc9d3da, 0x9a1010].map((c) => new THREE.Color(c));
 const [NOSE, TAIL, FLANK] = [[BLUE, BLACK, BLUE, BLACK, CLEAR], [BLUE, BLACK, BLUE, RED], [BLUE, BLACK, BLUE]];
+/** Portuguese golden-ochre gravel clods and Minho granite stones */
+const GRAVEL_COLORS = [0xc9a068, 0xb68b54, 0x8c683d, 0xa29c90, 0x706a60].map((c) => new THREE.Color(c));
 
 /** Crumbs of tempered glass: too many and too small to be bodies, they fall, hop and lie. One draw call. */
 class Dice {
@@ -288,19 +306,55 @@ export class Debris {
   private readonly vel = new THREE.Vector3();
   private readonly out = new THREE.Vector3();
   private readonly back = new THREE.Quaternion();
+  private readonly groundScratch = createGroundSample();
+
+  // Zero-GC ballistic gravel pebble pool sharing `this.chips.mesh` (0 extra draw calls)
+  private readonly gravelMax: number;
+  private readonly gravelPos: Float32Array;
+  private readonly gravelVel: Float32Array;
+  private readonly gravelAge: Float32Array;
+  private readonly gravelLife: Float32Array;
+  private readonly gravelSize: Float32Array;
+  private readonly gravelSpin: Float32Array;
+  private readonly gravelColor: Float32Array;
+  private readonly gravelDue = new Float32Array(4);
+  private gravelNext = 0;
+  private gravelActive = 0;
+  private hadGravel = false;
+  private readonly gravelAhead = new THREE.Vector3();
+  private readonly gravelRight = new THREE.Vector3();
+  private readonly gravelMat = new THREE.Matrix4();
+  private readonly gravelQuat = new THREE.Quaternion();
+  private readonly gravelEuler = new THREE.Euler();
+  private readonly gravelScale = new THREE.Vector3();
+  private readonly gravelAt = new THREE.Vector3();
+  private readonly gravelTint = new THREE.Color();
 
   /** @param most pieces that a very hard crash breaks off */
   constructor(private readonly ground: Ground, private readonly obstacles: ObstacleSet, private readonly most: number, shadows: boolean, dice = 300) {
     const plastic = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.4, side: THREE.DoubleSide });
     const tread = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, side: THREE.DoubleSide });
+    this.gravelMax = Math.max(48, most * 4);
+    this.gravelPos = new Float32Array(this.gravelMax * 3);
+    this.gravelVel = new Float32Array(this.gravelMax * 3);
+    this.gravelAge = new Float32Array(this.gravelMax);
+    this.gravelLife = new Float32Array(this.gravelMax);
+    this.gravelSize = new Float32Array(this.gravelMax);
+    this.gravelSpin = new Float32Array(this.gravelMax);
+    this.gravelColor = new Float32Array(this.gravelMax * 3);
     this.shards = [1, 2, 3, 4].map((seed) => new Pieces(shard(seed), plastic, Math.max(4, Math.ceil(most * 0.75)), shadows));
     this.strips = new Pieces(strip(), tread, 48, shadows);
-    this.chips = new Pieces(lump(7), new THREE.MeshStandardMaterial({ roughness: 1, flatShading: true }), most * 3, shadows);
+    this.chips = new Pieces(lump(7), new THREE.MeshStandardMaterial({ roughness: 1, flatShading: true }), most * 3, shadows, this.gravelMax);
     this.splinters = new Pieces(splinter(), new THREE.MeshStandardMaterial({ roughness: 0.9, flatShading: true }), most * 2, shadows);
     const g = createGroundSample();
     this.dice = new Dice(dice, (x, z) => ground.sample(x, z, g).height);
     this.crumbs = dice;
     this.group.add(...this.shards.map((s) => s.mesh), this.strips.mesh, this.chips.mesh, this.splinters.mesh, this.dice.mesh);
+  }
+
+  /** Number of flying gravel stones currently airborne / settling */
+  get gravelCount() {
+    return this.gravelActive;
   }
 
   clear() {
@@ -309,6 +363,12 @@ export class Debris {
     this.whole.fill(true);
     this.left.fill(1);
     this.flat.fill(false);
+    this.gravelLife.fill(0);
+    this.gravelAge.fill(0);
+    this.gravelDue.fill(0);
+    this.gravelNext = 0;
+    this.gravelActive = 0;
+    this.hadGravel = false;
     this.given = 0;
     this.moving = false;
   }
@@ -338,7 +398,7 @@ export class Debris {
     const n = Math.round(this.most * (0.12 + 1.1 * size));
     for (let i = 0; i < n; i++) {
       this.pos.set(at.x + about(0.9), at.y + about(0.7), at.z + about(0.9));
-      this.pos.y = Math.max(this.pos.y, this.ground.sample(this.pos.x, this.pos.z).height + 0.1);
+      this.pos.y = Math.max(this.pos.y, this.ground.sample(this.pos.x, this.pos.z, this.groundScratch).height + 0.1);
       this.vel.set(about(5), Math.random() * 3, about(5)).multiplyScalar(0.4 + size).addScaledVector(v, 0.15 + 0.35 * Math.random());
       if (wood) this.splinters.launch(this.pos, this.vel, 24, 0.04 + 0.05 * size + 0.2 * size * Math.random() ** 2, this.grit.setHex(0xd2ac74).multiplyScalar(0.6 + 0.5 * Math.random()));
       else this.chips.launch(this.pos, this.vel, 20, 0.018 + 0.03 * size + 0.13 * size * Math.random() ** 2, this.grit.setHex(0x9b958b).multiplyScalar(0.6 + 0.5 * Math.random()));
@@ -413,6 +473,112 @@ export class Debris {
     return this.fresh;
   }
 
+  /** Kick up ochre and granite gravel pebbles arcing backward off slipping tires on dirt (0 allocations, 0 extra draw calls) */
+  gravel(car: Vehicle, dt: number) {
+    if (car.gravelSpray <= 0.12 || dt <= 0) return;
+    const spray = clamp((car.gravelSpray - 0.12) / 0.88, 0, 1);
+    const { gravelAhead: ahead, gravelRight: right, pos, vel } = this;
+    const scaleRate = this.gravelMax / 120;
+    for (let i = 0; i < 4; i++) {
+      const w = car.wheels[i];
+      const harm = car.damage.wheels[i];
+      if (!w.onGround || w.groundKind !== 'dirt' || harm.lost || (harm.punctured && harm.carcass === 0)) continue;
+      ahead.set(Math.sin(w.steerAngle), 0, Math.cos(w.steerAngle)).applyQuaternion(car.orientation);
+      right.set(w.side, 0, 0).applyQuaternion(car.orientation);
+      const wheelSlip = Math.abs(car.wheelSpeed(i) * w.tire.radius - car.velocity.dot(ahead));
+      const slipFactor = clamp((w.tire.slideSpeed + wheelSlip * 0.7) / 7, 0.25, 1.5);
+      const axleBias = i >= 2 ? 1.25 : 0.75;
+      const rate = (10 + 36 * spray) * slipFactor * axleBias * scaleRate;
+      this.gravelDue[i] = Math.min(this.gravelDue[i] + rate * dt, 5);
+      for (; this.gravelDue[i] >= 1; this.gravelDue[i]--) {
+        const slot = this.gravelNext;
+        this.gravelNext = (slot + 1) % this.gravelMax;
+        if (this.gravelAge[slot] >= this.gravelLife[slot]) this.gravelActive++;
+        pos.copy(w.contact).addScaledVector(ahead, -0.18 - Math.random() * 0.16).addScaledVector(right, about(0.24));
+        pos.y += 0.04 + Math.random() * 0.08;
+        const backSpeed = 3.2 + (5.5 + 3.5 * Math.random()) * spray * Math.min(1.2, slipFactor);
+        const upSpeed = 1.6 + (2.4 + 1.8 * Math.random()) * spray;
+        vel.copy(car.velocity).multiplyScalar(0.22).addScaledVector(ahead, -backSpeed).addScaledVector(right, about(2.2) + w.side * (0.4 + 1.2 * spray * Math.random()));
+        vel.y += upSpeed;
+        const k = slot * 3;
+        this.gravelPos[k] = pos.x;
+        this.gravelPos[k + 1] = pos.y;
+        this.gravelPos[k + 2] = pos.z;
+        this.gravelVel[k] = vel.x;
+        this.gravelVel[k + 1] = vel.y;
+        this.gravelVel[k + 2] = vel.z;
+        this.gravelAge[slot] = 0;
+        this.gravelLife[slot] = 0.45 + 0.55 * Math.random();
+        this.gravelSize[slot] = 0.024 + 0.026 * Math.random();
+        this.gravelSpin[slot] = 10 + 22 * Math.random();
+        const c = GRAVEL_COLORS[Math.floor(Math.random() * GRAVEL_COLORS.length)];
+        const shade = 0.85 + 0.3 * Math.random();
+        this.gravelColor[k] = c.r * shade;
+        this.gravelColor[k + 1] = c.g * shade;
+        this.gravelColor[k + 2] = c.b * shade;
+        this.hadGravel = true;
+      }
+    }
+  }
+
+  private updateGravel(dt: number) {
+    if (this.gravelActive === 0 && !this.hadGravel) return;
+    const {
+      gravelPos: p, gravelVel: v, gravelAge: age, gravelLife: life,
+      gravelSize: size, gravelSpin: spin, gravelColor: col,
+      gravelMat, gravelQuat, gravelEuler, gravelScale, gravelAt, gravelTint,
+    } = this;
+    const mesh = this.chips.mesh;
+    const cap = this.chips.capacity;
+    let outIdx = this.chips.count;
+    let alive = 0;
+    for (let i = 0; i < this.gravelMax; i++) {
+      const maxLife = life[i];
+      if (maxLife <= 0 || age[i] >= maxLife) continue;
+      const a = age[i] + dt;
+      age[i] = a;
+      if (a >= maxLife) {
+        life[i] = 0;
+        continue;
+      }
+      const k = i * 3;
+      v[k + 1] -= 9.81 * dt;
+      p[k] += v[k] * dt;
+      p[k + 1] += v[k + 1] * dt;
+      p[k + 2] += v[k + 2] * dt;
+      const s = size[i];
+      const floor = this.ground.sample(p[k], p[k + 2], this.groundScratch).height + s * 0.4;
+      if (p[k + 1] < floor) {
+        p[k + 1] = floor;
+        v[k] *= 0.62;
+        v[k + 2] *= 0.62;
+        v[k + 1] = Math.abs(v[k + 1]) > 0.5 ? -v[k + 1] * 0.32 : 0;
+      }
+      alive++;
+      if (outIdx < cap) {
+        const t = a / maxLife;
+        const shrink = t > 0.8 ? (1 - t) * 5 : 1;
+        const r = s * shrink;
+        gravelEuler.set(a * spin[i], i * 1.9 + a * spin[i] * 0.6, a * spin[i] * 0.8);
+        gravelQuat.setFromEuler(gravelEuler);
+        gravelAt.set(p[k], p[k + 1], p[k + 2]);
+        gravelScale.set(r * (0.85 + 0.35 * noise(i + 1)), r * (0.6 + 0.3 * noise(i + 13)), r * (0.85 + 0.35 * noise(i + 29)));
+        mesh.setMatrixAt(outIdx, gravelMat.compose(gravelAt, gravelQuat, gravelScale));
+        gravelTint.setRGB(col[k], col[k + 1], col[k + 2]);
+        mesh.setColorAt(outIdx, gravelTint);
+        outIdx++;
+      }
+    }
+    this.gravelActive = alive;
+    this.hadGravel = alive > 0;
+    mesh.count = outIdx;
+    mesh.visible = outIdx > 0;
+    if (outIdx > this.chips.count) {
+      mesh.instanceMatrix.needsUpdate = true;
+      mesh.instanceColor!.needsUpdate = true;
+    }
+  }
+
   update(car: Vehicle, dt: number) {
     if ((this.calm += dt) > 0.6) this.given = 0;
     this.clock += dt;
@@ -424,6 +590,7 @@ export class Debris {
     for (const p of this.shards) if (p.update(steps, search, this.ground, this.obstacles, car)) this.moving = true;
     this.dice.update(dt);
     if (this.chips.update(steps, search, this.ground, this.obstacles, car)) this.moving = true;
+    this.updateGravel(dt);
     if (this.splinters.update(steps, search, this.ground, this.obstacles, car)) this.moving = true;
     if (this.strips.update(steps, search, this.ground, this.obstacles, car)) this.moving = true;
   }
