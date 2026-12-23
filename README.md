@@ -15,7 +15,7 @@ Drive an Alpine A110 around the Île de la Cité, Paris, in your browser.
 - **Physics:** suspension, tyre grip, turbo engine, gearbox and driving aids, 1000 steps per second
 - **Crashes:** bodywork that crumples, damage that changes how the car drives, and one-key repair
 - **City:** real streets and buildings from OpenStreetMap
-- **All in code:** the car, textures and sound use no 3D models, images or recordings
+- **Light:** the car, buildings and sound are made in code. Ten photographed surfaces from [ambientCG](https://ambientcg.com) (CC0) add under 2 MB, after the start
 
 ## Controls
 

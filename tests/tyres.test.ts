@@ -58,7 +58,7 @@ describe('tyres', () => {
   });
 
   it('survive a kerb taken slowly or at a shallow angle, not one taken fast', () => {
-    expect(flats(run(rolling(kerb, 45, 0), 2))).toBe(0);
+    for (const kmh of [45, 60, 70]) expect(flats(run(rolling(kerb, kmh, 0), 2))).toBe(0);
     expect(flats(run(rolling(kerb, 90, 0), 1))).toBe(4);
     expect(flats(run(rolling(kerb, 60, 0, 1.4), 2.5))).toBe(0);
   });

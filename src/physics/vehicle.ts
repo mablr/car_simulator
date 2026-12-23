@@ -58,7 +58,7 @@ const STEEP = Math.sqrt(1 / EDGE ** 2 - 1); // the same as a slope
 /** Share of the sidewall that can be pressed flat before an edge pinches it against the rim */
 const PINCH = 0.62;
 /** Speed straight at a kerb below which a tyre survives it, m/s */
-const KERB_SPEED = 15.5;
+const KERB_SPEED = 21;
 const AIR_DENSITY = 1.2;
 const TWO_PI = Math.PI * 2;
 

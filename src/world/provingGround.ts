@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { Ground, GroundSample } from '../physics/ground';
 import { Obstacle, ObstacleSet } from '../physics/obstacles';
 import { clamp, smoothstep } from '../physics/util';
+import { photo } from '../render/photo';
 import { drawn, lettering } from '../render/texture';
 import { CHART, type Chart, type Loose, noiseTexture, tumble, type World, worldUv } from './kit';
 
@@ -176,8 +177,9 @@ export class ProvingGround implements World {
   private conesDirty = true;
 
   constructor() {
-    const asphalt = new THREE.MeshStandardMaterial({ map: noiseTexture([82, 80, 77], 34, 0.8, 1 / 7), roughness: 0.93 });
-    const grass = new THREE.MeshStandardMaterial({ map: noiseTexture([92, 112, 58], 40, 3, 1 / 16), roughness: 1 });
+    const tarmac = () => photo(new THREE.MeshStandardMaterial({ map: noiseTexture([82, 80, 77], 34, 0.8, 1 / 7), roughness: 0.93 }), 'asphalt', { replace: true, loose: true, ground: true });
+    const asphalt = tarmac();
+    const grass = photo(new THREE.MeshStandardMaterial({ map: noiseTexture([92, 112, 58], 40, 3, 1 / 16), roughness: 1 }), 'grass', { replace: true, loose: true, ground: true });
     const layer = (order: number) => ({ polygonOffset: true, polygonOffsetFactor: -order, polygonOffsetUnits: -order * 4 });
     const add = (geo: THREE.BufferGeometry, mat: THREE.Material) => {
       geo.computeBoundingBox();
@@ -202,7 +204,7 @@ export class ProvingGround implements World {
       const p = geo.attributes.position;
       for (let i = 0; i < p.count; i++) p.setY(i, height(p.getX(i), p.getZ(i)));
       geo.computeVertexNormals();
-      const mat = asphalt.clone();
+      const mat = tarmac();
       mat.color.set(tint);
       Object.assign(mat, layer(1));
       add(worldUv(geo), mat).castShadow = true;

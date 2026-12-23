@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import { Sky } from 'three/addons/objects/Sky.js';
+import { installGrade } from './grade';
+import { installNearShadow, NearShadow } from './nearShadow';
 import {
   type AerialPerspectiveUniforms,
   DEFAULT_HAZE_COLOR,
@@ -15,14 +17,14 @@ import {
 
 /** Default coastal sky dome scale (m) — fits cleanly inside camera.far = 10000 with zero clipping at 5 km+. */
 export const DEFAULT_SKY_SCALE = 9000;
-/** Balanced ACES Filmic exposure: crisp sunlit highlights without blowing out white facades or sand. */
-export const DEFAULT_EXPOSURE = 0.65;
+/** Bright enough for a clear late morning, without washing out white facades or sand. */
+export const DEFAULT_EXPOSURE = 0.95;
 /** Coastal azure sky hemisphere fill color. */
-export const DEFAULT_HEMI_SKY = 0x88bce8;
+export const DEFAULT_HEMI_SKY = 0xdcdfe2;
 /** Warm sunlit coastal sand/stone ground bounce fill color. */
 export const DEFAULT_HEMI_GROUND = 0xb59a78;
 /** Warm sunlit directional key light color. */
-export const DEFAULT_SUN_COLOR = 0xfff3df;
+export const DEFAULT_SUN_COLOR = 0xffeed6;
 
 export interface LightingOptions {
   /** Half-extent of the shadow frustum in metres (from `world.shadowReach`, default 110). */
@@ -31,6 +33,8 @@ export interface LightingOptions {
   haze?: readonly [number, number];
   /** True on mobile/touch devices (uses 1024² shadow map instead of 2048²). */
   handheld?: boolean;
+  /** Dots across the fine shadow around the car; 0 for none. */
+  nearShadow?: number;
   /** Override sun angles in degrees (default: polar 50°, azimuth 125°). */
   sunAngles?: { polarDeg: number; azimuthDeg: number };
   /** Reuse an existing DirectionalLight instead of creating a new one. */
@@ -43,7 +47,7 @@ export interface LightingOptions {
   sunScatterColor?: THREE.ColorRepresentation;
   /** Aerial altitude attenuation factor in 1/m (default 0.0028). */
   heightFalloff?: number;
-  /** ACES Filmic toneMappingExposure override (default 0.65). */
+  /** Exposure override (default 0.95). */
   exposure?: number;
 }
 
@@ -140,9 +144,8 @@ export function configureSunLight(
   sun.color.setHex(DEFAULT_SUN_COLOR);
   sun.intensity = 9.2;
   sun.castShadow = true;
-  // With the HemisphereLight filling shadows with cool sky blue + warm ground bounce,
-  // shadow.intensity = 0.62 gives crisp sculptural contrast without crushed black shadows.
-  sun.shadow.intensity = 0.62;
+  // The sky and the ground light the shade; hardly any sun gets there
+  sun.shadow.intensity = 0.9;
   sun.shadow.mapSize.setScalar(shadowRes);
   sun.shadow.camera.left = -shadowReach;
   sun.shadow.camera.right = shadowReach;
@@ -192,8 +195,7 @@ export function setupLighting(
   const heightFalloff = opts.heightFalloff ?? DEFAULT_HEIGHT_FALLOFF;
 
   // --- Tone mapping & shadow renderer setup
-  renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = opts.exposure ?? DEFAULT_EXPOSURE;
+  installGrade(renderer, opts.exposure ?? DEFAULT_EXPOSURE);
   renderer.shadowMap.enabled = true;
 
   // --- Sun direction (shared singleton updated in-place for zero-config shader alignment)
@@ -236,7 +238,7 @@ export function setupLighting(
   if (showSunDisc) showSunDisc.value = 1;
 
   scene.environment = envTexture;
-  scene.environmentIntensity = 0.55;
+  scene.environmentIntensity = 0.5;
   scene.add(sky);
 
   // --- Zero-shadow coastal HemisphereLight bounce
@@ -247,6 +249,12 @@ export function setupLighting(
   const sun = opts.sun ?? new THREE.DirectionalLight();
   const { shadowRes, wide, sunDistance } = configureSunLight(sun, shadowReach, handheld);
   scene.add(sun, sun.target);
+  let near: NearShadow | undefined;
+  if (opts.nearShadow) {
+    installNearShadow();
+    near = new NearShadow(sun, sunDirection, sunDistance, opts.nearShadow);
+    scene.add(near.light, near.light.target);
+  }
 
   // --- Precomputed constant basis & scratch vectors (ZERO per-frame heap allocations!)
   const sunTurn = new THREE.Quaternion().setFromRotationMatrix(
@@ -299,6 +307,10 @@ export function setupLighting(
         Math.round(middle.y / sunTexel) * sunTexel,
         middle.z,
       ).applyQuaternion(sunTurn);
+    }
+    if (near) {
+      if (camera) camera.getWorldDirection(camAhead).setY(0).normalize();
+      near.update(carPos, camera ? camAhead : undefined);
     }
     sun.position.copy(middle).addScaledVector(sunDirection, sunDistance);
     sky.position.copy(camera ? camera.position : carPos);

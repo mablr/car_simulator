@@ -1,6 +1,7 @@
 import { Quaternion, Vector3 } from 'three';
 import type { Driver } from '../input';
 import { type CameraRig, type View, VIEWS } from '../render/cameras';
+import { chosenQuality, QUALITIES, type Quality } from '../render/quality';
 import type { World } from '../world/kit';
 import { addMap, forget, localMaps, pickFile } from '../world/localMaps';
 import { localId, MAPS } from '../world/maps';
@@ -44,6 +45,7 @@ export interface HudSetup {
   /** Id of the map being driven on */
   map: string;
   options: Option[];
+  onQuality(quality: Quality): void;
   onRepair(): void;
   onRestart(): void;
   onGo(to: Pose): void;
@@ -254,6 +256,8 @@ export class Hud {
           </div>
           <h2>Camera ${key('KeyC')}</h2>
           <div class="choice" id="views">${Object.entries(VIEWS).map(([v, label]) => `<button type="button" data-view="${v}">${label}</button>`).join('')}</div>
+          <h2>Graphics</h2>
+          <div class="choice" id="graphics">${Object.entries(QUALITIES).map(([q, label]) => `<button type="button" data-quality="${q}" aria-pressed="${q === chosenQuality()}">${label}</button>`).join('')}</div>
           <h2>Options</h2>
           ${options.map((o, i) => `<button type="button" role="switch" class="option" data-option="${i}"><span>${o.label}</span>${o.key ? key(o.key) : ''}<i></i></button>`).join('')}
         </section>
@@ -407,6 +411,7 @@ export class Hud {
       const o = options[Number(b.dataset.option)];
       b.addEventListener('click', () => o.set(!o.get()));
     }
+    for (const b of this.root.querySelectorAll<HTMLElement>('[data-quality]')) b.addEventListener('click', () => setup.onQuality(b.dataset.quality as Quality));
     for (const b of this.root.querySelectorAll<HTMLElement>('[data-steering]')) b.addEventListener('click', () => touch.choose(b.dataset.steering as Steering));
     touch.onProblem = (text) => this.toast(text, 4);
     touch.onChange = () => this.driven || this.hint();

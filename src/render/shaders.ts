@@ -126,7 +126,7 @@ type PatchableMaterial = Pick<THREE.Material, 'onBeforeCompile' | 'customProgram
 
 const appliedTags = new WeakMap<PatchableMaterial, Set<string>>();
 
-function chainOnBeforeCompile<T extends PatchableMaterial>(mat: T, tag: string, hook: CompileHook): T {
+export function chainOnBeforeCompile<T extends PatchableMaterial>(mat: T, tag: string, hook: CompileHook): T {
   let tags = appliedTags.get(mat);
   if (!tags) {
     tags = new Set<string>();
@@ -141,8 +141,10 @@ function chainOnBeforeCompile<T extends PatchableMaterial>(mat: T, tag: string, 
     hook(shader, renderer);
   };
 
+  // The default key is the hook's own text, which is the same for every chained hook
+  const before = `${prevCompile}`;
   const prevKey = mat.customProgramCacheKey.bind(mat);
-  mat.customProgramCacheKey = () => `${prevKey()}|${tag}`;
+  mat.customProgramCacheKey = () => `${prevKey()}|${before.length}|${tag}`;
   mat.needsUpdate = true;
   return mat;
 }
@@ -746,7 +748,7 @@ export function enhanceCarPaint<T extends THREE.MeshPhysicalMaterial | THREE.Mes
 	// Automotive metallic flop: deeper saturated tone on curving flanks, luminous clearcoat sky sheen at grazing angles
 	vec3 cpFlop = mix( vec3( 0.84, 0.90, 1.05 ), vec3( 1.04, 1.05, 1.06 ), cpNdotV );
 	outgoingLight = mix( outgoingLight, outgoingLight * cpFlop, ${(0.85 * flop).toFixed(3)} );
-	outgoingLight += vec3( 0.13, 0.21, 0.34 ) * cpFresnel * ${flop.toFixed(3)};
+	outgoingLight += vec3( 0.05, 0.07, 0.1 ) * cpFresnel * ${flop.toFixed(3)};
 }
 #include <opaque_fragment>
 `,
@@ -766,4 +768,18 @@ export function enhanceCarGlass<T extends THREE.MeshPhysicalMaterial | THREE.Mes
     mat.reflectivity = 0.95;
   }
   return mat;
+}
+
+/** Leaves glow yellow-green when the sun is behind them */
+export function translucent<T extends THREE.MeshStandardMaterial>(mat: T): T {
+  return chainOnBeforeCompile<T>(mat, 'translucent', (shader) => {
+    shader.uniforms.uLeafSun = { value: SHARED_SUN_DIRECTION };
+    shader.fragmentShader = `uniform vec3 uLeafSun;\n${shader.fragmentShader}`.replace('#include <lights_fragment_end>', /* glsl */ `
+#include <lights_fragment_end>
+{
+	vec3 sunward = normalize( ( viewMatrix * vec4( uLeafSun, 0.0 ) ).xyz );
+	float through = pow4( saturate( dot( - geometryViewDir, sunward ) ) ) * 0.8 + 0.12 * saturate( - dot( geometryNormal, sunward ) );
+	reflectedLight.directDiffuse += diffuseColor.rgb * vec3( 1.5, 1.7, 0.5 ) * through;
+}`);
+  });
 }

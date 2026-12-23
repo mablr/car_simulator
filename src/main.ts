@@ -6,8 +6,14 @@ import { createGroundSample } from './physics/ground';
 import { Vehicle } from './physics/vehicle';
 import { CameraRig } from './render/cameras';
 import { CarModel } from './render/carModel';
-import { Debris, ForceArrows, Shreds, SkidMarks, Steam } from './render/effects';
+import { Debris, Sparks } from './render/debris';
+import { ForceArrows } from './render/forceArrows';
 import { setupLighting } from './render/lighting';
+import { CAR_SHADE, loadPhotos } from './render/photo';
+import { chosenQuality, COST, type Quality, saveQuality } from './render/quality';
+import { StreetMirror } from './render/reflections';
+import { SkidMarks } from './render/skidMarks';
+import { DUST, Smoke } from './render/smoke';
 import { Hud, NAMES, type Option } from './ui/hud';
 import { Touch } from './ui/touch';
 import type { Pose } from './world/landing';
@@ -30,6 +36,7 @@ renderer.shadowMap.enabled = true;
 renderer.shadowMap.autoUpdate = false;
 
 const scene = new THREE.Scene();
+const cost = COST[chosenQuality()];
 
 const mapId = chosenMap();
 const loading = document.getElementById('loading')!;
@@ -59,7 +66,9 @@ const lighting = setupLighting(renderer, scene, {
   shadowReach: world.shadowReach,
   haze: world.haze,
   handheld,
+  nearShadow: cost.nearShadow,
 });
+const mirror = cost.reflections ? new StreetMirror(renderer, scene, cost.reflections) : undefined;
 let shadowHold = 0;
 
 // --- World and car
@@ -71,10 +80,10 @@ const skids = new SkidMarks();
 const arrows = new ForceArrows();
 const groundScratch = createGroundSample();
 const heightAt = (x: number, z: number) => world.ground.sample(x, z, groundScratch).height;
-const debris = new Debris(heightAt);
-const shreds = new Shreds(heightAt);
-const steam = new Steam();
-scene.add(world.group, model.root, model.loose, skids.mesh, arrows.group, debris.mesh, shreds.mesh, steam.group);
+const debris = new Debris(world.ground, world.obstacles, cost.debris, cost.nearShadow > 0);
+const sparks = new Sparks(heightAt, cost.debris * 5);
+const smoke = new Smoke(heightAt, cost.smoke, cost.nearShadow > 0);
+scene.add(world.group, model.root, model.loose, skids.mesh, arrows.group, debris.group, sparks.mesh, smoke.mesh);
 
 const rig = new CameraRig(canvas);
 const audio = new CarAudio();
@@ -123,8 +132,20 @@ const driver = new Driver(car, touch, (code) => {
     case 'Escape': hud.escape(); break;
   }
 });
-const hud = new Hud({ car, driver, touch, rig, world, map: mapId, options, onRepair: repair, onRestart: restart, onGo: go });
+const hud = new Hud({ onQuality: repaint, car, driver, touch, rig, world, map: mapId, options, onRepair: repair, onRestart: restart, onGo: go });
 rig.snap(car);
+
+/** The picture is set up once, at the start: open the page again, at the same spot */
+const SPOT = 'car-simulator-spot';
+function repaint(quality: Quality) {
+  if (quality === chosenQuality()) return;
+  saveQuality(quality);
+  facing.set(0, 0, 1).applyQuaternion(car.orientation);
+  try {
+    sessionStorage.setItem(SPOT, JSON.stringify({ map: mapId, x: car.position.x, z: car.position.z, heading: Math.atan2(facing.x, facing.z) }));
+  } catch { /* then from the start */ }
+  location.reload();
+}
 
 function restart() {
   if (car.damage.wheels.some((w) => w.lost)) car.repair(); // it could not drive away
@@ -133,8 +154,8 @@ function restart() {
   skids.clear();
   world.reset();
   debris.clear();
-  shreds.clear();
-  steam.clear();
+  sparks.clear();
+  smoke.clear();
   lighting.markShadowDirty();
 }
 
@@ -145,16 +166,16 @@ function go(to: Pose) {
   rig.snap(car);
   skids.clear();
   debris.clear();
-  shreds.clear();
-  steam.clear();
+  sparks.clear();
+  smoke.clear();
   lighting.markShadowDirty();
 }
 
 function repair() {
   car.repair();
   debris.clear();
-  shreds.clear();
-  steam.clear();
+  sparks.clear();
+  smoke.clear();
   lighting.markShadowDirty();
   hud.toast('Car repaired');
 }
@@ -168,7 +189,14 @@ function resize() {
 addEventListener('resize', resize);
 resize();
 
+try {
+  const spot = JSON.parse(sessionStorage.getItem(SPOT) ?? 'null');
+  sessionStorage.removeItem(SPOT);
+  if (spot?.map === mapId) go(spot);
+} catch { /* from the start */ }
+
 let wheelsLost = 0;
+let sinceDust = 1;
 function tick(dt: number) {
   driver.update(dt);
   car.update(driver.controls, dt);
@@ -176,15 +204,21 @@ function tick(dt: number) {
     const strength = Math.min(car.crash.frameG / 35, 1);
     audio.impact(strength);
     rig.crash(car.crash.frameG);
-    if (strength > 0.15) debris.burst(car.crash.point, car.velocity, strength);
+    debris.crash(car.crash.point, car, strength);
+    if (strength > 0.3) {
+      if (sinceDust > 0.5) smoke.burst(car.crash.point, car.velocity, DUST, strength);
+      sinceDust = 0;
+      sparks.crash(car.crash.point, car, strength);
+    }
     shadowHold = 2.5;
   }
   car.crash.frameG = 0;
-  debris.sparks(car, dt);
-  debris.update(dt);
-  const burst = shreds.shed(car);
-  shreds.update(dt);
-  for (let i = 0; i < burst.length; i++) steam.puff(car.wheels[burst[i]].contact, car.velocity);
+  sinceDust += dt;
+  sparks.scrape(car, dt);
+  sparks.update(dt);
+  const burst = debris.shed(car);
+  debris.update(car, dt);
+  for (let i = 0; i < burst.length; i++) smoke.burst(car.wheels[burst[i]].contact, car.velocity, DUST, 0.3);
   if (burst.length) {
     audio.tyreBurst();
     hud.toast(burst.length > 1 ? `${burst.length} tyres burst` : `${NAMES[burst[0]]} tyre burst`);
@@ -194,13 +228,21 @@ function tick(dt: number) {
   for (let i = 0; i < dmgWheels.length; i++) if (dmgWheels[i].lost) lost++;
   if (lost > wheelsLost) hud.toast(`${lost > 1 ? `${lost} wheels` : 'Wheel'} torn off. Repair to drive on`);
   wheelsLost = lost;
-  steam.update(car, dt);
+  smoke.update(car, rig.camera.position, dt);
   world.update(car.position, car.orientation, car.velocity, dt);
-  skids.update(car);
+  skids.update(car, dt);
   if (world.lost(car.position)) {
     restart();
     hud.toast('Into the water! Back to the start');
   }
+}
+
+/** What the car's own reflections leave out */
+const unseen = [model.root, model.loose, arrows.group, smoke.mesh, sparks.mesh];
+const facing = new THREE.Vector3();
+function shade() {
+  facing.set(0, 0, 1).applyQuaternion(car.orientation);
+  CAR_SHADE.value.set(car.position.x, car.position.y - car.spec.cgHeight, car.position.z, Math.atan2(facing.x, facing.z));
 }
 
 function updateLighting(dt = 0) {
@@ -210,7 +252,7 @@ function updateLighting(dt = 0) {
     car.position,
     rig.camera,
     car.orientation,
-    shadowHold > 0 || car.parts.loose.length > 0 || shreds.mesh.visible,
+    shadowHold > 0 || car.parts.loose.length > 0 || debris.moving,
   );
 }
 
@@ -267,7 +309,9 @@ function frame(now: number) {
   rig.update(car, dt);
   updateLighting(dt);
   hud.update(dt);
+  shade();
   renderer.render(scene, rig.camera);
+  mirror?.update(car.position, unseen, lighting.sky);
   requestAnimationFrame(frame);
 }
 requestAnimationFrame((now) => {
@@ -276,7 +320,8 @@ requestAnimationFrame((now) => {
   // The first picture takes longest. Once it is there, the loading screen fades.
   loading.classList.add('done');
   setTimeout(() => loading.remove(), 600);
+  void loadPhotos(renderer);
 });
 
 // Handle for poking at the simulation from the console during development
-if (import.meta.env.DEV) Object.assign(window, { game: { hud, car, driver, rig, tick, world, renderer, scene, restart } });
+if (import.meta.env.DEV) Object.assign(window, { game: { hud, car, driver, rig, tick, world, renderer, scene, restart, lighting, smoke, debris, skids, model } });

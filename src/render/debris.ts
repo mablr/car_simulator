@@ -1,0 +1,351 @@
+import * as THREE from 'three';
+import type { Ground } from '../physics/ground';
+import { Obstacle, type ObstacleSet } from '../physics/obstacles';
+import type { Vehicle } from '../physics/vehicle';
+
+const about = (spread: number) => (Math.random() - 0.5) * spread;
+const noise = (n: number) => Math.abs((Math.sin(n * 127.1) * 43758.5) % 1);
+
+/** A broken piece of moulded panel: jagged outline, a curve to it, a real thickness and a rib on the back. About 1 across. */
+function shard(seed: number) {
+  const corners = 7 + (seed % 3);
+  const long = 0.55 + 0.35 * noise(seed);
+  const rim = Array.from({ length: corners }, (_, i) => {
+    const a = ((i + 0.7 * noise(seed * 7 + i)) / corners) * Math.PI * 2;
+    const r = 0.32 + 0.2 * noise(seed * 13 + i * 3);
+    return [Math.cos(a) * r, Math.sin(a) * r * long];
+  });
+  const rings = [0, 0.5, 1];
+  const bend = (x: number, z: number) => 0.42 * x * x + 0.12 * x * z;
+  const thick = 0.05;
+  const position: number[] = [];
+  const color: number[] = [];
+  const point = (x: number, y: number, z: number, shade: number) => {
+    position.push(x, y, z);
+    color.push(shade, shade, shade);
+  };
+  const face = (a: number[], b: number[], c: number[], shade: number) => [a, b, c].forEach((p) => point(p[0], p[1], p[2], shade));
+  const on = (i: number, r: number, below: number) => {
+    const [x, z] = rim[i % corners];
+    return [x * r, bend(x * r, z * r) - below, z * r];
+  };
+  for (let i = 0; i < corners; i++) {
+    for (let k = 1; k < rings.length; k++) {
+      const [r, s] = [rings[k - 1], rings[k]];
+      // Painted face up, bare plastic below
+      face(on(i, r, 0), on(i + 1, s, 0), on(i, s, 0), 1);
+      if (r) face(on(i, r, 0), on(i + 1, r, 0), on(i + 1, s, 0), 1);
+      face(on(i, r, thick), on(i, s, thick), on(i + 1, s, thick), 0.09);
+      if (r) face(on(i, r, thick), on(i + 1, s, thick), on(i + 1, r, thick), 0.09);
+    }
+    face(on(i, 1, 0), on(i + 1, 1, 0), on(i + 1, 1, thick), 0.16);
+    face(on(i, 1, 0), on(i + 1, 1, thick), on(i, 1, thick), 0.16);
+  }
+  // Mounting rib
+  const [w, h, t] = [0.24, 0.1, 0.025];
+  const rib = new THREE.BoxGeometry(w * 2, h, t).toNonIndexed().attributes.position;
+  for (let i = 0; i < rib.count; i++) point(rib.getX(i), bend(rib.getX(i), 0) - thick - h * 0.4 + rib.getY(i) * 0.9, rib.getZ(i), 0.09);
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(position, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(color, 3));
+  g.computeVertexNormals();
+  g.center();
+  return g;
+}
+
+/** A strip of tread about 1 long, bent the way it sat on the tyre, with torn ends and blocks */
+function strip() {
+  const g = new THREE.BoxGeometry(1, 0.05, 0.34, 12, 1, 4).toNonIndexed();
+  const p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const [x, y, z] = [p.getX(i), p.getY(i), p.getZ(i)];
+    const torn = 0.72 + 0.4 * noise(Math.round(x * 12) + Math.sign(z) * 31) - 0.35 * Math.abs(x);
+    const groove = y > 0 && Math.abs(Math.abs(z) - 0.085) < 0.01 ? 0.03 : 0;
+    p.setXYZ(i, x, 0.3 * Math.cos(x * 2.3) + y - groove + 0.03 * noise(Math.round(x * 12)), z * torn);
+  }
+  g.setAttribute('color', new THREE.Float32BufferAttribute(new Float32Array(p.count * 3).fill(1), 3));
+  g.computeVertexNormals();
+  g.center();
+  return g;
+}
+
+interface Bit {
+  body: Obstacle;
+  scale: number;
+  others: Obstacle[];
+  /** Steps it has hardly moved for */
+  still: number;
+}
+const STEP = 1 / 240;
+
+/** Copies of one shape, each a small rigid body like the panels that come off: it falls flat and lies still. One draw call. */
+class Pieces {
+  readonly mesh: THREE.InstancedMesh;
+  readonly bits: (Bit | undefined)[];
+  private readonly size = new THREE.Vector3();
+  private next = 0;
+  private readonly matrix = new THREE.Matrix4();
+  private readonly scale = new THREE.Vector3();
+
+  constructor(geometry: THREE.BufferGeometry, material: THREE.Material, max: number, shadows: boolean) {
+    this.bits = Array.from({ length: max });
+    geometry.computeBoundingBox();
+    geometry.boundingBox!.getSize(this.size).multiplyScalar(0.5);
+    this.mesh = new THREE.InstancedMesh(geometry, material, max);
+    this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    // Made up front, so the shader is ready before the first crash
+    this.mesh.setColorAt(0, new THREE.Color(1, 1, 1));
+    this.mesh.frustumCulled = false;
+    this.mesh.matrixAutoUpdate = false;
+    this.mesh.castShadow = shadows;
+    this.mesh.receiveShadow = true;
+    this.clear();
+  }
+
+  clear() {
+    this.bits.fill(undefined);
+    this.next = 0;
+    this.mesh.count = 0;
+    this.mesh.visible = false;
+  }
+
+  launch(at: THREE.Vector3, v: THREE.Vector3, spin: number, scale: number, color: THREE.Color) {
+    const i = this.next;
+    this.next = (i + 1) % this.bits.length;
+    const body = new Obstacle({ kind: 'box', half: this.size.clone().multiplyScalar(scale) }, at, { mass: 0.2 });
+    body.rotation.set(about(2), about(2), about(2), about(2) + 0.01).normalize();
+    body.syncTransform();
+    body.velocity.copy(v);
+    body.spin.set(about(spin), about(spin), about(spin));
+    body.airDrag = 0.05;
+    body.awake = true;
+    this.bits[i] = { body, scale, others: [], still: 0 };
+    this.mesh.setColorAt(i, color);
+    this.mesh.instanceColor!.needsUpdate = true;
+    this.mesh.count = Math.max(this.mesh.count, i + 1);
+    this.mesh.visible = true;
+  }
+
+  /** @returns whether anything still moves */
+  update(steps: number, search: boolean, ground: Ground, obstacles: ObstacleSet, car: Vehicle) {
+    let moving = false;
+    for (let i = 0; i < this.mesh.count; i++) {
+      const bit = this.bits[i];
+      if (!bit) continue;
+      const { body, scale, others } = bit;
+      if (car.speed > 1.5) sweep(body, car);
+      if (!body.awake) continue;
+      moving = true;
+      if (search) obstacles.nearInto(body.position.x, body.position.z, body.reach + 1.5, others);
+      for (let s = 0; s < steps; s++) body.step(ground, others, STEP);
+      // So light that they would tremble on their corners for long
+      bit.still = body.velocity.lengthSq() < 0.09 && body.spin.lengthSq() < 16 ? bit.still + steps : 0;
+      if (bit.still > 70) {
+        body.velocity.set(0, 0, 0);
+        body.spin.set(0, 0, 0);
+        body.awake = false;
+        bit.still = 0;
+      }
+      this.mesh.setMatrixAt(i, this.matrix.compose(body.position, body.rotation, this.scale.setScalar(scale)));
+    }
+    if (moving) this.mesh.instanceMatrix.needsUpdate = true;
+    return moving;
+  }
+}
+
+/** Wheels flick the pieces they roll over, and the nose shoves the rest along */
+function sweep(body: Obstacle, car: Vehicle) {
+  if (body.position.distanceToSquared(car.position) > 9) return;
+  for (const w of car.wheels) {
+    if (!w.onGround || w.contact.distanceToSquared(body.position) > 0.035) continue;
+    if (body.velocity.lengthSq() > 4) continue;
+    body.velocity.copy(car.velocity).multiplyScalar(0.12 + 0.2 * Math.random());
+    body.velocity.x += about(2);
+    body.velocity.y += 0.8 + Math.random() * 1.4;
+    body.velocity.z += about(2);
+    body.spin.set(about(20), about(20), about(20));
+    body.awake = true;
+  }
+}
+
+const [BLUE, BLACK, CLEAR, RED] = [0x0053a6, 0x1b1d20, 0xc9d3da, 0x9a1010].map((c) => new THREE.Color(c));
+const [NOSE, TAIL, FLANK] = [[BLUE, BLACK, BLUE, BLACK, CLEAR], [BLUE, BLACK, BLUE, RED], [BLUE, BLACK, BLUE]];
+
+/** Broken bits of bodywork from hard impacts, and strips of tread from burst tyres. */
+export class Debris {
+  readonly group = new THREE.Group();
+  /** Something is still falling */
+  moving = false;
+  private readonly shards: Pieces[];
+  private readonly strips: Pieces;
+  private readonly rubber = new THREE.Color(0x141516);
+  private given = 0;
+  private calm = 0;
+  private clock = 0;
+  private sinceSearch = 0;
+  private readonly left = [1, 1, 1, 1];
+  private readonly flat = [false, false, false, false];
+  private readonly fresh: number[] = [];
+  private readonly pos = new THREE.Vector3();
+  private readonly vel = new THREE.Vector3();
+  private readonly out = new THREE.Vector3();
+  private readonly back = new THREE.Quaternion();
+
+  /** @param most pieces that a very hard crash breaks off */
+  constructor(private readonly ground: Ground, private readonly obstacles: ObstacleSet, private readonly most: number, shadows: boolean) {
+    const plastic = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.4, side: THREE.DoubleSide });
+    const tread = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, side: THREE.DoubleSide });
+    this.shards = [1, 2, 3, 4].map((seed) => new Pieces(shard(seed), plastic, Math.max(4, Math.ceil(most * 0.75)), shadows));
+    this.strips = new Pieces(strip(), tread, 48, shadows);
+    this.group.add(...this.shards.map((s) => s.mesh), this.strips.mesh);
+  }
+
+  clear() {
+    for (const p of [...this.shards, this.strips]) p.clear();
+    this.left.fill(1);
+    this.flat.fill(false);
+    this.given = 0;
+    this.moving = false;
+  }
+
+  /** Called for every frame of an impact: tops up to what its hardest moment is worth */
+  crash(at: THREE.Vector3, car: Vehicle, strength: number) {
+    this.calm = 0;
+    const worth = Math.round(this.most * Math.max(0, strength - 0.18) / 0.82);
+    const { pos, vel, out } = this;
+    out.copy(at).sub(car.position).applyQuaternion(this.back.copy(car.orientation).conjugate());
+    const colors = out.z > 1 ? NOSE : out.z < -1 ? TAIL : FLANK;
+    for (; this.given < worth; this.given++) {
+      const n = this.given;
+      const wide = Math.abs(out.z) > 1 ? 1.3 : 0.4;
+      pos.set(out.x * 0.6 + about(wide), Math.max(0.15, out.y + 0.45) - car.spec.cgHeight + about(0.3), out.z + about(1.7 - wide)).applyQuaternion(car.orientation).add(car.position);
+      // Most keep some of the car's speed and drop near it; a few are thrown wide
+      const hard = (0.5 + Math.random() ** 2 * 1.8) * (0.6 + strength);
+      vel.set(about(3), 0.6 + Math.random() * 1.8, about(3)).multiplyScalar(hard).addScaledVector(car.velocity, 0.3 + 0.4 * Math.random());
+      const size = 0.08 + 0.2 * Math.random() ** 1.5;
+      this.shards[n % this.shards.length].launch(pos, vel, 26, size, colors[Math.floor(Math.random() * colors.length)]);
+      this.moving = true;
+    }
+  }
+
+  private tear(car: Vehicle, i: number, size: number, violence: number) {
+    const { pos, vel, out } = this;
+    const w = car.wheels[i];
+    car.hubPosition(w, pos).applyQuaternion(car.orientation).add(car.position);
+    pos.x += about(0.2);
+    pos.y += about(0.3);
+    pos.z += about(0.3);
+    out.set(w.side * (0.5 + Math.random()), 0.6 + Math.random() * 1.6, about(2)).multiplyScalar(violence).applyQuaternion(car.orientation);
+    vel.copy(car.velocity).multiplyScalar(0.55 + about(0.5)).add(out);
+    this.strips.launch(pos, vel, 24, size, this.rubber);
+    this.moving = true;
+  }
+
+  /** @returns the wheels whose tyre burst since the last call (the same list every time) */
+  shed(car: Vehicle) {
+    this.fresh.length = 0;
+    for (let i = 0; i < 4; i++) {
+      const harm = car.damage.wheels[i];
+      if (!harm.punctured) {
+        this.left[i] = 1;
+        this.flat[i] = false;
+        continue;
+      }
+      if (!this.flat[i]) {
+        this.flat[i] = true;
+        this.fresh.push(i);
+        for (let k = 0; k < 4; k++) this.tear(car, i, 0.14 + Math.random() * 0.16, 2.2);
+      }
+      if (!harm.lost && this.left[i] - harm.carcass > 0.08) {
+        this.left[i] = harm.carcass;
+        this.tear(car, i, 0.28 + Math.random() * 0.3, 1.5);
+      }
+    }
+    return this.fresh;
+  }
+
+  update(car: Vehicle, dt: number) {
+    if ((this.calm += dt) > 0.6) this.given = 0;
+    this.clock += dt;
+    const steps = Math.min(Math.floor(this.clock / STEP), 12);
+    this.clock = Math.min(this.clock - steps * STEP, STEP);
+    const search = (this.sinceSearch += dt) > 0.08 || this.calm < 0.05;
+    if (search) this.sinceSearch = 0;
+    this.moving = false;
+    for (const p of this.shards) if (p.update(steps, search, this.ground, this.obstacles, car)) this.moving = true;
+    if (this.strips.update(steps, search, this.ground, this.obstacles, car)) this.moving = true;
+  }
+}
+
+/** Glowing streaks from metal on stone: gone within a second. */
+export class Sparks {
+  readonly mesh: THREE.InstancedMesh;
+  private readonly bits: { p: THREE.Vector3; v: THREE.Vector3; age: number; life: number }[];
+  private next = 0;
+  private readonly matrix = new THREE.Matrix4();
+  private readonly turn = new THREE.Quaternion();
+  private readonly size = new THREE.Vector3();
+  private readonly way = new THREE.Vector3();
+  private readonly along = new THREE.Vector3(0, 0, 1);
+
+  constructor(private readonly heightAt: (x: number, z: number) => number, private readonly max: number) {
+    this.bits = Array.from({ length: max }, () => ({ p: new THREE.Vector3(), v: new THREE.Vector3(), age: 1, life: 0 }));
+    this.mesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({ color: new THREE.Color(14, 5.5, 1.3) }), max);
+    this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.mesh.frustumCulled = false;
+    this.mesh.matrixAutoUpdate = false;
+    this.clear();
+  }
+
+  clear() {
+    for (const b of this.bits) b.life = 0;
+    this.mesh.count = 0;
+    this.mesh.visible = false;
+  }
+
+  emit(at: THREE.Vector3, v: THREE.Vector3, spread: number) {
+    const b = this.bits[this.next];
+    this.next = (this.next + 1) % this.max;
+    b.p.copy(at);
+    b.v.set(v.x + about(spread), v.y + 0.6 + Math.random() * spread * 0.6, v.z + about(spread));
+    b.age = 0;
+    b.life = 0.25 + Math.random() * 0.6;
+  }
+
+  crash(at: THREE.Vector3, car: Vehicle, strength: number) {
+    this.way.copy(car.velocity).multiplyScalar(0.4);
+    for (let i = 0; i < strength * 5; i++) this.emit(at, this.way, 9);
+  }
+
+  /** Bare hubs and rims dragging over the road */
+  scrape(car: Vehicle, dt: number) {
+    for (const w of car.wheels) {
+      if (w.scrape < 3) continue;
+      this.way.copy(car.velocity).multiplyScalar(0.65);
+      for (let n = dt * Math.min(w.scrape * 7, 130); n > Math.random(); n--) this.emit(w.contact, this.way, 2.6);
+    }
+  }
+
+  update(dt: number) {
+    let n = 0;
+    for (const b of this.bits) {
+      if (b.age >= b.life) continue;
+      b.age += dt;
+      b.v.y -= 9.81 * dt;
+      b.p.addScaledVector(b.v, dt);
+      const floor = this.heightAt(b.p.x, b.p.z) + 0.004;
+      if (b.p.y < floor) {
+        b.p.y = floor;
+        b.v.set(b.v.x * 0.7, Math.abs(b.v.y) * 0.35, b.v.z * 0.7);
+      }
+      const speed = b.v.length();
+      const fade = Math.max(0, 1 - b.age / b.life);
+      this.turn.setFromUnitVectors(this.along, this.way.copy(b.v).divideScalar(speed || 1));
+      this.size.set(0.005 * fade + 0.001, 0.005 * fade + 0.001, 0.01 + speed * 0.018 * fade);
+      this.mesh.setMatrixAt(n++, this.matrix.compose(b.p, this.turn, this.size));
+    }
+    this.mesh.count = n;
+    this.mesh.visible = n > 0;
+    if (n) this.mesh.instanceMatrix.needsUpdate = true;
+  }
+}

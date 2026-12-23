@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-/** A texture drawn in code; the game has no image files. */
+/** A texture drawn in code */
 export function drawn(width: number, height: number, draw: (ctx: CanvasRenderingContext2D) => void, anisotropy = 8) {
   const canvas = document.createElement('canvas');
   canvas.width = width;

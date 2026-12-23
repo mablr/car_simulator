@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { photo, type PhotoOptions } from '../render/photo';
 import { enhanceTerrainMaterial, enhanceWaterMaterial } from '../render/shaders';
 import { noiseTexture } from './kit';
 import { ashlar, GLASS, IRON, Painter, pick, sash } from './painter';
@@ -295,25 +296,28 @@ function plain(size: number, draw: (p: Painter) => void) {
 export function villageMaterials() {
   const per = (m: THREE.MeshStandardMaterial, size: number) => {
     for (const t of [m.map, m.roughnessMap, m.bumpMap]) t?.repeat.set(1 / size, 1 / size);
+    if (m.map) m.map.userData.tile = [size, size];
     return m;
   };
+  const front = (h: number, w = B): PhotoOptions => ({ bay: [w, h], relief: 0.8 });
+  const worn = (h: number): PhotoOptions => ({ bay: [B, h], colour: 0.6, relief: 0.6 });
   return {
-    'village-upper': () => upper(render),
-    'village-attic': () => attic(render),
-    'village-ground': () => ground(render),
-    'village-shops': shops,
-    'rubble-upper': () => upper(rubble),
-    'rubble-attic': () => attic(rubble),
-    'rubble-ground': () => ground(rubble),
-    villa,
-    render: () => per(plain(4, render), 4),
-    rubble: () => per(plain(4, rubble), 4),
+    'village-upper': () => photo(upper(render), 'plaster', front(F)),
+    'village-attic': () => photo(attic(render), 'plaster', front(V.attic)),
+    'village-ground': () => photo(ground(render), 'plaster', front(G)),
+    'village-shops': () => photo(shops(), 'plaster', front(G + 0.3)),
+    'rubble-upper': () => photo(upper(rubble), 'stone', worn(F)),
+    'rubble-attic': () => photo(attic(rubble), 'stone', worn(V.attic)),
+    'rubble-ground': () => photo(ground(rubble), 'stone', worn(G)),
+    villa: () => photo(villa(), 'plaster', front(F, 3.2)),
+    render: () => photo(per(plain(4, render), 4), 'plaster'),
+    rubble: () => photo(per(plain(4, rubble), 4), 'rubble', { replace: true }),
     shed: () => per(shed(), 4),
-    church,
-    'hall-upper': () => hall(false),
-    'hall-ground': () => hall(true),
-    canal: () => per(canal(), 1.6),
-    fan: () => per(fan(), 3),
+    church: () => photo(church(), 'stone'),
+    'hall-upper': () => photo(hall(false), 'stone', { bay: [V.hall.bay, V.hall.floor], colour: 0.7 }),
+    'hall-ground': () => photo(hall(true), 'stone', { bay: [V.hall.bay, V.hall.floor], colour: 0.7 }),
+    canal: () => photo(per(canal(), 1.6), 'clay', { replace: true }),
+    fan: () => photo(per(fan(), 3), 'concrete', { ground: true }),
     wood: () => new THREE.MeshStandardMaterial({ color: 0x5a4231, roughness: 0.9 }),
     field: () => enhanceTerrainMaterial(new THREE.MeshStandardMaterial({ map: noiseTexture([232, 234, 226], 46, 1, 1 / 7), roughness: 1, vertexColors: true, polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 12 })),
     stream: () => enhanceWaterMaterial(new THREE.MeshStandardMaterial({ color: 0x3a4436, roughness: 0.15, envMapIntensity: 1.3 })),

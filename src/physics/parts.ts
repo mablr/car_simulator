@@ -14,23 +14,27 @@ export interface PartSpec {
   readonly crush: number;
   /** ...or under this deceleration alone (g). The two add up. */
   readonly g: number;
+  /** How far the panel goes in behind its paint, m; only for show */
+  readonly thick: number;
+  /** How much of its shape it takes back once free, 0..1; only for show */
+  readonly spring: number;
 }
 
-const panel = (name: string, [x, y, z]: number[], [hx, hy, hz]: number[], mass: number, crush: number, g: number): PartSpec => ({
-  name, at: new Vector3(x, y, z), half: new Vector3(hx, hy, hz), mass, crush, g,
+const panel = (name: string, [x, y, z]: number[], [hx, hy, hz]: number[], mass: number, crush: number, g: number, thick = 0, spring = 0.35): PartSpec => ({
+  name, at: new Vector3(x, y, z), half: new Vector3(hx, hy, hz), mass, crush, g, thick, spring,
 });
 
 /** Panels of the A110 that can come off. Mostly aluminium, so light. */
 export const PANELS: readonly PartSpec[] = [
-  panel('front bumper', [0, 0.32, 2.02], [0.78, 0.15, 0.16], 7, 0.42, 140),
-  panel('rear bumper', [0, 0.4, -1.8], [0.74, 0.18, 0.14], 7, 0.4, 300),
-  panel('bonnet', [0, 0.83, 1.5], [0.62, 0.05, 0.4], 8, 0.34, 170),
-  panel('engine lid', [0, 0.88, -1.6], [0.55, 0.05, 0.26], 7, 0.3, 260),
+  panel('front bumper', [0, 0.32, 2.02], [0.78, 0.15, 0.16], 7, 0.42, 140, 0.05, 0.8),
+  panel('rear bumper', [0, 0.4, -1.8], [0.74, 0.18, 0.14], 7, 0.4, 300, 0.05, 0.8),
+  panel('bonnet', [0, 0.83, 1.5], [0.62, 0.05, 0.4], 8, 0.34, 170, 0.035),
+  panel('engine lid', [0, 0.88, -1.6], [0.55, 0.05, 0.26], 7, 0.3, 260, 0.035),
   ...[1, -1].flatMap((s) => {
     const side = s > 0 ? 'left' : 'right';
     return [
-      panel(`${side} door`, [s * 0.86, 0.52, 0.22], [0.05, 0.32, 0.64], 19, 0.26, 330),
-      panel(`${side} wing`, [s * 0.82, 0.68, 1.4], [0.1, 0.16, 0.48], 4, 0.34, 240),
+      panel(`${side} door`, [s * 0.86, 0.52, 0.22], [0.05, 0.32, 0.64], 19, 0.26, 330, 0.11),
+      panel(`${side} wing`, [s * 0.82, 0.68, 1.4], [0.1, 0.16, 0.48], 4, 0.34, 240, 0.03, 0.6),
       panel(`${side} mirror`, [s * 0.88, 0.93, 0.6], [0.09, 0.06, 0.07], 1, 0.12, 110),
     ];
   }),

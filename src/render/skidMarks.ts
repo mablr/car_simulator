@@ -1,0 +1,209 @@
+import * as THREE from 'three';
+import type { Vehicle } from '../physics/vehicle';
+import { clamp } from '../physics/util';
+import { chainOnBeforeCompile } from './shaders';
+
+/** What a wheel leaves behind. A blot is a tyre spinning on the spot. */
+const RUBBER = 0;
+const METAL = 1;
+const EARTH = 2;
+const BLOT = 3;
+
+const LOOK = /* glsl */ `
+	float across = vMark.x;
+	float along = vMark.y;
+	float strength = vMark.z;
+	int kind = int( vMark.w + 0.5 );
+	float rim = abs( across );
+	float streaks = markNoise( vec2( across * 11.0, along * 0.9 ) );
+	float grain = markNoise( vec2( across * 34.0, along * 70.0 ) );
+	float ink;
+	if ( kind == ${METAL} ) {
+		// Bare metal ploughs a few bright, uneven grooves
+		float cuts = smoothstep( 0.52, 0.72, markNoise( vec2( across * 13.0, along * 0.5 ) ) ) * ( 0.55 + 0.45 * grain );
+		ink = cuts * strength;
+		diffuseColor.rgb = vec3( 0.42, 0.41, 0.39 );
+	} else if ( kind == ${EARTH} ) {
+		// Torn turf, with ragged sides
+		float ragged = 1.0 - smoothstep( 0.55, 1.0, rim + 0.5 * ( markNoise( vec2( across * 3.0, along * 9.0 ) ) - 0.5 ) );
+		ink = ragged * strength * ( 0.55 + 0.6 * grain );
+		diffuseColor.rgb = mix( vec3( 0.05, 0.032, 0.018 ), vec3( 0.13, 0.088, 0.05 ), streaks );
+	} else {
+		// The ribs of the tread print first, and fill in as the tyre slides harder. The shoulders press most.
+		float grooves = smoothstep( 0.03, 0.09, abs( rim - 0.46 ) ) * smoothstep( 0.02, 0.07, rim );
+		float print = mix( grooves, 1.0, smoothstep( 0.3, 0.75, strength ) * 0.8 );
+		float sides = 1.0 - smoothstep( 0.9, 1.0, rim + 0.12 * ( grain - 0.5 ) );
+		ink = strength * print * sides * ( 0.8 + 0.3 * smoothstep( 0.5, 0.85, rim ) ) * ( 0.75 + 0.3 * streaks + 0.3 * grain );
+		if ( kind == ${BLOT} ) ink = strength * ( 0.6 + 0.5 * grain ) * ( 1.0 - smoothstep( 0.45, 1.0, length( vMark.xy ) + 0.25 * ( streaks - 0.5 ) ) );
+		diffuseColor.rgb = vec3( 0.011, 0.011, 0.012 );
+	}
+	diffuseColor.a = clamp( ink, 0.0, 0.93 );
+`;
+
+/** Half the length of the patch a tyre stands on, m */
+const PATCH = 0.075;
+const STEP = 0.12;
+const FLOATS = 3 + 3 + 4;
+
+/**
+ * Rubber laid on the road, scratches from bare rims and furrows in the grass.
+ * A ring buffer of quads; the shader draws the tread, so one quad does for each step.
+ */
+export class SkidMarks {
+  readonly mesh: THREE.Mesh;
+  private readonly data: Float32Array;
+  private readonly buffer: THREE.InterleavedBuffer;
+  private next = 0;
+  private used = 0;
+  private readonly last = Array.from({ length: 4 }, () => ({
+    active: false, begun: false, at: new THREE.Vector3(), side: new THREE.Vector3(), normal: new THREE.Vector3(), strength: 0, kind: RUBBER, along: 0, spun: 0, blots: 0,
+  }));
+  private readonly way = new THREE.Vector3();
+  private readonly side = new THREE.Vector3();
+  private readonly axle = new THREE.Vector3();
+  private readonly ahead = new THREE.Vector3();
+  private readonly back = new THREE.Vector3();
+
+  constructor(private readonly max = 6000) {
+    this.data = new Float32Array(max * 4 * FLOATS);
+    this.buffer = new THREE.InterleavedBuffer(this.data, FLOATS).setUsage(THREE.DynamicDrawUsage);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.InterleavedBufferAttribute(this.buffer, 3, 0));
+    geo.setAttribute('normal', new THREE.InterleavedBufferAttribute(this.buffer, 3, 3));
+    geo.setAttribute('mark', new THREE.InterleavedBufferAttribute(this.buffer, 4, 6));
+    const index = new Uint32Array(max * 6);
+    for (let i = 0; i < max; i++) index.set([0, 1, 2, 1, 3, 2].map((k) => i * 4 + k), i * 6);
+    geo.setIndex(new THREE.BufferAttribute(index, 1));
+    geo.setDrawRange(0, 0);
+    const material = new THREE.MeshStandardMaterial({
+      transparent: true, depthWrite: false, side: THREE.DoubleSide, roughness: 0.85,
+      polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -12,
+    });
+    chainOnBeforeCompile(material, 'skidMarks', (shader) => {
+      shader.vertexShader = `attribute vec4 mark;\nvarying vec4 vMark;\n${shader.vertexShader}`.replace('#include <begin_vertex>', '#include <begin_vertex>\n	vMark = mark;');
+      shader.fragmentShader = /* glsl */ `varying vec4 vMark;
+float markHash( vec2 p ) { p = fract( p * vec2( 0.1031, 0.103 ) ); p += dot( p, p.yx + 33.33 ); return fract( ( p.x + p.y ) * p.x ); }
+float markNoise( vec2 p ) {
+	vec2 i = floor( p ), f = fract( p );
+	f = f * f * ( 3.0 - 2.0 * f );
+	return mix( mix( markHash( i ), markHash( i + vec2( 1, 0 ) ), f.x ), mix( markHash( i + vec2( 0, 1 ) ), markHash( i + 1.0 ), f.x ), f.y );
+}
+${shader.fragmentShader}`
+        .replace('#include <color_fragment>', `#include <color_fragment>\n${LOOK}`)
+        // Both sides of a quad face the sky
+        .replace('#include <normal_fragment_begin>', '#include <normal_fragment_begin>\n	normal = normalize( vNormal );');
+    });
+    this.mesh = new THREE.Mesh(geo, material);
+    this.mesh.receiveShadow = true;
+    this.mesh.frustumCulled = false;
+    this.mesh.matrixAutoUpdate = false;
+    this.mesh.visible = false;
+  }
+
+  clear() {
+    this.next = this.used = 0;
+    this.mesh.visible = false;
+    this.mesh.geometry.setDrawRange(0, 0);
+    this.buffer.clearUpdateRanges();
+    for (const l of this.last) {
+      l.active = false;
+      l.spun = l.blots = 0;
+    }
+  }
+
+  private corner(k: number, at: THREE.Vector3, side: THREE.Vector3, s: number, n: THREE.Vector3, along: number, strength: number, kind: number) {
+    this.data.set([
+      at.x + side.x * s + n.x * 0.006, at.y + side.y * s + n.y * 0.006, at.z + side.z * s + n.z * 0.006,
+      n.x, n.y, n.z, s, along, strength, kind,
+    ], (this.next * 4 + k) * FLOATS);
+  }
+
+  private written() {
+    // The renderer empties the list once it has sent it
+    if (this.buffer.updateRanges.length > 64) this.buffer.clearUpdateRanges();
+    else this.buffer.addUpdateRange(this.next * 4 * FLOATS, 4 * FLOATS);
+    this.buffer.needsUpdate = true;
+    this.next = (this.next + 1) % this.max;
+    this.used = Math.min(this.used + 1, this.max);
+    this.mesh.visible = true;
+    this.mesh.geometry.setDrawRange(0, this.used * 6);
+  }
+
+  update(car: Vehicle, dt: number) {
+    const { way, side, axle, ahead, back } = this;
+    for (let i = 0; i < 4; i++) {
+      const w = car.wheels[i];
+      const harm = car.damage.wheels[i];
+      const l = this.last[i];
+      const bare = harm.lost || (harm.punctured && harm.carcass === 0);
+      const { slideSpeed, rho } = w.tire;
+      let kind = RUBBER;
+      let strength = 0;
+      if (bare) {
+        kind = METAL;
+        strength = w.scrape > 0.5 ? 0.85 : 0;
+      } else if (w.onGround) {
+        const pressed = clamp(w.load / 3600, 0.25, 1.35);
+        if (w.surface === 'grass') {
+          kind = EARTH;
+          strength = clamp(slideSpeed / 3 - 0.2, 0, 0.85) * pressed;
+        } else strength = clamp((rho - 1.05) * 1.1, 0, 0.9) * clamp(slideSpeed / 2.2, 0, 1) * pressed;
+      }
+      if (l.active && l.kind !== kind) l.active = false;
+      if (strength < 0.02 && !l.active) continue;
+      if (!l.active) {
+        Object.assign(l, { active: true, begun: false, strength: 0, kind, spun: 0, blots: 0 });
+        l.at.copy(w.contact);
+        continue;
+      }
+
+      way.subVectors(w.contact, l.at);
+      const moved = way.length();
+      if (moved < STEP) {
+        // Spinning on the spot burns a patch into the road
+        if (kind === RUBBER && strength > 0.1) l.spun += slideSpeed * dt;
+        if (l.spun > 2.5 && l.blots < 7) {
+          l.spun = 0;
+          l.blots++;
+          axle.set(Math.cos(w.steerAngle), 0, -Math.sin(w.steerAngle)).applyQuaternion(car.orientation);
+          ahead.crossVectors(axle, w.normal).multiplyScalar(0.17);
+          axle.multiplyScalar(w.axle.tire.width * 0.62);
+          for (const [k, s, a] of [[0, 1, -1], [1, -1, -1], [2, 1, 1], [3, -1, 1]]) {
+            this.corner(k, back.copy(w.contact).addScaledVector(ahead, a), axle, s, w.normal, a, 0.3, BLOT);
+          }
+          this.written();
+        }
+        continue;
+      }
+      if (moved > 5) { // carried elsewhere
+        l.active = false;
+        continue;
+      }
+      way.divideScalar(moved);
+      // As wide as the patch looks from the direction it slides in: a tyre going sideways smears its length
+      axle.set(Math.cos(w.steerAngle), 0, -Math.sin(w.steerAngle)).applyQuaternion(car.orientation);
+      const straight = Math.min(1, Math.abs(axle.dot(way)));
+      const wide = (w.axle.tire.width / 2) * Math.sqrt(1 - straight * straight) + PATCH * straight;
+      side.crossVectors(w.normal, way).normalize().multiplyScalar(wide);
+      if (l.begun && l.side.dot(side) < 0) l.begun = false; // turned back
+      if (!l.begun) {
+        l.side.copy(side);
+        l.normal.copy(w.normal);
+        l.begun = true;
+      }
+      const along = l.along + moved;
+      this.corner(0, l.at, l.side, 1, l.normal, l.along, l.strength, kind);
+      this.corner(1, l.at, l.side, -1, l.normal, l.along, l.strength, kind);
+      this.corner(2, w.contact, side, 1, w.normal, along, strength, kind);
+      this.corner(3, w.contact, side, -1, w.normal, along, strength, kind);
+      this.written();
+      l.at.copy(w.contact);
+      l.side.copy(side);
+      l.normal.copy(w.normal);
+      l.strength = strength;
+      l.along = along % 4096;
+      l.spun = l.blots = 0;
+      if (strength < 0.02) l.active = false; // it has faded out
+    }
+  }
+}

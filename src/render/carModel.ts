@@ -6,6 +6,7 @@ import type { Vehicle } from '../physics/vehicle';
 import { smoothstep } from '../physics/util';
 import { Deformer } from './deform';
 import { Interior } from './interior';
+import { mirrorStreet } from './reflections';
 import { enhanceCarGlass, enhanceCarPaint } from './shaders';
 import { curve, loft, type Point, Projector, range, type View } from './surface';
 import { drawn, lettering } from './texture';
@@ -142,14 +143,14 @@ export class CarModel {
 
   constructor(private readonly car: Vehicle) {
     const { spec } = car;
-    const paint = enhanceCarPaint(new THREE.MeshPhysicalMaterial({ color: 0x0667b2, metalness: 0.35, roughness: 0.34, clearcoat: 1, clearcoatRoughness: 0.05, side: THREE.DoubleSide }));
+    const paint = mirrorStreet(enhanceCarPaint(new THREE.MeshPhysicalMaterial({ color: 0x0053a6, metalness: 0.35, roughness: 0.34, clearcoat: 1, clearcoatRoughness: 0.05, side: THREE.DoubleSide })));
     this.windows = [[0, 0.75], [0, -1.05], [0.7, 0.1], [-0.7, 0.1]].map(([x, z]) => ({
-      material: enhanceCarGlass(new THREE.MeshPhysicalMaterial({ color: 0x0b0e12, metalness: 0.2, roughness: 0.06, clearcoat: 1 })),
+      material: mirrorStreet(enhanceCarGlass(new THREE.MeshPhysicalMaterial({ color: 0x0b0e12, metalness: 0.2, roughness: 0.06, clearcoat: 1 }))),
       at: new THREE.Vector3(x, 1.03 - spec.cgHeight, z),
     }));
     const black = new THREE.MeshStandardMaterial({ color: 0x0c0d0f, roughness: 0.75 });
     const liner = new THREE.MeshStandardMaterial({ color: 0x07080a, roughness: 0.95, side: THREE.DoubleSide });
-    const chrome = new THREE.MeshStandardMaterial({ color: 0xc9ccd1, metalness: 1, roughness: 0.25 });
+    const chrome = mirrorStreet(new THREE.MeshStandardMaterial({ color: 0xc9ccd1, metalness: 1, roughness: 0.25 }));
     this.brakeLights = [0, 1].map(() => new THREE.MeshStandardMaterial({ color: 0x8a0a0a, emissive: 0xff1408, emissiveIntensity: 0.15, roughness: 0.25 }));
     this.reverseLights = new THREE.MeshStandardMaterial({ color: 0xb8b8b8, emissive: 0xffffff, emissiveIntensity: 0, roughness: 0.3 });
     this.headlights = [0, 1].map(() => new THREE.MeshStandardMaterial({ color: 0xdfe8f2, emissive: 0xdfeaff, emissiveIntensity: 0.55, roughness: 0.1 }));
@@ -404,7 +405,7 @@ export class CarModel {
     // --- Wheels hang off the body but follow their own suspension travel
     this.wheelMaterials = {
       rubber: new THREE.MeshStandardMaterial({ color: 0x17181a, roughness: 0.92, side: THREE.DoubleSide }),
-      alloy: new THREE.MeshStandardMaterial({ color: 0xb9bdc4, metalness: 0.85, roughness: 0.32, side: THREE.DoubleSide }),
+      alloy: mirrorStreet(new THREE.MeshStandardMaterial({ color: 0xb9bdc4, metalness: 0.85, roughness: 0.32, side: THREE.DoubleSide })),
       steel: new THREE.MeshStandardMaterial({ color: 0x85888c, metalness: 0.9, roughness: 0.4 }),
       caliper: new THREE.MeshStandardMaterial({ color: 0x1a63c4, roughness: 0.4 }),
     };
@@ -535,7 +536,9 @@ export class CarModel {
           object = this.wheels[part.index].spin;
         } else {
           const { cgHeight } = this.car.spec;
-          object = new THREE.Group().add(...this.deformer.cut(part.index, part.centre.clone().setY(part.centre.y + cgHeight)));
+          const { at, thick, spring } = PANELS[part.index];
+          const centre = part.centre.clone().setY(part.centre.y + cgHeight);
+          object = new THREE.Group().add(...this.deformer.cut(part.index, centre, centre.clone().sub(at), thick, spring));
         }
         this.loose.add(object);
         this.shown.set(part, object);

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { Obstacle, ObstacleSet } from '../physics/obstacles';
+import { mirrorStreet } from '../render/reflections';
 import { enhanceBackdropMaterial } from '../render/shaders';
 import { readCity } from './cityFile';
 import { type BackdropBox, BREAK, type Bridge, type Building, CityGround, type CityMap, cityWalls, isShrub, KERB, pairs, PARAPET, solidBox } from './cityGround';
@@ -1671,8 +1672,8 @@ export class City implements World {
   private parked() {
     if (!this.map.cars.length) return;
     const shape = parkedCar();
-    const paint = new THREE.MeshPhysicalMaterial({ roughness: 0.45, metalness: 0.2, clearcoat: 1, clearcoatRoughness: 0.08 });
-    const glassMat = new THREE.MeshStandardMaterial({ color: 0x14181b, roughness: 0.08 });
+    const paint = mirrorStreet(new THREE.MeshPhysicalMaterial({ roughness: 0.45, metalness: 0.2, clearcoat: 1, clearcoatRoughness: 0.08 }));
+    const glassMat = mirrorStreet(new THREE.MeshStandardMaterial({ color: 0x14181b, roughness: 0.08 }));
     const trimMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.65 });
     this.extraMaterials.push(paint, glassMat, trimMat);
     this.extraGeometries.push(shape.paint, shape.glass, shape.trim);

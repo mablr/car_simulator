@@ -1,0 +1,303 @@
+import * as THREE from 'three';
+import { chosenQuality, COST } from './quality';
+import { chainOnBeforeCompile } from './shaders';
+import { STREET, STREET_RADIANCE, STREET_UNIFORMS } from './reflections';
+
+/**
+ * Photographed surfaces (CC0, from ambientCG) laid over the materials drawn in code.
+ * The drawn ones are there from the first picture and give each surface its tone; the photos
+ * arrive afterwards, fade in, and bring grain, relief and shine. Without them the game still works.
+ */
+export type Photo = 'asphalt' | 'concrete' | 'stone' | 'setts' | 'grass' | 'sand' | 'plaster' | 'rubble' | 'slate' | 'clay';
+
+/** Width of the ground or wall each photo shows, m */
+const SPAN: Record<Photo, number> = { asphalt: 2.4, concrete: 2.2, stone: 2.6, setts: 1.5, grass: 1.9, sand: 3.5, plaster: 2, rubble: 2.6, slate: 2.2, clay: 2.9 };
+
+interface Shot { map: { value: THREE.Texture }; relief: { value: THREE.Texture }; on: { value: number } }
+
+const pixel = (r: number, g: number, b: number) => {
+  const t = new THREE.DataTexture(new Uint8Array([r, g, b, 255]), 1, 1);
+  t.needsUpdate = true;
+  return t;
+};
+const shots = new Map<Photo, Shot>();
+/** What to change once a photo is there */
+const waiting = new Map<Photo, (() => void)[]>();
+
+function shot(name: Photo): Shot {
+  let s = shots.get(name);
+  if (!s) shots.set(name, (s = { map: { value: pixel(255, 255, 255) }, relief: { value: pixel(128, 128, 230) }, on: { value: 0 } }));
+  return s;
+}
+
+/** Where the car stands: x, y, z and heading. It keeps the sky's light off the ground below it. */
+export const CAR_SHADE = { value: new THREE.Vector4(0, -1e4, 0, 0) };
+
+export interface PhotoOptions {
+  /** Take the photo's pattern in place of the drawn one, keeping only the drawn tone */
+  replace?: boolean;
+  /** How strongly the photo's colour and relief show, 0..1 and up */
+  colour?: number;
+  relief?: number;
+  /** Break up the repeat, for surfaces without a regular pattern */
+  loose?: boolean;
+  /** Width and height of one bay, m, for facades: their panes get rooms behind them */
+  bay?: [number, number];
+  /** Whether the car can stand on it */
+  ground?: boolean;
+  /** Tarmac with a past: cracks and mended patches */
+  road?: boolean;
+}
+
+/** `tile` in metres is what one repeat of the drawn texture covers */
+export function photo<T extends THREE.MeshStandardMaterial>(mat: T, name: Photo, options: PhotoOptions = {}): T {
+  const cost = COST[chosenQuality()];
+  if (!cost.photos || !mat.map) return mat;
+  const { replace = false, loose = false, ground = false, bay } = options;
+  const s = shot(name);
+  const tile: [number, number] = mat.map.userData.tile ?? [1 / mat.map.repeat.x, 1 / mat.map.repeat.y];
+  const rooms = !!bay && cost.rooms;
+  const own = {
+    uPhotoTile: { value: new THREE.Vector2(...tile) },
+    uPhotoSpan: { value: 1 / SPAN[name] },
+    uPhotoColour: { value: options.colour ?? 1 },
+    uPhotoRelief: { value: options.relief ?? 1 },
+    uPhotoBay: { value: new THREE.Vector2(...(bay ?? [1, 1])) },
+  };
+  if (replace && mat.bumpMap) waiting.set(name, [...(waiting.get(name) ?? []), () => { mat.bumpScale = 0; }]);
+
+  const flags = [replace && 'PHOTO_REPLACE', loose && 'PHOTO_LOOSE', ground && 'PHOTO_GROUND', options.road && 'PHOTO_ROAD', rooms && 'PHOTO_ROOMS'].filter(Boolean) as string[];
+  return chainOnBeforeCompile<T>(mat, `photo-${flags.join('-')}`, (shader) => {
+    Object.assign(shader.uniforms, own, { uPhoto: s.map, uPhotoNr: s.relief, uPhotoOn: s.on, uCarShade: CAR_SHADE }, rooms ? STREET_UNIFORMS : {});
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vPhotoAt;')
+      .replace('#include <project_vertex>', '#include <project_vertex>\nvPhotoAt = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;');
+    const defines = flags.map((f) => `#define ${f}\n`).join('');
+    shader.fragmentShader = defines + shader.fragmentShader
+      .replace('#include <common>', `#include <common>\n${PARS}`)
+      .replace('#include <map_fragment>', COLOUR)
+      .replace('#include <roughnessmap_fragment>', ROUGHNESS)
+      .replace('#include <normal_fragment_maps>', NORMAL)
+      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>\n${ROOM}`)
+      .replace('#include <aomap_fragment>', `#include <aomap_fragment>\n${SHADE}`);
+    if (rooms) shader.fragmentShader = shader.fragmentShader.replace('#include <envmap_physical_pars_fragment>', `${STREET}\n${STREET_RADIANCE}`);
+  });
+}
+
+const PARS = /* glsl */ `
+varying vec3 vPhotoAt;
+uniform sampler2D uPhoto;
+uniform sampler2D uPhotoNr;
+uniform float uPhotoOn;
+uniform vec2 uPhotoTile;
+uniform float uPhotoSpan;
+uniform float uPhotoColour;
+uniform float uPhotoRelief;
+uniform vec2 uPhotoBay;
+uniform vec4 uCarShade;
+float photoHash( vec2 p ) {
+	vec3 q = fract( vec3( p.xyx ) * 0.1031 );
+	q += dot( q, q.yzx + 33.33 );
+	return fract( ( q.x + q.y ) * q.z );
+}
+float photoNoise( vec2 p ) {
+	vec2 i = floor( p ), f = fract( p );
+	f = f * f * ( 3.0 - 2.0 * f );
+	return mix( mix( photoHash( i ), photoHash( i + vec2( 1, 0 ) ), f.x ), mix( photoHash( i + vec2( 0, 1 ) ), photoHash( i + vec2( 1, 1 ) ), f.x ), f.y );
+}
+`;
+
+const COLOUR = /* glsl */ `
+#include <map_fragment>
+vec2 photoAt = vMapUv * uPhotoTile;
+vec2 photoUv = photoAt * uPhotoSpan;
+float photoMask = uPhotoOn;
+float photoGlass = 0.0;
+#ifdef PHOTO_ROOMS
+	// The drawn roughness tells wall, frame and pane apart
+	float photoDrawn = texture2D( roughnessMap, vRoughnessMapUv ).g;
+	photoMask *= smoothstep( 0.68, 0.86, photoDrawn );
+	photoGlass = uPhotoOn * ( 1.0 - smoothstep( 0.14, 0.24, photoDrawn ) );
+#endif
+vec4 photoNr = texture2D( uPhotoNr, photoUv );
+{
+	vec3 shotColour = texture2D( uPhoto, photoUv ).rgb;
+	#ifdef PHOTO_LOOSE
+		// A second look at the same photo, turned and shifted, in patches
+		vec2 turned = mat2( 0.8, 0.6, -0.6, 0.8 ) * photoUv * 0.83 + 0.37;
+		float patchy = smoothstep( 0.35, 0.65, photoNoise( vPhotoAt.xz * 0.45 + vPhotoAt.y * 0.4 ) );
+		shotColour = mix( shotColour, texture2D( uPhoto, turned ).rgb, patchy );
+		vec4 turnedNr = texture2D( uPhotoNr, turned );
+		turnedNr.xy = ( turnedNr.xy - 0.5 ) * mat2( 0.8, 0.6, -0.6, 0.8 ) + 0.5;
+		photoNr = mix( photoNr, turnedNr, patchy );
+	#endif
+	// Only how the photo differs from its own average: the drawn tone stays
+	vec3 photoMean = max( textureLod( uPhoto, photoUv, 12.0 ).rgb, 0.004 );
+	vec3 grain = max( mix( vec3( 1.0 ), shotColour / photoMean, uPhotoColour ), 0.0 );
+	#ifdef PHOTO_REPLACE
+		diffuseColor.rgb = mix( diffuseColor.rgb, diffuse * textureLod( map, vMapUv, 12.0 ).rgb * grain, photoMask );
+	#else
+		diffuseColor.rgb *= mix( vec3( 1.0 ), grain, photoMask );
+	#endif
+	// Weather: broad lighter and darker areas, so no two stretches look alike
+	#ifdef PHOTO_GROUND
+		float worn = photoNoise( vPhotoAt.xz * 0.07 ) * 0.6 + photoNoise( vPhotoAt.xz * 0.31 ) * 0.4;
+	#else
+		vec2 across = vec2( vPhotoAt.x + vPhotoAt.z, vPhotoAt.y );
+		float worn = photoNoise( across * vec2( 0.9, 0.09 ) ) * 0.5 + photoNoise( across * 0.13 ) * 0.5;
+	#endif
+	diffuseColor.rgb *= mix( 1.0, 0.8 + 0.4 * worn, photoMask );
+	#ifdef PHOTO_ROAD
+		float roadNear = photoMask * ( 1.0 - smoothstep( 35.0, 90.0, distance( vPhotoAt, cameraPosition ) ) );
+		if ( roadNear > 0.0 ) {
+			vec2 at = vPhotoAt.xz;
+			// Mended patches: darker, with a sealed edge
+			vec2 lot = at / vec2( 11.0, 13.0 ), id = floor( lot );
+			float luck = photoHash( id );
+			if ( luck < 0.3 ) {
+				vec2 size = vec2( 0.05 + 0.1 * photoHash( id + 5.0 ), 0.05 + 0.13 * photoHash( id + 9.0 ) );
+				vec2 q = abs( fract( lot ) - vec2( 0.3 + 0.4 * photoHash( id + 2.0 ), 0.3 + 0.4 * photoHash( id + 3.0 ) ) ) - size;
+				float inside = max( q.x * 11.0, q.y * 13.0 );
+				diffuseColor.rgb *= 1.0 - roadNear * ( 0.2 * ( 1.0 - smoothstep( 0.0, 0.03, inside ) ) + 0.35 * ( 1.0 - smoothstep( 0.0, 0.035, abs( inside ) ) ) );
+			}
+			// Cracks run between irregular cells, only here and there
+			float tired = smoothstep( 0.56, 0.72, photoNoise( at * 0.085 + 40.0 ) );
+			if ( tired > 0.0 ) {
+				vec2 bent = at * 0.42 + 0.35 * vec2( photoNoise( at * 1.7 ), photoNoise( at * 1.7 + 19.0 ) ) + 0.05 * photoNoise( at * 11.0 );
+				vec2 base = floor( bent );
+				float first = 9.0, second = 9.0;
+				for ( int y = - 1; y <= 1; y ++ ) for ( int x = - 1; x <= 1; x ++ ) {
+					vec2 c = base + vec2( x, y );
+					float d = distance( bent, c + vec2( photoHash( c ), photoHash( c + 31.0 ) ) );
+					if ( d < first ) { second = first; first = d; } else second = min( second, d );
+				}
+				float wide = max( 0.012, fwidth( second - first ) );
+				diffuseColor.rgb *= 1.0 - roadNear * tired * 0.55 * ( 1.0 - smoothstep( 0.0, wide, second - first ) ) * ( 0.012 / wide * 0.6 + 0.4 );
+			}
+		}
+	#endif
+}
+`;
+
+const ROUGHNESS = /* glsl */ `
+#include <roughnessmap_fragment>
+// Photos are scanned under studio light and come out too glossy: keep only their variation
+roughnessFactor = mix( roughnessFactor, clamp( roughnessFactor + ( photoNr.b - textureLod( uPhotoNr, photoUv, 12.0 ).b ) * 0.8, 0.05, 1.0 ), photoMask );
+`;
+
+const NORMAL = /* glsl */ `
+#include <normal_fragment_maps>
+// Directions in which the photo runs right and up, from how it changes across the screen
+vec3 photoT, photoB;
+{
+	vec3 q0 = dFdx( - vViewPosition ), q1 = dFdy( - vViewPosition );
+	vec2 st0 = dFdx( photoAt ), st1 = dFdy( photoAt );
+	vec3 q1perp = cross( q1, nonPerturbedNormal ), q0perp = cross( nonPerturbedNormal, q0 );
+	photoT = q1perp * st0.x + q0perp * st1.x;
+	photoB = q1perp * st0.y + q0perp * st1.y;
+	float longest = max( dot( photoT, photoT ), dot( photoB, photoB ) );
+	float inv = longest == 0.0 ? 0.0 : inversesqrt( longest );
+	photoT *= inv * faceDirection;
+	photoB *= inv * faceDirection;
+	vec2 slope = ( photoNr.xy * 2.0 - 1.0 ) * uPhotoRelief * photoMask;
+	#ifdef PHOTO_ROOMS
+		// Panes and their frames are smooth: painted relief there would only glitter
+		normal = normalize( mix( nonPerturbedNormal, normal, smoothstep( 0.3, 0.7, photoDrawn ) ) );
+	#endif
+	normal = normalize( normal + photoT * slope.x + photoB * slope.y );
+}
+`;
+
+/** Panes show a room behind them, worked out for each pixel without any extra geometry */
+const ROOM = /* glsl */ `
+#ifdef PHOTO_ROOMS
+if ( photoGlass > 0.01 ) {
+	vec3 look = normalize( - vViewPosition );
+	vec3 ray = vec3( dot( look, photoT ), dot( look, photoB ), max( - dot( look, nonPerturbedNormal ), 0.05 ) );
+	ray.xy += step( abs( ray.xy ), vec2( 1e-4 ) ) * 1e-3;
+	vec2 cell = floor( photoAt / uPhotoBay );
+	vec3 room = vec3( uPhotoBay, 4.2 );
+	vec3 from = vec3( photoAt - cell * uPhotoBay, 0.0 );
+	vec3 t = ( step( 0.0, ray ) * room - from ) / ray;
+	float reach = min( t.x, min( t.y, t.z ) );
+	vec3 hit = from + ray * reach;
+	float luck = photoHash( cell + 7.0 ), other = photoHash( cell.yx * 1.7 + 3.0 );
+	vec3 wall = mix( vec3( 0.62, 0.55, 0.45 ), vec3( 0.42, 0.47, 0.5 ), other );
+	vec3 inside = wall;
+	if ( reach == t.y ) inside = ray.y < 0.0 ? vec3( 0.24, 0.15, 0.09 ) : vec3( 0.75, 0.73, 0.68 );
+	else if ( reach == t.z ) {
+		// Something against the far wall: a door, a picture, a shelf
+		vec2 w = hit.xy / uPhotoBay - vec2( 0.25 + 0.5 * luck, 0.3 );
+		if ( abs( w.x ) < 0.17 && abs( w.y ) < 0.3 ) inside *= mix( vec3( 0.3, 0.22, 0.17 ), vec3( 0.8, 0.8, 0.85 ), step( 0.6, other ) );
+	}
+	inside *= ( 0.35 + 0.9 * luck ) * exp( - hit.z * 0.42 );
+	diffuseColor.rgb *= 1.0 - 0.85 * photoGlass;
+	// Double glazing mirrors more of the street than one clean surface does
+	#ifdef USE_ENVMAP
+		inside = mix( inside * 0.34, getIBLRadiance( - look, nonPerturbedNormal, 0.04 ), 0.13 + 0.05 * other );
+	#endif
+	totalEmissiveRadiance += inside * photoGlass;
+}
+#endif
+`;
+
+const SHADE = /* glsl */ `
+#ifdef PHOTO_GROUND
+{
+	vec2 off = vPhotoAt.xz - uCarShade.xz;
+	float s = sin( uCarShade.w ), c = cos( uCarShade.w );
+	vec2 q = abs( vec2( off.x * c - off.y * s, off.x * s + off.y * c ) ) - vec2( 0.62, 1.75 );
+	float away = length( max( q, 0.0 ) ) + min( max( q.x, q.y ), 0.0 );
+	float open = mix( 0.12, 1.0, smoothstep( -0.35, 0.75, away ) );
+	open = mix( open, 1.0, smoothstep( 0.25, 1.2, abs( vPhotoAt.y - uCarShade.y ) ) );
+	reflectedLight.indirectDiffuse *= open;
+	reflectedLight.indirectSpecular *= open;
+}
+#endif
+`;
+
+const nextFrame = () => new Promise<void>((done) => {
+  requestAnimationFrame(() => done());
+  setTimeout(done, 100); // no frames while the page is hidden
+});
+
+/** Fetch what the open map uses, one at a time so the drive stays smooth */
+export async function loadPhotos(renderer: THREE.WebGLRenderer) {
+  const size = COST[chosenQuality()].photos;
+  if (!size) return;
+  const sharp = Math.min(renderer.capabilities.getMaxAnisotropy(), size > 512 ? 16 : 4);
+  const fetchOne = async (file: string, colour: boolean) => {
+    const image = new Image();
+    image.src = `${import.meta.env.BASE_URL}textures/${size}/${file}.avif`;
+    await image.decode();
+    const t = new THREE.Texture(image);
+    t.colorSpace = colour ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.anisotropy = sharp;
+    t.needsUpdate = true;
+    return t;
+  };
+  await Promise.all([...shots].map(async ([name, s]) => {
+    try {
+      const [map, relief] = await Promise.all([fetchOne(name, true), fetchOne(`${name}.nr`, false)]);
+      queue = queue.then(async () => {
+        for (const t of [map, relief]) {
+          await nextFrame();
+          renderer.initTexture(t);
+        }
+        s.map.value.dispose();
+        s.relief.value.dispose();
+        s.map.value = map;
+        s.relief.value = relief;
+        for (const change of waiting.get(name) ?? []) change();
+        const began = performance.now();
+        while (s.on.value < 1) {
+          await nextFrame();
+          s.on.value = Math.min(1, (performance.now() - began) / 250);
+        }
+      });
+    } catch { /* an old browser or no network: the drawn surface stays */ }
+  }));
+  await queue;
+}
+let queue = Promise.resolve();

@@ -106,6 +106,7 @@ export class Painter {
       t.anisotropy = 8;
       return t;
     });
+    map.userData.tile = [this.width, this.height];
     const material = new THREE.MeshStandardMaterial({ map, roughnessMap, bumpMap, bumpScale: bump, vertexColors: true, ...options });
     if (this.part !== null) material.onBeforeCompile = colorByPart;
     return material;

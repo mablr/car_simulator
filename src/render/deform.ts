@@ -15,6 +15,77 @@ interface Skin {
   weights: Float32Array;
 }
 
+/** Bare plastic and trim behind the paint */
+const LINING = new THREE.MeshStandardMaterial({ color: 0x1c1e21, roughness: 0.75, side: THREE.DoubleSide, flatShading: true });
+
+/**
+ * The bodywork is a skin without thickness. Once a panel is off its back shows, so give it one: a second
+ * layer `depth` behind the skin, ribbed, coming together at the edges and closed all round.
+ * The cut follows whole triangles, so the edge of the skin itself is evened out as well.
+ */
+export function lining(skin: THREE.BufferGeometry, depth: number) {
+  const { position, normal } = skin.attributes;
+  const index = skin.index!;
+  // Corners that lie on each other count as one
+  const ids = new Map<string, number>();
+  const at: THREE.Vector3[] = [];
+  const out: THREE.Vector3[] = [];
+  const same = Array.from({ length: position.count }, (_, i) => {
+    const key = [position.getX(i), position.getY(i), position.getZ(i)].map((c) => Math.round(c * 5000)).join();
+    let id = ids.get(key);
+    if (id === undefined) {
+      ids.set(key, (id = at.length));
+      at.push(new THREE.Vector3().fromBufferAttribute(position, i));
+      out.push(new THREE.Vector3());
+    }
+    out[id].add(new THREE.Vector3().fromBufferAttribute(normal, i));
+    return id;
+  });
+  const faces: number[] = [];
+  const edges = new Map<number, [number, number]>();
+  for (let t = 0; t < index.count; t += 3) {
+    const f = [0, 1, 2].map((k) => same[index.getX(t + k)]);
+    if (f[0] === f[1] || f[1] === f[2] || f[2] === f[0]) continue;
+    faces.push(f[0], f[2], f[1]);
+    for (let k = 0; k < 3; k++) {
+      const [a, b] = [f[k], f[(k + 1) % 3]];
+      const key = Math.min(a, b) * at.length + Math.max(a, b);
+      // An edge used twice is inside
+      if (!edges.delete(key)) edges.set(key, [a, b]);
+    }
+  }
+  const rim = new Set([...edges.values()].flat());
+  const beside = new Map([...rim].map((r) => [r, [] as number[]]));
+  for (const [a, b] of edges.values()) {
+    beside.get(a)!.push(b);
+    beside.get(b)!.push(a);
+  }
+  for (let pass = 0; pass < 4; pass++) {
+    const eased = [...beside].map(([r, near]) => near.reduce((sum, k) => sum.add(at[k]), new THREE.Vector3()).divideScalar(near.length).lerp(at[r], 0.4));
+    [...beside.keys()].forEach((r, i) => at[r].copy(eased[i]));
+  }
+  same.forEach((id, i) => { if (rim.has(id)) position.setXYZ(i, at[id].x, at[id].y, at[id].z); });
+  const n = at.length;
+  const points = new Float32Array((n + rim.size) * 3);
+  at.forEach((p, i) => {
+    let near = Infinity;
+    for (const r of rim) near = Math.min(near, p.distanceToSquared(at[r]));
+    const inside = Math.min(1, Math.sqrt(near) / Math.max(0.05, depth));
+    const rib = 0.75 + 0.25 * Math.sign(Math.sin(p.x * 42) + Math.sin(p.z * 42) * 0.8);
+    const back = 0.012 + (depth - 0.012) * inside * rib;
+    p.clone().addScaledVector(out[i].normalize(), -back).toArray(points, i * 3);
+  });
+  // The rim itself again, to close the gap between the two layers
+  const front = new Map([...rim].map((r, k) => [r, n + k]));
+  for (const [r, k] of front) at[r].toArray(points, k * 3);
+  for (const [a, b] of edges.values()) faces.push(a, b, front.get(b)!, a, front.get(b)!, front.get(a)!);
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(points, 3));
+  g.setIndex(faces);
+  g.computeVertexNormals();
+  return g;
+}
+
 /** Makes visible meshes follow the crush nodes of the physics model. */
 export class Deformer {
   private readonly skins: Skin[] = [];
@@ -178,10 +249,15 @@ export class Deformer {
     return true;
   }
 
-  /** Cut a panel out of the bodywork as it is now. The pieces are placed relative to `centre` (shell axes). */
-  cut(panel: number, centre: THREE.Vector3) {
+  /**
+   * Cut a panel out of the bodywork as it is now. The pieces are placed relative to `centre` (shell axes).
+   * @param shift how far its middle has been pushed
+   * @param spring how much of its shape it takes back once free, 0..1: plastic a lot, metal little
+   */
+  cut(panel: number, centre: THREE.Vector3, shift: THREE.Vector3, depth: number, spring: number) {
     const pieces: THREE.Mesh[] = [];
-    for (const { geometry, owners, material } of this.skins) {
+    let largest: THREE.BufferGeometry | undefined;
+    for (const { geometry, owners, material, rest } of this.skins) {
       if (!owners.includes(panel)) continue;
       const index = geometry.index!;
       const moved = new Map<number, number>();
@@ -203,8 +279,17 @@ export class Deformer {
         piece.setAttribute(name, new THREE.BufferAttribute(to, from.itemSize));
       }
       piece.setIndex(faces);
+      const at = piece.attributes.position.array as Float32Array;
+      for (const [v, i] of moved) for (let c = 0; c < 3; c++) at[i * 3 + c] += (rest[v * 3 + c] + shift.getComponent(c) - at[i * 3 + c]) * spring;
+      piece.computeVertexNormals();
       piece.translate(-centre.x, -centre.y, -centre.z);
+      if (!largest || faces.length > largest.index!.count) largest = piece;
       const mesh = new THREE.Mesh(piece, material);
+      mesh.castShadow = true;
+      pieces.push(mesh);
+    }
+    if (largest && depth) {
+      const mesh = new THREE.Mesh(lining(largest, depth), LINING);
       mesh.castShadow = true;
       pieces.push(mesh);
     }

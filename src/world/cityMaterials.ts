@@ -1,11 +1,12 @@
 import * as THREE from 'three';
-import { enhanceWaterMaterial } from '../render/shaders';
+import { photo, type PhotoOptions } from '../render/photo';
+import { enhanceWaterMaterial, translucent } from '../render/shaders';
 import { drawn } from '../render/texture';
 import { noiseTexture } from './kit';
 import { ashlar, GLASS, IRON, Painter, pick, sash } from './painter';
 import { villageMaterials } from './villageMaterials';
 
-/** Everything here is drawn at start-up; no image files are used. */
+/** Everything here is drawn at start-up. Photographed grain and relief are laid over it later, see render/photo. */
 export const BAY = 2.6;
 export const FLOOR = 3.15;
 export const GROUND_FLOOR = 4.2;
@@ -315,19 +316,42 @@ function slabs(w: number, h: number, tone: number, warm: number) {
   return p.material({ vertexColors: false }, 1);
 }
 
+/** A clump of twigs. Leaves further back are darker, which gives the crown its depth. */
 function leaves() {
-  const map = drawn(256, 256, (ctx) => {
-    for (let i = 0; i < 230; i++) {
-      const a = Math.random() * 7;
-      const r = Math.sqrt(Math.random()) * 108;
-      const v = Math.random();
-      ctx.fillStyle = `rgb(${72 + v * 58} ${104 + v * 58} ${38 + v * 30})`;
-      ctx.beginPath();
-      ctx.ellipse(128 + Math.cos(a) * r, 128 + Math.sin(a) * r, 13, 7, Math.random() * 3.2, 0, 7);
-      ctx.fill();
+  const map = drawn(512, 512, (ctx) => {
+    const twigs = Array.from({ length: 26 }, () => {
+      const a = Math.random() * 6.3;
+      const r = Math.sqrt(Math.random()) * 150;
+      return [256 + Math.cos(a) * r, 256 + Math.sin(a) * r, Math.random() * 6.3];
+    });
+    for (let layer = 0; layer < 3; layer++) {
+      for (const [x, y, lean] of twigs) {
+        for (let k = 0; k < 11; k++) {
+          const a = lean + layer * 2.1 + (Math.random() - 0.5) * 2.6;
+          const out = 12 + k * 6.5;
+          const v = 0.42 + layer * 0.24 + Math.random() * 0.22;
+          ctx.save();
+          ctx.translate(x + Math.cos(a) * out, y + Math.sin(a) * out);
+          ctx.rotate(a + (Math.random() - 0.5) * 1.6);
+          ctx.scale(1 + Math.random() * 0.35, 0.8 + Math.random() * 0.5);
+          ctx.fillStyle = `rgb(${96 * v + Math.random() * 14} ${128 * v + 6} ${46 * v})`;
+          ctx.beginPath();
+          ctx.moveTo(-15, 0);
+          ctx.quadraticCurveTo(-3, -11, 17, 0);
+          ctx.quadraticCurveTo(-3, 11, -15, 0);
+          ctx.fill();
+          ctx.strokeStyle = `rgb(${150 * v} ${172 * v} ${84 * v} / 0.7)`;
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.moveTo(-15, 0);
+          ctx.lineTo(14, 0);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
     }
-  }, 1);
-  return new THREE.MeshStandardMaterial({ map, alphaTest: 0.5, roughness: 0.9 });
+  }, 4);
+  return translucent(new THREE.MeshStandardMaterial({ map, alphaTest: 0.42, roughness: 0.78 }));
 }
 
 /** Balcony railing with see-through gaps; u and v in metres */
@@ -401,42 +425,45 @@ export function cityMaterials() {
     new THREE.MeshStandardMaterial({ map: noiseTexture(base, spread, blotch, 1 / size), roughness: 0.95 });
   const scaled = (m: THREE.MeshStandardMaterial, w: number, h = w) => {
     for (const t of [m.map, m.roughnessMap, m.bumpMap]) t?.repeat.set(1 / w, 1 / h);
+    if (m.map) m.map.userData.tile = [w, h];
     return m;
   };
   const tinted = (m: THREE.MeshStandardMaterial, color: number) => {
     m.color.set(color);
     return m;
   };
-  const cobbles = () => tinted(scaled(setts(), 2.4), 0xb8b4ae);
+  const cobbles = () => photo(tinted(scaled(setts(), 2.4), 0xb8b4ae), 'setts', { replace: true, ground: true });
+  const floor: PhotoOptions = { replace: true, loose: true, ground: true };
+  const front = (h: number): PhotoOptions => ({ bay: [BAY, h], colour: 0.7, relief: 0.7 });
   const make = {
-    'haussmann-upper': () => upper('haussmann'),
-    'old-upper': () => upper('old'),
-    'civic-upper': () => upper('civic'),
-    shops: () => street('shops'),
-    'old-ground': () => street('old'),
-    'civic-ground': () => street('civic'),
-    gothic: () => gothic(),
-    'west-front': () => westFront(),
-    stone: () => scaled(stone(), 4),
-    slate: () => scaled(slate(), 2),
+    'haussmann-upper': () => photo(upper('haussmann'), 'stone', front(FLOOR)),
+    'old-upper': () => photo(upper('old'), 'plaster', front(FLOOR)),
+    'civic-upper': () => photo(upper('civic'), 'stone', front(FLOOR)),
+    shops: () => photo(street('shops'), 'stone', front(GROUND_FLOOR)),
+    'old-ground': () => photo(street('old'), 'stone', front(GROUND_FLOOR)),
+    'civic-ground': () => photo(street('civic'), 'stone', front(GROUND_FLOOR)),
+    gothic: () => photo(gothic(), 'stone'),
+    'west-front': () => photo(westFront(), 'stone'),
+    stone: () => photo(scaled(stone(), 4), 'stone', { ground: true }),
+    slate: () => photo(scaled(slate(), 2), 'slate', { replace: true }),
     zinc: () => scaled(zinc(), 4),
-    tiles: () => scaled(tiles(), 2),
+    tiles: () => photo(scaled(tiles(), 2), 'slate', { replace: true }),
     rail: () => rail(false),
     fence: () => rail(true),
-    asphalt: () => ground([74, 73, 73], 20, 0.8, 5),
+    asphalt: () => photo(ground([74, 73, 73], 20, 0.8, 5), 'asphalt', { ...floor, road: true }),
     sett: cobbles,
-    kerb: () => ground([150, 146, 138], 26, 1, 3),
-    walk: () => ground([106, 103, 98], 18, 0.5, 6),
-    plaza: () => scaled(slabs(1.1, 0.7, 150, 8), 4.4, 2.8),
-    park: () => ground([196, 180, 146], 26, 2.5, 9),
-    grass: () => ground([88, 112, 54], 40, 3, 12),
+    kerb: () => photo(ground([150, 146, 138], 26, 1, 3), 'concrete', floor),
+    walk: () => photo(ground([106, 103, 98], 18, 0.5, 6), 'asphalt', { ...floor, colour: 0.75, relief: 0.6 }),
+    plaza: () => photo(scaled(slabs(1.1, 0.7, 150, 8), 4.4, 2.8), 'concrete', { loose: true, ground: true }),
+    park: () => photo(ground([196, 180, 146], 26, 2.5, 9), 'sand', floor),
+    grass: () => photo(ground([88, 112, 54], 40, 3, 12), 'grass', floor),
     lower: cobbles,
     backdrop: () => ground([120, 118, 113], 20, 1, 9),
     base: () => new THREE.MeshStandardMaterial({ color: 0x6b6862, roughness: 1 }),
     leaves: () => leaves(),
     water: () => enhanceWaterMaterial(new THREE.MeshStandardMaterial({ color: 0x3f4a37, roughness: 0.12, metalness: 0, normalMap: ripples(), normalScale: new THREE.Vector2(0.35, 0.35), envMapIntensity: 1.6 })),
     paint: () => new THREE.MeshStandardMaterial(PAINT),
-    hedge: () => ground([70, 92, 48], 60, 2, 3),
+    hedge: () => photo(ground([70, 92, 48], 60, 2, 3), 'grass', { replace: true, loose: true, relief: 1.6 }),
     ...villageMaterials(),
   };
   const made: { [K in keyof typeof make]?: THREE.MeshStandardMaterial } = {};
