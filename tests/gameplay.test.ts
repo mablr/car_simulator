@@ -133,6 +133,62 @@ describe('Copacabana & multi-map road placement verification', () => {
     }
   });
 
+  it('places every Rally de Portugal — Fafe stunt ramp and race checkpoint cleanly on drivable rally roads', async () => {
+    const { map, ground, obstacles } = await loadCityMap('portugal.bin');
+    const buf = createGroundSample();
+
+    const fafeRamps = MAP_STUNT_RAMPS.portugal;
+    expect(fafeRamps.length).toBe(3);
+    expect(fafeRamps[0].name).toBe('SALTO DE FAFE');
+
+    for (const ramp of fafeRamps) {
+      // Clear of spawn point
+      expect(Math.hypot(ramp.x - map.start.x, ramp.z - map.start.z)).toBeGreaterThan(80);
+
+      // Entire ramp deck must lie on drivable gravel carriageway (kind === 5, sample.kind === 'dirt') and clear of walls/obstacles
+      const s = Math.sin(ramp.heading);
+      const c = Math.cos(ramp.heading);
+      const hw = ramp.width * 0.5;
+      const hl = ramp.length * 0.5;
+      for (let l = -hl; l <= hl; l += 2) {
+        for (let w = -hw; w <= hw; w += 1.25) {
+          const px = ramp.x + s * l + c * w;
+          const pz = ramp.z + c * l - s * w;
+          const kind = ground.kindAt(px, pz);
+          expect(ground.paved(px, pz), `Fafe ramp ${ramp.id} at (${px.toFixed(1)}, ${pz.toFixed(1)}) must be paved`).toBe(true);
+          expect(kind, `Fafe ramp ${ramp.id} must lie on gravel carriageway (got kind=${kind})`).toBe(5);
+          expect(ground.sample(px, pz, buf).kind).toBe('dirt');
+          expect(pointClearOfObstacles(obstacles, ground, px, pz, 0.35), `Fafe ramp ${ramp.id} overlaps obstacle`).toBe(true);
+        }
+      }
+    }
+
+    const fafeRoutes = routesForMap('portugal');
+    expect(fafeRoutes.map((r) => r.id)).toEqual(['fafe-wrc-stage', 'pedra-sentada-sprint']);
+    expect(fafeRoutes[0].name).toBe('FAFE WRC STAGE');
+    expect(fafeRoutes[0].gates.length).toBeGreaterThanOrEqual(10);
+    expect(fafeRoutes[1].name).toBe('PEDRA SENTADA SPRINT');
+    expect(fafeRoutes[1].gates.length).toBeGreaterThanOrEqual(8);
+
+    for (const route of fafeRoutes) {
+      expect(ground.paved(route.start.x, route.start.z), `${route.id} start paved`).toBe(true);
+      const sk = ground.kindAt(route.start.x, route.start.z);
+      expect(sk === 1 || sk === 2 || sk === 5, `${route.id} start carriageway (got ${sk})`).toBe(true);
+      expect(pointClearOfObstacles(obstacles, ground, route.start.x, route.start.z, 1.0), `${route.id} start clear`).toBe(true);
+
+      let dirtGates = 0;
+      for (let i = 0; i < route.gates.length; i++) {
+        const g = route.gates[i];
+        expect(ground.paved(g.x, g.z), `${route.id} gate ${i + 1} must be paved`).toBe(true);
+        const gk = ground.kindAt(g.x, g.z);
+        expect(gk === 1 || gk === 2 || gk === 5, `${route.id} gate ${i + 1} must be on carriageway (got ${gk})`).toBe(true);
+        if (gk === 5) dirtGates++;
+        expect(pointClearOfObstacles(obstacles, ground, g.x, g.z, 1.0), `${route.id} gate ${i + 1} clear`).toBe(true);
+      }
+      expect(dirtGates, `${route.id} should feature predominantly dirt gravel gates`).toBeGreaterThanOrEqual(6);
+    }
+  });
+
   it('places every Île de la Cité ramp and race gate on real paved streets', async () => {
     const { ground, obstacles } = await loadCityMap('cite.bin');
 
@@ -352,6 +408,53 @@ describe('ScoreSystem (Cyberpunk Style Combo & Rep Engine)', () => {
     const reloaded = new ScoreSystem(true);
     expect(reloaded.getSnapshot().totalEdds).toBe(bankedAmount);
     expect(reloaded.getSnapshot().bestCombo).toBe(bankedAmount);
+  });
+
+  it('awards GRAVEL DRIFT with x1.25 score bonus and extra nitro refill on dirt surfaces', () => {
+    const asphaltCar = new Vehicle(ALPINE_A110, FLAT);
+    asphaltCar.reset(0, 0, 0);
+    asphaltCar.velocity.set(10, 0, 20);
+    asphaltCar.nitro = 0.2;
+    asphaltCar.driftIntensity = 0.8;
+    asphaltCar.airborneTime = 0;
+    asphaltCar.surfaceKind = 'asphalt';
+
+    const gravelCar = new Vehicle(ALPINE_A110, FLAT);
+    gravelCar.reset(0, 0, 0);
+    gravelCar.velocity.set(10, 0, 20);
+    gravelCar.nitro = 0.2;
+    gravelCar.driftIntensity = 0.8;
+    gravelCar.airborneTime = 0;
+    gravelCar.surfaceKind = 'dirt';
+
+    const asphaltScore = new ScoreSystem(false);
+    const gravelScore = new ScoreSystem(false);
+
+    for (let i = 0; i < 90; i++) {
+      asphaltScore.update(asphaltCar, 1 / 60);
+      gravelScore.update(gravelCar, 1 / 60);
+    }
+
+    const aSnap = asphaltScore.getSnapshot();
+    const gSnap = gravelScore.getSnapshot();
+
+    expect(aSnap.activeLabel).toBe('DRIFT');
+    expect(gSnap.activeLabel).toBe('GRAVEL DRIFT');
+    expect(gSnap.activeKind).toBe('drift');
+    expect(gSnap.comboPoints / aSnap.comboPoints).toBeCloseTo(1.25, 3);
+    expect(gravelCar.nitro).toBeGreaterThan(asphaltCar.nitro + 0.03);
+
+    // Mid-drift popup chunks should carry the GRAVEL DRIFT label
+    const activePopups = gSnap.popups.slice(0, gSnap.popupCount);
+    expect(activePopups.some((p) => p.label === 'GRAVEL DRIFT' && p.kind === 'drift')).toBe(true);
+
+    // Ending the gravel drift cleanly flushes remaining chunk as GRAVEL DRIFT even after leaving dirt
+    gravelCar.surfaceKind = 'asphalt';
+    gravelCar.driftIntensity = 0;
+    gravelCar.velocity.set(0, 0, 12);
+    const endSnap = gravelScore.update(gravelCar, 1 / 60);
+    const endPopups = endSnap.popups.slice(0, endSnap.popupCount);
+    expect(endPopups.every((p) => p.kind !== 'drift' || p.label === 'GRAVEL DRIFT')).toBe(true);
   });
 
   it('awards near miss, airtime / mega jump, hyper speed, smash, and breaks combo on hard crash', () => {

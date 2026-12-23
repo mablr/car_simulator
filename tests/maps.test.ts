@@ -84,8 +84,9 @@ describe('maps in the older plain form', () => {
 
 describe('built-in Copacabana map', () => {
   it('is the default built-in map and drives cleanly from start', async () => {
-    expect(MAPS.map((m) => m.id)).toEqual(['copacabana', 'cite', 'test']);
+    expect(MAPS.map((m) => m.id)).toEqual(['copacabana', 'portugal', 'cite', 'test']);
     expect(MAPS[0].name).toBe('Copacabana, Rio de Janeiro');
+    expect(MAPS[1].name).toBe('Rally de Portugal — Fafe');
 
     const bin = readFileSync(new URL('../public/maps/copacabana.bin', import.meta.url));
     const map = await readCity(new Blob([bin]));
@@ -108,6 +109,48 @@ describe('built-in Copacabana map', () => {
     const drive = { throttle: 0.7, brake: 0, steer: 0, handbrake: 0, clutch: 0 };
     for (let i = 0; i < 120; i++) car.update(drive, 1 / 60);
     expect(car.wheels.every((w) => w.onGround)).toBe(true);
+    expect(Math.hypot(car.position.x - map.start.x, car.position.z - map.start.z)).toBeGreaterThan(5);
+    expect(car.crash.peakG).toBeLessThan(2);
+  });
+});
+
+describe('built-in Rally de Portugal — Fafe map', () => {
+  it('decodes cleanly with dirt gravel surfaces, relief, horizon & buildings and drives on dirt from start', async () => {
+    expect(MAPS.find((m) => m.id === 'portugal')?.name).toBe('Rally de Portugal — Fafe');
+
+    const bin = readFileSync(new URL('../public/maps/portugal.bin', import.meta.url));
+    const map = await readCity(new Blob([bin]));
+    expect(map.name).toBe('Rally de Portugal — Fafe');
+    expect(map.surfaces.some((s) => s.k === 'park')).toBe(true);
+    expect(map.buildings.length).toBeGreaterThan(100);
+    expect(map.relief?.heights.length).toBeGreaterThan(0);
+    expect(map.horizon?.heights.length).toBeGreaterThan(0);
+    expect(map.backdrop?.length).toBeGreaterThan(0);
+
+    const ground = new CityGround(map);
+    expect(ground.paved(map.start.x, map.start.z)).toBe(true);
+    expect(ground.kindAt(map.start.x, map.start.z)).toBe(5);
+    const startSample = ground.sample(map.start.x, map.start.z);
+    expect(startSample.kind).toBe('dirt');
+    expect(startSample.grip).toBeCloseTo(0.72, 3);
+    expect(startSample.drag).toBeCloseTo(2.1, 3);
+    // Multi-frequency washboard gravel bump stays well below kerb pinch threshold (STEEP ~ 0.1425)
+    expect(startSample.kerb?.slope ?? 0).toBeLessThan(0.11);
+
+    const car = new Vehicle(ALPINE_A110, ground, new ObstacleSet(cityWalls(map, ground)));
+    car.reset(map.start.x, map.start.z, map.start.heading);
+    const idle = { throttle: 0, brake: 0, steer: 0, handbrake: 0, clutch: 0 };
+    for (let i = 0; i < 60; i++) car.update(idle, 1 / 60);
+    expect(car.wheels.every((w) => w.onGround)).toBe(true);
+    expect(car.surfaceKind).toBe('dirt');
+    expect(car.crash.peakG).toBeLessThan(1);
+
+    const drive = { throttle: 0.7, brake: 0, steer: 0, handbrake: 0, clutch: 0 };
+    for (let i = 0; i < 120; i++) car.update(drive, 1 / 60);
+    expect(car.wheels.every((w) => w.onGround)).toBe(true);
+    expect(car.surfaceKind).toBe('dirt');
+    expect(car.dirtIntensity).toBeGreaterThan(0.1);
+    expect(car.damage.wheels.every((w) => !w.punctured && !w.lost)).toBe(true);
     expect(Math.hypot(car.position.x - map.start.x, car.position.z - map.start.z)).toBeGreaterThan(5);
     expect(car.crash.peakG).toBeLessThan(2);
   });

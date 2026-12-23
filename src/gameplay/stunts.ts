@@ -91,6 +91,38 @@ export const MAP_STUNT_RAMPS: Readonly<Record<string, readonly StuntRampDef[]>> 
       height: 1.55,
     },
   ],
+  portugal: [
+    {
+      id: 'fafe-salto',
+      name: 'SALTO DE FAFE',
+      x: 614.2,
+      z: 11.0,
+      heading: 1.062,
+      width: 5.6,
+      length: 20,
+      height: 2.15,
+    },
+    {
+      id: 'fafe-malhadouro',
+      name: 'Malhadouro Ridge Crest',
+      x: 628.6,
+      z: 419.7,
+      heading: -1.944,
+      width: 5.2,
+      length: 18,
+      height: 1.85,
+    },
+    {
+      id: 'fafe-serra-norte',
+      name: 'Serra de Fafe Ridge Jump',
+      x: -259.6,
+      z: 613.6,
+      heading: -2.844,
+      width: 5.2,
+      length: 18,
+      height: 1.85,
+    },
+  ],
   test: [
     {
       id: 'test-runway-1',

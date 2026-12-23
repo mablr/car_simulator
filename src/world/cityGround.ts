@@ -113,13 +113,13 @@ const FEEL: [grip: number, drag: number, kind: GroundSample['kind'], rough: numb
   [0.86, 1.3, 'cobbles', 0.003],
   [0.95, 1.1, 'asphalt', 0],
   [0.88, 1.2, 'cobbles', 0.001],
-  [0.62, 3, 'grass', 0.004],
+  [0.72, 2.1, 'dirt', 0.013],
   [0.5, 5, 'grass', 0.012],
   [0.6, 4, 'grass', 0.006],
   [0.4, 30, 'grass', 0.01],
 ];
 
-const carriageway = (kind: number) => kind === 1 || kind === 2 || kind >= FIELD;
+const carriageway = (kind: number) => kind === 1 || kind === 2 || kind === 5 || kind >= FIELD;
 
 /** Call `span(row, from, to)` for every run of cell centres inside a polygon. */
 function scan(rings: Rings, x0: number, z0: number, columns: number, lines: number, span: (row: number, from: number, to: number) => void) {
@@ -593,9 +593,21 @@ export class CityGround implements Ground {
     return (lerp(lerp(this.raised(i), this.raised(i + 1), fu), lerp(this.raised(j), this.raised(j + 1), fu), fv) * KERB) * 0.0625;
   }
 
-  private localHeight(x: number, z: number, rough: number) {
+  private dirtBump(x: number, z: number, rough: number) {
+    // Multi-frequency organic Portuguese rally washboard & shallow wheel-rut undulations:
+    // macro crests (~4.8 m), mid washboard corrugations (~1.8 m), fine gravel grain (~0.75 m).
+    // Peak slope stays ~0.075 (< 0.1425 kerb STEEP), giving crisp suspension feel with zero jitter spikes or kerb-pinch punctures.
+    const macro = Math.sin(x * 1.3 + Math.cos(z * 0.9)) * Math.cos(z * 1.15 - Math.sin(x * 0.7));
+    const washboard = Math.sin(x * 3.5 + z * 2.1 + Math.sin(z * 1.4) * 0.8);
+    const fine = Math.sin(x * 8.4 - z * 6.7) * Math.cos(z * 7.3 + x * 5.2);
+    return rough * (0.55 * macro + 0.30 * washboard + 0.15 * fine);
+  }
+
+  private localHeight(x: number, z: number, rough: number, kind = 0) {
     const kh = this.kerbHeight(x, z) + (this.spans.length ? this.arch(x, z) : 0);
-    return rough ? kh + rough * Math.sin(x * 21 + Math.sin(z * 7)) * Math.sin(z * 19 + Math.sin(x * 5)) : kh;
+    if (!rough) return kh;
+    if (kind === 5) return kh + this.dirtBump(x, z, rough);
+    return kh + rough * Math.sin(x * 21 + Math.sin(z * 7)) * Math.sin(z * 19 + Math.sin(x * 5));
   }
 
   sample(x: number, z: number, out?: GroundSample): GroundSample {
@@ -653,9 +665,9 @@ export class CityGround implements Ground {
       nx = 0;
       nz = 0;
     } else {
-      nx = (this.localHeight(x - e, z, rough) - this.localHeight(x + e, z, rough)) * inv2e;
-      nz = (this.localHeight(x, z - e, rough) - this.localHeight(x, z + e, rough)) * inv2e;
-      own = this.localHeight(x, z, rough);
+      nx = (this.localHeight(x - e, z, rough, kind) - this.localHeight(x + e, z, rough, kind)) * inv2e;
+      nz = (this.localHeight(x, z - e, rough, kind) - this.localHeight(x, z + e, rough, kind)) * inv2e;
+      own = this.localHeight(x, z, rough, kind);
     }
 
     if (!terrain) {

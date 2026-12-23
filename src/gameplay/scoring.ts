@@ -130,6 +130,7 @@ export class ScoreSystem {
 
   // Live stunt accumulators & cooldowns
   private _driftAccum = 0;
+  private _driftWasGravel = false;
   private _speedStreakTime = 0;
   private _peakAirTime = 0;
   private _nearMissCooldown = 0;
@@ -196,6 +197,7 @@ export class ScoreSystem {
     s.justBroken = false;
     s.justMilestone = false;
     this._driftAccum = 0;
+    this._driftWasGravel = false;
     this._speedStreakTime = 0;
     this._peakAirTime = 0;
     this._nearMissCooldown = 0;
@@ -289,6 +291,7 @@ export class ScoreSystem {
     if (frameG > HARD_CRASH_G) {
       this._crashGrace = 0.85;
       this._driftAccum = 0;
+      this._driftWasGravel = false;
       this._speedStreakTime = 0;
       this._peakAirTime = 0;
       if (s.comboPoints > 0) {
@@ -361,25 +364,32 @@ export class ScoreSystem {
       }
     }
 
-    // 7. DRIFT
+    // 7. DRIFT (with ×1.25 WRC GRAVEL DRIFT score & extra nitro bonus on loose dirt/gravel)
     const driftIntensity = car.driftIntensity;
     if (airTime === 0 && driftIntensity > 0.22 && speed > 7) {
       stuntActiveThisFrame = true;
+      const onDirt = car.surfaceKind === 'dirt';
+      if (onDirt) this._driftWasGravel = true;
+      const driftLabel = onDirt ? 'GRAVEL DRIFT' : 'DRIFT';
+      const gravelBonus = onDirt ? 1.25 : 1;
       const speedScale = 0.72 + 0.35 * Math.min(speed / 32, 1.6);
-      const pts = (145 + 275 * driftIntensity) * speedScale * dt;
-      this.addComboPoints(pts, 'drift', 'DRIFT');
-      car.addNitro(0.09 * driftIntensity * dt);
+      const pts = (145 + 275 * driftIntensity) * speedScale * gravelBonus * dt;
+      this.addComboPoints(pts, 'drift', driftLabel);
+      car.addNitro((onDirt ? 0.125 : 0.09) * driftIntensity * dt);
       this._driftAccum += pts;
       if (this._driftAccum >= 420) {
         const chunk = Math.round(this._driftAccum);
         this._driftAccum = 0;
-        this.pushPopup('drift', 'DRIFT', chunk, 1.35);
+        const popLabel = this._driftWasGravel ? 'GRAVEL DRIFT' : 'DRIFT';
+        this._driftWasGravel = onDirt;
+        this.pushPopup('drift', popLabel, chunk, 1.35);
       }
     } else if (this._driftAccum > 0) {
       if (this._driftAccum >= 180) {
-        this.pushPopup('drift', 'DRIFT', Math.round(this._driftAccum), 1.3);
+        this.pushPopup('drift', this._driftWasGravel ? 'GRAVEL DRIFT' : 'DRIFT', Math.round(this._driftAccum), 1.3);
       }
       this._driftAccum = 0;
+      this._driftWasGravel = false;
     }
 
     // 8. HYPER SPEED (>150 km/h = 41.7 m/s) & OVERDRIVE (>220 km/h = 61.1 m/s)

@@ -644,6 +644,194 @@ function slabs(w: number, h: number, tone: number, cool: number) {
   return p.material({ vertexColors: false }, 1.2);
 }
 
+/** 100% isotropic fine-grained compacted golden-ochre Portuguese rally gravel/earth (zero directional stripes, zero large coins) */
+function gravel() {
+  const size = 512;
+  const mask = size - 1;
+  const rng = makeRng(621);
+
+  // Seamless periodic sin lookup table (exact integer harmonics -> zero tile seams, zero trig in pixel loop)
+  const sinT = new Float32Array(size);
+  for (let i = 0; i < size; i++) sinT[i] = Math.sin((i * Math.PI * 2) / size);
+
+  // 8 evenly-angled integer wave vectors (isotropic across all road headings) + random phase offsets
+  const waves: readonly [number, number, number, number][] = [
+    [2, 1, 0.24, Math.floor(rng() * size)],
+    [-1, 2, 0.24, Math.floor(rng() * size)],
+    [3, -2, 0.16, Math.floor(rng() * size)],
+    [2, 4, 0.16, Math.floor(rng() * size)],
+    [-5, 3, 0.10, Math.floor(rng() * size)],
+    [4, 6, 0.10, Math.floor(rng() * size)],
+    [-9, -5, 0.06, Math.floor(rng() * size)],
+    [7, -10, 0.06, Math.floor(rng() * size)],
+  ];
+
+  const albedo = new Uint8ClampedArray(size * size * 4);
+  const rough = new Uint8ClampedArray(size * size * 4);
+  const bump = new Uint8ClampedArray(size * size * 4);
+
+  let s = 0x51a7c3d9;
+  for (let y = 0, idx = 0; y < size; y++) {
+    const wy0 = waves[0][1] * y + waves[0][3];
+    const wy1 = waves[1][1] * y + waves[1][3];
+    const wy2 = waves[2][1] * y + waves[2][3];
+    const wy3 = waves[3][1] * y + waves[3][3];
+    const wy4 = waves[4][1] * y + waves[4][3];
+    const wy5 = waves[5][1] * y + waves[5][3];
+    const wy6 = waves[6][1] * y + waves[6][3];
+    const wy7 = waves[7][1] * y + waves[7][3];
+    for (let x = 0; x < size; x++, idx += 4) {
+      // Smooth isotropic multi-octave earth mottling (~0.4..2.2 m organic ochre & damp clay patches)
+      const macro =
+        sinT[(waves[0][0] * x + wy0) & mask] * waves[0][2] +
+        sinT[(waves[1][0] * x + wy1) & mask] * waves[1][2] +
+        sinT[(waves[2][0] * x + wy2) & mask] * waves[2][2] +
+        sinT[(waves[3][0] * x + wy3) & mask] * waves[3][2];
+      const mid =
+        sinT[(waves[4][0] * x + wy4) & mask] * waves[4][2] +
+        sinT[(waves[5][0] * x + wy5) & mask] * waves[5][2] +
+        sinT[(waves[6][0] * x + wy6) & mask] * waves[6][2] +
+        sinT[(waves[7][0] * x + wy7) & mask] * waves[7][2];
+
+      // Crisp fine sand/silt micro-grain per pixel (~9 mm/px on 4.5 m tile)
+      s ^= s << 13;
+      s ^= s >>> 17;
+      s ^= s << 5;
+      const g1 = ((s >>> 0) * (1 / 4294967296) - 0.5) * 2;
+      s ^= s << 13;
+      s ^= s >>> 17;
+      s ^= s << 5;
+      const g2 = ((s >>> 0) * (1 / 4294967296) - 0.5) * 2;
+
+      // Blend rich Portuguese terracotta-ochre earth (#785a3a damp -> #94724c compacted -> #a68156 dry dust)
+      const t = Math.max(0, Math.min(1, 0.52 + macro * 0.58 + mid * 0.48));
+      const grain = g1 * 11;
+      albedo[idx] = 120 + t * 46 + grain;
+      albedo[idx + 1] = 90 + t * 39 + grain * 0.86;
+      albedo[idx + 2] = 58 + t * 28 + grain * 0.72;
+      albedo[idx + 3] = 255;
+
+      // Matte nocturnal gravel roughness (0.78..0.96 -> 199..245)
+      const rv = Math.max(199, Math.min(245, Math.round(202 + t * 38 + g2 * 7)));
+      rough[idx] = rough[idx + 1] = rough[idx + 2] = rv;
+      rough[idx + 3] = 255;
+
+      // Smooth continuous micro-relief (no hard ellipse cliffs!)
+      const bv = Math.max(24, Math.min(232, Math.round(124 + macro * 26 + mid * 38 + g2 * 18)));
+      bump[idx] = bump[idx + 1] = bump[idx + 2] = bv;
+      bump[idx + 3] = 255;
+    }
+  }
+
+  // Scatter ~3,800 fine crushed Minho granite, quartz & terracotta grit chips (0.006..0.022 m = 0.7..2.5 px radius)
+  const chips: readonly [number, number, number, number][] = [
+    [194, 162, 118, 224], // warm golden quartz speck
+    [174, 139, 95, 232],  // bright ochre gravel chip
+    [152, 116, 76, 228],  // terracotta-ochre grit
+    [140, 128, 112, 214], // pale Minho granite fleck
+    [116, 104, 90, 210],  // weathered granite chip
+    [94, 70, 46, 206],    // deep damp umber grit
+  ];
+  for (let i = 0; i < 3800; i++) {
+    const cx = rng() * size;
+    const cy = rng() * size;
+    // Radius 0.68..2.45 px -> 0.006..0.0215 m real crushed road aggregate
+    const rad = 0.68 + rng() * rng() * 1.77;
+    const [cr, cg, cb, cRough] = chips[i % chips.length];
+    const jit = (rng() - 0.5) * 18;
+    const tr = Math.max(0, Math.min(255, cr + jit));
+    const tg = Math.max(0, Math.min(255, cg + jit * 0.88));
+    const tb = Math.max(0, Math.min(255, cb + jit * 0.75));
+    const bLift = 14 + rng() * 24;
+    const rCeil = Math.ceil(rad);
+    const ix0 = Math.floor(cx);
+    const iy0 = Math.floor(cy);
+    const invR2 = 1 / (rad * rad);
+    for (let dy = -rCeil; dy <= rCeil; dy++) {
+      const py = (iy0 + dy) & mask;
+      const row = py * size;
+      const ddy = iy0 + dy + 0.5 - cy;
+      for (let dx = -rCeil; dx <= rCeil; dx++) {
+        const ddx = ix0 + dx + 0.5 - cx;
+        const d2 = (ddx * ddx + ddy * ddy) * invR2;
+        if (d2 >= 1) continue;
+        const w = (1 - d2) * 0.78;
+        const invW = 1 - w;
+        const o = (row + ((ix0 + dx) & mask)) * 4;
+        albedo[o] = albedo[o] * invW + tr * w;
+        albedo[o + 1] = albedo[o + 1] * invW + tg * w;
+        albedo[o + 2] = albedo[o + 2] * invW + tb * w;
+        const nr = rough[o] * invW + cRough * w;
+        rough[o] = rough[o + 1] = rough[o + 2] = nr;
+        const nb = Math.min(248, bump[o] + bLift * (1 - d2));
+        bump[o] = bump[o + 1] = bump[o + 2] = nb;
+      }
+    }
+  }
+
+  const makeTex = (pixels: Uint8ClampedArray, srgb: boolean) => {
+    const t = drawn(size, size, (ctx) => {
+      const img = ctx.createImageData(size, size);
+      img.data.set(pixels);
+      ctx.putImageData(img, 0, 0);
+    }, 8);
+    if (!srgb) t.colorSpace = THREE.NoColorSpace;
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    return t;
+  };
+
+  const mat = new THREE.MeshStandardMaterial({
+    map: makeTex(albedo, true),
+    roughnessMap: makeTex(rough, false),
+    bumpMap: makeTex(bump, false),
+    roughness: 1,
+    bumpScale: 1.35,
+    vertexColors: false,
+    envMapIntensity: 0.42,
+  });
+
+  // Lightweight isotropic world-space macro breakup (~8 ALU ops, 0 extra textures) prevents far aerial tiling
+  mat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vGravelWorldPos;')
+      .replace(
+        '#include <project_vertex>',
+        `#include <project_vertex>
+vec4 gravelWp = vec4( transformed, 1.0 );
+#ifdef USE_BATCHING
+	gravelWp = batchingMatrix * gravelWp;
+#endif
+#ifdef USE_INSTANCING
+	gravelWp = instanceMatrix * gravelWp;
+#endif
+vGravelWorldPos = ( modelMatrix * gravelWp ).xyz;`,
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vGravelWorldPos;')
+      .replace(
+        '#include <map_fragment>',
+        `#include <map_fragment>
+float gravelDamp = 0.0;
+{
+	vec2 gp = vGravelWorldPos.xz;
+	float gMacro = sin( gp.x * 0.041 + cos( gp.y * 0.037 ) * 1.4 ) * cos( gp.y * 0.047 - sin( gp.x * 0.031 ) * 1.3 );
+	float gMid = sin( gp.x * 0.14 - gp.y * 0.12 + gMacro * 1.5 ) * cos( gp.y * 0.15 + gp.x * 0.11 );
+	gravelDamp = smoothstep( -0.20, 0.55, gMacro * 0.66 + gMid * 0.34 );
+	// Subtle dry golden-ochre dust crests vs slightly deeper damp nocturnal compacted earth
+	vec3 gTone = mix( vec3( 1.09, 1.04, 0.96 ), vec3( 0.84, 0.79, 0.72 ), gravelDamp );
+	diffuseColor.rgb *= gTone;
+}`,
+      )
+      .replace(
+        '#include <roughnessmap_fragment>',
+        `#include <roughnessmap_fragment>
+roughnessFactor = clamp( mix( roughnessFactor + 0.03, roughnessFactor * 0.88, gravelDamp ), 0.78, 0.96 );`,
+      );
+  };
+  mat.customProgramCacheKey = () => 'rally-gravel-v1';
+  return mat;
+}
+
 /** Lush nocturnal coastal foliage & palms (deep matte leaves so moonlight never frosts crowns white) */
 function leaves() {
   const rng = makeRng(617);
@@ -769,7 +957,7 @@ export function cityMaterials() {
     kerb: () => ground([62, 68, 80], 18, 1, 3, 0.74),
     walk: () => enhanceRoadMaterial(ground([28, 32, 42], 14, 0.6, 6, 0.72), { wetness: 0.65, puddleRoughness: 0.16, dampRoughness: 0.72, neonReflection: 0.45, envMapIntensity: 0.95 }),
     plaza: () => enhanceRoadMaterial(scaled(slabs(1.1, 0.7, 34, 8), 4.4, 2.8), { wetness: 0.72, puddleRoughness: 0.14, dampRoughness: 0.68, neonReflection: 0.55, envMapIntensity: 1.05 }),
-    park: () => ground([64, 64, 70], 18, 2.2, 9, 0.9),
+    park: () => scaled(gravel(), 4.5),
     grass: () => ground([24, 46, 34], 28, 3, 12, 0.92),
     lower: cobbles,
     backdrop: () => enhanceCitySkirtMaterial(ground([44, 48, 58], 16, 1, 9, 0.78)),

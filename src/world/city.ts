@@ -1564,7 +1564,7 @@ function cityChart(map: CityMap): Chart {
         ctx.fill('evenodd');
       };
       const color: Partial<Record<CityMap['surfaces'][number]['k'], string>> = {
-        asphalt: CHART.road, sett: CHART.road, fan: CHART.road, stream: CHART.water, grass: CHART.green, park: CHART.green, lower: '#24292f', plaza: '#363d45',
+        asphalt: CHART.road, sett: CHART.road, fan: CHART.road, stream: CHART.water, grass: CHART.green, park: map.relief ? '#b08b5c' : CHART.green, lower: '#24292f', plaza: '#363d45',
       };
       // Land first, streets after, so no seams show between the pieces
       for (const s of map.surfaces) if (!color[s.k]) fill(s.p, CHART.land);
@@ -2021,7 +2021,7 @@ export class City implements World {
       m.hills(terrain, (x, z) => ground.paved(x, z), undefined, horizon ? { bounds: map.bounds, horizon } : undefined);
       if (horizon) m.hills(horizon, (x, z) => terrain.covers(x, z), [terrain.x0, terrain.z0, terrain.x1, terrain.z1]);
     }
-    const levels: Partial<Record<CityMap['surfaces'][number]['k'], number>> = { asphalt: 0, sett: 0, base: -0.06, backdrop: 0.05, lower: map.level.lowerQuay };
+    const levels: Partial<Record<CityMap['surfaces'][number]['k'], number>> = { asphalt: 0, sett: 0, park: 0, base: -0.06, backdrop: 0.05, lower: map.level.lowerQuay };
     for (const s of map.surfaces) {
       const y = levels[s.k] ?? (s.k === 'fan' || s.k === 'stream' ? 0 : KERB);
       const raised = (x: number, z: number) => (s.k === 'lower' || s.k === 'backdrop' ? y : y + ground.hump(x, z));
