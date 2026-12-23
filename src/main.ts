@@ -8,7 +8,7 @@ import { Driver } from './input';
 import { CAR_CATALOG, type CarId, getCarEntry } from './physics/carSpec';
 import { createGroundSample } from './physics/ground';
 import { type DriveMode, Vehicle } from './physics/vehicle';
-import { CameraRig } from './render/cameras';
+import { CameraRig, type View } from './render/cameras';
 import { CAR_LIVERIES, CarModel } from './render/carModel';
 import { CyberRain } from './render/cyberRain';
 import { CyberSky } from './render/cyberSky';
@@ -116,6 +116,10 @@ const steam = new Steam();
 const nitroFlames = new NitroFlames(model.exhaustLocalPositions);
 const lightTrails = new LightTrails(model.tailRibbonLocalPositions);
 const speedLines = new SpeedLines();
+const raceGuidanceArrow = races.group.getObjectByName('RaceGuidanceArrow');
+const speedLinesMat = speedLines.mesh.material as THREE.MeshBasicMaterial;
+const speedLinesCam = { position: new THREE.Vector3(), quaternion: new THREE.Quaternion() } as unknown as THREE.Camera;
+const speedLinesOff = new THREE.Vector3();
 
 scene.add(
   world.group,
@@ -202,7 +206,7 @@ const driver = new Driver(car, touch, (code) => {
     case 'KeyM': hud.toggleRadio(); break;
     case 'KeyI': hud.toggle('telemetry'); break;
     case 'KeyP': repair(); break;
-    case 'KeyV': hud.enlargeMap(); break;
+    case 'KeyV': hud.toggleFirstPerson(); break;
     case 'KeyL': hud.toggle('maps'); break;
     case 'KeyH': hud.toggle('menu'); break;
     case 'Backspace': restart(); break;
@@ -222,6 +226,7 @@ function switchCar(nextId: CarId) {
   const q = car.orientation;
   const heading = Math.atan2(2 * (q.x * q.z + q.w * q.y), 1 - 2 * (q.x * q.x + q.y * q.y));
   const savedNitro = car.nitro;
+  const isCockpit = rig.view === 'cockpit';
 
   scene.remove(model.root, model.loose);
   model.dispose();
@@ -235,17 +240,33 @@ function switchCar(nextId: CarId) {
   model = new CarModel(car, nextId);
   model.setLivery(activeLiveryId);
   model.setAtmosphere(activeAtmosphere);
+  model.setCockpitView(isCockpit);
   scene.add(model.root, model.loose);
   model.update(0, 0);
+
+  // Pre-compile both exterior & cockpit shaders for the swapped car so toggling 1st/3rd never stalls
+  const hiddenInModel: THREE.Object3D[] = [];
+  model.root.traverse((obj) => {
+    if (!obj.visible) {
+      hiddenInModel.push(obj);
+      obj.visible = true;
+    }
+  });
   renderer.compile(scene, rig.camera);
+  for (let i = 0; i < hiddenInModel.length; i++) hiddenInModel[i].visible = false;
 
   driver.setCar(car);
   nitroFlames.setExhausts(model.exhaustLocalPositions);
   lightTrails.setAnchors(model.tailRibbonLocalPositions);
   clearTransientFx();
+  score.resetCombo();
   audio.setProfile(entry.audioProfile);
   hud.setCar(car, nextId);
+  hud.updateScore(score.getSnapshot());
+  hud.updateNitro(car.nitro, car.boosting);
   rig.snap(car);
+  rig.update(car, 0, model.driverEyeLocal);
+  cyberRain.setNearCull(isCockpit ? 3.2 : 1.6);
 
   wheelsLost = 0;
   wasBoosting = false;
@@ -303,9 +324,15 @@ function startRace(routeId: string) {
   if (car.damage.wheels.some((w) => w.lost)) car.repair();
   const state = races.start(routeId, car, true);
   car.nitro = 1;
+  driver.reset();
   score.resetCombo();
+  hud.updateScore(score.getSnapshot());
+  hud.updateNitro(car.nitro, car.boosting);
   rig.snap(car);
   clearTransientFx();
+  model.update(0, 0);
+  rig.update(car, 0, model.driverEyeLocal);
+  if (raceGuidanceArrow) raceGuidanceArrow.visible = rig.view !== 'cockpit';
   wheelsLost = 0;
   wasBoosting = false;
   lighting.markShadowDirty();
@@ -368,14 +395,30 @@ hud.updateScore(score.getSnapshot());
 hud.updateNitro(car.nitro, car.boosting);
 rig.snap(car);
 
+function syncCameraMode(view: View) {
+  const isCockpit = view === 'cockpit';
+  model.setCockpitView(isCockpit);
+  cyberRain.setNearCull(isCockpit ? 3.2 : 1.6);
+  if (raceGuidanceArrow) raceGuidanceArrow.visible = !isCockpit;
+  speedLinesMat.opacity = isCockpit ? 0.56 : 0.85;
+  hud.syncCameraView(view);
+}
+rig.onViewChange = syncCameraMode;
+syncCameraMode(rig.view);
+
 function restart() {
   if (races.getState().active) stopRace();
   if (car.damage.wheels.some((w) => w.lost)) car.repair(); // it could not drive away
   toStart();
+  driver.reset();
   score.resetCombo();
+  hud.updateScore(score.getSnapshot());
+  hud.updateNitro(car.nitro, car.boosting);
   rig.snap(car);
   clearTransientFx();
   world.reset();
+  model.update(0, 0);
+  rig.update(car, 0, model.driverEyeLocal);
   wheelsLost = 0;
   wasBoosting = false;
   lighting.markShadowDirty();
@@ -386,9 +429,14 @@ function go(to: Pose) {
   if (races.getState().active) stopRace();
   if (car.damage.wheels.some((w) => w.lost)) car.repair();
   car.reset(to.x, to.z, to.heading);
+  driver.reset();
   score.resetCombo();
+  hud.updateScore(score.getSnapshot());
+  hud.updateNitro(car.nitro, car.boosting);
   rig.snap(car);
   clearTransientFx();
+  model.update(0, 0);
+  rig.update(car, 0, model.driverEyeLocal);
   wheelsLost = 0;
   wasBoosting = false;
   lighting.markShadowDirty();
@@ -502,7 +550,7 @@ function updateLighting(dt = 0) {
 // NitroFlames, LightTrails, SpeedLines, RaceManager gates/arrows, StuntRamps, CyberSky, and
 // cyberpunk emissive/glow/wet-road materials) so driving or boosting never triggers shader stalls.
 model.update(0, 0);
-rig.update(car, 0);
+rig.update(car, 0, model.driverEyeLocal);
 cyberSky.update(0, car.position.x, car.position.z);
 cyberRain.update(0, rig.camera.position, car.velocity);
 updateLighting(0);
@@ -553,8 +601,15 @@ function frame(now: number) {
   arrows.update(car);
   audio.update(car);
   if (radio.enabled) radio.setIntensity(Math.min(car.speed / 70, 1), car.boosting);
-  rig.update(car, dt);
-  speedLines.update(car, rig.camera, dt);
+  rig.update(car, dt, model.driverEyeLocal);
+  if (rig.view === 'cockpit') {
+    speedLinesCam.quaternion.copy(rig.camera.quaternion);
+    speedLinesOff.set(0, 0.55, 3.0).applyQuaternion(rig.camera.quaternion);
+    speedLinesCam.position.copy(rig.camera.position).add(speedLinesOff);
+    speedLines.update(car, speedLinesCam, dt);
+  } else {
+    speedLines.update(car, rig.camera, dt);
+  }
   cyberRain.update(dt, rig.camera.position, car.velocity);
   cyberSky.update(dt, car.position.x, car.position.z);
   updateLighting(dt);

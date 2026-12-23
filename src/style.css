@@ -346,6 +346,15 @@ footer {
 .tabs #radio-toggle[aria-pressed="true"] svg {
   stroke: #ff2a6d;
 }
+.tabs #camera[aria-pressed="true"] {
+  background: rgba(0, 240, 255, 0.16);
+  border-color: rgba(0, 240, 255, 0.78);
+  color: var(--cyan);
+  box-shadow: inset 0 0 12px rgba(0, 240, 255, 0.28);
+}
+.tabs #camera[aria-pressed="true"] svg {
+  stroke: var(--yellow);
+}
 .tabs svg {
   width: 19px;
   height: 19px;
@@ -559,6 +568,10 @@ canvas.plot { display: block; width: 100%; }
   background: var(--yellow);
   color: #060912;
   font-weight: 800;
+}
+#views > * {
+  padding: 6px 5px;
+  font-size: 10px;
 }
 
 .option {

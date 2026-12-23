@@ -24,10 +24,23 @@ export class Driver {
     touch.onShift = (step) => this.shift(step);
     addEventListener('keydown', (e) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
-      if (typeof HTMLInputElement !== 'undefined' && e.target instanceof HTMLInputElement && e.code !== 'Escape') return;
-      // Leave Space to a button that was reached with Tab
-      if (e.code === 'Space' && typeof HTMLButtonElement !== 'undefined' && e.target instanceof HTMLButtonElement) return;
-      if (e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault();
+      const target = e.target;
+      const isFormField =
+        (typeof HTMLInputElement !== 'undefined' && target instanceof HTMLInputElement) ||
+        (typeof HTMLTextAreaElement !== 'undefined' && target instanceof HTMLTextAreaElement) ||
+        (typeof HTMLSelectElement !== 'undefined' && target instanceof HTMLSelectElement) ||
+        (typeof HTMLElement !== 'undefined' && target instanceof HTMLElement && target.isContentEditable);
+      if (isFormField && e.code !== 'Escape') return;
+      // Never let a focused HUD button hijack Space (Handbrake!) while keeping Enter for keyboard a11y.
+      if (e.code === 'Space' && !isFormField) {
+        e.preventDefault();
+        if (typeof HTMLElement !== 'undefined' && target instanceof HTMLElement) {
+          const tag = target.tagName;
+          if (tag === 'BUTTON' || tag === 'SUMMARY' || tag === 'A') target.blur();
+        }
+      } else if (e.code.startsWith('Arrow')) {
+        e.preventDefault();
+      }
       if (e.repeat) return;
       this.keys.add(e.code);
       if (e.code === 'BracketRight' || (!this.automatic && e.code === 'KeyE')) this.shift(1);
@@ -36,14 +49,24 @@ export class Driver {
     });
     addEventListener('keyup', (e) => this.keys.delete(e.code));
     addEventListener('blur', () => this.keys.clear());
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) this.keys.clear();
+      });
+    }
+  }
+
+  /** Reset transient auto-shifter & reverse-hold state after teleports or restarts. */
+  reset() {
+    this.stopped = 0;
+    this.auto.reset();
+    this.controls.steer = 0;
   }
 
   /** Swap the active vehicle cleanly at runtime (zero reload). */
   setCar(car: Vehicle) {
     this.car = car;
-    this.stopped = 0;
-    this.auto.reset();
-    this.controls.steer = 0;
+    this.reset();
   }
 
   shift(step: number) {

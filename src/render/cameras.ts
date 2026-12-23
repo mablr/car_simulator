@@ -3,21 +3,36 @@ import { createGroundSample } from '../physics/ground';
 import type { Obstacle } from '../physics/obstacles';
 import type { Vehicle } from '../physics/vehicle';
 
-export const VIEWS = { chase: 'Behind', hood: 'Bonnet', wheel: 'Front wheel' } as const;
+export const VIEWS = { chase: 'Behind', cockpit: 'Cockpit', hood: 'Bonnet', wheel: 'Front wheel' } as const;
 export type View = keyof typeof VIEWS;
 const VIEW_LIST = Object.keys(VIEWS) as View[];
 
 const wrap = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
 /** Seconds of driving after letting go before the view swings back */
 const RETURN_DELAY = 1.2;
+const DEG = Math.PI / 180;
+const COCKPIT_NEAR = 0.055;
+const DEFAULT_NEAR = 0.15;
+const COCKPIT_MAX_YAW = 110 * DEG;
+const COCKPIT_MAX_PITCH = 35 * DEG;
+const COCKPIT_BASE_PITCH = -0.075;
+
+function baseFovFor(view: View): number {
+  if (view === 'cockpit') return 64;
+  if (view === 'hood') return 66;
+  if (view === 'wheel') return 50;
+  return 58;
+}
 
 /**
  * The chase camera always belongs behind the car. Dragging only adds an offset to that,
  * which fades out again when you drive on.
  */
 export class CameraRig {
-  readonly camera = new THREE.PerspectiveCamera(58, 1, 0.1, 10000);
+  readonly camera = new THREE.PerspectiveCamera(58, 1, DEFAULT_NEAR, 10000);
   view: View = 'chase';
+  /** Optional listener invoked whenever the active camera view changes. */
+  onViewChange?: (view: View) => void;
   /** Mouse look, radians away from the normal view */
   readonly look = { yaw: 0, pitch: 0 };
   private held = false;
@@ -32,10 +47,14 @@ export class CameraRig {
   private lag = 0;
   private distance = 5.5;
 
-  // Dynamic action camera state (zero per-frame allocations)
+  // Dynamic action camera & living cockpit driver-head physics (zero per-frame allocations)
   private fovSmooth = 58;
   private boostSmooth = 0;
   private driftSmooth = 0;
+  private headX = 0;
+  private headZ = 0;
+  private headPitch = 0;
+  private headYaw = 0;
   private shakeTrauma = 0;
   private shakeTime = 0;
   private landingShakeCooldown = 0;
@@ -96,6 +115,7 @@ export class CameraRig {
   }
 
   private scale(by: number) {
+    if (this.view === 'cockpit') return;
     this.zoom = THREE.MathUtils.clamp(this.zoom * by, 0.65, 5);
   }
 
@@ -111,7 +131,12 @@ export class CameraRig {
   }
 
   drag(dx: number, dy: number) {
-    if (this.view === 'wheel') this.view = 'chase';
+    if (this.view === 'cockpit') {
+      this.look.yaw = THREE.MathUtils.clamp(this.look.yaw - dx * 0.006, -COCKPIT_MAX_YAW, COCKPIT_MAX_YAW);
+      this.look.pitch = THREE.MathUtils.clamp(this.look.pitch + dy * 0.004, -COCKPIT_MAX_PITCH, COCKPIT_MAX_PITCH);
+      return;
+    }
+    if (this.view === 'wheel') this.show('chase');
     this.look.yaw = wrap(this.look.yaw - dx * 0.006);
     this.look.pitch = THREE.MathUtils.clamp(this.look.pitch + dy * 0.004, -0.25, 1.15);
   }
@@ -121,13 +146,39 @@ export class CameraRig {
     this.returning = true;
   }
 
-  next() {
+  next(): View {
     this.show(VIEW_LIST[(VIEW_LIST.indexOf(this.view) + 1) % VIEW_LIST.length]);
+    return this.view;
+  }
+
+  /** Instantly flip between 3rd-person chase and 1st-person cockpit (hood/wheel jump straight to cockpit). */
+  toggleFirstPerson(): View {
+    this.show(this.view === 'cockpit' ? 'chase' : 'cockpit');
+    return this.view;
   }
 
   show(view: View) {
+    const changed = this.view !== view;
     this.view = view;
     this.look.yaw = this.look.pitch = 0;
+    this.returning = false;
+    this.released = 0;
+    this.headX = this.headZ = this.headPitch = this.headYaw = 0;
+    this.fovSmooth = baseFovFor(view);
+    const targetNear = view === 'cockpit' ? COCKPIT_NEAR : DEFAULT_NEAR;
+    let projDirty = false;
+    if (Math.abs(this.camera.near - targetNear) > 1e-4) {
+      this.camera.near = targetNear;
+      projDirty = true;
+    }
+    let fov = this.fovSmooth;
+    if (this.camera.aspect < 1) fov = Math.max(fov, (2 * Math.atan(0.4 / this.camera.aspect) * 180) / Math.PI);
+    if (Math.abs(this.camera.fov - fov) > 0.02) {
+      this.camera.fov = fov;
+      projDirty = true;
+    }
+    if (projDirty) this.camera.updateProjectionMatrix();
+    if (changed) this.onViewChange?.(view);
   }
 
   /** Trigger damped zero-alloc procedural camera punch (crashes, landings, backfires, nitro ignition). */
@@ -145,17 +196,29 @@ export class CameraRig {
     this.height = car.position.y;
     this.distance = car.spec.mass > 1600 ? 7.2 : 5.85;
     this.look.yaw = this.look.pitch = 0;
+    this.returning = false;
+    this.released = 0;
     this.boostSmooth = 0;
     this.driftSmooth = 0;
+    this.headX = this.headZ = this.headPitch = this.headYaw = 0;
     this.shakeTrauma = 0;
     this.landingShakeCooldown = 0;
     this.prevBoosting = false;
     this.prevBackfire = 0;
-    this.fovSmooth = this.view === 'hood' ? 66 : this.view === 'wheel' ? 50 : 58;
-    if (Math.abs(this.camera.fov - this.fovSmooth) > 0.02) {
-      this.camera.fov = this.fovSmooth;
-      this.camera.updateProjectionMatrix();
+    this.fovSmooth = baseFovFor(this.view);
+    const targetNear = this.view === 'cockpit' ? COCKPIT_NEAR : DEFAULT_NEAR;
+    let projDirty = false;
+    if (Math.abs(this.camera.near - targetNear) > 1e-4) {
+      this.camera.near = targetNear;
+      projDirty = true;
     }
+    let fov = this.fovSmooth;
+    if (this.camera.aspect < 1) fov = Math.max(fov, (2 * Math.atan(0.4 / this.camera.aspect) * 180) / Math.PI);
+    if (Math.abs(this.camera.fov - fov) > 0.02) {
+      this.camera.fov = fov;
+      projDirty = true;
+    }
+    if (projDirty) this.camera.updateProjectionMatrix();
   }
 
   private settleLook(car: Vehicle, dt: number) {
@@ -229,7 +292,7 @@ export class CameraRig {
     return out.set(x, y, z).applyQuaternion(car.orientation).add(car.position);
   }
 
-  update(car: Vehicle, dt: number) {
+  update(car: Vehicle, dt: number, driverEyeLocal?: readonly [number, number, number]) {
     const cam = this.camera;
     const { look } = this;
     const speed = car.speed;
@@ -268,7 +331,93 @@ export class CameraRig {
     this.settleLook(car, dt);
     this.follow(car, dt);
 
-    if (this.view === 'hood') {
+    if (this.view === 'cockpit') {
+      let eyeX: number;
+      let eyeY: number;
+      let eyeZ: number;
+      if (driverEyeLocal) {
+        eyeX = driverEyeLocal[0];
+        eyeY = driverEyeLocal[1];
+        eyeZ = driverEyeLocal[2];
+      } else if (car.spec.mass > 1600) {
+        // Lamborghini Urus-2077 left-hand drive SUV fallback (shell [0.35, 1.445, 0.10])
+        eyeX = 0.35;
+        eyeY = 1.445 - car.spec.cgHeight;
+        eyeZ = 0.10;
+      } else {
+        // Alpine A110-2077 left-hand drive coupe fallback (shell [0.28, 1.11, 0.08])
+        eyeX = 0.28;
+        eyeY = 1.11 - car.spec.cgHeight;
+        eyeZ = 0.08;
+      }
+
+      // Living zero-alloc driver-head physics:
+      // 1. Lateral G-force head lean (outward on hard cornering, clamped strictly inside cabin width)
+      const latG = THREE.MathUtils.clamp(car.acceleration.x / 9.81, -2.5, 2.5);
+      const targetHeadX = THREE.MathUtils.clamp(-latG * 0.038, -0.055, 0.038);
+
+      // 2. Longitudinal acceleration pushback & braking nod (+ subtle Nitro surge pushback)
+      const longG = THREE.MathUtils.clamp(car.acceleration.z / 9.81, -2.5, 2.5);
+      const targetHeadZ = THREE.MathUtils.clamp(-longG * 0.032 - this.boostSmooth * 0.022, -0.052, 0.038);
+      const targetHeadPitch = THREE.MathUtils.clamp(longG * 0.015 + this.boostSmooth * 0.010, -0.024, 0.018);
+
+      // 3. Look-into-corner / drift head glance (~6-10 deg toward steering / drift direction)
+      const maxSteer = car.spec.steering.maxAngle || 0.6;
+      const steerNorm = THREE.MathUtils.clamp(
+        ((car.wheels[0].steerAngle + car.wheels[1].steerAngle) * 0.5) / maxSteer,
+        -1,
+        1,
+      );
+      const fwdFactor = THREE.MathUtils.smoothstep(car.forwardSpeed, 1.5, 10);
+      const steerGlance = steerNorm * fwdFactor * 0.125;
+      const driftGlance = THREE.MathUtils.clamp(car.driftAngle, -0.55, 0.55) * 0.25 * this.driftSmooth * fwdFactor;
+      const targetHeadYaw = THREE.MathUtils.clamp(steerGlance + driftGlance, -0.175, 0.175);
+
+      if (dt > 0) {
+        const kLat = 1 - Math.exp(-7.5 * dt);
+        const kLong = 1 - Math.exp(-8.5 * dt);
+        const kGlance = 1 - Math.exp(-6.5 * dt);
+        this.headX += (targetHeadX - this.headX) * kLat;
+        this.headZ += (targetHeadZ - this.headZ) * kLong;
+        this.headPitch += (targetHeadPitch - this.headPitch) * kLong;
+        this.headYaw += (targetHeadYaw - this.headYaw) * kGlance;
+      } else {
+        this.headX = targetHeadX;
+        this.headZ = targetHeadZ;
+        this.headPitch = targetHeadPitch;
+        this.headYaw = targetHeadYaw;
+      }
+
+      const hx = eyeX + this.headX;
+      const hy = eyeY;
+      const hz = eyeZ + this.headZ;
+      cam.position.copy(this.toWorld(car, hx, hy, hz, this.tmpPos));
+      cam.up.applyQuaternion(car.orientation);
+
+      // Combine mouse-drag free-look (+/-110 deg yaw, +/-35 deg pitch) with corner/drift glance
+      const manualFade = 1 - Math.min(Math.abs(look.yaw) / 0.8, 1);
+      const yaw = THREE.MathUtils.clamp(look.yaw + this.headYaw * manualFade, -COCKPIT_MAX_YAW, COCKPIT_MAX_YAW);
+      const pitch = THREE.MathUtils.clamp(
+        COCKPIT_BASE_PITCH - look.pitch + this.headPitch,
+        -COCKPIT_MAX_PITCH - 0.12,
+        COCKPIT_MAX_PITCH + 0.08,
+      );
+      const cosP = Math.cos(pitch);
+      const sinP = Math.sin(pitch);
+      cam.lookAt(
+        this.toWorld(
+          car,
+          hx + Math.sin(yaw) * cosP * 12,
+          hy + sinP * 12,
+          hz + Math.cos(yaw) * cosP * 12,
+          this.tmpLook,
+        ),
+      );
+
+      // Immersive cockpit FOV: 64 deg base -> 72 deg at high speed -> 77 deg on Nitro Boost
+      const speedFov = 64 + Math.min(speed * 0.125, 8.0);
+      targetFov = THREE.MathUtils.lerp(speedFov, 77.0, this.boostSmooth);
+    } else if (this.view === 'hood') {
       cam.position.copy(this.toWorld(car, 0, 0.66, 0.9, this.tmpPos));
       cam.up.applyQuaternion(car.orientation);
       const tilt = -0.02 - look.pitch * 0.6;
@@ -307,26 +456,28 @@ export class CameraRig {
       targetFov = THREE.MathUtils.lerp(speedFov, nitroFov, this.boostSmooth);
     }
 
-    // Damped zero-alloc procedural micro-shake (active only on impact/landing/backfire/nitro)
+    // Damped zero-alloc procedural micro-shake (tightly bounded inside cockpit to avoid A-pillar/roof clipping)
     const boostRumble = this.boostSmooth > 0.02 && speed > 12 ? 0.13 * this.boostSmooth * THREE.MathUtils.clamp(speed / 45, 0.25, 1) : 0;
     const trauma = this.shakeTrauma > boostRumble ? this.shakeTrauma : boostRumble;
     if (trauma > 0.001) {
       if (dt > 0) this.shakeTime += dt * 44;
       const t = this.shakeTime;
       const amp = trauma * trauma;
+      const posScale = this.view === 'cockpit' ? 0.24 : 1.0;
+      const rotScale = this.view === 'cockpit' ? 0.85 : 1.0;
       this.shakeRight.set(1, 0, 0).applyQuaternion(cam.quaternion);
       this.shakeUp.set(0, 1, 0).applyQuaternion(cam.quaternion);
-      const sx = (Math.sin(t * 1.13) * 0.65 + Math.sin(t * 2.71 + 1.1) * 0.35) * 0.13 * amp;
-      const sy = (Math.sin(t * 1.47 + 2.3) * 0.6 + Math.cos(t * 3.17) * 0.4) * 0.1 * amp;
+      const sx = (Math.sin(t * 1.13) * 0.65 + Math.sin(t * 2.71 + 1.1) * 0.35) * 0.13 * amp * posScale;
+      const sy = (Math.sin(t * 1.47 + 2.3) * 0.6 + Math.cos(t * 3.17) * 0.4) * 0.1 * amp * posScale;
       cam.position.addScaledVector(this.shakeRight, sx).addScaledVector(this.shakeUp, sy);
-      cam.rotateZ(Math.sin(t * 1.83 + 0.7) * 0.014 * amp);
+      cam.rotateZ(Math.sin(t * 1.83 + 0.7) * 0.014 * amp * rotScale);
     }
     if (dt > 0 && this.shakeTrauma > 0) {
       this.shakeTrauma = Math.max(0, this.shakeTrauma - dt * 2.6);
       if (this.shakeTrauma < 0.001) this.shakeTrauma = 0;
     }
 
-    // Smooth FOV tracking (immediate on dt===0; zero projection matrix rebuilds when settled)
+    // Smooth FOV & dynamic near-plane tracking (zero projection matrix rebuilds when settled)
     if (dt > 0) {
       this.fovSmooth += (targetFov - this.fovSmooth) * (1 - Math.exp(-7.5 * dt));
       if (Math.abs(targetFov - this.fovSmooth) < 0.005) this.fovSmooth = targetFov;
@@ -337,9 +488,16 @@ export class CameraRig {
 
     // On an upright phone, see enough of the road to either side
     if (cam.aspect < 1) fov = Math.max(fov, (2 * Math.atan(0.4 / cam.aspect) * 180) / Math.PI);
+    const targetNear = this.view === 'cockpit' ? COCKPIT_NEAR : DEFAULT_NEAR;
+    let projDirty = false;
+    if (Math.abs(cam.near - targetNear) > 1e-4) {
+      cam.near = targetNear;
+      projDirty = true;
+    }
     if (Math.abs(cam.fov - fov) > 0.02) {
       cam.fov = fov;
-      cam.updateProjectionMatrix();
+      projDirty = true;
     }
+    if (projDirty) cam.updateProjectionMatrix();
   }
 }

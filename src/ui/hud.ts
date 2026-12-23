@@ -78,6 +78,20 @@ const DRIVE_MODE_INFO: Record<HudDriveMode, { label: string; desc: string }> = {
   pro: { label: 'PRO', desc: 'Pure raw simulation — traction control and stability assists disabled.' },
 };
 
+const CAMERA_TOASTS: Record<View, string> = {
+  cockpit: '// CAM: COCKPIT [1ST PERSON]',
+  chase: '// CAM: CHASE [3RD PERSON]',
+  hood: '// CAM: BONNET',
+  wheel: '// CAM: FRONT WHEEL',
+};
+
+const CAMERA_TAB_LABELS: Record<View, string> = {
+  chase: 'Cam',
+  cockpit: 'Cockpit',
+  hood: 'Bonnet',
+  wheel: 'Wheel',
+};
+
 /** Fixed decimals with an explicit sign, and no sign on zero */
 function signed(v: number, digits: number) {
   const text = Math.abs(v).toFixed(digits);
@@ -144,6 +158,7 @@ export interface HudSetup {
   onStartRace?(routeId: string): void;
   onStopRace?(): void;
   onToggleRadio?(): boolean;
+  onCameraChange?(view: View): void;
 }
 
 const PANES = ['garage', 'races', 'telemetry', 'damage', 'maps', 'menu'] as const;
@@ -252,6 +267,8 @@ export class Hud {
   private readonly elMapSize: HTMLElement;
   private readonly elMapToggle: HTMLElement;
   private readonly elRadioToggle: HTMLElement;
+  private readonly elCameraBtn: HTMLButtonElement;
+  private readonly elCameraLabel: HTMLElement;
   private readonly elGo: HTMLElement;
   private readonly elRevs: HTMLElement;
   private readonly elRevsBar: HTMLElement;
@@ -311,6 +328,7 @@ export class Hud {
   private readonly onStartRace?: (routeId: string) => void;
   private readonly onStopRace?: () => void;
   private readonly onToggleRadio?: () => boolean;
+  private readonly onCameraChange?: (view: View) => void;
   private maxRpm = 7500;
   private dynoMaxTorque = 400;
   private dynoMaxPower = 280;
@@ -356,10 +374,12 @@ export class Hud {
   private lastFinishRouteId: string | null = null;
   private lastRaceActive = false;
   private lastRaceTitle = '';
-  private lastRaceGate = '';
-  private lastRaceTime = '';
-  private lastRaceBest = '';
+  private lastRaceGateIndex = -1;
+  private lastRaceGateCount = -1;
+  private lastRaceElapsedCs = -1;
+  private lastRaceBestSec: number | null | undefined = undefined;
   private lastRaceFinished = false;
+  private lastCameraView: View | null = null;
   private finishBannerTimer = 0;
 
   private pane: Pane | null = null;
@@ -387,6 +407,7 @@ export class Hud {
     this.onStartRace = setup.onStartRace;
     this.onStopRace = setup.onStopRace;
     this.onToggleRadio = setup.onToggleRadio;
+    this.onCameraChange = setup.onCameraChange;
     this.driver = driver;
     this.touch = touch;
     this.rig = rig;
@@ -549,7 +570,7 @@ export class Hud {
             <div class="choice">${Object.entries(STEERING).map(([s, label]) => `<button type="button" data-steering="${s}">${label}</button>`).join('')}</div>
             <p id="steering-hint"></p>
           </div>
-          <h2>Camera ${key('KeyC')}</h2>
+          <h2>Camera ${key('KeyC')} / ${key('KeyV')}</h2>
           <div class="choice" id="views">${Object.entries(VIEWS).map(([v, label]) => `<button type="button" data-view="${v}">${label}</button>`).join('')}</div>
           <h2>Options</h2>
           ${options.map((o, i) => `<button type="button" role="switch" class="option" data-option="${i}"><span>${o.label}</span>${o.key ? key(o.key) : ''}<i></i></button>`).join('')}
@@ -573,11 +594,13 @@ export class Hud {
           </dl>
           <h2 class="for-keys">Cyberdeck</h2>
           <dl class="keys for-keys">
+            <dt>Camera loop (3rd/1st)</dt><dd>${key('KeyC')}</dd>
+            <dt>Quick 1st/3rd cockpit</dt><dd>${key('KeyV')}</dd>
             <dt>Garage &amp; liveries</dt><dd>${key('KeyG')}</dd>
             <dt>Night / Dusk mode</dt><dd>${key('KeyN')}</dd>
             <dt>Street races</dt><dd>${key('KeyR')}</dd>
             <dt>Night FM radio</dt><dd>${key('KeyM')}</dd>
-            <dt>Large map, teleport</dt><dd>${key('KeyV')}</dd>
+            <dt>Large map, teleport</dt><dd>Click radar</dd>
             <dt>Telemetry</dt><dd>${key('KeyI')}</dd>
             <dt>Maps</dt><dd>${key('KeyL')}</dd>
             <dt>Menu</dt><dd>${key('KeyH')} or <kbd>Esc</kbd></dd>
@@ -606,7 +629,7 @@ export class Hud {
             <button type="button" id="radio-toggle" aria-pressed="${this.radioEnabled}">${ICONS.radio}<span>Radio</span></button>
             ${tab('telemetry', 'Telem')}
             ${tab('damage', 'Damage')}
-            <button type="button" id="camera">${ICONS.camera}<span>Cam</span></button>
+            <button type="button" id="camera" aria-pressed="false" title="Camera loop [C] · Quick 1st/3rd [V]">${ICONS.camera}<span>Cam</span></button>
             ${tab('maps', 'Maps')}
             ${tab('menu', 'Menu')}
           </div>
@@ -626,6 +649,8 @@ export class Hud {
     this.elMapSize = this.el<HTMLElement>('map-size');
     this.elMapToggle = this.el<HTMLElement>('map-toggle');
     this.elRadioToggle = this.el<HTMLElement>('radio-toggle');
+    this.elCameraBtn = this.el<HTMLButtonElement>('camera');
+    this.elCameraLabel = this.elCameraBtn.querySelector<HTMLElement>('span')!;
     this.elGo = this.el<HTMLElement>('go');
     this.elRevs = this.el<HTMLElement>('revs');
     this.elRevsBar = this.elRevs.querySelector<HTMLElement>('i')!;
@@ -763,7 +788,7 @@ export class Hud {
     });
     this.el('map-canvas').addEventListener('click', (e) => this.pick(e.offsetX, e.offsetY));
     for (const b of this.root.querySelectorAll<HTMLElement>('[data-pane]')) b.addEventListener('click', () => this.toggle(b.dataset.pane as Pane));
-    for (const b of this.root.querySelectorAll<HTMLElement>('[data-view]')) b.addEventListener('click', () => rig.show(b.dataset.view as View));
+    for (const b of this.root.querySelectorAll<HTMLElement>('[data-view]')) b.addEventListener('click', () => this.setCamera(b.dataset.view as View));
     for (const b of this.root.querySelectorAll<HTMLElement>('[data-option]')) {
       const o = options[Number(b.dataset.option)];
       b.addEventListener('click', () => o.set(!o.get()));
@@ -810,9 +835,17 @@ export class Hud {
     this.root.addEventListener('click', (e) => {
       if (e.isTrusted && tapped && e.timeStamp - tapped < 400) e.stopImmediatePropagation();
     }, { capture: true });
-    // After a mouse click, Space must be the handbrake again, not press the button once more
+    // Always blur HUD buttons on activation (mouse, touch, or synthetic click) so Space immediately handbrakes
     this.root.addEventListener('click', (e) => {
-      if (e.detail) (document.activeElement as HTMLElement | null)?.blur();
+      const btn = (e.target as Element | null)?.closest?.('button');
+      if (btn instanceof HTMLElement) btn.blur();
+      const active = document.activeElement;
+      if (active instanceof HTMLButtonElement && this.root.contains(active)) active.blur();
+    });
+    // Clicking the 3D viewport also releases focus from any HUD form input (e.g. #ai-place)
+    document.getElementById('view')?.addEventListener('pointerdown', () => {
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && this.root.contains(active)) active.blur();
     });
     addEventListener('resize', () => this.sizeMap());
     this.nameKeys();
@@ -823,6 +856,7 @@ export class Hud {
       if (saved.pane === 'telemetry' || saved.pane === 'damage') this.pane = saved.pane;
     } catch { /* nothing saved, or not allowed to */ }
     this.renderRaceList();
+    this.syncCameraView(rig.view);
     this.show();
     this.renderStaticPlots();
     this.hint();
@@ -1082,21 +1116,20 @@ export class Hud {
         this.lastRaceTitle = state.routeName;
         this.elRaceTitle.textContent = state.routeName;
       }
-      const curGate = Math.min(state.gateIndex + 1, state.gateCount);
-      const gateText = `GATE ${curGate < 10 ? '0' : ''}${curGate} / ${state.gateCount < 10 ? '0' : ''}${state.gateCount}`;
-      if (gateText !== this.lastRaceGate) {
-        this.lastRaceGate = gateText;
-        this.elRaceGate.textContent = gateText;
+      if (state.gateIndex !== this.lastRaceGateIndex || state.gateCount !== this.lastRaceGateCount) {
+        this.lastRaceGateIndex = state.gateIndex;
+        this.lastRaceGateCount = state.gateCount;
+        const curGate = Math.min(state.gateIndex + 1, state.gateCount);
+        this.elRaceGate.textContent = `GATE ${curGate < 10 ? '0' : ''}${curGate} / ${state.gateCount < 10 ? '0' : ''}${state.gateCount}`;
       }
-      const timeText = formatRaceTime(state.elapsed);
-      if (timeText !== this.lastRaceTime) {
-        this.lastRaceTime = timeText;
-        this.elRaceTime.textContent = timeText;
+      const elapsedCs = Math.round(state.elapsed * 100);
+      if (elapsedCs !== this.lastRaceElapsedCs) {
+        this.lastRaceElapsedCs = elapsedCs;
+        this.elRaceTime.textContent = formatRaceTime(state.elapsed);
       }
-      const bestText = state.bestTime != null ? `BEST ${formatRaceTime(state.bestTime)}` : 'BEST --:--.--';
-      if (bestText !== this.lastRaceBest) {
-        this.lastRaceBest = bestText;
-        this.elRaceBest.textContent = bestText;
+      if (state.bestTime !== this.lastRaceBestSec) {
+        this.lastRaceBestSec = state.bestTime;
+        this.elRaceBest.textContent = state.bestTime != null ? `BEST ${formatRaceTime(state.bestTime)}` : 'BEST --:--.--';
       }
     }
 
@@ -1287,11 +1320,14 @@ export class Hud {
     l1: 0 | 1 | 2,
     l2: 0 | 1 | 2,
     l3: 0 | 1 | 2,
-    wheelStates: [number, number, number, number],
+    w0: number,
+    w1: number,
+    w2: number,
+    w3: number,
   ) {
     const isUrus = this.carId === 'urus';
     const sig = l0 | (l1 << 2) | (l2 << 4) | (l3 << 6) |
-      (wheelStates[0] << 8) | (wheelStates[1] << 10) | (wheelStates[2] << 12) | (wheelStates[3] << 14) |
+      (w0 << 8) | (w1 << 10) | (w2 << 12) | (w3 << 14) |
       ((isUrus ? 1 : 0) << 16);
     if (sig === this.lastWireSig) return;
     this.lastWireSig = sig;
@@ -1402,7 +1438,7 @@ export class Hud {
     ];
     for (let i = 0; i < 4; i++) {
       const [wx, wy] = wheelPos[i];
-      const st = wheelStates[i];
+      const st = i === 0 ? w0 : i === 1 ? w1 : i === 2 ? w2 : w3;
       if (st === 3) {
         ctx.save();
         ctx.setLineDash([2, 2]);
@@ -1449,7 +1485,7 @@ export class Hud {
     const n = this.el<HTMLElement>('toast');
     n.textContent = this.touch.shown
       ? this.touch.hint
-      : 'WASD / Arrows · Shift: Nitro · G: Garage · R: Races · N: Night/Dusk';
+      : 'WASD / Arrows · Shift: Nitro · C: Cam Loop · V: 1st/3rd Cockpit · G: Garage · R: Races · N: Night/Dusk';
     n.classList.add('show');
     this.toastTimer = Infinity;
   }
@@ -1542,9 +1578,41 @@ export class Hud {
     this.show();
   }
 
+  /** Sync HUD CAM button label/active glow & recentre copy with the active camera view. */
+  syncCameraView(view: View = this.rig.view) {
+    if (view === this.lastCameraView) return;
+    this.lastCameraView = view;
+    const isCockpit = view === 'cockpit';
+    this.elCameraBtn.setAttribute('aria-pressed', String(isCockpit));
+    this.elCameraBtn.dataset.view = view;
+    this.elCameraLabel.textContent = CAMERA_TAB_LABELS[view];
+    this.elRecentre.textContent = view === 'chase' ? 'Back behind the car' : 'Look straight ahead';
+    for (let i = 0; i < this.menuViewBtns.length; i++) {
+      const b = this.menuViewBtns[i];
+      const v = b.dataset.view === view ? 'true' : 'false';
+      if (b.getAttribute('aria-pressed') !== v) b.setAttribute('aria-pressed', v);
+    }
+  }
+
+  setCamera(view: View, announce = true) {
+    this.rig.show(view);
+    this.syncCameraView(view);
+    this.onCameraChange?.(view);
+    if (announce) this.toast(CAMERA_TOASTS[view]);
+  }
+
   nextCamera() {
-    this.rig.next();
-    this.toast(`Camera: ${VIEWS[this.rig.view].toLowerCase()}`);
+    const view = this.rig.next();
+    this.syncCameraView(view);
+    this.onCameraChange?.(view);
+    this.toast(CAMERA_TOASTS[view]);
+  }
+
+  toggleFirstPerson() {
+    const view = this.rig.toggleFirstPerson();
+    this.syncCameraView(view);
+    this.onCameraChange?.(view);
+    this.toast(CAMERA_TOASTS[view]);
   }
 
   /** Mark a point on the large map, and offer to go there */
@@ -1575,8 +1643,12 @@ export class Hud {
     document.body.classList.toggle('covered', covers(this.pane) || large);
     if (covers(this.pane) || large) this.touch.release();
     for (const id of PANES) {
-      this.paneEls[id].hidden = this.pane !== id;
-      this.paneTabs[id].setAttribute('aria-expanded', String(this.pane === id));
+      const hidden = this.pane !== id;
+      this.paneEls[id].hidden = hidden;
+      this.paneTabs[id].setAttribute('aria-expanded', String(!hidden));
+      if (hidden && document.activeElement instanceof HTMLElement && this.paneEls[id].contains(document.activeElement)) {
+        document.activeElement.blur();
+      }
     }
     this.elMap.hidden = !this.mapShown && !large;
     this.elMapToggle.setAttribute('aria-pressed', String(this.mapShown || large));
@@ -1856,7 +1928,7 @@ export class Hud {
     if (!showPane) return;
 
     const wState = (i: number) => (dw[i].lost ? 3 : dw[i].punctured ? 2 : wheels[i].tire.wear > 0.75 ? 2 : wheels[i].tire.wear > 0.3 ? 1 : 0);
-    this.drawDamageWire(l0, l1, l2, l3, [wState(0), wState(1), wState(2), wState(3)]);
+    this.drawDamageWire(l0, l1, l2, l3, wState(0), wState(1), wState(2), wState(3));
 
     const panels = this.car.parts.loose.length - lost;
     this.setDamageRow(0, crush < 0.005 ? 'Intact' : `Crushed ${Math.round(crush * 100) || '<1'} cm${panels ? `, ${panels} off` : ''}`, l0);

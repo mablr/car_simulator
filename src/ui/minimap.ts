@@ -206,7 +206,7 @@ export class Minimap {
   private lastGate0Z = NaN;
   private pulsePhase = 0;
   private lastPulseStep = -1;
-  private scale = 0.9;
+  private scale = 0.95;
   private cssW = 0;
   private cssH = 0;
   private dirty = true;
