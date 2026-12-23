@@ -32,6 +32,10 @@ export class Obstacle {
   jolt = 0;
   /** How firm it feels to the car, in kg */
   heft: number;
+  /** Fixed, but wants to hear of every push through `pushScalar`, as it bends or crumbles */
+  readonly yields: boolean = false;
+  /** Has shop windows */
+  glazed = false;
   private _awake = false;
   private quiet = 0;
   protected readonly maxSpin: number = 40;
@@ -307,7 +311,10 @@ export class Obstacle {
    * @param centre nearest point on the car's centre line, world
    */
   probeCar(point: Vector3, centre: Vector3, normal: Vector3): number {
-    if (this.isBox) return this.probe(point, normal);
+    if (this.isBox) {
+      const depth = this.probe(point, normal);
+      return depth > 0 && this.hx < 0.35 && !this.movable && this._yawOnly ? this.sameSide(point, centre, normal, depth) : depth;
+    }
     const dy = point.y - this.position.y;
     if (Math.abs(dy) >= this.hy) return 0;
     const px = point.x - this.position.x;
@@ -324,6 +331,16 @@ export class Obstacle {
     const along = px * ux + pz * uz;
     const across = px * uz - pz * ux;
     return Math.sqrt(this.radiusSq - across * across) - along;
+  }
+
+  /** A fast car gets past the middle of a thin wall, and still has to go back to the side it came from */
+  private sameSide(point: Vector3, centre: Vector3, normal: Vector3, depth: number) {
+    const side = this._ux * (centre.x - this.position.x) + this._uz * (centre.z - this.position.z);
+    // End on, or through one of its ends or over the top
+    if (Math.abs(side) < this.hx || Math.abs(normal.x * this._ux + normal.z * this._uz) < 0.5) return depth;
+    const s = side < 0 ? -1 : 1;
+    normal.set(s * this._ux, 0, s * this._uz);
+    return this.hx - s * (this._ux * (point.x - this.position.x) + this._uz * (point.z - this.position.z));
   }
 
   /** Like `probe`, but always pushes out through the face that `centre` is on. */
@@ -384,6 +401,17 @@ export class Obstacle {
     const s = cx < 0 ? -1 : 1;
     normal.set(s * this._ux, s * this._uy, s * this._uz);
     return this.hx - s * px;
+  }
+
+  /**
+   * All that the car pushed with in one step has been added up.
+   * @param load N
+   * @returns kg that the car has just set in motion
+   */
+  struck(load: number, by: Vector3, _dt: number): number {
+    if (load > this.jolt) this.jolt = load;
+    if (load > this.breakForce) this.broken = by.clone();
+    return 0;
   }
 
   velocityAt(point: Vector3, out?: Vector3) {
@@ -562,6 +590,18 @@ export class Obstacle {
       w.set(0, 0, 0);
     }
   }
+}
+
+/** What was fixed at `at` until something hit it: from now on it lies about, as solid as before */
+export function loosened(at: Vector3, heading: number, half: Vector3, mass: number, hit: Vector3) {
+  const body = new Obstacle({ kind: 'box', half }, at, { heading, mass });
+  const speed = Math.hypot(hit.x, hit.z);
+  body.velocity.set(hit.x * 0.8, Math.min(2, 0.4 + speed * 0.05), hit.z * 0.8);
+  // Hit low down, it goes over backwards
+  body.spin.set(hit.z, 0, -hit.x).multiplyScalar(-0.12);
+  body.heft = mass * 0.6;
+  body.awake = true;
+  return body;
 }
 
 const CELL_SIZE = 16;

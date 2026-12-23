@@ -36,6 +36,20 @@ describe('Île de la Cité', () => {
     expect(span).toBeLessThan(260);
   });
 
+  it('has no wall that a car can drive through', () => {
+    const [at, normal] = [new Vector3(), new Vector3()];
+    let open = 0;
+    for (const b of map.buildings) if (b.solid && b.y1 > 0.3) for (const ring of b.p) pairs(ring).forEach((p, i, all) => {
+      const q = all[(i + 1) % all.length];
+      const [x, z] = [q[0] - p[0], q[1] - p[1]];
+      const l = Math.hypot(x, z);
+      if (l < 1) return;
+      at.set((p[0] + q[0]) / 2 - (z / l) * 0.1, Math.min(0.6, b.y1 / 2), (p[1] + q[1]) / 2 + (x / l) * 0.1);
+      if (!walls.near(at, 1).some((o) => o.probe(at, normal) > 0)) open++;
+    });
+    expect(open).toBe(0);
+  });
+
   it('leaves every street open', () => {
     const blocked: string[] = [];
     let checked = 0;

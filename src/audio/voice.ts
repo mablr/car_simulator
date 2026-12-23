@@ -414,6 +414,44 @@ export function crash(rate: number) {
   return out;
 }
 
+/** Glass going to pieces: a hard crack, then hundreds of crumbs ringing as they land */
+export function shatter(rate: number) {
+  const out = new Float32Array(Math.round(rate * 1.1));
+  for (let i = 0; i < rate * 0.05; i++) out[i] += noise() * Math.exp(-i / rate / 0.008) * 0.9;
+  for (let n = 0; n < 150; n++) {
+    const start = n < 50 ? Math.random() * 0.05 : 0.12 + -Math.log(1 - Math.random() * 0.97) * 0.16;
+    const pitch = 2600 + 7000 * Math.random() ** 1.4;
+    const [from, ring, level] = [Math.floor(start * rate), 0.004 + 0.02 * Math.random(), (0.05 + 0.2 * Math.random()) * Math.exp(-start * 2)];
+    const len = Math.min(Math.floor(ring * 5 * rate), out.length - from);
+    for (let i = 0; i < len; i++) out[from + i] += level * Math.exp(-i / rate / ring) * (Math.sin((TWO_PI * pitch * i) / rate) + 0.5 * Math.sin((TWO_PI * pitch * 1.71 * i) / rate));
+  }
+  return loudest(out);
+}
+
+/** Masonry coming down: a dull blow and a rattle of lumps, no ring to it */
+export function rubble(rate: number) {
+  const out = new Float32Array(Math.round(rate * 1.5));
+  for (let n = 0; n < 60; n++) {
+    const start = n ? -Math.log(1 - Math.random() * 0.96) * 0.3 : 0;
+    const heavy = n ? 0.1 + 0.45 * Math.random() ** 2 : 1;
+    const [from, decay] = [Math.floor(start * rate), 0.012 + 0.05 * heavy];
+    const smooth = 0.05 + 0.3 * (1 - heavy) * Math.random();
+    let low = 0;
+    const len = Math.min(Math.floor(decay * 6 * rate), out.length - from);
+    for (let i = 0; i < len; i++) {
+      const t = i / rate;
+      low += (noise() - low) * smooth;
+      out[from + i] += heavy * Math.exp(-t / decay - start) * Math.min(1, t * 1500) * (low * 2.2 + 0.4 * Math.sin(TWO_PI * (55 + 90 * (1 - heavy)) * t));
+    }
+  }
+  return loudest(out);
+}
+
+function loudest(out: Float32Array<ArrayBuffer>) {
+  const peak = out.reduce((m, v) => Math.max(m, Math.abs(v)), 1e-6);
+  return out.map((v) => v / peak);
+}
+
 /** A tyre letting go: a sharp crack, a boom from the wheel arch and the rest of the air rushing out */
 export function burst(rate: number) {
   let low = 0;

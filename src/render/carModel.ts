@@ -7,7 +7,7 @@ import { smoothstep } from '../physics/util';
 import { Deformer } from './deform';
 import { Interior } from './interior';
 import { mirrorStreet } from './reflections';
-import { enhanceCarGlass, enhanceCarPaint } from './shaders';
+import { breakable, enhanceCarGlass, enhanceCarPaint } from './shaders';
 import { curve, loft, type Point, Projector, range, type View } from './surface';
 import { drawn, lettering } from './texture';
 
@@ -123,12 +123,11 @@ export class CarModel {
   /** Right, left */
   private readonly brakeLights: THREE.MeshStandardMaterial[];
   private readonly headlights: THREE.MeshStandardMaterial[];
-  /** Windscreen, rear window, side windows, each with the point that decides when it shatters */
-  private readonly windows: { material: THREE.MeshPhysicalMaterial; at: THREE.Vector3 }[];
+  /** Windscreen, rear window, left and right side windows, as in `Damage.glass` */
+  private readonly windows: { material: THREE.MeshPhysicalMaterial; look: ReturnType<typeof breakable> }[];
   private readonly skins: THREE.Mesh[] = [];
   private readonly makeInterior: () => Interior;
   private interior?: Interior;
-  private screenBroken = false;
   private seated = false;
   private readonly reverseLights: THREE.MeshStandardMaterial;
   private readonly brakeBroken = [false, false];
@@ -144,10 +143,10 @@ export class CarModel {
   constructor(private readonly car: Vehicle) {
     const { spec } = car;
     const paint = mirrorStreet(enhanceCarPaint(new THREE.MeshPhysicalMaterial({ color: 0x0053a6, metalness: 0.35, roughness: 0.34, clearcoat: 1, clearcoatRoughness: 0.05, side: THREE.DoubleSide })));
-    this.windows = [[0, 0.75], [0, -1.05], [0.7, 0.1], [-0.7, 0.1]].map(([x, z]) => ({
-      material: mirrorStreet(enhanceCarGlass(new THREE.MeshPhysicalMaterial({ color: 0x0b0e12, metalness: 0.2, roughness: 0.06, clearcoat: 1 }))),
-      at: new THREE.Vector3(x, 1.03 - spec.cgHeight, z),
-    }));
+    this.windows = [0, 1, 2, 3].map(() => {
+      const material = mirrorStreet(enhanceCarGlass(new THREE.MeshPhysicalMaterial({ color: 0x0b0e12, metalness: 0.2, roughness: 0.06, clearcoat: 1 })));
+      return { material, look: breakable(material) };
+    });
     const black = new THREE.MeshStandardMaterial({ color: 0x0c0d0f, roughness: 0.75 });
     const liner = new THREE.MeshStandardMaterial({ color: 0x07080a, roughness: 0.95, side: THREE.DoubleSide });
     const chrome = mirrorStreet(new THREE.MeshStandardMaterial({ color: 0xc9ccd1, metalness: 1, roughness: 0.25 }));
@@ -291,7 +290,7 @@ export class CarModel {
       m.userData.panel = panelAt(x, y, z);
     };
 
-    const [screen, rearGlass, sideGlass] = this.windows.map((w) => w.material);
+    const [screen, rearGlass, leftGlass, rightGlass] = this.windows.map((w) => w.material);
     flat(cabinSide.get('top')!.patch(SCREEN, 0.004, { rings: 9, steps: 80 }), screen);
     flat(cabinSide.get('top')!.patch(REAR, 0.004, { rings: 9, steps: 80 }), rearGlass);
     // Slats over the engine, at the foot of the rear window
@@ -340,7 +339,7 @@ export class CarModel {
       flat(on('rear').patch(mirrorX([[0.42, 0.435], [0.55, 0.435], [0.54, 0.457], [0.43, 0.457]], s), 0.005, { round: false, rings: 2 }), this.reverseLights);
 
       // Flank: glass, door, handle, badges
-      flat(cabinSide.get(s > 0 ? 'left' : 'right')!.patch(SIDE, 0.004, { rings: 8, steps: 80 }), sideGlass);
+      flat(cabinSide.get(s > 0 ? 'left' : 'right')!.patch(SIDE, 0.004, { rings: 8, steps: 80 }), s > 0 ? leftGlass : rightGlass);
       flat(flank.ribbon([[0.86, 0.83], [0.89, 0.6], [0.87, 0.23], [0.3, 0.2], [-0.24, 0.23], [-0.42, 0.5], [-0.42, 0.88]], 0.005, 0.0015, true), gap);
       flat(flank.patch([[-0.13, 0.675], [-0.33, 0.68], [-0.33, 0.71], [-0.13, 0.705]], 0.012, { rings: 2 }), paint);
       flat(flank.ribbon([[-0.12, 0.665], [-0.34, 0.67]], 0.006, 0.006), gap);
@@ -473,7 +472,7 @@ export class CarModel {
         // Take on the dents so far
         this.deformer.touch();
       }
-      this.interior.update(now, this.screenBroken);
+      this.interior.update(now, this.car.damage.glass[0] > 0);
     }
     if (!this.interior || this.seated === inside) return;
     this.seated = inside;
@@ -503,6 +502,15 @@ export class CarModel {
       if (!dw.lost) spin.rotation.set(w.spinAngle, 0, 0);
     }
     if (this.deformer.update()) this.breakParts();
+    const { glass, chip } = car.damage;
+    for (let i = 0; i < 4; i++) {
+      const { look } = this.windows[i];
+      if (i) look.gone.value = glass[i];
+      else {
+        look.crack.value = glass[0];
+        look.chip.value.copy(chip);
+      }
+    }
     this.showLoose();
     const brakeIntensity = 0.15 + 2.6 * smoothstep(0, 0.1, brake);
     this.brakeLights[0].emissiveIntensity = this.brakeBroken[0] ? 0 : brakeIntensity;
@@ -561,26 +569,6 @@ export class CarModel {
       const broken = this.lampBroken(i, 2);
       m.emissiveIntensity = broken ? 0 : 0.55;
       m.color.setHex(broken ? 0x3a3d40 : 0xdfe8f2);
-    }
-    // The two side windows share a material, so either one breaking marks both.
-    const s0 = this.car.bodywork.offsetNear(this.windows[0].at, 0.6, this.lampOff).lengthSq();
-    const s1 = this.car.bodywork.offsetNear(this.windows[1].at, 0.6, this.lampOff).lengthSq();
-    const s2 = Math.max(
-      this.car.bodywork.offsetNear(this.windows[2].at, 0.6, this.lampOff).lengthSq(),
-      this.car.bodywork.offsetNear(this.windows[3].at, 0.6, this.lampOff).lengthSq(),
-    );
-    const threshSq = 0.035 * 0.035;
-    this.screenBroken = s0 > threshSq;
-    for (let i = 0; i < 4; i++) {
-      const { material } = this.windows[i];
-      const strainSq = i === 0 ? s0 : i === 1 ? s1 : s2;
-      const broken = strainSq > threshSq;
-      if (material.flatShading === broken) continue;
-      material.color.setHex(broken ? 0x87929a : 0x0b0e12);
-      material.roughness = broken ? 0.7 : 0.06;
-      material.clearcoat = broken ? 0 : 1;
-      material.flatShading = broken;
-      material.needsUpdate = true;
     }
   }
 }

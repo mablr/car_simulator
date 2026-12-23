@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { Ground } from '../physics/ground';
 import type { ObstacleSet } from '../physics/obstacles';
 import { drawn } from '../render/texture';
+import type { Breakage } from './breakage';
 
 /** What the minimap shows */
 export interface Chart {
@@ -36,6 +37,8 @@ export interface World {
   readonly stirring?: boolean;
   /** How hard something heavy has just come down, 0 to 1, told once */
   thud?(): number;
+  /** What bends, crumbles and shatters */
+  readonly breakage: Breakage;
   readonly chart: Chart;
   /** Whether the car has fallen out of the world */
   lost(at: THREE.Vector3): boolean;

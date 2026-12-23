@@ -1,5 +1,6 @@
 import { Vector3 } from 'three';
 import type { Ground, GroundSample } from '../physics/ground';
+import { Wall } from '../physics/wall';
 import { Obstacle } from '../physics/obstacles';
 import { clamp, lerp } from '../physics/util';
 import { wallThickness } from './cityFile';
@@ -105,6 +106,8 @@ export interface Building {
   f?: Finish;
   /** Paint on shutters and doors, a number in PAINTS; any if missing */
   sh?: number;
+  /** Has shop windows; worked out while it is drawn */
+  glazed?: boolean;
   /** 1 = stands on the ground */
   solid?: number;
   /**
@@ -482,6 +485,9 @@ export class CityGround implements Ground {
   }
 }
 
+/** The thinnest wall there is, 0.3 m: stays inside any outline */
+const THIN = 7;
+
 /** Too low to have a trunk that stops a car */
 export const isShrub = (height: number) => height > 0 && height < 3.5;
 
@@ -504,22 +510,53 @@ export function treeTrunk([x, y, z, h]: CityMap['trees'][number], ground: CityGr
   return new Obstacle({ kind: 'cylinder', radius: trunkRadius(h, palm), half: 2 }, new Vector3(x, ground.hump(x, z) + 2, z), { breakForce: treeStrength(h, palm) });
 }
 
+/** A free-standing wall gives way to a hard enough hit; a longer or thicker one than usual counts as a house */
+function gardenWall(b: Building, ground: CityGround) {
+  const ring = pairs(b.p[0]);
+  if (b.p.length > 1 || ring.length !== 4) return undefined;
+  const long = (i: number) => Math.hypot(ring[(i + 1) % 4][0] - ring[i][0], ring[(i + 1) % 4][1] - ring[i][1]);
+  const first = long(0) > long(1) ? 1 : 0;
+  const thick = (long(first) + long(first + 2)) / 2;
+  if (thick > 0.8 || thick < 0.1) return undefined;
+  const end = (i: number) => {
+    const [p, q] = [ring[i], ring[(i + 1) % 4]];
+    const [x, z] = [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2];
+    return { at: [x, z] as [number, number], top: ((b.t?.[0][i] ?? b.y1) + (b.t?.[0][(i + 1) % 4] ?? b.y1)) / 2, low: ground.hump(x, z) };
+  };
+  const [a, c] = [end(first), end(first + 2)];
+  const tall = Math.max(a.top - a.low, c.top - c.low);
+  if (tall < 0.3 || tall > 3.5) return undefined;
+  return new Wall(a.at, c.at, thick, [a.top - tall, c.top - tall], tall, 26000);
+}
+
 /** Everything that never moves: house fronts, parapets, trees and the hoardings at the map's limit */
-export function cityWalls(map: CityMap, ground: CityGround) {
+export function cityWalls(map: CityMap, ground: CityGround, garden = new Map<Building, Wall>()) {
   const items: Obstacle[] = [];
   for (const b of map.buildings) {
-    // One box per wall, lying inside the outline
-    const ring = pairs(b.p[0]);
-    ring.forEach((a, i) => {
-      const kind = Number(b.w[0][i]);
-      if (kind < 2) return;
+    const wall = b.s === 'wall' && gardenWall(b, ground);
+    if (wall) {
+      garden.set(b, wall);
+      items.push(wall);
+      continue;
+    }
+    // One box per wall, lying inside the outline; courtyards too, whose rings run the other way round
+    b.p.forEach((flat, r) => pairs(flat).forEach((a, i, ring) => {
+      // Out of reach or covered by a neighbour is only what the map's maker saw from the middle of the wall
+      let kind = Number(b.w[r][i]);
+      if (kind < 2 && !b.solid) return;
+      if (kind < 2) kind = THIN;
       const c = ring[(i + 1) % ring.length];
       const l = Math.hypot(c[0] - a[0], c[1] - a[1]);
+      if (l < 0.2) return;
       const low = ground.terrain ? Math.min(ground.hump(...a), ground.hump(...c)) : 0;
       const d = [(c[0] - a[0]) / l, (c[1] - a[1]) / l];
       const half = wallThickness(kind) / 2;
-      items.push(solidBox((a[0] + c[0]) / 2 - d[1] * half, (a[1] + c[1]) / 2 + d[0] * half, Math.atan2(d[0], d[1]), half, l / 2, Math.min(b.y1 - low, 12), low));
-    });
+      // Down a bank, the street may be level with the roof: it is still in the way
+      const roof = b.solid && b.s !== 'wall' && b.y1 - (b.y0 ?? 0) > 2;
+      const top = roof ? Math.max(b.y1, Math.max(ground.hump(...a), ground.hump(...c)) + 1.2) : b.y1;
+      items.push(solidBox((a[0] + c[0]) / 2 - d[1] * half, (a[1] + c[1]) / 2 + d[0] * half, Math.atan2(d[0], d[1]), half, l / 2, Math.min(top - low, 12), low));
+      items[items.length - 1].glazed = b.glazed ?? b.s === 'shop';
+    }));
   }
   for (const e of map.edges) {
     const p = pairs(e.pts);
@@ -558,7 +595,7 @@ export function cityWalls(map: CityMap, ground: CityGround) {
       from = i;
     }
   }
-  for (const [x, z, heading] of map.hoardings) items.push(solidBox(x, z, heading, 0.4, 1.25, 2.1, ground.hump(x, z)));
+  for (const [x, z, heading] of map.hoardings) items.push(solidBox(x, z, heading, 0.2, 1.25, 2.1, ground.hump(x, z)));
   for (const t of map.trees) {
     const o = treeTrunk(t, ground);
     if (o) items.push(o);
@@ -568,4 +605,4 @@ export function cityWalls(map: CityMap, ground: CityGround) {
 }
 
 /** Impact force that snaps each kind of street furniture, N */
-export const BREAK = { lamp: 60000, bench: 12000, bollard: 30000, fence: 20000 };
+export const BREAK = { lamp: 45000, bench: 12000, bollard: 30000, fence: 20000 };

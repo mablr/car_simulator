@@ -1,6 +1,6 @@
 import type { Vehicle } from '../physics/vehicle';
 import { clamp } from '../physics/util';
-import { burst, crash, type SoundState } from './voice';
+import { burst, crash, rubble, shatter, type SoundState } from './voice';
 import workletUrl from './worklet?worker&url';
 
 const VOLUME = 0.8;
@@ -12,6 +12,8 @@ export class CarAudio {
   private car?: AudioWorkletNode;
   private crashes: AudioBuffer[] = [];
   private pop?: AudioBuffer;
+  private breaks: Partial<Record<'glass' | 'concrete', AudioBuffer>> = {};
+  private lastBreak = 0;
   private lastImpact = 0;
   private shifts = 0;
   private shifting = false;
@@ -51,6 +53,7 @@ export class CarAudio {
     };
     this.crashes = [0, 1, 2].map(() => record(crash(ctx.sampleRate)));
     this.pop = record(burst(ctx.sampleRate));
+    this.breaks = { glass: record(shatter(ctx.sampleRate)), concrete: record(rubble(ctx.sampleRate)) };
     document.addEventListener('visibilitychange', () => (document.hidden ? ctx.suspend() : ctx.resume()));
     void this.load(ctx);
   }
@@ -78,6 +81,21 @@ export class CarAudio {
     const level = ctx.createGain();
     level.gain.value = 0.12 + 0.9 * strength;
     source.connect(dull).connect(level).connect(this.master);
+    source.start();
+  }
+
+  /** Glass or masonry giving way. @param strength 0..1 */
+  shatter(kind: 'glass' | 'concrete', strength: number) {
+    const { ctx } = this;
+    const buffer = this.breaks[kind];
+    if (!ctx || !buffer || ctx.currentTime - this.lastBreak < 0.12) return;
+    this.lastBreak = ctx.currentTime;
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.playbackRate.value = 0.88 + Math.random() * 0.24;
+    const level = ctx.createGain();
+    level.gain.value = 0.15 + 0.6 * strength;
+    source.connect(level).connect(this.master);
     source.start();
   }
 

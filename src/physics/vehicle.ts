@@ -103,7 +103,7 @@ export class Vehicle {
    * The latest impact: speed when it began (m/s) and peak deceleration (g).
    * `frameG` is the peak since a listener last set it to 0; `point` is where, in the world.
    */
-  readonly crash = { speed: 0, peakG: 0, frameG: 0, point: new Vector3() };
+  readonly crash = { speed: 0, peakG: 0, frameG: 0, point: new Vector3(), on: null as Obstacle | null };
   private pulse = 0;
   private eventPeak = 0;
   private entrySpeed = 0;
@@ -175,8 +175,7 @@ export class Vehicle {
     this.bodywork = new Bodywork(spec.cgHeight);
     this.damage = new Damage(
       this.bodywork,
-      this.wheels.map((w) => new Vector3(w.side * w.axle.halfTrack, w.hubY, w.axle.z)),
-    );
+      this.wheels.map((w) => new Vector3(w.side * w.axle.halfTrack, w.hubY, w.axle.z)), spec.cgHeight);
     this.wheelInertias = new Float64Array(this.wheels.map((w) => w.axle.wheelInertia));
     // Wheels move with the body in yaw, so their mass counts there.
     this.yawInertia =
@@ -264,6 +263,7 @@ export class Vehicle {
       w.tire.cool();
     }
     this.accumulator = 0;
+    this._owed.set(0, 0, 0);
     this.sinceSearch = 0;
     this.nearby.length = 0;
     this.drivetrain.reset();
@@ -773,6 +773,8 @@ export class Vehicle {
   private readonly _lb = new Vector3();
   private readonly _ln = new Vector3();
   private readonly _clear = new Vector3();
+  /** Momentum still to be handed over to what the car broke loose, world */
+  private readonly _owed = new Vector3();
   private _tnAtX = 0;
   private _tnAtY = 0;
   private _tnAtZ = 0;
@@ -866,7 +868,7 @@ export class Vehicle {
     this._colTotZ += fz;
     if (obstacle) {
       this._touchingLoads[touchIdx] += push;
-      if (obstacle.movable) {
+      if (obstacle.movable || obstacle.yields) {
         const wfx = -(ux * fx + vx * fy + wx * fz);
         const wfy = -(uy * fx + vy * fy + wy * fz);
         const wfz = -(uz * fx + vz * fy + wz * fz);
@@ -878,6 +880,7 @@ export class Vehicle {
       this.crash.point.x = point.x;
       this.crash.point.y = point.y;
       this.crash.point.z = point.z;
+      this.crash.on = obstacle;
     }
   }
 
@@ -972,6 +975,54 @@ export class Vehicle {
       tree.fresh = false;
     }
     if (!free) tree.touched = true;
+  }
+
+  /**
+   * The crush nodes stand up to a hand's breadth apart, and wheels have none. So the corners of loose things
+   * are held against the car as well: its lower body, its cabin and its wheels.
+   */
+  private shoveLoose(o: Obstacle, dt: number) {
+    const { bodywork: b, position: p, spec, _la: at, _lb: n, _colPoint: point, _colNormal: normal } = this;
+    const low = 0.16 - spec.cgHeight;
+    const { hx, hy, hz } = o;
+    const turn = 3 / (hx * hx + hy * hy + hz * hz);
+    for (let c = 0; c < 9; c++) {
+      if (c === 8) point.copy(o.position);
+      else point.set(c & 1 ? hx : -hx, c & 2 ? hy : -hy, c & 4 ? hz : -hz).applyQuaternion(o.rotation).add(o.position);
+      const [dx, dy, dz] = [point.x - p.x, point.y - p.y, point.z - p.z];
+      at.set(this._ux * dx + this._uy * dy + this._uz * dz, this._vx * dx + this._vy * dy + this._vz * dz, this._wx * dx + this._wy * dy + this._wz * dz);
+      let depth = this.sunk(at, n, 0, low + 0.33, (b.minZ + b.maxZ) / 2, 0.84, 0.33, (b.maxZ - b.minZ) / 2 - 0.1);
+      if (!depth) depth = this.sunk(at, n, 0, 1 - spec.cgHeight, -0.15, 0.58, 0.2, 0.85);
+      for (let i = 0; !depth && i < 4; i++) {
+        if (this.damage.wheels[i].lost) continue;
+        const w = this.wheels[i];
+        const hub = this.hubPosition(w, this._hub);
+        if ((at.y - hub.y) ** 2 + (at.z - hub.z) ** 2 < w.tire.radius ** 2) depth = this.sunk(at, n, hub.x, hub.y, hub.z, w.axle.tire.width / 2 + 0.02, w.tire.radius, w.tire.radius);
+      }
+      if (!depth) continue;
+      normal.set(this._ux * n.x + this._vx * n.y + this._wx * n.z, this._uy * n.x + this._vy * n.y + this._wy * n.z, this._uz * n.x + this._vz * n.y + this._wz * n.z);
+      const v = o.velocityAt(point, this._colObsVel);
+      const { angularVelocity: w } = this;
+      const own = (w.y * at.z - w.z * at.y) * n.x + (w.z * at.x - w.x * at.z) * n.y + (w.x * at.y - w.y * at.x) * n.z;
+      const closing = this.velocity.dot(normal) + own - v.dot(normal);
+      const wanted = closing + Math.min(2.5, depth * 25);
+      if (wanted <= 0) continue;
+      const arm = c === 8 ? 0 : (point.x - o.position.x) ** 2 + (point.y - o.position.y) ** 2 + (point.z - o.position.z) ** 2 - ((point.x - o.position.x) * normal.x + (point.y - o.position.y) * normal.y + (point.z - o.position.z) * normal.z) ** 2;
+      const push = (0.6 * wanted * o.mass) / (1 + arm * turn * 1.5) / dt;
+      o.pushScalar(normal.x * push, normal.y * push, normal.z * push, point.x, point.y, point.z, dt);
+      this.applyForce(-n.x * push, -n.y * push, -n.z * push, at.x, at.y, at.z);
+    }
+  }
+
+  /** How deep a point in car axes is in a box, and the way out of it */
+  private sunk(at: Vector3, out: Vector3, x: number, y: number, z: number, hx: number, hy: number, hz: number) {
+    const [dx, dy, dz] = [at.x - x, at.y - y, at.z - z];
+    const [ox, oy, oz] = [hx - Math.abs(dx), hy - Math.abs(dy), hz - Math.abs(dz)];
+    if (ox <= 0 || oy <= 0 || oz <= 0) return 0;
+    if (oy < ox && oy < oz) { out.set(0, Math.sign(dy) || 1, 0); return oy; }
+    if (ox < oz) { out.set(Math.sign(dx) || 1, 0, 0); return ox; }
+    out.set(0, 0, Math.sign(dz) || 1);
+    return oz;
   }
 
   /** Bodywork against obstacles, and against the ground when rolled or bottomed out. */
@@ -1149,11 +1200,12 @@ export class Vehicle {
     }
 
     for (let i = 0; i < timbers; i++) this.collideTimber(timber[i], dt);
+    for (let i = 0; i < touchingCount; i++) if (touching[i].movable && touching[i].mass < 300 && !touching[i].broken) this.shoveLoose(touching[i], dt);
 
     // Last resort for extreme speeds: a fixed pole never crosses the middle of the car.
     for (let i = 0; i < nearbyLen; i++) {
       const o = nearby[i];
-      if (o.isBox || o.movable || o.broken) continue;
+      if (o.isBox || o.movable || o.yields || o.broken) continue;
       const odx = o.position.x - px;
       const ody = o.position.y - py;
       const odz = o.position.z - pz;
@@ -1204,9 +1256,17 @@ export class Vehicle {
     }
 
     for (let i = 0; i < touchingCount; i++) {
-      const o = touching[i];
-      if (this._touchingLoads[i] > o.jolt) o.jolt = this._touchingLoads[i];
-      if (this._touchingLoads[i] > o.breakForce) o.broken = this.velocity.clone();
+      const kg = touching[i].struck(this._touchingLoads[i], this.velocity, dt);
+      // Rubble leaves at close to the car's own speed, and the car pays for that
+      if (kg) this._owed.addScaledVector(this.velocity, (-0.7 * kg * this.spec.mass) / (kg + this.spec.mass)).setY(0);
+    }
+    if (this._owed.x || this._owed.z) {
+      const share = Math.min(1, dt / 0.008);
+      const f = this._ln.copy(this._owed).multiplyScalar(share / dt);
+      this._owed.multiplyScalar(this._owed.lengthSq() < 1 ? 0 : 1 - share);
+      this.applyForce(ux * f.x + uz * f.z, vx * f.x + vz * f.z, wx * f.x + wz * f.z, 0, 0, 0);
+      this._colTotX += f.x;
+      this._colTotZ += f.z;
     }
     this.contacts = this._colContacts;
     const tx = this._colTotX;
@@ -1234,6 +1294,10 @@ export class Vehicle {
       c.speed = this.entrySpeed;
     }
     if (this.pulse > c.frameG) c.frameG = this.pulse;
+    if (deceleration > 0 && this.pulse > 3) {
+      const [x, y, z] = [c.point.x - this.position.x, c.point.y - this.position.y, c.point.z - this.position.z];
+      this.damage.shock(this.pulse, this._ux * x + this._uy * y + this._uz * z, this._vx * x + this._vy * y + this._vz * z, this._wx * x + this._wy * y + this._wz * z);
+    }
   }
 
   /** Undo all damage on the spot. If the car is wedged into something, back it out first. */

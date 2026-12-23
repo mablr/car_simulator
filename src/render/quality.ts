@@ -19,7 +19,7 @@ export function saveQuality(quality: Quality) {
 
 /** What each step pays for. A piece of tyre mark takes 184 bytes. */
 export const COST = {
-  low: { photos: 0, nearShadow: 0, reflections: 0, rooms: false, smoke: 130, debris: 7, marks: 6000 },
-  medium: { photos: 512, nearShadow: 1024, reflections: 96, rooms: true, smoke: 240, debris: 16, marks: 14000 },
-  high: { photos: 1024, nearShadow: 2048, reflections: 256, rooms: true, smoke: 420, debris: 30, marks: 27000 },
-} satisfies Record<Quality, { photos: number; nearShadow: number; reflections: number; rooms: boolean; smoke: number; debris: number; marks: number }>;
+  low: { photos: 0, nearShadow: 0, reflections: 0, rooms: false, smoke: 130, debris: 7, rubble: 12, dice: 120, marks: 6000 },
+  medium: { photos: 512, nearShadow: 1024, reflections: 96, rooms: true, smoke: 240, debris: 16, rubble: 24, dice: 350, marks: 14000 },
+  high: { photos: 1024, nearShadow: 2048, reflections: 256, rooms: true, smoke: 420, debris: 30, rubble: 40, dice: 900, marks: 27000 },
+} satisfies Record<Quality, { photos: number; nearShadow: number; reflections: number; rooms: boolean; smoke: number; debris: number; rubble: number; dice: number; marks: number }>;

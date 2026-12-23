@@ -223,7 +223,7 @@ export class Projector {
     return g;
   }
 
-  /** A filled outline. `round` runs a smooth curve through the points. */
+  /** A filled outline. `round` runs a smooth curve through the points. Texture: from the middle out, and around. */
   patch(outline: Point[], lift = 0.004, { round = true, rings = 5, steps = 56 } = {}) {
     const pts = outline.map(([a, b]) => new THREE.Vector3(a, b, 0));
     const line = round
@@ -231,7 +231,7 @@ export class Projector {
       : pts.reduce((path, p, i) => (path.add(new THREE.LineCurve3(p, pts[(i + 1) % pts.length])), path), new THREE.CurvePath<THREE.Vector3>());
     const rim = range(0, 1, steps).map((t) => line.getPointAt(Math.min(t, 1)));
     const c = rim.slice(1).reduce((s, p) => s.add(p), new THREE.Vector3()).divideScalar(steps);
-    return this.sheet(range(0, 1, rings).map((k) => rim.map((p): Point => [c.x + (p.x - c.x) * k, c.y + (p.y - c.y) * k])), lift);
+    return this.sheet(range(0, 1, rings).map((k) => rim.map((p): Point => [c.x + (p.x - c.x) * k, c.y + (p.y - c.y) * k])), lift, (i, j) => [i / rings, j / steps]);
   }
 
   /** Ring or disc: `inner` 0 fills it. Angles in radians leave gaps. */

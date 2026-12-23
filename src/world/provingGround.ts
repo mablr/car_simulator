@@ -1,9 +1,13 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Ground, GroundSample } from '../physics/ground';
-import { Obstacle, ObstacleSet } from '../physics/obstacles';
+import { loosened, Obstacle, ObstacleSet } from '../physics/obstacles';
 import { clamp, smoothstep } from '../physics/util';
 import { photo } from '../render/photo';
 import { drawn, lettering } from '../render/texture';
+import { Post } from '../physics/post';
+import { Wall } from '../physics/wall';
+import { Breakage } from './breakage';
 import { type Planted, Trees } from './trees';
 import { treeStrength, trunkRadius } from './treeShapes';
 import { CHART, type Chart, type Loose, noiseTexture, tumble, type World, worldUv } from './kit';
@@ -167,8 +171,9 @@ export class ProvingGround implements World {
   readonly cones: Loose[] = [];
   /** Everything solid, for the physics */
   readonly obstacles = new ObstacleSet();
+  readonly breakage = new Breakage(this.obstacles);
   private readonly movable: { obstacle: Obstacle; mesh: THREE.Mesh }[] = [];
-  private readonly signs: { obstacle: Obstacle; group: THREE.Group; loose: Loose | null }[] = [];
+  private readonly signs: { obstacle: Obstacle; group: THREE.Group; half: THREE.Vector3; body: Obstacle | null }[] = [];
   private readonly coneMesh: THREE.InstancedMesh;
   private readonly coneHome: THREE.Vector3[] = [];
   private readonly _invRot = new THREE.Quaternion();
@@ -244,6 +249,7 @@ export class ProvingGround implements World {
     this.sign('CREST', -20, CREST.z0 - 4, 2.6, 0.8, '#8a5a12', post);
     this.sign('SKIDPAD', 58, 10, 3, 0.8, '#1f6b45', post);
 
+    this.group.add(this.breakage.group);
     this.crashArea(post);
     this.trees = this.plant();
 
@@ -279,7 +285,7 @@ export class ProvingGround implements World {
     // Thin sheet-metal post: wider than it looks so it cannot slip between crush nodes.
     const obstacle = new Obstacle({ kind: 'cylinder', radius: 0.12, half: 1 }, new THREE.Vector3(x, 1, z), { breakForce: 9000 });
     this.obstacles.items.push(obstacle);
-    this.signs.push({ obstacle, group, loose: null });
+    this.signs.push({ obstacle, group, half: new THREE.Vector3(w / 2, (1.6 + h / 2) / 2, 0.06), body: null });
   }
 
   /** Targets from gentle to brutal, all reachable from the start line. */
@@ -294,16 +300,26 @@ export class ProvingGround implements World {
       if (o.movable) this.movable.push({ obstacle: o, mesh });
     };
     const block = (x: number, z: number, w: number, h: number, d: number, heading = 0) => {
-      const o = new Obstacle({ kind: 'box', half: new THREE.Vector3(w / 2, h / 2, d / 2) }, new THREE.Vector3(x, h / 2, z), { heading });
       const face = new THREE.MeshStandardMaterial({ map: stripes(w, h), roughness: 0.9 });
       const side = new THREE.MeshStandardMaterial({ color: 0xa9aaa6, roughness: 0.95 });
-      solid(o, twoSided(new THREE.BoxGeometry(w, h, d), 4), [side, face]);
+      const wide = w > d;
+      const [dx, dz] = wide ? [(Math.cos(heading) * w) / 2, (-Math.sin(heading) * w) / 2] : [(Math.sin(heading) * d) / 2, (Math.cos(heading) * d) / 2];
+      const o = new Wall([x - dx, z - dz], [x + dx, z + dz], wide ? d : w, [0, 0], h, 52000);
+      const mesh = new THREE.Mesh(twoSided(new THREE.BoxGeometry(w, h, d), 4), [side, face]);
+      mesh.position.set(x, h / 2, z);
+      mesh.rotation.y = heading;
+      mesh.castShadow = mesh.receiveShadow = true;
+      this.group.add(mesh);
+      this.obstacles.items.push(o);
+      this.breakage.wall(o, wide ? { skin: face, cap: side, fit: true } : { skin: side }, (on) => { mesh.visible = on; });
     };
     block(20, 75, 8, 1.5, 0.8); // full-width wall
     block(31, 75, 1.6, 1.5, 1.2); // narrow block for offset hits
     block(50, 70, 0.6, 1.0, 26, 0.35); // angled barrier for glancing blows
     const steel = new THREE.MeshStandardMaterial({ color: 0xc8ccd0, metalness: 0.6, roughness: 0.4 });
     solid(new Obstacle({ kind: 'cylinder', radius: 0.18, half: 3 }, new THREE.Vector3(39, 3, 75)), new THREE.CylinderGeometry(0.18, 0.18, 6, 24), steel);
+
+    this.columns();
 
     const light = (x: number, z: number, w: number, h: number, d: number, mass: number, geo: THREE.BufferGeometry, mat: THREE.Material) =>
       solid(new Obstacle({ kind: 'box', half: new THREE.Vector3(w / 2, h / 2, d / 2) }, new THREE.Vector3(x, h / 2, z), { mass }), geo, mat);
@@ -320,6 +336,30 @@ export class ProvingGround implements World {
     }
     this.sign('CRASH TEST', 13, 50, 3.4, 0.8, '#9c2b20', post);
     this.sign('MOVABLE', -21, 40, 2.8, 0.8, '#9c2b20', post);
+  }
+
+  /** Street lights to run into: a tapered steel mast with an arm and a glass lamp */
+  private columns() {
+    const steel = new THREE.MeshStandardMaterial({ color: 0x8f979c, metalness: 0.65, roughness: 0.42 });
+    const lens = new THREE.MeshStandardMaterial({ color: 0xf6f1e2, roughness: 0.2, transparent: true, opacity: 0.8 });
+    const tall = 6.2;
+    const heights = [0, 0.02, 0.08, 0.14, 0.2, 0.26, 0.32, 0.38, 0.44, 0.5, 0.56, 0.62, 1, 2.5, 4.5, tall];
+    const mast = new THREE.LatheGeometry(heights.map((y) => new THREE.Vector2(y < 0.05 ? 0.15 : 0.085 - 0.006 * y, y)), 16);
+    const arm = new THREE.CylinderGeometry(0.035, 0.045, 1.5, 10).rotateZ(Math.PI / 2 - 0.08).translate(-0.72, tall + 0.03, 0);
+    const head = new THREE.BoxGeometry(0.62, 0.09, 0.26).translate(-1.65, tall + 0.11, 0);
+    const body = mergeGeometries([mast, arm, head])!;
+    const glass = new THREE.BoxGeometry(0.5, 0.05, 0.2).translate(-1.65, tall + 0.04, 0);
+    for (const z of [95, 120, 145, 170]) {
+      const o = new Post(0.13, tall, new THREE.Vector3(13, 0, z), 40000, 95);
+      const meshes = [[body, steel], [glass, lens]].map(([g, m]) => new THREE.Mesh(g as THREE.BufferGeometry, m as THREE.Material));
+      for (const m of meshes) {
+        m.position.set(13, 0, z);
+        m.castShadow = m.receiveShadow = true;
+        this.group.add(m);
+      }
+      this.obstacles.items.push(o);
+      this.breakage.post(o, [{ geometry: body, material: steel }, { geometry: glass, material: lens, glass: true }], new THREE.Matrix4().makeTranslation(13, 0, z), (on) => { for (const m of meshes) m.visible = on; });
+    }
   }
 
   private plant() {
@@ -339,7 +379,7 @@ export class ProvingGround implements World {
   }
 
   get stirring() {
-    return this.trees.stirring;
+    return this.trees.stirring || this.breakage.moving;
   }
 
   thud() {
@@ -355,8 +395,9 @@ export class ProvingGround implements World {
   reset() {
     this.obstacles.reset();
     this.trees.reset();
+    this.breakage.reset();
     for (const s of this.signs) {
-      s.loose = null;
+      s.body = null;
       s.group.position.set(s.obstacle.position.x, 0, s.obstacle.position.z);
       s.group.rotation.set(0, 0, 0);
     }
@@ -373,6 +414,7 @@ export class ProvingGround implements World {
   /** Cones weigh nothing next to a car: they get thrown, the car does not notice. */
   update(carPos: THREE.Vector3, carRot: THREE.Quaternion, carVel: THREE.Vector3, dt: number) {
     this.trees.update(carPos, carVel, dt);
+    this.breakage.update(dt);
     for (let i = 0; i < this.movable.length; i++) {
       const { obstacle, mesh } = this.movable[i];
       if (!obstacle.awake && dt > 0) continue;
@@ -383,16 +425,13 @@ export class ProvingGround implements World {
       const s = this.signs[i];
       const hit = s.obstacle.broken;
       if (!hit) continue;
-      s.loose ??= {
-        position: s.group.position.clone(),
-        velocity: hit.clone().multiplyScalar(0.7).setY(1.5 + hit.length() * 0.08),
-        rotation: new THREE.Euler(),
-        spin: new THREE.Vector3(-hit.z, 2, hit.x).multiplyScalar(0.35),
-        hit: true,
-      };
-      tumble(s.loose, groundHeight, dt);
-      s.group.position.copy(s.loose.position);
-      s.group.rotation.copy(s.loose.rotation);
+      if (!s.body) {
+        s.body = loosened(s.group.position.clone().setY(s.half.y), 0, s.half, 16, hit);
+        this.obstacles.add(s.body);
+      }
+      if (!s.body.awake) continue;
+      s.group.quaternion.copy(s.body.rotation);
+      s.group.position.set(0, -s.half.y, 0).applyQuaternion(s.body.rotation).add(s.body.position);
     }
     const inverse = this._invRot.copy(carRot).invert();
     const m = this._mat;
@@ -435,6 +474,7 @@ export class ProvingGround implements World {
 
   dispose() {
     this.trees.dispose();
+    this.breakage.dispose();
     const geos = new Set<THREE.BufferGeometry>();
     const mats = new Set<THREE.Material>();
     const texs = new Set<THREE.Texture>();

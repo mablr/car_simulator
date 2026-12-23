@@ -1,9 +1,12 @@
 import * as THREE from 'three';
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { Obstacle, ObstacleSet } from '../physics/obstacles';
+import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
+import { loosened, Obstacle, ObstacleSet } from '../physics/obstacles';
+import { Post } from '../physics/post';
+import type { Wall } from '../physics/wall';
 import { mirrorStreet } from '../render/reflections';
 import { enhanceBackdropMaterial } from '../render/shaders';
 import { loadLeaves } from '../render/foliage';
+import { Breakage, type PostPart } from './breakage';
 import { readCity } from './cityFile';
 import { type BackdropBox, BREAK, type Bridge, type Building, CityGround, type CityMap, cityWalls, isShrub, KERB, pairs, PARAPET, solidBox } from './cityGround';
 import { BAY, cityMaterials, type CityMaterial, FLOOR, GROUND_FLOOR, LANCET, type Materials, PAINT, VARIANTS, WEST_FRONT } from './cityMaterials';
@@ -187,9 +190,43 @@ const FLAT_MATERIALS = new Set<CityMaterial>([
   'river', 'chippings', 'flags', 'cobble', 'gravel', 'earth', 'verge',
 ]);
 
+/** Where one building's triangles ended up, so that they can be taken out of the picture */
+export class Traced {
+  readonly spans: { part: Part | null; from: number; to: number; mesh?: THREE.Mesh; kept?: Float32Array }[] = [];
+
+  show(on: boolean) {
+    for (const s of this.spans) {
+      const p = s.mesh?.geometry.attributes.position as THREE.BufferAttribute | undefined;
+      if (!p || on === !s.kept) continue;
+      const [from, to] = [s.from * 3, s.to * 3];
+      const all = p.array as Float32Array;
+      if (on) all.set(s.kept!, from);
+      else {
+        s.kept = all.slice(from, to);
+        for (let i = from; i < to; i += 3) all.copyWithin(i, from, from + 3);
+      }
+      if (on) s.kept = undefined;
+      p.addUpdateRange(from, to - from);
+      p.needsUpdate = true;
+    }
+  }
+}
+
 /** Collects triangles by material and by map square, so squares out of view are skipped. */
 export class Mesher {
   private readonly parts = new Map<string, Part>();
+  private readonly traces: Traced[] = [];
+  private tracing?: Traced;
+
+  /** Remember where everything goes that `draw` adds */
+  trace(draw: () => void) {
+    const t = (this.tracing = new Traced());
+    draw();
+    this.tracing = undefined;
+    for (const s of t.spans) s.to = s.part!.vertices;
+    this.traces.push(t);
+    return t;
+  }
 
   private part(material: CityMaterial, x: number, z: number, horizon = false) {
     const inv = horizon ? INV_HORIZON_CHUNK : INV_CHUNK;
@@ -198,6 +235,7 @@ export class Mesher {
     const key = horizon ? `h/${material}/${cx}/${cz}` : `${material}/${cx}/${cz}`;
     let p = this.parts.get(key);
     if (!p) this.parts.set(key, (p = new Part(material, cx, cz, horizon)));
+    if (this.tracing && !this.tracing.spans.some((s) => s.part === p)) this.tracing.spans.push({ part: p, from: p.vertices, to: 0 });
     return p;
   }
 
@@ -582,6 +620,9 @@ export class Mesher {
   /** `casters` collects what throws shadows */
   build(materials: Materials, group: THREE.Group, shadowBounds: CityMap['bounds'] = [-1e9, -1e9, 1e9, 1e9], casters: Caster[] = []) {
     const kinds = new Map<string, Part[]>();
+    const spans = new Map<Part, Traced['spans']>();
+    for (const t of this.traces) for (const s of t.spans) spans.set(s.part!, [...(spans.get(s.part!) ?? []), s]);
+    this.traces.length = 0;
     for (const p of this.parts.values()) {
       if (!p.vertices) continue;
       const key = `${p.isHorizon}/${p.material}`;
@@ -602,6 +643,11 @@ export class Mesher {
         mesh.matrixAutoUpdate = false;
         mesh.updateMatrix();
         group.add(mesh);
+        let start = 0;
+        for (const p of square) {
+          for (const s of spans.get(p) ?? []) Object.assign(s, { part: null, from: s.from + start, to: s.to + start, mesh });
+          start += p.vertices;
+        }
         if (casts) casters.push({ ...box, mesh });
       }
     }
@@ -680,6 +726,7 @@ function addBuilding(m: Mesher, b: Building & { s: CityStyle }, detailed: boolea
     for (let k = 1; k < r0.length; k += 3) if (r0[k] > top) top = r0[k];
   }
   const shops = b.s === 'haussmann' ? random() < 0.85 : random() < 0.5;
+  b.glazed = shops && b.s !== 'civic';
   // On hills the ground floor starts level with the middle of the slope, on a plain stone base
   const corners = pairs(b.p[0]);
   const foot = terrain ? corners.reduce((s, q) => s + terrain.at(q[0], q[1]), 0) / corners.length : 0;
@@ -891,9 +938,12 @@ interface Fallen {
   index: number;
   obstacle: Obstacle;
   home: THREE.Matrix4;
-  angle: number;
-  rate: number;
-  slid: THREE.Vector3;
+  /** Solid thickness, half, and weight once it is loose */
+  thin: number;
+  mass: number;
+  /** Knocked off: what it does now, and how it stands to that */
+  body?: Obstacle;
+  base?: THREE.Matrix4;
 }
 
 interface PropChunk extends Extent {
@@ -904,7 +954,7 @@ interface PropChunk extends Extent {
 
 interface CarChunk extends Extent {
   meshes: THREE.InstancedMesh[];
-  cars: { obstacle: Obstacle; index: number }[];
+  cars: { obstacle: Obstacle; index: number; bare?: boolean }[];
   awakened: boolean;
 }
 
@@ -990,6 +1040,23 @@ class StreetIndex {
   }
 }
 
+const GONE = new THREE.Matrix4().makeScale(0, 0, 0);
+/** The same outline with enough points near the ground to fold there */
+const refined = (profile: number[][]) => profile.flatMap((p, i) => {
+  if (!i) return [p];
+  const q = profile[i - 1];
+  const n = q[1] < 0.7 ? Math.ceil((p[1] - q[1]) / 0.06) : 1;
+  return Array.from({ length: n }, (_, k) => [q[0] + ((p[0] - q[0]) * (k + 1)) / n, q[1] + ((p[1] - q[1]) * (k + 1)) / n]);
+});
+/** Corners shared again, for smooth shading after bending */
+function finer(g: THREE.BufferGeometry) {
+  g.deleteAttribute('normal');
+  g.deleteAttribute('uv');
+  const joined = mergeVertices(g);
+  joined.computeVertexNormals();
+  return joined;
+}
+
 function finalizeInstanced(mesh: THREE.InstancedMesh, inflateRadius = 0) {
   mesh.instanceMatrix.needsUpdate = true;
   if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
@@ -1033,6 +1100,7 @@ export class City implements World {
   readonly group = new THREE.Group();
   readonly ground: CityGround;
   readonly obstacles = new ObstacleSet();
+  readonly breakage: Breakage;
   readonly start: World['start'];
   readonly shadowReach = 110;
   readonly haze: World['haze'];
@@ -1054,10 +1122,7 @@ export class City implements World {
 
   // Reusable zero-GC scratch objects for update()
   private readonly _mat = new THREE.Matrix4();
-  private readonly _rot = new THREE.Matrix4();
   private readonly _v1 = new THREE.Vector3();
-  private readonly _v2 = new THREE.Vector3();
-  private readonly _v3 = new THREE.Vector3();
 
   static async open(file: Blob, name: string) {
     const [map] = await Promise.all([readCity(file), loadLeaves()]);
@@ -1078,10 +1143,12 @@ export class City implements World {
     this.verges(m);
     this.quays(m);
     if (this.ground.decks) this.spans(m, this.ground.decks);
+    const traced = new Map<Building, Traced>();
     const [x0, z0, x1, z1] = map.bounds;
     for (const b of map.buildings) {
       const [x, z] = b.p[0];
-      if (isVillage(b)) addVillageBuilding(m, b, this.ground);
+      if (isVillage(b) && b.s === 'wall') traced.set(b, m.trace(() => addVillageBuilding(m, b, this.ground)));
+      else if (isVillage(b)) addVillageBuilding(m, b, this.ground);
       else addBuilding(m, b as Building & { s: CityStyle }, x > x0 && x < x1 && z > z0 && z < z1, this.ground.terrain);
     }
     this.westFront(m);
@@ -1105,7 +1172,14 @@ export class City implements World {
 
     if (map.backdrop?.length) this.buildBackdrop(map.backdrop);
 
-    this.obstacles.items.push(...cityWalls(map, this.ground));
+    const garden = new Map<Building, Wall>();
+    this.obstacles.items.push(...cityWalls(map, this.ground, garden));
+    this.breakage = new Breakage(this.obstacles);
+    this.group.add(this.breakage.group);
+    for (const [b, wall] of garden) {
+      const t = traced.get(b)!;
+      this.breakage.wall(wall, { skin: materials(b.f ? `render:${b.f}` : 'rubble'), tint: new THREE.Color(b.c ?? '#ffffff') }, (on) => t.show(on));
+    }
     this.trees = this.plant();
     this.furniture(materials);
     this.parked();
@@ -1524,6 +1598,8 @@ export class City implements World {
       at: number[][],
       make: (x: number, y: number, z: number, heading: number) => Obstacle,
       maxDist: number,
+      bent?: PostPart[],
+      loose: [thin: number, mass: number] = [0.3, 60],
     ) => {
       if (!at.length) return;
       for (const [g] of geometries) {
@@ -1550,7 +1626,16 @@ export class City implements World {
           const obstacle = make(x, y, z, heading);
           this.obstacles.items.push(obstacle);
           for (let mi = 0; mi < meshes.length; mi++) meshes[mi].setMatrixAt(index, home);
-          const fallen: Fallen = { meshes, index, obstacle, home, angle: 0, rate: 0, slid: new THREE.Vector3() };
+          if (bent && obstacle instanceof Post) {
+            this.breakage.post(obstacle, bent, home, (on) => {
+              for (const mesh of meshes) {
+                mesh.setMatrixAt(index, on ? home : GONE);
+                mesh.instanceMatrix.needsUpdate = true;
+              }
+            });
+            continue;
+          }
+          const fallen: Fallen = { meshes, index, obstacle, home, thin: loose[0], mass: loose[1] };
           this.fragile.push(fallen);
           chunkFragile.push(fallen);
         }
@@ -1569,9 +1654,17 @@ export class City implements World {
     const box = (w: number, h: number, d: number, breakForce: number) => (x: number, y: number, z: number, heading: number) =>
       new Obstacle({ kind: 'box', half: new THREE.Vector3(w / 2, h / 2, d / 2) }, new THREE.Vector3(x, y + h / 2, z), { heading, breakForce });
 
-    const lamp = lathe([[0.2, 0], [0.2, 0.25], [0.13, 0.35], [0.11, 0.9], [0.14, 0.95], [0.06, 1.05], [0.045, 3.2], [0.09, 3.25], [0.05, 3.3], [0.14, 3.42]], 8);
+    /** A metal post that buckles. `weight` in kg */
+    const metal = (radius: number, height: number, strength: number, weight: number) => (x: number, y: number, z: number) =>
+      new Post(radius, height, new THREE.Vector3(x, y, z), strength, weight);
+
+    const column = [[0.2, 0], [0.2, 0.25], [0.13, 0.35], [0.11, 0.9], [0.14, 0.95], [0.06, 1.05], [0.045, 3.2], [0.09, 3.25], [0.05, 3.3], [0.14, 3.42]];
+    const lamp = lathe(column, 8);
     const cap = lathe([[0.24, 3.95], [0.26, 3.98], [0.12, 4.12], [0.03, 4.25], [0, 4.32]], 6);
-    place([[mergeGeometries([lamp, cap])!, iron, true], [lathe([[0.14, 3.42], [0.23, 3.95]], 6, true), lantern, false]], map.lamps, post(0.16, 3.6, BREAK.lamp), 900);
+    place([[mergeGeometries([lamp, cap])!, iron, true], [lathe([[0.14, 3.42], [0.23, 3.95]], 6, true), lantern, false]], map.lamps, metal(0.16, 4.3, BREAK.lamp, 110), 900, [
+      { geometry: finer(mergeGeometries([lathe(refined(column), 12), cap.clone()])!), material: iron },
+      { geometry: lathe([[0.14, 3.42], [0.23, 3.95]], 6, true), material: lantern, glass: true },
+    ]);
 
     if (map.wires?.length) {
       const pole = lathe([[0.15, -0.3], [0.09, 8.2], [0, 8.21]], 7);
@@ -1596,14 +1689,17 @@ export class City implements World {
     }
 
     // Merged vertex-colored bollard (1 draw call per chunk instead of 2)
-    const post2 = colorGeo(lathe([[0.07, 0], [0.06, 0.1], [0.045, 0.14], [0.04, 0.92], [0.055, 0.94]], 8), 0x20302a);
+    const stake = [[0.07, 0], [0.06, 0.1], [0.045, 0.14], [0.04, 0.92], [0.055, 0.94]];
+    const post2 = colorGeo(lathe(stake, 8), 0x20302a);
     const knob = colorGeo(lathe([[0.03, 0.94], [0.06, 0.98], [0.06, 1.02], [0, 1.07]], 8), 0xe9e7df);
-    place([[mergeGeometries([post2, knob])!, propMat, false]], map.bollards, post(0.12, 1.05, BREAK.bollard), 420);
+    place([[mergeGeometries([post2, knob])!, propMat, false]], map.bollards, metal(0.12, 1.05, BREAK.bollard, 16), 420, [
+      { geometry: finer(mergeGeometries([colorGeo(lathe(refined(stake), 10), 0x20302a), knob.clone()])!), material: propMat },
+    ]);
 
     // Merged vertex-colored bench (1 draw call per chunk instead of 2)
     const plank = (y: number, z: number, h: number, d: number) => colorGeo(new THREE.BoxGeometry(1.9, h, d).toNonIndexed().translate(0, y, z), 0x2f4a38);
     const legs = [-0.75, 0.75].map((x) => colorGeo(new THREE.BoxGeometry(0.06, 0.44, 0.45).toNonIndexed().translate(x, 0.22, 0), 0x20302a));
-    place([[mergeGeometries([plank(0.45, -0.12, 0.04, 0.2), plank(0.45, 0.12, 0.04, 0.2), plank(0.78, -0.27, 0.22, 0.04), ...legs])!, propMat, true]], map.benches.map((b, i) => [...b, (i * 1.7) % 3]), box(1.9, 0.85, 0.6, BREAK.bench), 450);
+    place([[mergeGeometries([plank(0.45, -0.12, 0.04, 0.2), plank(0.45, 0.12, 0.04, 0.2), plank(0.78, -0.27, 0.22, 0.04), ...legs])!, propMat, true]], map.benches.map((b, i) => [...b, (i * 1.7) % 3]), box(1.9, 0.85, 0.6, BREAK.bench), 450, undefined, [0.95, 60]);
 
     // Railings come in short panels that can be knocked down one at a time
     const panels: number[][] = [];
@@ -1619,11 +1715,12 @@ export class City implements World {
     if (panels.length) {
       const panel = new THREE.PlaneGeometry(size, 1.1).rotateY(Math.PI / 2).translate(0, 0.55, 0);
       panel.setAttribute('uv', new THREE.Float32BufferAttribute([0, 1, size, 1, 0, 0, size, 0], 2));
-      place([[panel, materials('fence'), false]], panels, box(0.35, 1.1, size, BREAK.fence), 450);
+      place([[panel, materials('fence'), false]], panels, box(0.16, 1.1, size, BREAK.fence), 450, undefined, [0.06, 35]);
     }
 
     if (map.hoardings.length) {
-      const board = new THREE.BoxGeometry(0.06, 2.1, 2.36).translate(0, 1.05, 0);
+      // The panel, and the concrete feet that hold it up
+      const board = mergeGeometries([new THREE.BoxGeometry(0.08, 2.1, 2.36).translate(0, 1.05, 0), ...[-0.9, 0.9].map((z) => new THREE.BoxGeometry(0.4, 0.3, 0.5).translate(0, 0.15, z))])!;
       board.computeBoundingBox();
       board.computeBoundingSphere();
       this.extraGeometries.push(board);
@@ -1681,7 +1778,7 @@ export class City implements World {
     for (const list of chunks.values()) {
       const n = list.length;
       const meshes = parts.map(([g, material]) => new THREE.InstancedMesh(g, material, n));
-      const chunkCars: { obstacle: Obstacle; index: number }[] = [];
+      const chunkCars: CarChunk['cars'] = [];
       for (let index = 0; index < n; index++) {
         const { x, z, heading, colorIdx } = list[index];
         up.set(0, 1, 0);
@@ -1704,12 +1801,13 @@ export class City implements World {
     }
   }
 
-  private placeCar(meshes: THREE.InstancedMesh[], o: Obstacle, index: number) {
+  /** @param bare without its windows */
+  private placeCar(meshes: THREE.InstancedMesh[], o: Obstacle, index: number, bare = false) {
     const m = this._mat.makeRotationFromQuaternion(o.rotation);
     const pos = this._v1.set(0, -0.72, 0).applyQuaternion(o.rotation).add(o.position);
     m.setPosition(pos);
     for (let i = 0; i < meshes.length; i++) {
-      meshes[i].setMatrixAt(index, m);
+      meshes[i].setMatrixAt(index, bare && i === 1 ? GONE : m);
       meshes[i].instanceMatrix.needsUpdate = true;
     }
   }
@@ -1756,13 +1854,17 @@ export class City implements World {
       if (!ch.awakened && distanceSq(px, pz, ch) > HIT_SQ) continue;
       const cars = ch.cars;
       for (let i = 0; i < cars.length; i++) {
-        const { obstacle, index } = cars[i];
+        const { obstacle, index, bare } = cars[i];
+        if (!bare && obstacle.jolt > 9000) {
+          cars[i].bare = true;
+          this.breakage.events.push({ kind: 'glass', at: obstacle.position.clone().setY(obstacle.position.y + 0.5), v: obstacle.velocity, size: 0.9 });
+        }
         if (!obstacle.awake) continue;
         if (!ch.awakened) {
           ch.awakened = true;
           for (let mi = 0; mi < ch.meshes.length; mi++) ch.meshes[mi].frustumCulled = false;
         }
-        this.placeCar(ch.meshes, obstacle, index);
+        this.placeCar(ch.meshes, obstacle, index, cars[i].bare);
       }
     }
 
@@ -1772,37 +1874,32 @@ export class City implements World {
       const list = ch.fragile;
       for (let i = 0; i < list.length; i++) {
         const f = list[i];
-        if (f.obstacle.broken && f.angle === 0) this.falling.add(f);
+        if (f.obstacle.broken && !f.body) this.knockOff(f);
       }
     }
 
-    if (this.falling.size) {
-      const vHit = this._v1;
-      const axis = this._v2;
-      const at = this._v3;
-      const m = this._mat;
-      const rot = this._rot;
-      for (const f of this.falling) {
-        // Topples the way it was hit, sliding a little
-        const hit = f.obstacle.broken!;
-        const speed = Math.hypot(hit.x, hit.z);
-        f.rate += (Math.sin(f.angle) * 5 + 2 + speed * (f.angle === 0 ? 20 : 0) * 0.02) * dt;
-        f.angle = Math.min(f.angle + Math.max(f.rate, 0.001) * dt, Math.PI / 2 - 0.03);
-        const left = 1 - f.angle / (Math.PI / 2);
-        f.slid.addScaledVector(vHit.set(hit.x, 0, hit.z), dt * 0.7 * left);
-        axis.set(hit.z, 0, -hit.x);
-        if (axis.lengthSq() < 1e-6) axis.set(1, 0, 0);
-        else axis.normalize();
-        at.setFromMatrixPosition(f.home).add(f.slid);
-        m.makeRotationAxis(axis, f.angle).multiply(rot.extractRotation(f.home)).setPosition(at);
-        this.setFragile(f, m);
-        if (left < 0.021) this.falling.delete(f);
-      }
+    this.breakage.update(dt);
+
+    for (const f of this.falling) {
+      const body = f.body!;
+      if (!body.awake) continue;
+      this.setFragile(f, this._mat.compose(body.position, body.rotation, this._v1.set(1, 1, 1)).multiply(f.base!));
     }
   }
 
+  /** From now on it tumbles about, and the car, walls and other things feel it */
+  private knockOff(f: Fallen) {
+    const { obstacle: o } = f;
+    const half = o.extent.clone();
+    half.x = f.thin;
+    f.body = loosened(o.position, 2 * Math.atan2(o.rotation.y, o.rotation.w), half, f.mass, o.broken!);
+    f.base = new THREE.Matrix4().makeTranslation(0, -o.hy, 0);
+    this.obstacles.add(f.body);
+    this.falling.add(f);
+  }
+
   get stirring() {
-    return !!this.trees?.stirring;
+    return !!this.trees?.stirring || this.breakage.moving || [...this.falling].some((f) => f.body!.awake);
   }
 
   thud() {
@@ -1818,12 +1915,12 @@ export class City implements World {
   reset() {
     this.obstacles.reset();
     this.trees?.reset();
+    this.breakage.reset();
     this.falling.clear();
     for (let i = 0; i < this.fragile.length; i++) {
       const f = this.fragile[i];
-      if (f.angle === 0) continue;
-      f.angle = f.rate = 0;
-      f.slid.set(0, 0, 0);
+      if (!f.body) continue;
+      f.body = f.base = undefined;
       this.setFragile(f, f.home);
     }
     for (let ci = 0; ci < this.carChunks.length; ci++) {
@@ -1832,6 +1929,7 @@ export class City implements World {
       ch.awakened = false;
       for (let i = 0; i < ch.cars.length; i++) {
         const { obstacle, index } = ch.cars[i];
+        ch.cars[i].bare = false;
         this.placeCar(ch.meshes, obstacle, index);
       }
       for (let mi = 0; mi < ch.meshes.length; mi++) ch.meshes[mi].frustumCulled = true;
@@ -1852,6 +1950,7 @@ export class City implements World {
 
   dispose() {
     this.trees?.dispose();
+    this.breakage.dispose();
     const geos = new Set<THREE.BufferGeometry>(this.extraGeometries);
     this.group.traverse((obj) => {
       const mesh = obj as THREE.Mesh;

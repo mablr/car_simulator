@@ -41,6 +41,12 @@ function shot(name: Photo): Shot {
 /** Where the car stands: x, y, z and heading. It keeps the sky's light off the ground below it. */
 export const CAR_SHADE = { value: new THREE.Vector4(0, -1e4, 0, 0) };
 
+/** Where shopfronts have been broken lately: x, y, z and radius */
+export const SHATTERED = { value: Array.from({ length: 8 }, () => new THREE.Vector4()) };
+let shattered = 0;
+export const shatter = (at: THREE.Vector3, radius: number) => void SHATTERED.value[shattered++ % 8].set(at.x, at.y, at.z, radius);
+export const reglaze = () => SHATTERED.value.forEach((s) => s.setScalar(0));
+
 export interface PhotoOptions {
   /** Take the photo's pattern in place of the drawn one, keeping only the drawn tone */
   replace?: boolean;
@@ -81,7 +87,7 @@ export function photo<T extends THREE.MeshStandardMaterial>(mat: T, name: Photo,
 
   const flags = [replace && 'PHOTO_REPLACE', loose && 'PHOTO_LOOSE', ground && 'PHOTO_GROUND', options.road && 'PHOTO_ROAD', options.wall && 'PHOTO_WALL', options.shade && 'PHOTO_SHADE', rooms && 'PHOTO_ROOMS'].filter(Boolean) as string[];
   return chainOnBeforeCompile<T>(mat, `photo-${flags.join('-')}`, (shader) => {
-    Object.assign(shader.uniforms, own, { uPhoto: s.map, uPhotoNr: s.relief, uPhotoOn: s.on, uCarShade: CAR_SHADE }, dark && { uShade: dark.map, uShadeNr: dark.relief, uShadeSpan: { value: SPAN[name] / SPAN[options.shade!] } }, rooms ? STREET_UNIFORMS : {});
+    Object.assign(shader.uniforms, own, { uPhoto: s.map, uPhotoNr: s.relief, uPhotoOn: s.on, uCarShade: CAR_SHADE, uShattered: SHATTERED }, dark && { uShade: dark.map, uShadeNr: dark.relief, uShadeSpan: { value: SPAN[name] / SPAN[options.shade!] } }, rooms ? STREET_UNIFORMS : {});
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', '#include <common>\nvarying vec3 vPhotoAt;')
       .replace('#include <project_vertex>', '#include <project_vertex>\nvPhotoAt = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;');
@@ -113,6 +119,9 @@ uniform vec2 uPhotoBay;
 	uniform float uShadeSpan;
 #endif
 uniform vec4 uCarShade;
+#ifdef PHOTO_ROOMS
+	uniform vec4 uShattered[ 8 ];
+#endif
 float photoHash( vec2 p ) {
 	vec3 q = fract( vec3( p.xyx ) * 0.1031 );
 	q += dot( q, q.yzx + 33.33 );
@@ -260,10 +269,27 @@ if ( photoGlass > 0.01 ) {
 	}
 	inside *= ( 0.35 + 0.9 * luck ) * exp( - hit.z * 0.42 );
 	diffuseColor.rgb *= 1.0 - 0.85 * photoGlass;
+	// Broken panes: big ragged pieces are out, and nothing mirrors there any more
+	float gone = 0.0, edge = 0.0;
+	for ( int i = 0; i < 8; i ++ ) {
+		float wide = uShattered[ i ].w;
+		if ( wide <= 0.0 ) continue;
+		float away = distance( vPhotoAt, uShattered[ i ].xyz );
+		if ( away > wide * 1.3 ) continue;
+		vec2 at = photoAt * 5.0 + 0.6 * vec2( photoNoise( photoAt * 3.0 ), photoNoise( photoAt * 3.0 + 9.0 ) );
+		vec2 f = fract( at );
+		vec2 id = floor( at ) + ( f.x + f.y > 1.0 ? 0.5 : 0.0 );
+		float left = away - wide * ( 0.55 + 0.7 * photoHash( id ) );
+		gone = max( gone, 1.0 - step( 0.0, left ) );
+		edge = max( edge, 1.0 - smoothstep( 0.0, 0.05, min( min( f.x, f.y ), abs( f.x + f.y - 1.0 ) ) ) );
+	}
+	gone *= photoGlass;
+	roughnessFactor = mix( roughnessFactor, 1.0, gone );
 	// Double glazing mirrors more of the street than one clean surface does
 	#ifdef USE_ENVMAP
-		inside = mix( inside * 0.34, getIBLRadiance( - look, nonPerturbedNormal, 0.04 ), 0.13 + 0.05 * other );
+		inside = mix( inside * 0.34, getIBLRadiance( - look, nonPerturbedNormal, 0.04 ), ( 0.13 + 0.05 * other ) * ( 1.0 - gone ) );
 	#endif
+	inside = mix( inside, vec3( 0.55, 0.62, 0.62 ), edge * ( 1.0 - gone ) * 0.5 );
 	totalEmissiveRadiance += inside * photoGlass;
 }
 #endif

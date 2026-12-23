@@ -9,7 +9,7 @@ import { CarModel } from './render/carModel';
 import { Debris, Sparks } from './render/debris';
 import { ForceArrows } from './render/forceArrows';
 import { setupLighting } from './render/lighting';
-import { CAR_SHADE, loadPhotos } from './render/photo';
+import { CAR_SHADE, loadPhotos, reglaze, shatter } from './render/photo';
 import { chosenQuality, COST, type Quality, saveQuality } from './render/quality';
 import { StreetMirror } from './render/reflections';
 import { SkidMarks } from './render/skidMarks';
@@ -80,7 +80,7 @@ const skids = new SkidMarks(cost.marks);
 const arrows = new ForceArrows();
 const groundScratch = createGroundSample();
 const heightAt = (x: number, z: number) => world.ground.sample(x, z, groundScratch).height;
-const debris = new Debris(world.ground, world.obstacles, cost.debris, cost.nearShadow > 0);
+const debris = new Debris(world.ground, world.obstacles, cost.debris, cost.nearShadow > 0, cost.dice);
 const sparks = new Sparks(heightAt, cost.debris * 5);
 const smoke = new Smoke(heightAt, cost.smoke, cost.nearShadow > 0);
 scene.add(world.group, model.root, model.loose, skids.mesh, arrows.group, debris.group, sparks.mesh, smoke.mesh);
@@ -153,6 +153,7 @@ function restart() {
   rig.snap(car);
   skids.clear();
   world.reset();
+  reglaze();
   debris.clear();
   sparks.clear();
   smoke.clear();
@@ -197,6 +198,8 @@ try {
 
 let wheelsLost = 0;
 let sinceDust = 1;
+let sinceScar = 1;
+const still = new THREE.Vector3();
 function tick(dt: number) {
   driver.update(dt);
   car.update(driver.controls, dt);
@@ -210,8 +213,25 @@ function tick(dt: number) {
       sinceDust = 0;
       sparks.crash(car.crash.point, car, strength);
     }
+    // Houses and bridges hold, but show it; walls that give way look after themselves
+    const { on, point } = car.crash;
+    if (on?.isBox && !on.movable && !on.yields && sinceScar > 0.35 && strength > 0.1) {
+      if (on.glazed) {
+        shatter(point, 0.9 + 2.2 * strength);
+        debris.glass(point.clone().setY(point.y + 0.7), still, 0.4 + 0.6 * strength, 0.5, 0.6);
+        audio.shatter('glass', 0.4 + strength);
+      }
+      if (strength > 0.25 && world.breakage.scar(on, point, strength)) {
+        debris.crumble(point, still, strength * 0.7);
+        audio.shatter('concrete', strength);
+      }
+      sinceScar = 0;
+    }
     shadowHold = 2.5;
   }
+  sinceScar += dt;
+  const panes = debris.windows(car);
+  if (panes) audio.shatter('glass', 0.3 + 0.2 * panes);
   car.crash.frameG = 0;
   sinceDust += dt;
   sparks.scrape(car, dt);
@@ -230,6 +250,17 @@ function tick(dt: number) {
   wheelsLost = lost;
   smoke.update(car, rig.camera.position, dt);
   world.update(car.position, car.orientation, car.velocity, dt);
+  for (const b of world.breakage.events) {
+    if (b.kind === 'metal') audio.impact(b.size * 0.5);
+    else audio.shatter(b.kind, b.size);
+    if (b.kind === 'glass') debris.glass(b.at, b.v, b.size);
+    if (b.kind === 'concrete') {
+      debris.crumble(b.at, b.v, b.size);
+      if (sinceDust > 0.12) smoke.burst(b.at, b.v, DUST, 0.4 + 0.8 * b.size);
+      sinceDust = 0;
+    }
+  }
+  world.breakage.events.length = 0;
   const thud = world.thud?.() ?? 0;
   if (thud > 0) audio.impact(thud * 0.6);
   skids.update(car, dt);
