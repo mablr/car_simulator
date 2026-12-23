@@ -8,10 +8,18 @@ import { STREET, STREET_RADIANCE, STREET_UNIFORMS } from './reflections';
  * The drawn ones are there from the first picture and give each surface its tone; the photos
  * arrive afterwards, fade in, and bring grain, relief and shine. Without them the game still works.
  */
-export type Photo = 'asphalt' | 'concrete' | 'stone' | 'setts' | 'grass' | 'sand' | 'plaster' | 'rubble' | 'slate' | 'clay';
+export type Photo =
+  | 'asphalt' | 'concrete' | 'stone' | 'setts' | 'grass' | 'sand' | 'plaster' | 'slate'
+  | 'meadow' | 'litter' | 'earth' | 'gravel' | 'chippings' | 'flags' | 'cobble'
+  | 'roughcast' | 'limewash' | 'worn' | 'granite' | 'ashlar' | 'brick' | 'planks'
+  | 'tiles' | 'flat-tile' | 'bark' | 'metal';
 
 /** Width of the ground or wall each photo shows, m */
-const SPAN: Record<Photo, number> = { asphalt: 2.4, concrete: 2.2, stone: 2.6, setts: 1.5, grass: 1.9, sand: 3.5, plaster: 2, rubble: 2.6, slate: 2.2, clay: 2.9 };
+const SPAN: Record<Photo, number> = { asphalt: 2.4, concrete: 2.2, stone: 2.6, setts: 1.5, grass: 1.9, sand: 3.5, plaster: 2, slate: 2.2,
+  meadow: 1.5, litter: 1.7, earth: 1.6, gravel: 0.9, chippings: 1.9, flags: 1.9, cobble: 1.15,
+  roughcast: 0.9, limewash: 2.4, worn: 2.4, granite: 2, ashlar: 1.8, brick: 1.8, planks: 1,
+  tiles: 2.9, 'flat-tile': 2.9, bark: 0.9, metal: 2.4,
+};
 
 interface Shot { map: { value: THREE.Texture }; relief: { value: THREE.Texture }; on: { value: number } }
 
@@ -47,6 +55,10 @@ export interface PhotoOptions {
   ground?: boolean;
   /** Tarmac with a past: cracks and mended patches */
   road?: boolean;
+  /** Only on the parts a building's own colour applies to: frames, doors and panes stay as drawn */
+  wall?: boolean;
+  /** Another photo wherever the ground is dark, as under trees */
+  shade?: Photo;
 }
 
 /** `tile` in metres is what one repeat of the drawn texture covers */
@@ -55,6 +67,7 @@ export function photo<T extends THREE.MeshStandardMaterial>(mat: T, name: Photo,
   if (!cost.photos || !mat.map) return mat;
   const { replace = false, loose = false, ground = false, bay } = options;
   const s = shot(name);
+  const dark = options.shade && shot(options.shade);
   const tile: [number, number] = mat.map.userData.tile ?? [1 / mat.map.repeat.x, 1 / mat.map.repeat.y];
   const rooms = !!bay && cost.rooms;
   const own = {
@@ -66,9 +79,9 @@ export function photo<T extends THREE.MeshStandardMaterial>(mat: T, name: Photo,
   };
   if (replace && mat.bumpMap) waiting.set(name, [...(waiting.get(name) ?? []), () => { mat.bumpScale = 0; }]);
 
-  const flags = [replace && 'PHOTO_REPLACE', loose && 'PHOTO_LOOSE', ground && 'PHOTO_GROUND', options.road && 'PHOTO_ROAD', rooms && 'PHOTO_ROOMS'].filter(Boolean) as string[];
+  const flags = [replace && 'PHOTO_REPLACE', loose && 'PHOTO_LOOSE', ground && 'PHOTO_GROUND', options.road && 'PHOTO_ROAD', options.wall && 'PHOTO_WALL', options.shade && 'PHOTO_SHADE', rooms && 'PHOTO_ROOMS'].filter(Boolean) as string[];
   return chainOnBeforeCompile<T>(mat, `photo-${flags.join('-')}`, (shader) => {
-    Object.assign(shader.uniforms, own, { uPhoto: s.map, uPhotoNr: s.relief, uPhotoOn: s.on, uCarShade: CAR_SHADE }, rooms ? STREET_UNIFORMS : {});
+    Object.assign(shader.uniforms, own, { uPhoto: s.map, uPhotoNr: s.relief, uPhotoOn: s.on, uCarShade: CAR_SHADE }, dark && { uShade: dark.map, uShadeNr: dark.relief, uShadeSpan: { value: SPAN[name] / SPAN[options.shade!] } }, rooms ? STREET_UNIFORMS : {});
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', '#include <common>\nvarying vec3 vPhotoAt;')
       .replace('#include <project_vertex>', '#include <project_vertex>\nvPhotoAt = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;');
@@ -94,6 +107,11 @@ uniform float uPhotoSpan;
 uniform float uPhotoColour;
 uniform float uPhotoRelief;
 uniform vec2 uPhotoBay;
+#ifdef PHOTO_SHADE
+	uniform sampler2D uShade;
+	uniform sampler2D uShadeNr;
+	uniform float uShadeSpan;
+#endif
 uniform vec4 uCarShade;
 float photoHash( vec2 p ) {
 	vec3 q = fract( vec3( p.xyx ) * 0.1031 );
@@ -119,6 +137,9 @@ float photoGlass = 0.0;
 	photoMask *= smoothstep( 0.68, 0.86, photoDrawn );
 	photoGlass = uPhotoOn * ( 1.0 - smoothstep( 0.14, 0.24, photoDrawn ) );
 #endif
+#ifdef PHOTO_WALL
+	photoMask *= texture2D( roughnessMap, vRoughnessMapUv ).r;
+#endif
 vec4 photoNr = texture2D( uPhotoNr, photoUv );
 {
 	vec3 shotColour = texture2D( uPhoto, photoUv ).rgb;
@@ -133,7 +154,14 @@ vec4 photoNr = texture2D( uPhotoNr, photoUv );
 	#endif
 	// Only how the photo differs from its own average: the drawn tone stays
 	vec3 photoMean = max( textureLod( uPhoto, photoUv, 12.0 ).rgb, 0.004 );
-	vec3 grain = max( mix( vec3( 1.0 ), shotColour / photoMean, uPhotoColour ), 0.0 );
+	#ifdef PHOTO_SHADE
+		float gloom = 1.0 - smoothstep( 0.012, 0.05, dot( vColor.rgb, vec3( 0.3, 0.6, 0.1 ) ) + 0.02 * photoNoise( vPhotoAt.xz * 0.6 ) );
+		shotColour = mix( shotColour / photoMean, texture2D( uShade, photoUv * uShadeSpan ).rgb / max( textureLod( uShade, photoUv, 12.0 ).rgb, 0.004 ), gloom );
+		photoNr = mix( photoNr, texture2D( uShadeNr, photoUv * uShadeSpan ), gloom );
+		photoMean = vec3( 1.0 );
+	#endif
+	// Tamed: a white petal in a photo that has next to no blue would shine out of all proportion
+	vec3 grain = clamp( mix( vec3( 1.0 ), shotColour / photoMean, uPhotoColour ), 0.0, 2.2 );
 	#ifdef PHOTO_REPLACE
 		diffuseColor.rgb = mix( diffuseColor.rgb, diffuse * textureLod( map, vMapUv, 12.0 ).rgb * grain, photoMask );
 	#else

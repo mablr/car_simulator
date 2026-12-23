@@ -3,11 +3,14 @@ import type { Ground, GroundSample } from '../physics/ground';
 import { Obstacle } from '../physics/obstacles';
 import { clamp, lerp } from '../physics/util';
 import { wallThickness } from './cityFile';
+import { type Deck, Decks, outline } from './decks';
 import { type Relief, Terrain } from './relief';
 
 /** Rings of flat [x, z, x, z...] coordinates; the first is the outside, the rest are holes. */
 export type Rings = number[][];
-export type SurfaceKind = 'asphalt' | 'sett' | 'kerb' | 'grass' | 'park' | 'plaza' | 'walk' | 'lower' | 'backdrop' | 'base' | 'fan' | 'stream';
+export type SurfaceKind = 'asphalt' | 'sett' | 'kerb' | 'grass' | 'park' | 'plaza' | 'walk' | 'lower' | 'backdrop' | 'base' | 'fan' | 'stream'
+  /** Fresh water between banks, old country tarmac, paving slabs, rounded stones, stabilised ground, bare earth */
+  | 'river' | 'chippings' | 'flags' | 'cobble' | 'gravel' | 'earth';
 
 export interface Bridge {
   name: string;
@@ -43,13 +46,18 @@ export interface CityMap {
   /** x0, z0, x1, z1 of the driveable area */
   bounds: [number, number, number, number];
   start: { x: number; z: number; heading: number };
-  surfaces: { k: SurfaceKind; p: Rings }[];
+  /** `under`: runs below a deck */
+  surfaces: { k: SurfaceKind; p: Rings; under?: 1 }[];
   edges: { bridge: number; pts: number[] }[];
   lowerEdges: number[][];
   buildings: Building[];
   bridges: Bridge[];
+  /** Bridges on a map with hills */
+  decks?: Deck[];
   trees: [number, number, number, number][];
   lamps: [number, number][];
+  /** Overhead lines: x and z of each pole in turn */
+  wires?: number[][];
   benches: [number, number][];
   bollards: [number, number][];
   fence: number[][];
@@ -70,7 +78,9 @@ export interface CityMap {
 
 /** Rendered, with a shop, bare rubble, modern house, metal hall, rubble church, neo-Gothic town hall, garden wall */
 export type VillageStyle = 'village' | 'shop' | 'rubble' | 'villa' | 'shed' | 'church' | 'hall' | 'wall';
-export type Roof = 'canal' | 'slate' | 'metal' | 'gravel';
+export type Roof = 'canal' | 'slate' | 'metal' | 'gravel' | 'tile';
+/** What a house front is made of, for the village styles */
+export type Finish = 'roughcast' | 'limewash' | 'worn' | 'granite' | 'ashlar' | 'brick' | 'planks';
 
 export interface Building {
   s: 'haussmann' | 'old' | 'civic' | 'gothic' | VillageStyle;
@@ -88,6 +98,10 @@ export interface Building {
   /** Roof covering and its colour, for the village styles */
   rm?: Roof;
   rc?: string;
+  /** Smooth render if missing */
+  f?: Finish;
+  /** Paint on shutters and doors, a number in PAINTS; any if missing */
+  sh?: number;
   /** 1 = stands on the ground */
   solid?: number;
   /**
@@ -99,7 +113,7 @@ export interface Building {
 
 export const KERB = 0.1;
 const CELL = 0.25;
-const KINDS: Record<SurfaceKind, number> = { base: 0, lower: 0, backdrop: 0, asphalt: 1, sett: 2, kerb: 3, walk: 3, plaza: 4, park: 5, grass: 6, fan: 2, stream: 8 };
+const KINDS: Record<SurfaceKind, number> = { base: 0, lower: 0, backdrop: 0, asphalt: 1, sett: 2, kerb: 3, walk: 3, plaza: 4, park: 5, grass: 6, fan: 2, stream: 8, river: 8, chippings: 1, flags: 4, cobble: 2, gravel: 5, earth: 5 };
 const FIELD = 7; // whatever a map with hills leaves uncovered
 const FEEL: [grip: number, drag: number, kind: GroundSample['kind'], rough: number][] = [
   [0.4, 20, 'grass', 0], // water, lower quay
@@ -206,9 +220,10 @@ export class CityGround implements Ground {
   private readonly z0: number;
   readonly terrain?: Terrain;
   readonly horizon?: Terrain;
+  readonly decks?: Decks;
   private readonly spans: { x: number; z: number; dx: number; dz: number; length: number; half: number; rise: number; minX: number; maxX: number; minZ: number; maxZ: number }[];
 
-  constructor(private readonly map: Pick<CityMap, 'bounds' | 'surfaces' | 'bridges' | 'level' | 'relief' | 'horizon'>) {
+  constructor(private readonly map: Pick<CityMap, 'bounds' | 'surfaces' | 'bridges' | 'level' | 'relief' | 'horizon' | 'decks'>) {
     const [x0, z0, x1, z1] = map.bounds;
     this.x0 = x0;
     this.z0 = z0;
@@ -218,7 +233,7 @@ export class CityGround implements Ground {
     let minRow = h, maxRow = -1;
     for (let si = 0; si < map.surfaces.length; si++) {
       const s = map.surfaces[si];
-      const kind = KINDS[s.k];
+      const kind = s.under ? 0 : KINDS[s.k];
       if (kind) scan(s.p, x0, z0, w, h, (r, a, b) => {
         if (r < minRow) minRow = r;
         if (r > maxRow) maxRow = r;
@@ -229,7 +244,8 @@ export class CityGround implements Ground {
     this.closeCracks(hasRelief, minRow, maxRow);
     if (map.relief) {
       if (map.horizon) this.horizon = new Terrain(map.horizon);
-      this.terrain = new Terrain(map.relief, this.horizon);
+      if (map.decks?.length) this.decks = new Decks(map.decks);
+      this.terrain = new Terrain(map.relief, this.horizon, this.decks);
     }
 
     this.spans = map.bridges.map((b) => {
@@ -363,7 +379,8 @@ export class CityGround implements Ground {
   }
 
   sample(x: number, z: number, out?: GroundSample): GroundSample {
-    const kind = this.kindAt(x, z);
+    const below = this.decks !== undefined && this.decks.under(x, z);
+    const kind = below ? 1 : this.kindAt(x, z);
     const feel = FEEL[kind];
     const grip = feel[0], drag = feel[1], name = feel[2], rough = feel[3];
     if (kind === 0) {
@@ -412,8 +429,8 @@ export class CityGround implements Ground {
         }
       }
     }
-    if (uniform) {
-      own = isCarr ? 0 : KERB;
+    if (below || uniform) {
+      own = below || isCarr ? 0 : KERB;
       nx = 0;
       nz = 0;
     } else {
@@ -508,6 +525,28 @@ export function cityWalls(map: CityMap, ground: CityGround) {
       const low = ground.terrain ? Math.min(ground.hump(...a), ground.hump(...c)) : 0;
       const y = Math.max(ground.hump(...a), ground.hump(...c)) - low + KERB + 1.4;
       items.push(solidBox((a[0] + c[0]) / 2 + n[0] * o, (a[1] + c[1]) / 2 + n[1] * o, Math.atan2(c[0] - a[0], c[1] - a[1]), (out + t) / 2, l / 2, y, low));
+    }
+  }
+  for (const laid of ground.decks?.all ?? []) {
+    const { terrain } = ground;
+    for (const s of laid.spans) {
+      const n = Math.ceil(s.length / 5);
+      for (let k = 0; k < n; k++) for (const o of [-1, 1]) {
+        const t = ((k + 0.5) * s.length) / n;
+        const off = o * (laid.half - 0.1);
+        items.push(solidBox(s.x + s.dx * t - s.dz * off, s.z + s.dz * t + s.dx * off, Math.atan2(s.dx, s.dz), 0.2, s.length / n / 2 + 0.05, 1.1, s.h0 + ((s.h1 - s.h0) * t) / s.length));
+      }
+    }
+    // Masonry too low to drive under
+    const line = outline(laid, (x, z) => terrain!.bare(x, z));
+    for (let i = 1, from = 0; i <= line.length; i++) {
+      const shut = (k: number) => k < line.length && line[k].low - line[k].bed < 2.5;
+      if (shut(i) && shut(from)) continue;
+      const [a, b] = [line[from], line[i - 1]];
+      const [x, z] = [b.at[0] - a.at[0], b.at[1] - a.at[1]];
+      const [bed, top] = [Math.min(a.bed, b.bed), Math.min(a.top, b.top) - 1];
+      if (shut(from) && top - bed > 0.5) items.push(solidBox((a.at[0] + b.at[0]) / 2, (a.at[1] + b.at[1]) / 2, Math.atan2(x, z), laid.half - 0.1, Math.hypot(x, z) / 2, top - bed - 2, bed + 2));
+      from = i;
     }
   }
   for (const [x, z, heading] of map.hoardings) items.push(solidBox(x, z, heading, 0.4, 1.25, 2.1, ground.hump(x, z)));

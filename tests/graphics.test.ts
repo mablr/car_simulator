@@ -27,6 +27,8 @@ describe('photographed surfaces', () => {
     ['road', { replace: true, loose: true, ground: true, road: true }],
     ['front', { bay: [2.6, 3.15] }],
     ['roof', { replace: true }],
+    ['old wall', { bay: [2.7, 2.8], wall: true, loose: true }],
+    ['meadow', { loose: true, ground: true, shade: 'litter' }],
   ];
   it.each(kinds)('fit into the shader of a %s', (_, options) => {
     const { fragmentShader, vertexShader, uniforms } = compiled(photo(wall(), 'stone', options));
@@ -42,16 +44,18 @@ describe('photographed surfaces', () => {
     expect(new Set(keys).size).toBe(keys.length);
   });
 
+  // A map only fetches the ones it shows
   it('are all there in both sizes, and light', () => {
-    const names = readFileSync(file('src/render/photo.ts'), 'utf8').match(/type Photo = ([^;]+)/)![1].match(/\w+/g)!;
+    const names = readFileSync(file('src/render/photo.ts'), 'utf8').match(/type Photo =([^;]+)/)![1].match(/[\w-]+/g)!;
     for (const size of new Set(Object.values(COST).map((c) => c.photos).filter(Boolean))) {
       let bytes = 0;
       for (const name of names) for (const ext of ['', '.nr']) {
         const at = file(`public/textures/${size}/${name}${ext}.avif`);
         expect(existsSync(at), `${size}/${name}${ext}`).toBe(true);
+        expect(statSync(at).size, `${size}/${name}${ext}`).toBeLessThan(size > 512 ? 190e3 : 60e3);
         bytes += statSync(at).size;
       }
-      expect(bytes).toBeLessThan(2.5e6);
+      expect(bytes).toBeLessThan(size > 512 ? 6e6 : 1.6e6);
     }
   });
 });

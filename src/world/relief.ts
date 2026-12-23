@@ -1,4 +1,5 @@
 import { clamp } from '../physics/util';
+import type { Decks } from './decks';
 
 /** Heights on a regular grid, row by row, with a ground colour at each point */
 export interface Relief {
@@ -59,8 +60,8 @@ export class Terrain {
   private readonly even: Uint8Array;
   private readonly across: number;
 
-  /** `beyond` takes over outside the grid */
-  constructor(readonly relief: Relief, private readonly beyond?: Terrain) {
+  /** `beyond` takes over outside the grid; `decks` carry roads across its valleys */
+  constructor(readonly relief: Relief, private readonly beyond?: Terrain, readonly decks?: Decks) {
     const { columns, x0, z0, step } = relief;
     const h = Float64Array.from(relief.heights);
     this.h = h;
@@ -105,6 +106,20 @@ export class Terrain {
         this.even[r * this.across + c] = even ? 1 : 0;
       }
     }
+    // Finer blocks beside an even one meet it exactly, or the sky shines through the joint
+    for (let r = 0; r < down; r++) for (let c = 0; c < this.across; c++) {
+      if (!this.even[r * this.across + c]) continue;
+      const [i, j] = [c * BLOCK, r * BLOCK];
+      const k = j * columns + i;
+      const [h00, h10, h01, h11] = [h[k], h[k + BLOCK], h[k + BLOCK * columns], h[k + BLOCK * columns + BLOCK]];
+      for (let n = 1; n < BLOCK; n++) {
+        const t = n * invBlock;
+        h[k + n] = h00 + (h10 - h00) * t;
+        h[k + BLOCK * columns + n] = h01 + (h11 - h01) * t;
+        h[k + n * columns] = h00 + (h01 - h00) * t;
+        h[k + n * columns + BLOCK] = h10 + (h11 - h10) * t;
+      }
+    }
   }
 
   isEven(column: number, row: number) {
@@ -116,6 +131,15 @@ export class Terrain {
   }
 
   at(x: number, z: number): number {
+    if (this.decks) {
+      const h = this.decks.at(x, z);
+      if (h === h) return h;
+    }
+    return this.bare(x, z);
+  }
+
+  /** The ground itself, whatever bridge runs above it */
+  bare(x: number, z: number): number {
     if (this.beyond && (x < this.x0 || z < this.z0 || x > this.x1 || z > this.z1)) return this.beyond.at(x, z);
     let u = (x - this.x0) * this.invStep;
     if (u < 0) u = 0;
@@ -150,6 +174,8 @@ export class Terrain {
 
   /** Uphill slope, smoothed for lighting */
   gradient(x: number, z: number): Spot {
+    const deck = this.decks?.slope(x, z);
+    if (deck) return deck;
     const e = this.step * 0.8;
     const inv2e = 1 / (2 * e);
     return [(this.at(x + e, z) - this.at(x - e, z)) * inv2e, (this.at(x, z + e) - this.at(x, z - e)) * inv2e];
@@ -157,11 +183,15 @@ export class Terrain {
 
   /** Fast scalar gradient without array allocation */
   gradientX(x: number, z: number) {
+    const deck = this.decks?.slope(x, z);
+    if (deck) return deck[0];
     const e = this.step * 0.8;
     return (this.at(x + e, z) - this.at(x - e, z)) / (2 * e);
   }
 
   gradientZ(x: number, z: number) {
+    const deck = this.decks?.slope(x, z);
+    if (deck) return deck[1];
     const e = this.step * 0.8;
     return (this.at(x, z + e) - this.at(x, z - e)) / (2 * e);
   }
@@ -273,6 +303,27 @@ export class Terrain {
     }
   }
 
+  /** An even block with finer neighbours gets their corners on the sides they share */
+  private joins(i: number, j: number, draw: (i0: number, j0: number, i1: number, j1: number, i2: number, j2: number, n: number) => void) {
+    const [c, r] = [i >> 2, j >> 2];
+    const fine = (u: number, v: number) => u >= 0 && v >= 0 && u < this.across && v * BLOCK < this.rows - 1 && !this.even[v * this.across + u];
+    const [east, south, west, north] = [fine(c + 1, r), fine(c, r - 1), fine(c - 1, r), fine(c, r + 1)];
+    if (!east && !south && !west && !north) return false;
+    // Each half: first the far corner to the side opposite the diagonal's end, then the rest along the other side
+    const half = (split1: boolean, split2: boolean, at: (u: number, v: number) => [number, number], turn: boolean) => {
+      const tri = (a: [number, number], b: [number, number], d: [number, number]) => (turn ? draw(...a, ...d, ...b, BLOCK) : draw(...a, ...b, ...d, BLOCK));
+      const [o, far] = [at(0, 0), at(4, 4)];
+      let last = far;
+      if (split1) for (let v = 3; v > 0; v--) tri(o, last, (last = at(4, v)));
+      if (!split2) return tri(o, last, at(4, 0));
+      let from = at(4, 0);
+      for (let u = 3; u >= 0; u--) tri(last, from, (from = at(u, 0)));
+    };
+    half(east, south, (u, v) => [i + u, j + v], false);
+    half(north, west, (u, v) => [i + v, j + u], true);
+    return true;
+  }
+
   /** Zero-allocation triangle iterator: calls `draw(i0, j0, i1, j1, i2, j2, n)` */
   forEachTriangle(draw: (i0: number, j0: number, i1: number, j1: number, i2: number, j2: number, n: number) => void) {
     const cols1 = this.columns - 1;
@@ -284,8 +335,10 @@ export class Terrain {
         const even = this.even[evenRow + (i >> 2)] === 1;
         if (even && ((i & 3) !== 0 || jMod !== 0)) continue;
         const n = even ? BLOCK : 1;
-        draw(i, j, i + n, j + n, i + n, j, n);
-        draw(i, j, i, j + n, i + n, j + n, n);
+        if (!even || !this.joins(i, j, draw)) {
+          draw(i, j, i + n, j + n, i + n, j, n);
+          draw(i, j, i, j + n, i + n, j + n, n);
+        }
       }
     }
   }

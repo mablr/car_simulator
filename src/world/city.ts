@@ -7,7 +7,8 @@ import { readCity } from './cityFile';
 import { type BackdropBox, BREAK, type Bridge, type Building, CityGround, type CityMap, cityWalls, isShrub, KERB, pairs, PARAPET, solidBox } from './cityGround';
 import { BAY, cityMaterials, type CityMaterial, FLOOR, GROUND_FLOOR, LANCET, type Materials, PAINT, VARIANTS, WEST_FRONT } from './cityMaterials';
 import { CHART, type Chart, type World } from './kit';
-import type { Spot, Terrain } from './relief';
+import { type Decks, outline } from './decks';
+import { type Spot, Terrain } from './relief';
 import { addVillageBuilding, isVillage } from './village';
 
 export type Point = [x: number, y: number, z: number];
@@ -181,6 +182,7 @@ class Part {
 
 const FLAT_MATERIALS = new Set<CityMaterial>([
   'asphalt', 'sett', 'fan', 'walk', 'plaza', 'park', 'grass', 'lower', 'backdrop', 'base', 'kerb', 'field', 'stream', 'paint',
+  'river', 'chippings', 'flags', 'cobble', 'gravel', 'earth', 'verge',
 ]);
 
 /** Collects triangles by material and by map square, so squares out of view are skipped. */
@@ -199,9 +201,10 @@ export class Mesher {
 
   /** Corners anticlockwise as seen from outside, starting bottom left. `paint` picks the colour of shutters and doors. */
   quad(material: CityMaterial, corners: Point[], uv: number[], tint: THREE.Color, foot = 1, paint = 255) {
-    const a = corners[0], b = corners[1], d = corners[3];
-    const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
-    const vx = d[0] - a[0], vy = d[1] - a[1], vz = d[2] - a[2];
+    const a = corners[0], b = corners[1], c = corners[2], d = corners[3];
+    // From the diagonals: a gable's side shrinks to a point, and would leave no normal, hence a black wall
+    const ux = c[0] - a[0], uy = c[1] - a[1], uz = c[2] - a[2];
+    const vx = d[0] - b[0], vy = d[1] - b[1], vz = d[2] - b[2];
     let nx = uy * vz - uz * vy;
     let ny = uz * vx - ux * vz;
     let nz = ux * vy - uy * vx;
@@ -210,7 +213,6 @@ export class Mesher {
     const p = this.part(material, a[0], a[2]);
     // The lower two corners get a little grime and shade
     const i3 = p.corner(d[0], d[1], d[2], nx, ny, nz, uv[6], uv[7], tint, 1, paint);
-    const c = corners[2];
     const i2 = p.corner(c[0], c[1], c[2], nx, ny, nz, uv[4], uv[5], tint, 1, paint);
     const i1 = p.corner(b[0], b[1], b[2], nx, ny, nz, uv[2], uv[3], tint, foot, paint);
     const i0 = p.corner(a[0], a[1], a[2], nx, ny, nz, uv[0], uv[1], tint, foot, paint);
@@ -277,6 +279,7 @@ export class Mesher {
   /** Fast drape for an already-convex polygon (e.g. road markings), skipping ShapeUtils earcut */
   drapeConvex(material: CityMaterial, polygon: Spot[], terrain: Terrain, height: number, tint: THREE.Color) {
     const onRoad = height < KERB;
+    const water = material === 'stream' || material === 'river';
     terrain.cut(polygon, (piece) => {
       const m = piece.length;
       const mx = (piece[0][0] + piece[1][0] + piece[2][0]) / 3;
@@ -301,14 +304,14 @@ export class Mesher {
       }
       const first = steep
         ? this.layWall(part, piece[0][0], piece[0][1], terrain, height, ROCK, tx, tz)
-        : this.lay(part, piece[0][0], piece[0][1], terrain, height, tint);
+        : this.lay(part, piece[0][0], piece[0][1], terrain, height, tint, water);
       let prev = steep
         ? this.layWall(part, piece[1][0], piece[1][1], terrain, height, ROCK, tx, tz)
-        : this.lay(part, piece[1][0], piece[1][1], terrain, height, tint);
+        : this.lay(part, piece[1][0], piece[1][1], terrain, height, tint, water);
       for (let i = 2; i < m; i++) {
         const curr = steep
           ? this.layWall(part, piece[i][0], piece[i][1], terrain, height, ROCK, tx, tz)
-          : this.lay(part, piece[i][0], piece[i][1], terrain, height, tint);
+          : this.lay(part, piece[i][0], piece[i][1], terrain, height, tint, water);
         if (turn > 0) part.tri(first, curr, prev);
         else part.tri(first, prev, curr);
         prev = curr;
@@ -328,6 +331,7 @@ export class Mesher {
     const points = rings.flat();
     const corners = new Map<Part, Map<number, number>>();
     const onRoad = height < KERB;
+    const water = material === 'stream' || material === 'river';
     const tri: Spot[] = [[0, 0], [0, 0], [0, 0]];
     const atBuf: number[] = [];
     for (let ti = 0; ti < triangles.length; ti++) {
@@ -373,7 +377,7 @@ export class Mesher {
             const key = (Math.round(p0[0] * 200) + 2097152) * 4194304 + (Math.round(p0[1] * 200) + 2097152);
             let idx = known.get(key);
             if (idx === undefined) {
-              idx = this.lay(part, p0[0], p0[1], terrain, height, tint);
+              idx = this.lay(part, p0[0], p0[1], terrain, height, tint, water);
               known.set(key, idx);
             }
             atBuf[k] = idx;
@@ -390,9 +394,9 @@ export class Mesher {
     }
   }
 
-  private lay(part: Part, x: number, z: number, terrain: Terrain, height: number, tint: THREE.Color) {
-    const gx = terrain.gradientX(x, z);
-    const gz = terrain.gradientZ(x, z);
+  private lay(part: Part, x: number, z: number, terrain: Terrain, height: number, tint: THREE.Color, level = false) {
+    const gx = level ? 0 : terrain.gradientX(x, z);
+    const gz = level ? 0 : terrain.gradientZ(x, z);
     const invL = 1 / Math.hypot(gx, 1, gz);
     const y = terrain.at(x, z) + height;
     return part.corner(x, y, z, -gx * invL, invL, -gz * invL, x, -z, tint);
@@ -494,7 +498,7 @@ export class Mesher {
       nx *= invL; ny *= invL; nz *= invL;
       const mx = (a + c + e) / 3;
       const mz = (b + d + f) / 3;
-      if (step < 10 && ny < WALL) {
+      if (step < 10 && ny < CLIFF) {
         // Too steep for earth: the retaining walls of the terraces
         const invHz = 1 / (Math.hypot(nx, nz) || 1);
         const part = this.part('rubble', mx, mz);
@@ -817,6 +821,8 @@ function bridgeShape(b: Bridge, water: number) {
 
 /** Upward part of a normal below which a slope is a wall */
 const WALL = 0.62;
+/** Grass holds on to steeper ground than that */
+const CLIFF = 0.3;
 const ROCK = new THREE.Color(0xc4b49a);
 
 /** Side of the squares trees are drawn in, m */
@@ -1074,7 +1080,7 @@ function cityChart(map: CityMap): Chart {
         ctx.fill('evenodd');
       };
       const color: Partial<Record<CityMap['surfaces'][number]['k'], string>> = {
-        asphalt: CHART.road, sett: CHART.road, fan: CHART.road, stream: CHART.water, grass: CHART.green, park: CHART.green, lower: '#24292f', plaza: '#363d45',
+        asphalt: CHART.road, sett: CHART.road, fan: CHART.road, stream: CHART.water, river: CHART.water, chippings: CHART.road, cobble: CHART.road, grass: CHART.green, park: CHART.green, lower: '#24292f', plaza: '#363d45',
       };
       // Land first, streets after, so no seams show between the pieces
       for (const s of map.surfaces) if (!color[s.k]) fill(s.p, CHART.land);
@@ -1132,7 +1138,9 @@ export class City implements World {
     const materials = this.materials;
     const m = new Mesher();
     this.surfaces(m);
+    this.verges(m);
     this.quays(m);
+    if (this.ground.decks) this.spans(m, this.ground.decks);
     const [x0, z0, x1, z1] = map.bounds;
     for (const b of map.buildings) {
       const [x, z] = b.p[0];
@@ -1161,7 +1169,7 @@ export class City implements World {
     if (map.backdrop?.length) this.buildBackdrop(map.backdrop);
 
     this.obstacles.items.push(...cityWalls(map, this.ground));
-    this.trees(materials('leaves'));
+    this.trees(materials('leaves'), materials('bark'));
     this.furniture(materials);
     this.parked();
 
@@ -1171,20 +1179,21 @@ export class City implements World {
 
   private surfaces(m: Mesher) {
     const { map, ground } = this;
-    const { terrain, horizon } = ground;
+    const { terrain, horizon, decks } = ground;
+    const bare = decks && terrain ? new Terrain(terrain.relief, horizon) : terrain;
     if (terrain) {
       // Leave out what streets hide
-      m.hills(terrain, (x, z) => ground.paved(x, z), undefined, horizon && { bounds: map.bounds, horizon });
+      m.hills(terrain, (x, z) => ground.paved(x, z) && !decks?.covers(x, z), undefined, horizon && { bounds: map.bounds, horizon });
       if (horizon) {
         m.hills(horizon, (x, z) => terrain.covers(x, z), [terrain.x0, terrain.z0, terrain.x1, terrain.z1]);
         m.sea(horizon, 4000);
       }
     }
-    const levels: Partial<Record<CityMap['surfaces'][number]['k'], number>> = { asphalt: 0, sett: 0, base: -0.06, backdrop: 0.05, lower: map.level.lowerQuay };
+    const levels: Partial<Record<CityMap['surfaces'][number]['k'], number>> = { asphalt: 0, sett: 0, fan: 0, stream: 0, river: 0, chippings: 0, cobble: 0, base: -0.06, backdrop: 0.05, lower: map.level.lowerQuay };
     for (const s of map.surfaces) {
-      const y = levels[s.k] ?? (s.k === 'fan' || s.k === 'stream' ? 0 : KERB);
+      const y = levels[s.k] ?? KERB;
       const raised = (x: number, z: number) => (s.k === 'lower' || s.k === 'backdrop' ? y : y + ground.hump(x, z));
-      if (terrain) m.drape(s.k, s.p.map(pairs), terrain, y, WHITE);
+      if (terrain) m.drape(s.k, s.p.map(pairs), s.under || s.k === 'stream' || s.k === 'river' ? bare! : terrain, y, WHITE);
       else m.face(s.k, s.p.map((r) => pairs(r).map(([x, z]): Point => [x, raised(x, z), z])), WHITE);
       if (s.k !== 'kerb') continue;
       for (const ring of s.p) {
@@ -1196,6 +1205,80 @@ export class City implements World {
           const l = Math.hypot(c[0] - a[0], c[1] - a[1]);
           m.quad('kerb', [[c[0], yc - KERB, c[1]], [a[0], ya - KERB, a[1]], [a[0], ya, a[1]], [c[0], yc, c[1]]], [0, 0, l, 0, l, KERB, 0, KERB], WHITE);
         });
+      }
+    }
+  }
+
+  /** Grass and grit creep over the edge of a road that has no kerb, so it is no ruled line */
+  private verges(m: Mesher) {
+    const { map, ground } = this;
+    const { terrain } = ground;
+    if (!terrain) return;
+    const { relief } = terrain;
+    const colors = relief.palette.map((c) => new THREE.Color(c));
+    const tint = new THREE.Color();
+    for (const s of map.surfaces) if (!s.under && ['asphalt', 'chippings', 'gravel', 'earth', 'park', 'walk'].includes(s.k)) for (const flat of s.p) {
+      const ring = pairs(flat);
+      let run = 0;
+      ring.forEach((a, i) => {
+        const c = ring[(i + 1) % ring.length];
+        const l = Math.hypot(c[0] - a[0], c[1] - a[1]);
+        if (l < 0.05) return;
+        const n = [(c[1] - a[1]) / l, -(c[0] - a[0]) / l];
+        const parts = Math.ceil(l / 1.6);
+        for (let k = 0; k < parts; k++, run += l / parts) {
+          const at = (t: number): Spot => [a[0] + ((c[0] - a[0]) * t) / parts, a[1] + ((c[1] - a[1]) * t) / parts];
+          const [p, q, mid] = [at(k), at(k + 1), at(k + 0.5)];
+          // Open country outside, the road inside
+          if (ground.kindAt(mid[0] + n[0] * 0.4, mid[1] + n[1] * 0.4) !== 7 || ground.kindAt(mid[0] - n[0] * 0.5, mid[1] - n[1] * 0.5) >= 7 || ground.decks?.covers(...mid)) continue;
+          const node = Math.round((mid[1] + n[1] * 1.5 - relief.z0) / relief.step) * relief.columns + Math.round((mid[0] + n[0] * 1.5 - relief.x0) / relief.step);
+          tint.copy(colors[relief.tints[node]] ?? WHITE);
+          const lift = (s.k === 'asphalt' || s.k === 'chippings' ? 0 : KERB) + 0.018;
+          const spot = (o: Spot, out: number): Point => { const [x, z] = [o[0] + n[0] * out, o[1] + n[1] * out]; return [x, terrain.at(x, z) + (out > 0 ? 0.03 : lift), z]; };
+          m.quad('verge', [spot(q, 0.12), spot(p, 0.12), spot(p, -0.55), spot(q, -0.55)], [(run + l / parts) / 4, 0, run / 4, 0, run / 4, 1, (run + l / parts) / 4, 1], tint);
+        }
+      });
+    }
+  }
+
+  /** Decks over a valley: what carries them, and the parapets */
+  private spans(m: Mesher, { all }: Decks) {
+    for (const laid of all) {
+      const { deck, half } = laid;
+      const stone = deck.arches > 0;
+      const mat: CityMaterial = stone ? 'rubble' : 'concrete';
+      const line = outline(laid, (x, z) => this.ground.terrain!.bare(x, z));
+      const at = (q: (typeof line)[number], o: number, y: number): Point => [q.at[0] + q.side[0] * o, y, q.at[1] + q.side[1] * o];
+      const high = stone && !deck.rail ? 0.95 : 0.28;
+      const rail = deck.rail ? new THREE.Color(deck.rail) : WHITE;
+      for (let i = 1; i < line.length; i++) {
+        const [a, b] = [line[i - 1], line[i]];
+        const [s, t] = [a.s, b.s];
+        for (const o of [-1, 1]) {
+          // Outer face from the arch up to the top of the parapet, its inner face and its top
+          const [l, r] = o > 0 ? [b, a] : [a, b];
+          const w = half * o;
+          const n = (half - 0.34) * o;
+          m.quad(mat, [at(l, w, l.low), at(r, w, r.low), at(r, w, r.top + high), at(l, w, l.top + high)], [l.s * -o, l.low, r.s * -o, r.low, r.s * -o, r.top + high, l.s * -o, l.top + high], WHITE);
+          if (t - s < 0.01) continue;
+          m.quad(mat, [at(r, n, r.top - 0.05), at(l, n, l.top - 0.05), at(l, n, l.top + high), at(r, n, r.top + high)], [r.s * o, 0, l.s * o, 0, l.s * o, high, r.s * o, high], WHITE);
+          m.quad(stone ? 'stone' : mat, [at(l, w, l.top + high), at(r, w, r.top + high), at(r, n, r.top + high), at(l, n, l.top + high)], [l.s, 0, r.s, 0, r.s, 0.34, l.s, 0.34], stone ? QUAY : WHITE);
+        }
+        m.quad(mat, [at(a, half, a.low), at(b, half, b.low), at(b, -half, b.low), at(a, -half, a.low)], [0, s + a.low, 0, t + b.low, half * 2, t + b.low, half * 2, s + a.low], WHITE, 0.75);
+      }
+      if (stone && !deck.rail) continue;
+      // Steel railing
+      for (const q of laid.spans) {
+        const heading = Math.atan2(q.dx, q.dz);
+        const n = Math.max(1, Math.round(q.length / 2));
+        const long = q.length / n;
+        for (let k = 0; k < n; k++) for (const o of [-1, 1]) {
+          const off = (half - 0.17) * o;
+          const spot = (u: number) => [q.x + q.dx * u - q.dz * off, q.h0 + ((q.h1 - q.h0) * u) / q.length + high, q.z + q.dz * u + q.dx * off];
+          const [p, e] = [spot(k * long), spot((k + 1) * long)];
+          m.box('steel', p[0], p[1], p[2], 0.06, 0.8, 0.06, heading, rail);
+          for (const y of [0.25, 0.5, 0.78]) m.box('steel', (p[0] + e[0]) / 2, (p[1] + e[1]) / 2 + y, (p[2] + e[2]) / 2, 0.045, 0.045, long + 0.02, heading, rail);
+        }
       }
     }
   }
@@ -1475,18 +1558,19 @@ export class City implements World {
     }
   }
 
-  private trees(leaves: THREE.Material) {
+  private trees(leaves: THREE.Material, bark: THREE.Material) {
     const { trees } = this.map;
     if (!trees.length) return;
     const random = randomFrom(3);
-    const bark = new THREE.MeshStandardMaterial({ color: 0x6d6152, roughness: 1 });
     const stem = lathe([[0.2, 0], [0.15, 0.4], [0.11, 1], [0.03, 1.5]], 8, true);
+    // Metres round the trunk and up it, for one of middling height
+    const around = stem.attributes.uv;
+    for (let i = 0; i < around.count; i++) around.setXY(i, around.getX(i) * 0.9, stem.attributes.position.getY(i) * 5);
     stem.computeBoundingBox();
     stem.computeBoundingSphere();
     const full = crown(64, 1);
     const many = trees.length > 600;
     const sparse = many ? crown(10, 2.15) : undefined;
-    this.extraMaterials.push(bark);
     this.extraGeometries.push(stem, full);
     if (sparse) this.extraGeometries.push(sparse);
 
@@ -1614,6 +1698,28 @@ export class City implements World {
     const lamp = lathe([[0.2, 0], [0.2, 0.25], [0.13, 0.35], [0.11, 0.9], [0.14, 0.95], [0.06, 1.05], [0.045, 3.2], [0.09, 3.25], [0.05, 3.3], [0.14, 3.42]], 8);
     const cap = lathe([[0.24, 3.95], [0.26, 3.98], [0.12, 4.12], [0.03, 4.25], [0, 4.32]], 6);
     place([[mergeGeometries([lamp, cap])!, iron, true], [lathe([[0.14, 3.42], [0.23, 3.95]], 6, true), lantern, false]], map.lamps, post(0.16, 3.6, BREAK.lamp), 900);
+
+    if (map.wires?.length) {
+      const pole = lathe([[0.15, -0.3], [0.09, 8.2], [0, 8.21]], 7);
+      const around = pole.attributes.uv;
+      for (let i = 0; i < around.count; i++) around.setY(i, around.getY(i) * 8);
+      place([[pole, materials('pole'), true]], map.wires.flatMap(pairs), post(0.14, 4, Infinity), 700);
+      const at: number[] = [];
+      const arms: [number, number][] = [[-0.28, 7.9], [0, 8.05], [0.28, 7.9], [0.12, 6.9]];
+      for (const p of map.wires.map(pairs)) for (let i = 1; i < p.length; i++) {
+        const [a, c] = [p[i - 1], p[i]];
+        const l = Math.hypot(c[0] - a[0], c[1] - a[1]) || 1;
+        const n = [-(c[1] - a[1]) / l, (c[0] - a[0]) / l];
+        const [ya, yc] = [ground.hump(...a), ground.hump(...c)];
+        for (const [o, y] of arms) for (let k = 0; k < 8; k++) for (const t of [k / 8, (k + 1) / 8]) {
+          at.push(a[0] + (c[0] - a[0]) * t + n[0] * o, ya + (yc - ya) * t + y - (l * l) / 700 * 4 * t * (1 - t) * 0.6, a[1] + (c[1] - a[1]) * t + n[1] * o);
+        }
+      }
+      const wires = new THREE.LineSegments(new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(at, 3)), new THREE.LineBasicMaterial({ color: 0x14161a, transparent: true, opacity: 0.55 }));
+      this.extraGeometries.push(wires.geometry);
+      this.extraMaterials.push(wires.material);
+      this.group.add(wires);
+    }
 
     // Merged vertex-colored bollard (1 draw call per chunk instead of 2)
     const post2 = colorGeo(lathe([[0.07, 0], [0.06, 0.1], [0.045, 0.14], [0.04, 0.92], [0.055, 0.94]], 8), 0x20302a);
@@ -1780,6 +1886,7 @@ export class City implements World {
       drift.y = (drift.y + dt * 0.02) % 1;
     }
     const px = carPos.x, pz = carPos.z;
+    this.ground.decks?.follow(px, carPos.y, pz);
     // Two metres change nothing
     if ((px - this.sorted.x) ** 2 + (pz - this.sorted.y) ** 2 > 4) this.updateLOD(px, pz);
 

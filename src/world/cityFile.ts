@@ -1,4 +1,4 @@
-import type { BackdropBox, Building, CityMap, Rings, Roof, SurfaceKind } from './cityGround';
+import type { BackdropBox, Building, CityMap, Finish, Rings, Roof, SurfaceKind } from './cityGround';
 import type { Relief } from './relief';
 
 /**
@@ -9,9 +9,10 @@ import type { Relief } from './relief';
 type Lines = { count: number[]; steps: number[] };
 type Table = number[][];
 
-const KINDS: SurfaceKind[] = ['asphalt', 'sett', 'kerb', 'grass', 'park', 'plaza', 'walk', 'lower', 'backdrop', 'base', 'fan', 'stream'];
+const KINDS: SurfaceKind[] = ['asphalt', 'sett', 'kerb', 'grass', 'park', 'plaza', 'walk', 'lower', 'backdrop', 'base', 'fan', 'stream', 'river', 'chippings', 'flags', 'cobble', 'gravel', 'earth'];
 const STYLES: Building['s'][] = ['haussmann', 'old', 'civic', 'gothic', 'village', 'shop', 'rubble', 'villa', 'shed', 'church', 'hall', 'wall'];
-const ROOFS: (Roof | undefined)[] = [undefined, 'canal', 'slate', 'metal', 'gravel'];
+const ROOFS: (Roof | undefined)[] = [undefined, 'canal', 'slate', 'metal', 'gravel', 'tile'];
+const FINISHES: (Finish | undefined)[] = [undefined, 'roughcast', 'limewash', 'worn', 'granite', 'ashlar', 'brick', 'planks'];
 const LARGEST = 9e6; // m2, for the memory the ground takes
 const cm = (v: number) => Math.round(v * 100);
 
@@ -286,8 +287,8 @@ export const wallThickness = (kind: number) => 1.6 / 1.4 ** (kind - 2);
 export function encode(map: CityMap) {
   const { name, credit, labels, level, bounds, start, bridges, surfaces, edges, buildings: b, streets } = map;
   return {
-    name, credit, labels, level, bounds, start, bridges,
-    surfaces: { kind: surfaces.map((s) => KINDS.indexOf(s.k)), rings: surfaces.map((s) => s.p.length), lines: lines(surfaces.flatMap((s) => s.p)) },
+    name, credit, labels, level, bounds, start, bridges, ...(map.decks?.length && { decks: map.decks }),
+    surfaces: { ...(surfaces.some((s) => s.under) && { under: surfaces.flatMap((s, i) => (s.under ? [i] : [])) }), kind: surfaces.map((s) => KINDS.indexOf(s.k)), rings: surfaces.map((s) => s.p.length), lines: lines(surfaces.flatMap((s) => s.p)) },
     edges: { bridge: edges.map((e) => e.bridge), lines: lines(edges.map((e) => e.pts)) },
     lowerEdges: lines(map.lowerEdges),
     buildings: {
@@ -298,6 +299,8 @@ export function encode(map: CityMap) {
       solid: b.map((q) => q.solid ?? 0),
       color: b.map((q) => q.c ?? 0),
       ...(b.some((q) => q.rm) && { roofing: b.map((q) => ROOFS.indexOf(q.rm)), roofColor: b.map((q) => q.rc ?? 0) }),
+      ...(b.some((q) => q.f) && { finish: b.map((q) => FINISHES.indexOf(q.f)) }),
+      ...(b.some((q) => q.sh !== undefined) && { paint: b.map((q) => q.sh ?? -1) }),
       tops: b.flatMap((q, i) => (q.t ? [[i, ...steps(q.t.flat())]] : [])),
       rings: b.map((q) => q.p.length),
       lines: lines(b.flatMap((q) => q.p)),
@@ -306,7 +309,7 @@ export function encode(map: CityMap) {
     },
     trees: table(map.trees), lamps: table(map.lamps), benches: table(map.benches), bollards: table(map.bollards),
     crossings: table(map.crossings), dashes: table(map.dashes), cars: table(map.cars), hoardings: table(map.hoardings),
-    fence: lines(map.fence), hedge: lines(map.hedge),
+    fence: lines(map.fence), hedge: lines(map.hedge), ...(map.wires?.length && { wires: lines(map.wires) }),
     streets: { names: streets.map((s) => s.n), lines: lines(streets.map((s) => s.p)) },
     relief: packRelief(map.relief), horizon: packRelief(map.horizon),
     ...(map.backdrop?.length ? { backdrop: packBackdrop(map.backdrop) } : {}),
@@ -324,21 +327,22 @@ export function decode(f: ReturnType<typeof encode>): CityMap {
   const roofs = decodeRoofs(b.roofs, walls, eaves);
   const tops = new Map(b.tops.map(([i, ...t]) => [i, groups(sums(t), walls[i].map((r) => r.length / 2))]));
   const surfaces = groups(unline(f.surfaces.lines), f.surfaces.rings);
+  const under = f.surfaces.under && new Set(f.surfaces.under);
   const edges = unline(f.edges.lines);
   const streets = unline(f.streets.lines);
   return {
-    name: f.name ?? '', credit: f.credit, labels: f.labels ?? [], level: f.level, bounds: f.bounds, start: f.start, bridges: f.bridges,
-    surfaces: surfaces.map((p, i) => ({ k: KINDS[f.surfaces.kind[i]], p })),
+    name: f.name ?? '', credit: f.credit, labels: f.labels ?? [], level: f.level, bounds: f.bounds, start: f.start, bridges: f.bridges, decks: f.decks || undefined,
+    surfaces: surfaces.map((p, i) => ({ k: KINDS[f.surfaces.kind[i]], p, ...(under?.has(i) && { under: 1 as const }) })),
     edges: edges.map((pts, i) => ({ bridge: f.edges.bridge[i], pts })),
     lowerEdges: unline(f.lowerEdges),
     buildings: walls.map((p, i) => ({
       s: STYLES[b.style[i]], y0: b.base[i] / 100, y1: eaves[i], p, t: tops.get(i), r: roofs[i],
       m: b.dormers[i], c: b.color[i] || undefined, solid: b.solid[i], w: sides[i],
-      rm: ROOFS[b.roofing?.[i] ?? 0], rc: b.roofColor?.[i] || undefined,
+      rm: ROOFS[b.roofing?.[i] ?? 0], rc: b.roofColor?.[i] || undefined, f: FINISHES[b.finish?.[i] ?? 0], sh: (b.paint?.[i] ?? -1) < 0 ? undefined : b.paint![i],
     })),
     trees: rows(f.trees), lamps: rows(f.lamps), benches: rows(f.benches), bollards: rows(f.bollards),
     crossings: rows(f.crossings), dashes: rows(f.dashes), cars: rows(f.cars), hoardings: rows(f.hoardings),
-    fence: unline(f.fence), hedge: unline(f.hedge),
+    fence: unline(f.fence), hedge: unline(f.hedge), wires: f.wires && unline(f.wires),
     streets: streets.map((p, i) => ({ n: f.streets.names[i], p })),
     relief: unpackRelief(f.relief), horizon: unpackRelief(f.horizon),
     ...(f.backdrop ? { backdrop: unpackBackdrop(f.backdrop) } : {}),

@@ -1,9 +1,12 @@
+import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import { ALPINE_A110 } from '../src/physics/carSpec';
 import { ObstacleSet } from '../src/physics/obstacles';
 import { Vehicle } from '../src/physics/vehicle';
+import { Mesher } from '../src/world/city';
 import { encode, readCity } from '../src/world/cityFile';
 import { CityGround, cityWalls } from '../src/world/cityGround';
+import { Decks, tighten } from '../src/world/decks';
 import { type Relief, type Spot, Terrain } from '../src/world/relief';
 
 const relief = (height: (x: number, z: number) => number, columns = 41, step = 2): Relief => ({
@@ -87,5 +90,83 @@ describe('hills', () => {
     again.relief!.heights.forEach((h, i) => expect(Math.abs(h - map.relief!.heights[i])).toBeLessThan(0.006));
     expect(again.relief!.tints).toEqual(map.relief!.tints);
     expect(again.buildings[0].s).toBe('village');
+  });
+});
+
+describe('joints between coarse and fine ground', () => {
+  it('leave no gap: every edge is shared by two triangles, or lies on the rim', () => {
+    const terrain = new Terrain(relief((x, z) => (x < 4 ? 0.02 * Math.sin(z) : bumpy(x, z))));
+    const edges = new Map<string, number>();
+    let area2 = 0;
+    terrain.forEachTriangle((a, b, c, d, e, f) => {
+      area2 += (e - a) * (d - b) - (c - a) * (f - b);
+      for (const [p, q, r, s] of [[a, b, c, d], [c, d, e, f], [e, f, a, b]]) {
+        const key = p < r || (p === r && q < s) ? `${p},${q},${r},${s}` : `${r},${s},${p},${q}`;
+        edges.set(key, (edges.get(key) ?? 0) + 1);
+      }
+    });
+    expect(area2).toBe(2 * 40 * 40);
+    const loose = [...edges].filter(([key, n]) => { const [p, q, r, s] = key.split(',').map(Number); return n !== 2 && !((p === r && (p === 0 || p === 40)) || (q === s && (q === 0 || q === 40))); });
+    expect(loose).toEqual([]);
+  });
+});
+
+describe('bridges over a valley', () => {
+  const valley = (z: number) => (Math.abs(z) < 12 ? -6 : Math.abs(z) < 18 ? -6 + Math.abs(z) - 12 : 0);
+  const s = Array.from({ length: 57 }, (_, i) => i - 28);
+
+  it('run level from bank to bank, and only where there is a gap', () => {
+    const deck = tighten(s, s.map(valley))!;
+    for (const h of deck.h) expect(h).toBeCloseTo(0, 6);
+    expect(deck.gap[0]).toBeGreaterThan(-19.1);
+    expect(deck.gap[1]).toBeLessThan(19.1);
+    expect(tighten(s, s.map((v) => v * 0.1))).toBeNull();
+  });
+
+  it('carry whoever is on them and let others pass beneath, packed or not', async () => {
+    const plain = await town((_, z) => valley(z));
+    const map = { ...plain, buildings: [], decks: [{ p: [0, -22, 0, 22], h: [0, 0], w: 8, arches: 0, gap: [4, 40] as [number, number] }] };
+    const again = await readCity(new File([JSON.stringify(encode(map))], 'bridge.json'));
+    expect(again.decks).toEqual(map.decks);
+    const ground = new CityGround(again);
+    ground.decks!.follow(0, 1, 0);
+    expect(ground.sample(0, 0).height).toBeCloseTo(0, 1);
+    ground.decks!.follow(0, -5, 0);
+    expect(ground.sample(0, 0).height).toBeCloseTo(-6, 1);
+    expect(new Decks(map.decks).covers(9, 0)).toBe(false);
+  });
+
+  it('keep a car on the deck from one bank to the other', async () => {
+    const plain = await town((_, z) => valley(z));
+    const map = { ...plain, buildings: [], decks: [{ p: [0, -22, 0, 22], h: [0, 0], w: 8, arches: 0, gap: [4, 40] as [number, number] }] };
+    const ground = new CityGround(map);
+    const car = new Vehicle(ALPINE_A110, ground);
+    car.reset(0, -28, 0);
+    car.velocity.set(0, 0, 18);
+    let low = Infinity;
+    for (let i = 0; i < 170; i++) {
+      ground.decks!.follow(car.position.x, car.position.y, car.position.z);
+      car.update({ ...idle, brake: 0, handbrake: 0 }, 1 / 60);
+      low = Math.min(low, car.position.y);
+    }
+    expect(car.position.z).toBeGreaterThan(5);
+    expect(low).toBeGreaterThan(0.1);
+  });
+});
+
+describe('walls', () => {
+  it.each([
+    ['a gable, pointed on the left', [[0, 0, 0], [4, 0, 0], [4, 2, 0], [0, 0, 0]]],
+    ['a gable, pointed on the right', [[0, 0, 0], [4, 0, 0], [4, 0, 0], [0, 2, 0]]],
+    ['a plain front', [[0, 0, 0], [4, 0, 0], [4, 2, 0], [0, 2, 0]]],
+  ] as [string, [number, number, number][]][])('face outwards: %s', (_, corners) => {
+    const m = new Mesher();
+    m.quad('render', corners, [0, 0, 1, 0, 1, 1, 0, 1], new THREE.Color(1, 1, 1));
+    const group = new THREE.Group();
+    m.build((() => new THREE.MeshStandardMaterial()) as never, group, [-10, -10, 10, 10], []);
+    const normals: number[][] = [];
+    group.traverse((o) => { const n = (o as THREE.Mesh).geometry?.attributes.normal; if (n) for (let i = 0; i < n.count; i++) normals.push([n.getX(i), n.getY(i), n.getZ(i)]); });
+    expect(normals.length).toBeGreaterThan(2);
+    for (const n of normals) expect(n[2]).toBeCloseTo(1, 1);
   });
 });

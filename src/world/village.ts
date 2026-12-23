@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { Mesher, Point } from './city';
 import { randomFrom } from './city';
-import { type Building, type CityGround, pairs, type Roof, type VillageStyle } from './cityGround';
+import { type Building, type CityGround, type Finish, pairs, type Roof, type VillageStyle } from './cityGround';
 import type { CityMaterial } from './cityMaterials';
 import { PAINTS } from './painter';
 import { V } from './villageMaterials';
@@ -11,18 +11,22 @@ const STYLES = new Set<string>(['village', 'shop', 'rubble', 'villa', 'shed', 'c
 export const isVillage = (b: Building): b is VillageBuilding => STYLES.has(b.s);
 
 const RENDERS = ['#efe4cc', '#e6d3ae', '#dcc096', '#e8c9ad', '#d9a585', '#f1ece0', '#cfc3ae', '#e2b98f', '#c9ad8a', '#eadbc0'];
-const COVER: Record<Roof, CityMaterial> = { canal: 'canal', slate: 'slate', metal: 'zinc', gravel: 'render' };
+const COVER: Record<Roof, CityMaterial> = { canal: 'canal', slate: 'slate', metal: 'zinc', gravel: 'render', tile: 'tile' };
+/** The same wall in another finish */
+const dressed = (mat: CityMaterial, f?: Finish) => (f ? (`${mat}:${f}` as CityMaterial) : mat);
 const WHITE = new THREE.Color(1, 1, 1);
 const CLAY = new THREE.Color(0xb5694a);
 const STONE = new THREE.Color(0xd8ccb4);
+const IRON_FOOT = new THREE.Color(0x8f9490);
 
 /** A house on a slope: its doors follow the street, its windows line up under the eaves. */
 export function addVillageBuilding(m: Mesher, b: VillageBuilding, ground: CityGround) {
   const random = randomFrom(b.p[0][0] * 3.1 + b.p[0][1]);
   const tint = new THREE.Color(b.c ?? (b.s === 'rubble' || b.s === 'church' || b.s === 'wall' || b.s === 'hall' ? '#ffffff' : RENDERS[Math.floor(random() * RENDERS.length)]));
   const roofColor = b.rc ? new THREE.Color(b.rc) : WHITE;
-  const paint = Math.floor(random() * PAINTS.length);
-  const bare: CityMaterial = b.s === 'rubble' || b.s === 'church' || b.s === 'wall' ? 'rubble' : b.s === 'shed' ? 'shed' : b.s === 'hall' ? 'stone' : 'render';
+  const some = Math.floor(random() * PAINTS.length);
+  const paint = b.sh ?? some;
+  const bare: CityMaterial = b.s === 'rubble' || b.s === 'church' || b.s === 'wall' ? 'rubble' : b.s === 'shed' ? 'shed' : b.s === 'hall' ? 'stone' : dressed('render', b.f);
   const stone = b.s === 'rubble';
   const raised = b.y0 > ground.hump(b.p[0][0], b.p[0][1]) + 2;
 
@@ -64,7 +68,7 @@ export function addVillageBuilding(m: Mesher, b: VillageBuilding, ground: CityGr
       const eaves = Math.min(ta, tc, b.y1);
       const [ga, gc] = [floor(1), floor(0)];
       if (b.s === 'wall') {
-        strip('rubble', 0, 1, b.y0, null, metres, 0.8);
+        strip(b.f ? dressed('render', b.f) : 'rubble', 0, 1, b.y0, null, metres, 0.8);
         return;
       }
       if (b.s === 'church') {
@@ -106,9 +110,9 @@ export function addVillageBuilding(m: Mesher, b: VillageBuilding, ground: CityGr
         const floors = Math.max(1, Math.round((upper - loft) / usual));
         const F = Math.min(Math.max((upper - loft) / floors, usual * 0.88), usual * 1.2);
         const lines = eaves - loft;
-        const kind: CityMaterial = hall ? 'hall-upper' : b.s === 'villa' ? 'villa' : stone ? 'rubble-upper' : 'village-upper';
+        const kind: CityMaterial = hall ? 'hall-upper' : b.s === 'villa' ? dressed('villa', b.f) : stone ? 'rubble-upper' : dressed('village-upper', b.f);
         const rows = hall || b.s === 'villa' ? 2 : N;
-        if (loft) strip(stone ? 'rubble-attic' : 'village-attic', 0, 1, lines, eaves, (s, y) => [u(s), (y - lines) / loft]);
+        if (loft) strip(stone ? 'rubble-attic' : dressed('village-attic', b.f), 0, 1, lines, eaves, (s, y) => [u(s), (y - lines) / loft]);
         // Long fronts step down with the street, a whole number of bays at a time
         const pieces = Math.min(bays, Math.max(1, Math.ceil(Math.abs(ga - gc) / 0.8)));
         for (let q = 0; q < pieces; q++) {
@@ -120,13 +124,20 @@ export function addVillageBuilding(m: Mesher, b: VillageBuilding, ground: CityGr
           strip(kind, s0, s1, line, lines, (s, y) => [u(s), (from + (y - lines) / F) / rows]);
           const head = Math.min(clear, line);
           if (street && head - door > 2) {
-            const mat: CityMaterial = hall ? 'hall-ground' : b.s === 'shop' && k === 0 ? 'village-shops' : stone ? 'rubble-ground' : 'village-ground';
+            const mat: CityMaterial = hall ? 'hall-ground' : b.s === 'shop' && k === 0 ? 'village-shops' : stone ? 'rubble-ground' : dressed('village-ground', b.f);
             strip(mat, s0, s1, door, head, (s, y) => [u(s), 0.004 + ((y - door) / G) * 0.99], 0.85);
             strip(bare, s0, s1, head, line, metres);
             strip(bare, s0, s1, b.y0, door, metres, 0.8);
           } else strip(bare, s0, s1, b.y0, line, metres, 0.8);
         }
         if (ta > eaves + 0.01 || tc > eaves + 0.01) strip(bare, 0, 1, eaves, null, metres);
+        if (street && k === 0 && len > 4 && b.rm !== 'gravel') {
+          // Zinc downpipe at one end of the front, with a cast-iron foot
+          const [px, , pz] = at(0.16 / len, 0);
+          const [foot, heading] = [ground.hump(px, pz), Math.atan2(out[0], out[1])];
+          m.box('zinc', px + out[0] * 0.07, foot + 1.6, pz + out[1] * 0.07, 0.075, eaves - foot - 1.6, 0.075, heading, WHITE);
+          m.box('steel', px + out[0] * 0.07, foot - 0.1, pz + out[1] * 0.07, 0.085, 1.7, 0.085, heading, IRON_FOOT);
+        }
       }
 
       if (shared(i) || b.s === 'shed' || len < 0.8 || !b.rm || b.rm === 'gravel') return;
@@ -175,7 +186,7 @@ export function addVillageBuilding(m: Mesher, b: VillageBuilding, ground: CityGr
     for (let q = 0; q < pots; q++) {
       const t = 0.25 + random() * 0.4 - q * 0.15;
       const [x, z] = [ridge[0] + (cx - ridge[0]) * t, ridge[2] + (cz - ridge[2]) * t];
-      m.box(stone ? 'rubble' : 'render', x, b.y1 - 0.3, z, 0.55, ridge[1] - b.y1 + 1.1, 0.75, random() * 0.2, tint);
+      m.box(stone ? 'rubble' : dressed('render', b.f), x, b.y1 - 0.3, z, 0.55, ridge[1] - b.y1 + 1.1, 0.75, random() * 0.2, tint);
       m.box('stone', x, ridge[1] + 0.8, z, 0.3, 0.45, 0.3, 0, CLAY);
     }
   }

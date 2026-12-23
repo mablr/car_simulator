@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { photo, type PhotoOptions } from '../render/photo';
 import { enhanceWaterMaterial, translucent } from '../render/shaders';
 import { drawn } from '../render/texture';
+import type { Finish } from './cityGround';
 import { noiseTexture } from './kit';
 import { ashlar, GLASS, IRON, Painter, pick, sash } from './painter';
 import { villageMaterials } from './villageMaterials';
@@ -319,21 +320,21 @@ function slabs(w: number, h: number, tone: number, warm: number) {
 /** A clump of twigs. Leaves further back are darker, which gives the crown its depth. */
 function leaves() {
   const map = drawn(512, 512, (ctx) => {
-    const twigs = Array.from({ length: 26 }, () => {
+    const twigs = Array.from({ length: 62 }, () => {
       const a = Math.random() * 6.3;
-      const r = Math.sqrt(Math.random()) * 150;
+      const r = Math.sqrt(Math.random()) * 185;
       return [256 + Math.cos(a) * r, 256 + Math.sin(a) * r, Math.random() * 6.3];
     });
     for (let layer = 0; layer < 3; layer++) {
       for (const [x, y, lean] of twigs) {
         for (let k = 0; k < 11; k++) {
           const a = lean + layer * 2.1 + (Math.random() - 0.5) * 2.6;
-          const out = 12 + k * 6.5;
+          const out = 7 + k * 4;
           const v = 0.42 + layer * 0.24 + Math.random() * 0.22;
           ctx.save();
           ctx.translate(x + Math.cos(a) * out, y + Math.sin(a) * out);
           ctx.rotate(a + (Math.random() - 0.5) * 1.6);
-          ctx.scale(1 + Math.random() * 0.35, 0.8 + Math.random() * 0.5);
+          ctx.scale(0.55 + Math.random() * 0.2, 0.45 + Math.random() * 0.25);
           ctx.fillStyle = `rgb(${96 * v + Math.random() * 14} ${128 * v + 6} ${46 * v})`;
           ctx.beginPath();
           ctx.moveTo(-15, 0);
@@ -352,6 +353,34 @@ function leaves() {
     }
   }, 4);
   return translucent(new THREE.MeshStandardMaterial({ map, alphaTest: 0.42, roughness: 0.78 }));
+}
+
+/** The ragged edge of a road without a kerb: tufts and grit, denser away from the tarmac. u runs along it, v towards the road. */
+function verge() {
+  const map = drawn(1024, 128, (ctx) => {
+    ctx.lineCap = 'round';
+    const wrapped = (x: number, draw: (x: number) => void) => { draw(x); if (x < 40) draw(x + 1024); if (x > 984) draw(x - 1024); };
+    // How far the grass reaches, never the same for long
+    const reach = (x: number) => 0.42 + 0.16 * Math.sin((x / 1024) * 2 * Math.PI * 3) + 0.13 * Math.sin((x / 1024) * 2 * Math.PI * 7 + 1) + 0.08 * Math.sin((x / 1024) * 2 * Math.PI * 17 + 2);
+    for (let i = 0; i < 2600; i++) {
+      const [x, t] = [Math.random() * 1024, Math.random()];
+      const v = 120 + Math.random() * 90;
+      ctx.fillStyle = `rgb(${v} ${v * 0.93} ${v * 0.8} / ${0.75 * (1 - t)})`;
+      wrapped(x, (at) => { ctx.beginPath(); ctx.arc(at, 128 - t * (reach(x) + 0.3) * 128, 0.6 + Math.random() * 1.6, 0, 7); ctx.fill(); });
+    }
+    for (let i = 0; i < 9000; i++) {
+      const x = Math.random() * 1024;
+      const y = 128 - Math.random() ** 1.3 * reach(x) * 118;
+      const v = 150 + Math.random() * 100;
+      const [lean, tall] = [(Math.random() - 0.5) * 12, 4 + Math.random() * 11];
+      ctx.strokeStyle = `rgb(${v} ${v} ${v * 0.93})`;
+      ctx.lineWidth = 0.8 + Math.random() * 1.3;
+      wrapped(x, (at) => { ctx.beginPath(); ctx.moveTo(at, y); ctx.lineTo(at + lean, y - tall); ctx.stroke(); });
+    }
+  }, 8);
+  map.wrapS = THREE.RepeatWrapping;
+  map.userData.tile = [4, 0.67];
+  return new THREE.MeshStandardMaterial({ map, transparent: true, depthWrite: false, roughness: 1, vertexColors: true, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2 });
 }
 
 /** Balcony railing with see-through gaps; u and v in metres */
@@ -435,6 +464,7 @@ export function cityMaterials() {
   const cobbles = () => photo(tinted(scaled(setts(), 2.4), 0xb8b4ae), 'setts', { replace: true, ground: true });
   const floor: PhotoOptions = { replace: true, loose: true, ground: true };
   const front = (h: number): PhotoOptions => ({ bay: [BAY, h], colour: 0.7, relief: 0.7 });
+  const { dressed, ...village } = villageMaterials();
   const make = {
     'haussmann-upper': () => photo(upper('haussmann'), 'stone', front(FLOOR)),
     'old-upper': () => photo(upper('old'), 'plaster', front(FLOOR)),
@@ -453,8 +483,17 @@ export function cityMaterials() {
     asphalt: () => photo(ground([74, 73, 73], 20, 0.8, 5), 'asphalt', { ...floor, road: true }),
     sett: cobbles,
     kerb: () => photo(ground([150, 146, 138], 26, 1, 3), 'concrete', floor),
+    concrete: () => photo(ground([164, 161, 153], 22, 2.5, 4), 'concrete', { replace: true, loose: true }),
+    steel: () => new THREE.MeshStandardMaterial({ color: 0x8d9496, roughness: 0.45, metalness: 0.7, vertexColors: true }),
     walk: () => photo(ground([106, 103, 98], 18, 0.5, 6), 'asphalt', { ...floor, colour: 0.75, relief: 0.6 }),
     plaza: () => photo(scaled(slabs(1.1, 0.7, 150, 8), 4.4, 2.8), 'concrete', { loose: true, ground: true }),
+    river: () => enhanceWaterMaterial(new THREE.MeshStandardMaterial({ color: 0x4a4a38, roughness: 0.2, envMapIntensity: 0.7 }), undefined, undefined, { shallowColor: 0x4d4c36, deepColor: 0x2f3629, waveStrength: 0.45, sparkleIntensity: 0.35 }),
+    chippings: () => photo(ground([112, 109, 104], 30, 1.4, 5), 'chippings', { ...floor, road: true, colour: 0.7 }),
+    flags: () => photo(ground([158, 149, 132], 18, 1.6, 5), 'flags', { replace: true, ground: true, relief: 0.45 }),
+    cobble: () => photo(ground([128, 122, 112], 18, 1.4, 5), 'cobble', { replace: true, ground: true, relief: 0.8 }),
+    gravel: () => photo(ground([172, 162, 142], 26, 2, 6), 'gravel', floor),
+    earth: () => photo(ground([140, 118, 88], 26, 2.5, 7), 'earth', floor),
+    verge: () => verge(),
     park: () => photo(ground([196, 180, 146], 26, 2.5, 9), 'sand', floor),
     grass: () => photo(ground([88, 112, 54], 40, 3, 12), 'grass', floor),
     lower: cobbles,
@@ -462,13 +501,15 @@ export function cityMaterials() {
     base: () => new THREE.MeshStandardMaterial({ color: 0x6b6862, roughness: 1 }),
     leaves: () => leaves(),
     water: () => enhanceWaterMaterial(new THREE.MeshStandardMaterial({ color: 0x3f4a37, roughness: 0.12, metalness: 0, normalMap: ripples(), normalScale: new THREE.Vector2(0.35, 0.35), envMapIntensity: 1.6 })),
+    bark: () => photo(ground([112, 99, 82], 30, 2, 1.4), 'bark', { replace: true, relief: 1.4 }),
+    pole: () => photo(ground([128, 112, 92], 26, 1.5, 1), 'planks', { replace: true }),
     paint: () => new THREE.MeshStandardMaterial(PAINT),
     hedge: () => photo(ground([70, 92, 48], 60, 2, 3), 'grass', { replace: true, loose: true, relief: 1.6 }),
-    ...villageMaterials(),
+    ...village,
   };
-  const made: { [K in keyof typeof make]?: THREE.MeshStandardMaterial } = {};
+  const made: Record<string, THREE.MeshStandardMaterial> = {};
   /** Drawn when first asked for: no map needs them all */
-  const get = ((name: keyof typeof make) => (made[name] ??= make[name]())) as ((name: keyof typeof make) => THREE.MeshStandardMaterial) & { dispose(): void };
+  const get = ((name: string) => (made[name] ??= name.includes(':') ? dressed(name) : make[name as keyof typeof make]())) as ((name: keyof typeof make | `${keyof typeof make}:${Finish}`) => THREE.MeshStandardMaterial) & { dispose(): void };
   get.dispose = () => {
     const textures = new Set<THREE.Texture>();
     for (const mat of Object.values(made)) {

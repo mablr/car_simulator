@@ -1,6 +1,7 @@
 import * as THREE from 'three';
-import { photo, type PhotoOptions } from '../render/photo';
+import { type Photo, photo, type PhotoOptions } from '../render/photo';
 import { enhanceTerrainMaterial, enhanceWaterMaterial } from '../render/shaders';
+import type { Finish } from './cityGround';
 import { noiseTexture } from './kit';
 import { ashlar, GLASS, IRON, Painter, pick, sash } from './painter';
 
@@ -22,8 +23,8 @@ function render(p: Painter) {
 }
 
 /** Field stones of all sizes in lime mortar */
-function rubble(p: Painter, tone = 0) {
-  p.part = 0;
+function rubble(p: Painter, tone = 0, part: 0 | 1 = 1) {
+  p.part = part;
   p.rect(0, 0, p.width, p.height, '#c2b08f', 0.97, 0.45);
   for (let y = 0; y < p.height - 0.02; ) {
     const h = Math.min(0.13 + Math.random() * 0.13, p.height - y);
@@ -192,7 +193,7 @@ function shed() {
 function church() {
   const { width, height } = V.church;
   const p = new Painter(width, height, 130);
-  rubble(p, -6);
+  rubble(p, -6, 0);
   const cx = width / 2;
   const cut = (x: number, y: number, w: number, h: number) => {
     for (let v = 0; v < h; v += 0.42) p.rect(x - (Math.round(v / 0.42) % 2) * 0.16, y + v, w + (Math.round(v / 0.42) % 2) * 0.32, 0.4, `rgb(${198 + Math.random() * 18} ${184 + Math.random() * 12} ${158 + Math.random() * 10})`, 0.92, 0.9);
@@ -259,6 +260,30 @@ function canal() {
   return p.material({}, 3);
 }
 
+/** Interlocking clay tiles, as made since 1850 */
+function tile() {
+  const p = new Painter(2, 2, 256);
+  p.rect(0, 0, 2, 2, '#6d5a50', 0.95, 0.1);
+  for (let k = 0; k < 6; k++) for (let i = 0; i < 9; i++) {
+    const [x, y, v] = [(i * 2) / 9, k / 3, 200 + Math.random() * 46];
+    p.rect(x + 0.006, y + 0.012, 0.21, 0.32, `rgb(${v} ${v * 0.94} ${v * 0.9})`, 0.92, 0.55);
+    for (const u of [0.03, 0.12]) p.rect(x + u, y + 0.03, 0.05, 0.3, `rgb(${v * 1.03} ${v * 0.97} ${v * 0.93})`, 0.92, 0.95);
+  }
+  p.grain(22);
+  return p.material({}, 3);
+}
+
+/** What a wall can be made of, besides smooth render */
+const FINISH: Record<Finish, [Photo, PhotoOptions]> = {
+  roughcast: ['roughcast', { loose: true, colour: 0.45, relief: 0.9 }],
+  limewash: ['limewash', { loose: true, colour: 0.7, relief: 0.6 }],
+  worn: ['worn', { loose: true, colour: 0.7, relief: 0.8 }],
+  granite: ['granite', {}],
+  ashlar: ['ashlar', {}],
+  brick: ['brick', {}],
+  planks: ['planks', {}],
+};
+
 /** Setts laid in overlapping fans */
 function fan() {
   const p = new Painter(3, 3, 230);
@@ -299,27 +324,49 @@ export function villageMaterials() {
     if (m.map) m.map.userData.tile = [size, size];
     return m;
   };
-  const front = (h: number, w = B): PhotoOptions => ({ bay: [w, h], relief: 0.8 });
-  const worn = (h: number): PhotoOptions => ({ bay: [B, h], colour: 0.6, relief: 0.6 });
+  const front = (h: number): PhotoOptions => ({ bay: [B, h], relief: 0.8 });
+  const stones = (h: number): PhotoOptions => ({ bay: [B, h], wall: true, replace: true });
+  // Drawn once each; every finish is another look at the same drawing
+  const drawings = {
+    'village-upper': { draw: () => upper(render), bay: [B, F] },
+    'village-attic': { draw: () => attic(render), bay: [B, V.attic] },
+    'village-ground': { draw: () => ground(render), bay: [B, G] },
+    villa: { draw: villa, bay: [3.2, F] },
+    render: { draw: () => per(plain(4, render), 4), bay: undefined },
+  } satisfies Record<string, { draw: () => THREE.MeshStandardMaterial; bay?: [number, number] }>;
+  const drawn = new Map<string, THREE.MeshStandardMaterial>();
+  const dressed = (name: string) => {
+    const [what, finish] = name.split(':') as [keyof typeof drawings, Finish | undefined];
+    let base = drawn.get(what);
+    if (!base) drawn.set(what, (base = drawings[what].draw()));
+    const mat = base.clone();
+    mat.onBeforeCompile = base.onBeforeCompile;
+    const bay = drawings[what].bay as [number, number] | undefined;
+    if (!finish) return photo(mat, 'plaster', bay ? { bay, relief: 0.8 } : {});
+    const [shot, options] = FINISH[finish];
+    return photo(mat, shot, { bay, wall: true, ...options });
+  };
   return {
-    'village-upper': () => photo(upper(render), 'plaster', front(F)),
-    'village-attic': () => photo(attic(render), 'plaster', front(V.attic)),
-    'village-ground': () => photo(ground(render), 'plaster', front(G)),
+    dressed,
+    'village-upper': () => dressed('village-upper'),
+    'village-attic': () => dressed('village-attic'),
+    'village-ground': () => dressed('village-ground'),
     'village-shops': () => photo(shops(), 'plaster', front(G + 0.3)),
-    'rubble-upper': () => photo(upper(rubble), 'stone', worn(F)),
-    'rubble-attic': () => photo(attic(rubble), 'stone', worn(V.attic)),
-    'rubble-ground': () => photo(ground(rubble), 'stone', worn(G)),
-    villa: () => photo(villa(), 'plaster', front(F, 3.2)),
-    render: () => photo(per(plain(4, render), 4), 'plaster'),
-    rubble: () => photo(per(plain(4, rubble), 4), 'rubble', { replace: true }),
-    shed: () => per(shed(), 4),
+    'rubble-upper': () => photo(upper(rubble), 'granite', stones(F)),
+    'rubble-attic': () => photo(attic(rubble), 'granite', stones(V.attic)),
+    'rubble-ground': () => photo(ground(rubble), 'granite', stones(G)),
+    villa: () => dressed('villa'),
+    render: () => dressed('render'),
+    rubble: () => photo(per(plain(4, (p) => rubble(p, 0, 0)), 4), 'granite', { replace: true }),
+    shed: () => photo(per(shed(), 4), 'metal', { replace: true, colour: 0.6, relief: 0.25 }),
     church: () => photo(church(), 'stone'),
     'hall-upper': () => photo(hall(false), 'stone', { bay: [V.hall.bay, V.hall.floor], colour: 0.7 }),
     'hall-ground': () => photo(hall(true), 'stone', { bay: [V.hall.bay, V.hall.floor], colour: 0.7 }),
-    canal: () => photo(per(canal(), 1.6), 'clay', { replace: true }),
+    canal: () => photo(per(canal(), 1.6), 'tiles', { replace: true, colour: 0.8 }),
+    tile: () => photo(per(tile(), 2), 'flat-tile', { replace: true }),
     fan: () => photo(per(fan(), 3), 'concrete', { ground: true }),
     wood: () => new THREE.MeshStandardMaterial({ color: 0x5a4231, roughness: 0.9 }),
-    field: () => enhanceTerrainMaterial(new THREE.MeshStandardMaterial({ map: noiseTexture([232, 234, 226], 46, 1, 1 / 7), roughness: 1, vertexColors: true, polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 12 })),
+    field: () => photo(enhanceTerrainMaterial(new THREE.MeshStandardMaterial({ map: noiseTexture([232, 234, 226], 46, 1, 1 / 7), roughness: 1, vertexColors: true, polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 12 })), 'meadow', { loose: true, ground: true, colour: 0.55, shade: 'litter' }),
     stream: () => enhanceWaterMaterial(new THREE.MeshStandardMaterial({ color: 0x3a4436, roughness: 0.15, envMapIntensity: 1.3 })),
   };
 }
