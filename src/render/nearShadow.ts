@@ -46,10 +46,16 @@ export class NearShadow {
   readonly light = new THREE.DirectionalLight(0x000000, 0);
   private readonly turn = new THREE.Quaternion();
   private readonly back = new THREE.Quaternion();
+  private readonly nextAt = new THREE.Vector3();
+  private readonly prevAt = new THREE.Vector3(NaN, NaN, NaN);
   private readonly texel: number;
+  private readonly reachDist: number;
 
-  constructor(sun: THREE.DirectionalLight, private readonly direction: THREE.Vector3, private readonly distance: number, size: number) {
+  constructor(sun: THREE.DirectionalLight, private readonly direction: THREE.Vector3, distance: number, size: number) {
     this.texel = (2 * REACH) / size;
+    // Keep the near shadow camera close along the sun ray (<= 110 m sunward = 70 m+ vertical clearance)
+    // so far drops from 480 m -> 150 m: 3x tighter frustum culling & 3x higher depth precision!
+    this.reachDist = Math.min(distance, 110);
     const { shadow } = this.light;
     this.light.castShadow = true;
     shadow.mapSize.setScalar(size);
@@ -61,20 +67,27 @@ export class NearShadow {
     c.left = c.bottom = -REACH;
     c.right = c.top = REACH;
     c.near = 1;
-    c.far = distance * 2;
+    c.far = Math.min(distance * 2, this.reachDist + 40);
     c.updateProjectionMatrix();
     this.turn.setFromRotationMatrix(new THREE.Matrix4().lookAt(direction, new THREE.Vector3(), new THREE.Vector3(0, 1, 0)));
     this.back.copy(this.turn).invert();
   }
 
-  /** Around the car and a little ahead of it, moving in whole dots so edges do not crawl */
-  update(car: THREE.Vector3, ahead?: THREE.Vector3) {
-    const at = this.light.target.position.copy(car);
+  /**
+   * Around the car and a little ahead of it, moving in whole dots so edges do not crawl.
+   * @returns true if the texel-snapped target position changed (zero allocations).
+   */
+  update(car: THREE.Vector3, ahead?: THREE.Vector3): boolean {
+    const at = this.nextAt.copy(car);
     if (ahead) at.addScaledVector(ahead, REACH * 0.45);
     at.applyQuaternion(this.back);
     at.x = Math.round(at.x / this.texel) * this.texel;
     at.y = Math.round(at.y / this.texel) * this.texel;
     at.applyQuaternion(this.turn);
-    this.light.position.copy(at).addScaledVector(this.direction, this.distance);
+    if (at.distanceToSquared(this.prevAt) <= 1e-8) return false;
+    this.prevAt.copy(at);
+    this.light.target.position.copy(at);
+    this.light.position.copy(at).addScaledVector(this.direction, this.reachDist);
+    return true;
   }
 }

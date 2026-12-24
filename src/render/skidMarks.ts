@@ -86,7 +86,16 @@ export class SkidMarks {
     geo.setAttribute('normal', new THREE.InterleavedBufferAttribute(this.buffer, 3, 3));
     geo.setAttribute('mark', new THREE.InterleavedBufferAttribute(this.buffer, 4, 6));
     const index = new Uint32Array(max * 6);
-    for (let i = 0; i < max; i++) index.set([0, 1, 2, 1, 3, 2].map((k) => i * 4 + k), i * 6);
+    for (let i = 0; i < max; i++) {
+      const v = i * 4;
+      const o = i * 6;
+      index[o] = v;
+      index[o + 1] = v + 1;
+      index[o + 2] = v + 2;
+      index[o + 3] = v + 1;
+      index[o + 4] = v + 3;
+      index[o + 5] = v + 2;
+    }
     geo.setIndex(new THREE.BufferAttribute(index, 1));
     geo.setDrawRange(0, 0);
     const material = new THREE.MeshStandardMaterial({
@@ -128,26 +137,51 @@ ${shader.fragmentShader}`
   }
 
   private corner(k: number, at: THREE.Vector3, side: THREE.Vector3, s: number, n: THREE.Vector3, along: number, strength: number, kind: number) {
-    this.data.set([
-      at.x + side.x * s + n.x * 0.006, at.y + side.y * s + n.y * 0.006, at.z + side.z * s + n.z * 0.006,
-      n.x, n.y, n.z, s, along, strength, kind,
-    ], (this.next * 4 + k) * FLOATS);
+    const d = this.data;
+    const o = (this.next * 4 + k) * FLOATS;
+    d[o] = at.x + side.x * s + n.x * 0.006;
+    d[o + 1] = at.y + side.y * s + n.y * 0.006;
+    d[o + 2] = at.z + side.z * s + n.z * 0.006;
+    d[o + 3] = n.x;
+    d[o + 4] = n.y;
+    d[o + 5] = n.z;
+    d[o + 6] = s;
+    d[o + 7] = along;
+    d[o + 8] = strength;
+    d[o + 9] = kind;
   }
 
-  private written() {
-    // The renderer empties the list once it has sent it
-    if (this.buffer.updateRanges.length > 64) this.buffer.clearUpdateRanges();
-    else this.buffer.addUpdateRange(this.next * 4 * FLOATS, 4 * FLOATS);
-    this.buffer.needsUpdate = true;
+  private pushRange(startQuad: number, quadCount: number) {
+    const start = startQuad * 4 * FLOATS;
+    const count = quadCount * 4 * FLOATS;
+    const ranges = this.buffer.updateRanges;
+    if (ranges.length >= 32) {
+      // Coalesce into one tight bounding range instead of clearing (which would upload the full 4.3 MB buffer!)
+      let minStart = start;
+      let maxEnd = start + count;
+      for (let i = 0; i < ranges.length; i++) {
+        const r = ranges[i];
+        if (r.start < minStart) minStart = r.start;
+        if (r.start + r.count > maxEnd) maxEnd = r.start + r.count;
+      }
+      ranges[0].start = minStart;
+      ranges[0].count = maxEnd - minStart;
+      ranges.length = 1;
+    } else {
+      this.buffer.addUpdateRange(start, count);
+    }
+  }
+
+  private advanceQuad() {
     this.next = (this.next + 1) % this.max;
     this.ring.value.x = this.next;
     this.used = Math.min(this.used + 1, this.max);
-    this.mesh.visible = true;
-    this.mesh.geometry.setDrawRange(0, this.used * 6);
   }
 
   update(car: Vehicle, dt: number) {
     const { way, side, axle, ahead, back } = this;
+    const startQuad = this.next;
+    let wrote = 0;
     for (let i = 0; i < 4; i++) {
       const w = car.wheels[i];
       const harm = car.damage.wheels[i];
@@ -174,7 +208,12 @@ ${shader.fragmentShader}`
       if (l.active && l.kind !== kind) l.active = false;
       if (strength < 0.02 && !l.active) continue;
       if (!l.active) {
-        Object.assign(l, { active: true, begun: false, strength: 0, kind, spun: 0, blots: 0 });
+        l.active = true;
+        l.begun = false;
+        l.strength = 0;
+        l.kind = kind;
+        l.spun = 0;
+        l.blots = 0;
         l.at.copy(w.contact);
         continue;
       }
@@ -190,10 +229,12 @@ ${shader.fragmentShader}`
           axle.set(Math.cos(w.steerAngle), 0, -Math.sin(w.steerAngle)).applyQuaternion(car.orientation);
           ahead.crossVectors(axle, w.normal).multiplyScalar(0.17);
           axle.multiplyScalar(w.axle.tire.width * 0.62);
-          for (const [k, s, a] of [[0, 1, -1], [1, -1, -1], [2, 1, 1], [3, -1, 1]]) {
-            this.corner(k, back.copy(w.contact).addScaledVector(ahead, a), axle, s, w.normal, a, 0.3, BLOT);
-          }
-          this.written();
+          this.corner(0, back.copy(w.contact).addScaledVector(ahead, -1), axle, 1, w.normal, -1, 0.3, BLOT);
+          this.corner(1, back, axle, -1, w.normal, -1, 0.3, BLOT);
+          this.corner(2, back.copy(w.contact).addScaledVector(ahead, 1), axle, 1, w.normal, 1, 0.3, BLOT);
+          this.corner(3, back, axle, -1, w.normal, 1, 0.3, BLOT);
+          this.advanceQuad();
+          wrote++;
         }
         continue;
       }
@@ -218,7 +259,8 @@ ${shader.fragmentShader}`
       this.corner(1, l.at, l.side, -1, l.normal, l.along, l.strength, kind);
       this.corner(2, w.contact, side, 1, w.normal, along, strength, kind);
       this.corner(3, w.contact, side, -1, w.normal, along, strength, kind);
-      this.written();
+      this.advanceQuad();
+      wrote++;
       l.at.copy(w.contact);
       l.side.copy(side);
       l.normal.copy(w.normal);
@@ -226,6 +268,20 @@ ${shader.fragmentShader}`
       l.along = along % 4096;
       l.spun = l.blots = 0;
       if (strength < 0.02) l.active = false; // it has faded out
+    }
+
+    if (wrote > 0) {
+      // Flush at most 1 contiguous GPU sub-buffer upload (or 2 on ring wrap-around)
+      if (wrote >= this.max) {
+        this.pushRange(0, this.max);
+      } else {
+        const tail = Math.min(wrote, this.max - startQuad);
+        this.pushRange(startQuad, tail);
+        if (wrote > tail) this.pushRange(0, wrote - tail);
+      }
+      this.buffer.needsUpdate = true;
+      this.mesh.visible = true;
+      this.mesh.geometry.setDrawRange(0, this.used * 6);
     }
   }
 }

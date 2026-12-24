@@ -603,7 +603,7 @@ export class Obstacle {
 /** What was fixed at `at` until something hit it: from now on it lies about, as solid as before */
 export function loosened(at: Vector3, heading: number, half: Vector3, mass: number, hit: Vector3) {
   const body = new Obstacle({ kind: 'box', half }, at, { heading, mass });
-  const speed = Math.hypot(hit.x, hit.z);
+  const speed = Math.sqrt(hit.x * hit.x + hit.z * hit.z);
   body.velocity.set(hit.x * 0.8, Math.min(2, 0.4 + speed * 0.05), hit.z * 0.8);
   // Hit low down, it goes over backwards
   body.spin.set(hit.z, 0, -hit.x).multiplyScalar(-0.12);
@@ -612,8 +612,7 @@ export function loosened(at: Vector3, heading: number, half: Vector3, mass: numb
   return body;
 }
 
-const CELL_SIZE = 16;
-const INV_CELL = 1 / CELL_SIZE;
+const REMOVED_SENTINEL = new Vector3();
 const MAX_DENSE_CELLS = 262_144;
 const SPARSE_BIAS = 0x2000000;
 const SPARSE_STRIDE = 0x4000000;
@@ -624,8 +623,9 @@ export class ObstacleSet {
   private searchEpoch = 1;
   private indexedCount = 0;
 
-  // Compact flat CSR 2D uniform grid (dense mode for maps up to ~8km x 8km)
+  // Compact flat CSR 2D uniform grid (adaptive 8 m or 16 m cells for tight candidate counts)
   private dense = true;
+  private invCell = 1 / 8;
   private minCx = 0;
   private maxCx = -1;
   private minCz = 0;
@@ -633,6 +633,12 @@ export class ObstacleSet {
   private cols = 0;
   private cellOffsets = new Int32Array(0);
   private cellIdx = new Int32Array(0);
+
+  // Contiguous SoA coordinates for L1-friendly distance reject before dereferencing JS Obstacle objects
+  private itemX = new Float64Array(0);
+  private itemZ = new Float64Array(0);
+  private itemReach = new Float64Array(0);
+  private itemDynamic = new Uint8Array(0);
 
   // Sparse integer-keyed fallback if obstacles span extreme coordinates
   private sparseGrid: Map<number, number[]> | null = null;
@@ -685,11 +691,21 @@ export class ObstacleSet {
       this.stamp = new Uint32Array(n);
       this.queryStamp = 0;
     }
+    if (this.itemX.length < n) {
+      this.itemX = new Float64Array(n);
+      this.itemZ = new Float64Array(n);
+      this.itemReach = new Float64Array(n);
+      this.itemDynamic = new Uint8Array(n);
+    }
+    const itemX = this.itemX;
+    const itemZ = this.itemZ;
+    const itemReach = this.itemReach;
+    const itemDynamic = this.itemDynamic;
 
-    let minCx = 2147483647;
-    let maxCx = -2147483648;
-    let minCz = 2147483647;
-    let maxCz = -2147483648;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
     let gridCount = 0;
 
     for (let i = 0; i < n; i++) {
@@ -711,19 +727,24 @@ export class ObstacleSet {
           }
         } else if (o._owner !== this) {
           this.untrackedMovables.push(o);
+          itemDynamic[i] = 2; // skipped in grid
           continue;
         }
       }
       const p = o.movable ? o._homePos : o.position;
       const r = o.reach;
-      const x0 = Math.floor((p.x - r) * INV_CELL);
-      const x1 = Math.floor((p.x + r) * INV_CELL);
-      const z0 = Math.floor((p.z - r) * INV_CELL);
-      const z1 = Math.floor((p.z + r) * INV_CELL);
-      if (x0 < minCx) minCx = x0;
-      if (x1 > maxCx) maxCx = x1;
-      if (z0 < minCz) minCz = z0;
-      if (z1 > maxCz) maxCz = z1;
+      itemX[i] = p.x;
+      itemZ[i] = p.z;
+      itemReach[i] = r;
+      itemDynamic[i] = o.movable || o.yields ? 1 : 0;
+      const lx = p.x - r;
+      const hx = p.x + r;
+      const lz = p.z - r;
+      const hz = p.z + r;
+      if (lx < minX) minX = lx;
+      if (hx > maxX) maxX = hx;
+      if (lz < minZ) minZ = lz;
+      if (hz > maxZ) maxZ = hz;
       gridCount++;
     }
 
@@ -736,9 +757,26 @@ export class ObstacleSet {
       return;
     }
 
-    const cols = maxCx - minCx + 1;
-    const rows = maxCz - minCz + 1;
-    const numCells = cols * rows;
+    // Choose 8 m cells for normal maps (<= 4 km span -> 4x tighter buckets), else 16 m cells, else sparse
+    let invCell = 1 / 8;
+    let minCx = Math.floor(minX * invCell);
+    let maxCx = Math.floor(maxX * invCell);
+    let minCz = Math.floor(minZ * invCell);
+    let maxCz = Math.floor(maxZ * invCell);
+    let cols = maxCx - minCx + 1;
+    let rows = maxCz - minCz + 1;
+    let numCells = cols * rows;
+    if (numCells <= 0 || numCells > MAX_DENSE_CELLS) {
+      invCell = 1 / 16;
+      minCx = Math.floor(minX * invCell);
+      maxCx = Math.floor(maxX * invCell);
+      minCz = Math.floor(minZ * invCell);
+      maxCz = Math.floor(maxZ * invCell);
+      cols = maxCx - minCx + 1;
+      rows = maxCz - minCz + 1;
+      numCells = cols * rows;
+    }
+    this.invCell = invCell;
 
     if (numCells > 0 && numCells <= MAX_DENSE_CELLS) {
       this.dense = true;
@@ -752,14 +790,14 @@ export class ObstacleSet {
       const offsets = new Int32Array(numCells + 1);
       // Pass 1: count refs per cell
       for (let i = 0; i < n; i++) {
-        const o = items[i];
-        if (o.movable && o._owner !== this) continue;
-        const p = o.movable ? o._homePos : o.position;
-        const r = o.reach;
-        const x0 = Math.floor((p.x - r) * INV_CELL) - minCx;
-        const x1 = Math.floor((p.x + r) * INV_CELL) - minCx;
-        const z0 = Math.floor((p.z - r) * INV_CELL) - minCz;
-        const z1 = Math.floor((p.z + r) * INV_CELL) - minCz;
+        if (itemDynamic[i] === 2) continue;
+        const px = itemX[i];
+        const pz = itemZ[i];
+        const r = itemReach[i];
+        const x0 = Math.floor((px - r) * invCell) - minCx;
+        const x1 = Math.floor((px + r) * invCell) - minCx;
+        const z0 = Math.floor((pz - r) * invCell) - minCz;
+        const z1 = Math.floor((pz + r) * invCell) - minCz;
         for (let cz = z0; cz <= z1; cz++) {
           const rowBase = cz * cols + 1;
           for (let cx = x0; cx <= x1; cx++) {
@@ -775,14 +813,14 @@ export class ObstacleSet {
 
       // Pass 2: scatter into CSR arrays
       for (let i = 0; i < n; i++) {
-        const o = items[i];
-        if (o.movable && o._owner !== this) continue;
-        const p = o.movable ? o._homePos : o.position;
-        const r = o.reach;
-        const x0 = Math.floor((p.x - r) * INV_CELL) - minCx;
-        const x1 = Math.floor((p.x + r) * INV_CELL) - minCx;
-        const z0 = Math.floor((p.z - r) * INV_CELL) - minCz;
-        const z1 = Math.floor((p.z + r) * INV_CELL) - minCz;
+        if (itemDynamic[i] === 2) continue;
+        const px = itemX[i];
+        const pz = itemZ[i];
+        const r = itemReach[i];
+        const x0 = Math.floor((px - r) * invCell) - minCx;
+        const x1 = Math.floor((px + r) * invCell) - minCx;
+        const z0 = Math.floor((pz - r) * invCell) - minCz;
+        const z1 = Math.floor((pz + r) * invCell) - minCz;
         for (let cz = z0; cz <= z1; cz++) {
           const rowBase = cz * cols;
           for (let cx = x0; cx <= x1; cx++) {
@@ -798,14 +836,14 @@ export class ObstacleSet {
       this.dense = false;
       const grid = new Map<number, number[]>();
       for (let i = 0; i < n; i++) {
-        const o = items[i];
-        if (o.movable && o._owner !== this) continue;
-        const p = o.movable ? o._homePos : o.position;
-        const r = o.reach;
-        const x0 = Math.floor((p.x - r) * INV_CELL);
-        const x1 = Math.floor((p.x + r) * INV_CELL);
-        const z0 = Math.floor((p.z - r) * INV_CELL);
-        const z1 = Math.floor((p.z + r) * INV_CELL);
+        if (itemDynamic[i] === 2) continue;
+        const px = itemX[i];
+        const pz = itemZ[i];
+        const r = itemReach[i];
+        const x0 = Math.floor((px - r) * invCell);
+        const x1 = Math.floor((px + r) * invCell);
+        const z0 = Math.floor((pz - r) * invCell);
+        const z1 = Math.floor((pz + r) * invCell);
         for (let cz = z0; cz <= z1; cz++) {
           for (let cx = x0; cx <= x1; cx++) {
             const key = (cx + SPARSE_BIAS) * SPARSE_STRIDE + (cz + SPARSE_BIAS);
@@ -835,18 +873,16 @@ export class ObstacleSet {
       return out;
     }
 
-    let q = (this.queryStamp + 1) >>> 0;
-    if (q === 0) {
-      this.stamp.fill(0);
-      q = 1;
-    }
-    this.queryStamp = q;
-    const stamp = this.stamp;
-
-    const qx0 = Math.floor((px - range) * INV_CELL);
-    const qx1 = Math.floor((px + range) * INV_CELL);
-    const qz0 = Math.floor((pz - range) * INV_CELL);
-    const qz1 = Math.floor((pz + range) * INV_CELL);
+    const invCell = this.invCell;
+    const qx0 = Math.floor((px - range) * invCell);
+    const qx1 = Math.floor((px + range) * invCell);
+    const qz0 = Math.floor((pz - range) * invCell);
+    const qz1 = Math.floor((pz + range) * invCell);
+    const itemX = this.itemX;
+    const itemZ = this.itemZ;
+    const itemReach = this.itemReach;
+    const itemDynamic = this.itemDynamic;
+    const items = this.items;
 
     if (this.dense) {
       const x0 = qx0 > this.minCx ? qx0 : this.minCx;
@@ -859,17 +895,21 @@ export class ObstacleSet {
         const cols = this.cols;
         const offsets = this.cellOffsets;
         const cellIdx = this.cellIdx;
-        const items = this.items;
-        for (let cz = z0; cz <= z1; cz++) {
-          const rowBase = (cz - minCz) * cols - minCx;
-          for (let cx = x0; cx <= x1; cx++) {
-            const cell = rowBase + cx;
-            const start = offsets[cell];
-            const end = offsets[cell + 1];
-            for (let k = start; k < end; k++) {
-              const id = cellIdx[k];
-              if (stamp[id] === q) continue;
-              stamp[id] = q;
+        if (x0 === x1 && z0 === z1) {
+          // Single-cell fast path: each obstacle appears at most once per cell, so skip seenStamp completely!
+          const cell = (z0 - minCz) * cols + (x0 - minCx);
+          const start = offsets[cell];
+          const end = offsets[cell + 1];
+          for (let k = start; k < end; k++) {
+            const id = cellIdx[k];
+            if (itemDynamic[id] === 0) {
+              const dx = itemX[id] - px;
+              const dz = itemZ[id] - pz;
+              const r = range + itemReach[id];
+              if (dx * dx + dz * dz >= r * r) continue;
+              const o = items[id];
+              if (o !== exclude && !o.broken) out[count++] = o;
+            } else {
               const o = items[id];
               if (o === exclude || o.broken || o._moved) continue;
               const dx = o.position.x - px;
@@ -878,10 +918,52 @@ export class ObstacleSet {
               if (dx * dx + dz * dz < r * r) out[count++] = o;
             }
           }
+        } else {
+          let q = (this.queryStamp + 1) >>> 0;
+          if (q === 0) {
+            this.stamp.fill(0);
+            q = 1;
+          }
+          this.queryStamp = q;
+          const stamp = this.stamp;
+          for (let cz = z0; cz <= z1; cz++) {
+            const rowBase = (cz - minCz) * cols - minCx;
+            for (let cx = x0; cx <= x1; cx++) {
+              const cell = rowBase + cx;
+              const start = offsets[cell];
+              const end = offsets[cell + 1];
+              for (let k = start; k < end; k++) {
+                const id = cellIdx[k];
+                if (stamp[id] === q) continue;
+                stamp[id] = q;
+                if (itemDynamic[id] === 0) {
+                  const dx = itemX[id] - px;
+                  const dz = itemZ[id] - pz;
+                  const r = range + itemReach[id];
+                  if (dx * dx + dz * dz >= r * r) continue;
+                  const o = items[id];
+                  if (o !== exclude && !o.broken) out[count++] = o;
+                } else {
+                  const o = items[id];
+                  if (o === exclude || o.broken || o._moved) continue;
+                  const dx = o.position.x - px;
+                  const dz = o.position.z - pz;
+                  const r = range + o.reach;
+                  if (dx * dx + dz * dz < r * r) out[count++] = o;
+                }
+              }
+            }
+          }
         }
       }
     } else if (this.sparseGrid) {
-      const items = this.items;
+      let q = (this.queryStamp + 1) >>> 0;
+      if (q === 0) {
+        this.stamp.fill(0);
+        q = 1;
+      }
+      this.queryStamp = q;
+      const stamp = this.stamp;
       const grid = this.sparseGrid;
       for (let cz = qz0; cz <= qz1; cz++) {
         for (let cx = qx0; cx <= qx1; cx++) {
@@ -938,11 +1020,11 @@ export class ObstacleSet {
   remove(o: Obstacle) {
     o._owner = null;
     o.awake = false;
-    for (const list of [this.movedMovables, this.awakeMovables]) {
-      const i = list.indexOf(o);
-      if (i >= 0) list.splice(i, 1);
-    }
-    o.broken = new Vector3(); // for whoever still has it on a list
+    const mi = this.movedMovables.indexOf(o);
+    if (mi >= 0) this.movedMovables.splice(mi, 1);
+    const ai = this.awakeMovables.indexOf(o);
+    if (ai >= 0) this.awakeMovables.splice(ai, 1);
+    o.broken = REMOVED_SENTINEL; // for whoever still has it on a list
   }
 
   near(p: Vector3, range: number): Obstacle[] {

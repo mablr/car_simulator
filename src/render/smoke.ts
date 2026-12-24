@@ -2,35 +2,51 @@ import * as THREE from 'three';
 import type { Vehicle } from '../physics/vehicle';
 import { clamp, smoothstep } from '../physics/util';
 import { CAR_SHADE } from './photo';
+import { chosenQuality } from './quality';
 import { chainOnBeforeCompile } from './shaders';
 
 const SIZE = 128;
 
+let sharedPuffTexture: THREE.DataTexture | undefined;
+
 /** Four puffs side by side: thickness, and the way the surface faces */
 function puffs() {
+  if (sharedPuffTexture) return sharedPuffTexture;
   const data = new Uint8Array(SIZE * 4 * SIZE * 4);
   const hash = (x: number, y: number, s: number) => Math.abs((Math.sin(x * 127.1 + y * 311.7 + s * 74.7) * 43758.5453) % 1);
   const noise = (x: number, y: number, s: number) => {
-    const [i, j] = [Math.floor(x), Math.floor(y)];
-    const [u, v] = [smoothstep(0, 1, x - i), smoothstep(0, 1, y - j)];
+    const i = Math.floor(x);
+    const j = Math.floor(y);
+    const u = smoothstep(0, 1, x - i);
+    const v = smoothstep(0, 1, y - j);
     return (hash(i, j, s) * (1 - u) + hash(i + 1, j, s) * u) * (1 - v) + (hash(i, j + 1, s) * (1 - u) + hash(i + 1, j + 1, s) * u) * v;
   };
+  const thick = new Float32Array(SIZE * SIZE);
+  const at = (x: number, y: number) => thick[clamp(y, 0, SIZE - 1) * SIZE + clamp(x, 0, SIZE - 1)];
+  const invSize = 2 / SIZE;
   for (let t = 0; t < 4; t++) {
-    const thick = new Float32Array(SIZE * SIZE);
-    for (let y = 0; y < SIZE; y++) for (let x = 0; x < SIZE; x++) {
-      const [px, py] = [(x + 0.5) / SIZE * 2 - 1, (y + 0.5) / SIZE * 2 - 1];
-      let n = 0;
-      for (let o = 0, a = 0.5, f = 2.2; o < 5; o++, a /= 2, f *= 2.1) n += a * (1 - Math.abs(2 * noise(px * f + 9, py * f + 9, t * 5 + o) - 1));
-      thick[y * SIZE + x] = clamp((1 - Math.hypot(px, py)) * 1.7, 0, 1) * clamp(n * 1.5 - 0.25 + 0.4 * (1 - Math.hypot(px, py)), 0, 1);
+    for (let y = 0; y < SIZE; y++) {
+      const py = (y + 0.5) * invSize - 1;
+      for (let x = 0; x < SIZE; x++) {
+        const px = (x + 0.5) * invSize - 1;
+        let n = 0;
+        for (let o = 0, a = 0.5, f = 2.2; o < 5; o++, a /= 2, f *= 2.1) {
+          n += a * (1 - Math.abs(2 * noise(px * f + 9, py * f + 9, t * 5 + o) - 1));
+        }
+        const edge = 1 - Math.hypot(px, py);
+        thick[y * SIZE + x] = clamp(edge * 1.7, 0, 1) * clamp(n * 1.5 - 0.25 + 0.4 * edge, 0, 1);
+      }
     }
-    const at = (x: number, y: number) => thick[clamp(y, 0, SIZE - 1) * SIZE + clamp(x, 0, SIZE - 1)];
-    for (let y = 0; y < SIZE; y++) for (let x = 0; x < SIZE; x++) {
-      const [px, py] = [(x + 0.5) / SIZE * 2 - 1, (y + 0.5) / SIZE * 2 - 1];
-      const k = (y * SIZE * 4 + t * SIZE + x) * 4;
-      // Round as a whole, and billowing in the small
-      data[k] = clamp(px * 0.6 - (at(x + 2, y) - at(x - 2, y)) * 1.6, -1, 1) * 127 + 128;
-      data[k + 1] = clamp(py * 0.6 - (at(x, y + 2) - at(x, y - 2)) * 1.6, -1, 1) * 127 + 128;
-      data[k + 3] = at(x, y) * 255;
+    for (let y = 0; y < SIZE; y++) {
+      const py = (y + 0.5) * invSize - 1;
+      for (let x = 0; x < SIZE; x++) {
+        const px = (x + 0.5) * invSize - 1;
+        const k = (y * SIZE * 4 + t * SIZE + x) * 4;
+        // Round as a whole, and billowing in the small
+        data[k] = clamp(px * 0.6 - (at(x + 2, y) - at(x - 2, y)) * 1.6, -1, 1) * 127 + 128;
+        data[k + 1] = clamp(py * 0.6 - (at(x, y + 2) - at(x, y - 2)) * 1.6, -1, 1) * 127 + 128;
+        data[k + 3] = at(x, y) * 255;
+      }
     }
   }
   const texture = new THREE.DataTexture(data, SIZE * 4, SIZE);
@@ -38,6 +54,7 @@ function puffs() {
   texture.minFilter = THREE.LinearMipmapLinearFilter;
   texture.generateMipmaps = true;
   texture.needsUpdate = true;
+  sharedPuffTexture = texture;
   return texture;
 }
 
@@ -48,9 +65,13 @@ interface Puff {
   life: number;
   from: number;
   to: number;
+  size: number;
   alpha: number;
   heat: number;
   seed: number;
+  spinBase: number;
+  spinRate: number;
+  quad: number;
   floor: number;
   /** Made by this car just now: it is behind the body, not in its way, s */
   own: number;
@@ -60,6 +81,7 @@ interface Puff {
   /** Squared distance from the camera */
   far: number;
 }
+const byFar = (a: Puff, b: Puff) => b.far - a.far;
 type Tint = readonly [number, number, number];
 const RUBBER_SMOKE: Tint = [0.62, 0.63, 0.65];
 const STEAM: Tint = [0.95, 0.95, 0.95];
@@ -81,6 +103,10 @@ export class Smoke {
   private readonly at: THREE.InstancedBufferAttribute;
   private readonly look: THREE.InstancedBufferAttribute;
   private readonly tint: THREE.InstancedBufferAttribute;
+  private readonly atArr: Float32Array;
+  private readonly lookArr: Float32Array;
+  private readonly tintArr: Float32Array;
+  private readonly geo: THREE.InstancedBufferGeometry;
   private readonly due = [0, 0, 0, 0];
   private steamDue = 0;
   private next = 0;
@@ -94,7 +120,7 @@ export class Smoke {
 
   /** @param shadows whether the smoke lies in the shade of things */
   constructor(private readonly heightAt: (x: number, z: number) => number, private readonly max: number, shadows: boolean) {
-    this.puffs = Array.from({ length: max }, () => ({ p: new THREE.Vector3(), v: new THREE.Vector3(), age: 1, life: 0, from: 0, to: 0, alpha: 0, heat: 0, seed: 0, floor: 0, own: 0, r: 1, g: 1, b: 1, far: 0 }));
+    this.puffs = Array.from({ length: max }, () => ({ p: new THREE.Vector3(), v: new THREE.Vector3(), age: 1, life: 0, from: 0, to: 0, size: 0, alpha: 0, heat: 0, seed: 0, spinBase: 0, spinRate: 0, quad: 0, floor: 0, own: 0, r: 1, g: 1, b: 1, far: 0 }));
     const geo = new THREE.InstancedBufferGeometry();
     const quad = new THREE.PlaneGeometry(2, 2);
     geo.index = quad.index;
@@ -108,6 +134,10 @@ export class Smoke {
     this.at = attribute('puffAt');
     this.look = attribute('puffLook');
     this.tint = attribute('puffTint');
+    this.atArr = this.at.array as Float32Array;
+    this.lookArr = this.look.array as Float32Array;
+    this.tintArr = this.tint.array as Float32Array;
+    this.geo = geo;
     geo.instanceCount = 0;
     const material = new THREE.MeshLambertMaterial({ transparent: true, depthWrite: false });
     const map = { value: puffs() };
@@ -160,7 +190,8 @@ ${shader.fragmentShader}`
 	#endif`);
     });
     this.mesh = new THREE.Mesh(geo, material);
-    this.mesh.receiveShadow = shadows;
+    // Keep crisp PCF shadows on smoke on High; skip heavy transparent shadow-map PCF overdraw on Medium/Low
+    this.mesh.receiveShadow = shadows && chosenQuality() === 'high';
     this.mesh.frustumCulled = false;
     this.mesh.matrixAutoUpdate = false;
     this.mesh.renderOrder = 5;
@@ -172,8 +203,17 @@ ${shader.fragmentShader}`
   }
 
   clear() {
-    for (const p of this.puffs) p.age = p.life = 0;
+    for (let i = 0; i < this.puffs.length; i++) {
+      const p = this.puffs[i];
+      p.age = p.life = 0;
+    }
     this.live.length = 0;
+    this.due[0] = this.due[1] = this.due[2] = this.due[3] = 0;
+    this.steamDue = 0;
+    this.geo.instanceCount = 0;
+    this.at.clearUpdateRanges();
+    this.look.clearUpdateRanges();
+    this.tint.clearUpdateRanges();
     this.mesh.visible = false;
   }
 
@@ -184,7 +224,22 @@ ${shader.fragmentShader}`
     p.p.copy(at);
     p.v.copy(v);
     p.floor = this.heightAt(at.x, at.z);
-    Object.assign(p, { age: 0, life, from, to, alpha, heat, seed: Math.random(), own, r, g, b });
+    const seed = Math.random();
+    p.age = 0;
+    p.life = life;
+    p.from = from;
+    p.to = to;
+    p.size = from;
+    p.alpha = alpha;
+    p.heat = heat;
+    p.seed = seed;
+    p.spinBase = seed * 6.28;
+    p.spinRate = (seed - 0.5) * 0.9;
+    p.quad = Math.floor(seed * 3.999);
+    p.own = own;
+    p.r = r;
+    p.g = g;
+    p.b = b;
   }
 
   /** A cloud thrown up at once: a tyre letting go, or a wall being hit */
@@ -295,13 +350,15 @@ ${shader.fragmentShader}`
     const speed = car.velocity.dot(ahead);
     const fast = Math.abs(speed);
     let kept = 0;
-    for (const p of live) {
+    const liveLen = live.length;
+    for (let i = 0; i < liveLen; i++) {
+      const p = live[i];
       p.age += dt;
       if (p.age >= p.life) continue;
-      const size = p.from + (p.to - p.from) * (1 - Math.exp(-p.age * 1.4));
+      let size = p.from + (p.to - p.from) * (1 - Math.exp(-p.age * 1.4));
       // Where the air around this puff is going: a light breeze, hot smoke rising...
       let ax = 0.45;
-      let ay = p.heat * 0.75 * Math.exp(-p.age * 0.7);
+      let ay = p.heat > 0 ? p.heat * 0.75 * Math.exp(-p.age * 0.7) : 0;
       let az = 0.25;
       let grip = 2.6;
       const dx = p.p.x - car.position.x;
@@ -331,6 +388,7 @@ ${shader.fragmentShader}`
           ay += (0.05 + 0.16 * Math.cos(p.age * 6 + p.seed * 40)) * Math.min(fast, 12) * w;
           grip = 2.6 + fast * 0.35 * w;
           p.age += dt * fast * 0.03 * w; // torn apart sooner
+          size = p.from + (p.to - p.from) * (1 - Math.exp(-p.age * 1.4));
         } else if (z > -2.2 && z < 2.6 && beside < 2.6 && y < 1.8) {
           const w = (2.6 - beside) / 1.6;
           along = 0.12 * w;
@@ -346,12 +404,18 @@ ${shader.fragmentShader}`
       p.v.z += (az - p.v.z) * k;
       p.p.addScaledVector(p.v, dt);
       p.p.y = Math.max(p.p.y, p.floor + size * 0.3);
+      p.size = size;
       p.far = p.p.distanceToSquared(camera);
       live[kept++] = p;
     }
     live.length = kept;
-    live.sort((a, b) => b.far - a.far);
-    const [at, look, tint] = [this.at.array, this.look.array, this.tint.array];
+    if (kept === 0) {
+      this.geo.instanceCount = 0;
+      this.mesh.visible = false;
+      return;
+    }
+    live.sort(byFar);
+    const { atArr: at, lookArr: look, tintArr: tint } = this;
     for (let i = 0; i < kept; i++) {
       const p = live[i];
       const t = p.age / p.life;
@@ -359,22 +423,27 @@ ${shader.fragmentShader}`
       at[j] = p.p.x;
       at[j + 1] = p.p.y;
       at[j + 2] = p.p.z;
-      at[j + 3] = p.from + (p.to - p.from) * (1 - Math.exp(-p.age * 1.4));
-      look[j] = p.seed * 6.28 + p.age * (p.seed - 0.5) * 0.9;
+      at[j + 3] = p.size;
+      look[j] = p.spinBase + p.age * p.spinRate;
       look[j + 1] = 0.02 + 0.4 * t * t;
       look[j + 2] = p.alpha * Math.min(1, p.age * 9) * (1 - t) ** 1.2;
-      look[j + 3] = Math.floor(p.seed * 3.999);
+      look[j + 3] = p.quad;
       tint[j] = p.r;
       tint[j + 1] = p.g;
       tint[j + 2] = p.b;
       tint[j + 3] = p.floor;
     }
-    for (const a of [this.at, this.look, this.tint]) {
-      a.clearUpdateRanges();
-      a.addUpdateRange(0, kept * 4);
-      a.needsUpdate = true;
-    }
-    (this.mesh.geometry as THREE.InstancedBufferGeometry).instanceCount = kept;
-    this.mesh.visible = kept > 0;
+    const floats = kept * 4;
+    this.at.clearUpdateRanges();
+    this.at.addUpdateRange(0, floats);
+    this.at.needsUpdate = true;
+    this.look.clearUpdateRanges();
+    this.look.addUpdateRange(0, floats);
+    this.look.needsUpdate = true;
+    this.tint.clearUpdateRanges();
+    this.tint.addUpdateRange(0, floats);
+    this.tint.needsUpdate = true;
+    this.geo.instanceCount = kept;
+    this.mesh.visible = true;
   }
 }

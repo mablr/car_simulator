@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { chosenQuality, COST } from './quality';
+import { chosenQuality, COST, isHeavyShadowFrame, markPhotoUpload } from './quality';
 import { chainOnBeforeCompile } from './shaders';
 import { STREET, STREET_RADIANCE, STREET_UNIFORMS } from './reflections';
 
@@ -310,18 +310,69 @@ const SHADE = /* glsl */ `
 #endif
 `;
 
-const nextFrame = () => new Promise<void>((done) => {
-  requestAnimationFrame(() => done());
-  setTimeout(done, 100); // no frames while the page is hidden
+const nextFrame = () => new Promise<void>((resolve) => {
+  let done = false;
+  let raf = 0;
+  let timer = 0;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    if (typeof cancelAnimationFrame !== 'undefined') cancelAnimationFrame(raf);
+    resolve();
+  };
+  if (typeof requestAnimationFrame !== 'undefined') raf = requestAnimationFrame(finish);
+  timer = setTimeout(finish, 100); // fallback while the page is hidden
 });
 
-/** Fetch what the open map uses, one at a time so the drive stays smooth */
+/** Load foreground road & terrain textures first so the area right around the car crisps up immediately. */
+const PRIORITY: Partial<Record<Photo, number>> = {
+  earth: 0, gravel: 1, asphalt: 2, setts: 3, cobble: 4, chippings: 5,
+  meadow: 6, grass: 7, sand: 8, concrete: 9, flags: 10, litter: 11,
+};
+
+/** Max per-frame GPU texture upload budget (ms). */
+const UPLOAD_BUDGET_MS = 2.5;
+const loadedShots = new Set<Photo>();
+const fading: { shot: Shot; began: number }[] = [];
+let fadeLoop: Promise<void> | null = null;
+
+function driveFades(): Promise<void> {
+  if (fadeLoop) return fadeLoop;
+  fadeLoop = (async () => {
+    while (fading.length > 0) {
+      await nextFrame();
+      const now = performance.now();
+      let kept = 0;
+      for (let i = 0; i < fading.length; i++) {
+        const item = fading[i];
+        const v = Math.min(1, (now - item.began) / 250);
+        item.shot.on.value = v;
+        if (v < 1) fading[kept++] = item;
+      }
+      fading.length = kept;
+    }
+    fadeLoop = null;
+  })();
+  return fadeLoop;
+}
+
+/**
+ * Fetch and upload what the open map uses without decode storms or GPU spikes:
+ * - Decodes at most 1 photo pair ahead in the background (never 50+ AVIFs at once)
+ * - Uploads at most 1–2 textures per rAF within a <= 2.5 ms budget, deferring around heavy shadow frames
+ * - Fades all uploaded materials smoothly in parallel via one shared rAF loop
+ */
 export async function loadPhotos(renderer: THREE.WebGLRenderer) {
-  const size = COST[chosenQuality()].photos;
+  const cost = COST[chosenQuality()];
+  const size = cost.photos;
   if (!size) return;
-  const sharp = Math.min(renderer.capabilities.getMaxAnisotropy(), size > 512 ? 16 : 4);
+  const sharp = Math.min(renderer.capabilities.getMaxAnisotropy(), size > 512 ? 8 : 4);
+  const maxPerFrame = Math.max(1, cost.photoUploadsPerFrame || 1);
+
   const fetchOne = async (file: string, colour: boolean) => {
     const image = new Image();
+    image.decoding = 'async';
     image.src = `${import.meta.env.BASE_URL}textures/${size}/${file}.avif`;
     await image.decode();
     const t = new THREE.Texture(image);
@@ -331,27 +382,70 @@ export async function loadPhotos(renderer: THREE.WebGLRenderer) {
     t.needsUpdate = true;
     return t;
   };
-  await Promise.all([...shots].map(async ([name, s]) => {
+
+  const pending = [...shots.entries()]
+    .filter(([name]) => !loadedShots.has(name))
+    .sort(([a], [b]) => (PRIORITY[a] ?? 50) - (PRIORITY[b] ?? 50));
+
+  if (!pending.length) return;
+
+  const decodePair = async (name: Photo): Promise<[THREE.Texture, THREE.Texture] | null> => {
     try {
-      const [map, relief] = await Promise.all([fetchOne(name, true), fetchOne(`${name}.nr`, false)]);
-      queue = queue.then(async () => {
-        for (const t of [map, relief]) {
-          await nextFrame();
-          renderer.initTexture(t);
-        }
-        s.map.value.dispose();
-        s.relief.value.dispose();
-        s.map.value = map;
-        s.relief.value = relief;
-        for (const change of waiting.get(name) ?? []) change();
-        const began = performance.now();
-        while (s.on.value < 1) {
-          await nextFrame();
-          s.on.value = Math.min(1, (performance.now() - began) / 250);
-        }
-      });
-    } catch { /* an old browser or no network: the drawn surface stays */ }
-  }));
-  await queue;
+      // Decode albedo and normal/roughness sequentially within the pair so CPU AV1 decoding
+      // stays gentle and never saturates worker threads during the first seconds of driving.
+      const map = await fetchOne(name, true);
+      await nextFrame();
+      const relief = await fetchOne(`${name}.nr`, false);
+      return [map, relief];
+    } catch {
+      /* an old browser or no network: the drawn surface stays */
+      return null;
+    }
+  };
+
+  const uploadBudgeted = async (textures: readonly THREE.Texture[]) => {
+    let idx = 0;
+    while (idx < textures.length) {
+      await nextFrame();
+      // Never stack a 1024² texture upload onto the same frame as a wide shadow map rebuild
+      if (isHeavyShadowFrame()) await nextFrame();
+      const t0 = performance.now();
+      let count = 0;
+      while (idx < textures.length && count < maxPerFrame) {
+        renderer.initTexture(textures[idx++]);
+        markPhotoUpload();
+        count++;
+        if (performance.now() - t0 >= UPLOAD_BUDGET_MS) break;
+      }
+      // If a slow GPU/software rasterizer took > 3 ms, give the compositor a clean breath frame
+      if (performance.now() - t0 > 3 && idx < textures.length) await nextFrame();
+    }
+  };
+
+  // Pipeline 1 pair ahead: while pair i uploads to GPU, pair i+1 fetches & decodes off-thread
+  let nextDecoded: Promise<[THREE.Texture, THREE.Texture] | null> | null = decodePair(pending[0][0]);
+  for (let i = 0; i < pending.length; i++) {
+    const [name, s] = pending[i];
+    const current = nextDecoded;
+    nextDecoded = i + 1 < pending.length ? decodePair(pending[i + 1][0]) : null;
+    const pair = await current;
+    if (!pair) continue;
+
+    const [map, relief] = pair;
+    await uploadBudgeted(pair);
+    s.map.value.dispose();
+    s.relief.value.dispose();
+    s.map.value = map;
+    s.relief.value = relief;
+    loadedShots.add(name);
+
+    const hooks = waiting.get(name);
+    if (hooks) {
+      for (let h = 0; h < hooks.length; h++) hooks[h]();
+      waiting.delete(name);
+    }
+    fading.push({ shot: s, began: performance.now() });
+    void driveFades();
+  }
+  if (fadeLoop) await fadeLoop;
 }
-let queue = Promise.resolve();

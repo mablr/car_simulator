@@ -25,16 +25,19 @@ export interface WallLook {
   fit?: boolean;
 }
 
-interface Bent { post: Post; parts: PostPart[]; home: THREE.Matrix4; show: (on: boolean) => void; group?: THREE.Group; shape: number; wobble: number; age: number; glassGone: boolean; bare?: boolean; body?: Timber; base?: THREE.Matrix4 }
-interface Broken { wall: Wall; look: WallLook; show: (on: boolean) => void; seen: number; mesh?: THREE.Mesh }
-interface Fence { rail: Rail; geometry: THREE.BufferGeometry; material: THREE.Material; home: THREE.Matrix4; show: (on: boolean) => void; seen: number; mesh?: THREE.Mesh; body?: Obstacle }
+interface Bent { post: Post; parts: PostPart[]; home: THREE.Matrix4; show: (on: boolean) => void; group?: THREE.Group; shape: number; wobble: number; age: number; glassGone: boolean; bare?: boolean; body?: Timber; base?: THREE.Matrix4; active: boolean }
+interface Broken { wall: Wall; look: WallLook; show: (on: boolean) => void; seen: number; mesh?: THREE.Mesh; queued: boolean }
+interface Fence { rail: Rail; geometry: THREE.BufferGeometry; material: THREE.Material; home: THREE.Matrix4; show: (on: boolean) => void; seen: number; mesh?: THREE.Mesh; body?: Obstacle; queued: boolean }
 interface Hat { mesh: THREE.Mesh; body: Obstacle; base: THREE.Matrix4; hops: number }
 interface Chunk { body: Obstacle; shape: number; slot: number }
 
 const hash = (a: number, b: number, c = 0) => { const s = Math.sin(a * 127.1 + b * 311.7 + c * 74.7) * 43758.5453; return s - Math.floor(s); };
 const about = (spread: number) => (Math.random() - 0.5) * spread;
 /** Between these heights a post folds, m */
-const [FOLD0, FOLD1] = [0.08, 0.62];
+const FOLD0 = 0.08;
+const FOLD1 = 0.62;
+const FOLD_SPAN = FOLD1 - FOLD0;
+const INV_FOLD_SPAN = 1 / FOLD_SPAN;
 /** Posts lying about at once */
 const MOST_TORN = 10;
 /** Panels of railing bent or lying about at once */
@@ -44,27 +47,54 @@ const LIMESTONE = new THREE.Color(1.12, 1.06, 0.95);
 const DARK = new THREE.Color(0x4a4640);
 /** Bends in one crack */
 const STEPS = 6;
+const PIECES_DROP = [0.92];
+const PIECES_LIGHT = [0.42, 0.34, 0.26];
+const PIECES_MED = [0.62, 0.42];
+const PIECES_HARD = [0.82, 0.4];
+const PIECES_HEAVY = [0.96];
 
-/** The middle line of a post bent by `angle`, at height `s` along it: how far over, how high, and its slope there */
-function curve(s: number, angle: number) {
-  if (s <= FOLD0 || angle < 1e-4) return [0, s, 0];
-  const r = (FOLD1 - FOLD0) / angle;
-  const a = angle * Math.min(1, (s - FOLD0) / (FOLD1 - FOLD0));
-  const rest = Math.max(0, s - FOLD1);
-  return [r * (1 - Math.cos(a)) + rest * Math.sin(a), FOLD0 + r * Math.sin(a) + rest * Math.cos(a), a];
+// Zero-alloc scratch outputs for curve()
+let _curveOver = 0;
+let _curveUp = 0;
+let _curveA = 0;
+
+/** The middle line of a post bent by `angle`, at height `s` along it: writes into `_curveOver`, `_curveUp`, `_curveA`. */
+function evalCurve(s: number, angle: number) {
+  if (s <= FOLD0 || angle < 1e-4) {
+    _curveOver = 0;
+    _curveUp = s;
+    _curveA = 0;
+    return;
+  }
+  const r = FOLD_SPAN / angle;
+  const frac = (s - FOLD0) * INV_FOLD_SPAN;
+  const a = angle * (frac < 1 ? frac : 1);
+  const rest = s > FOLD1 ? s - FOLD1 : 0;
+  const ca = Math.cos(a);
+  const sa = Math.sin(a);
+  _curveOver = r * (1 - ca) + rest * sa;
+  _curveUp = FOLD0 + r * sa + rest * ca;
+  _curveA = a;
 }
 
-/** Bend a part towards (dx, dz), and flatten the tube where it folds */
+/** Bend a part towards (dx, dz), and flatten the tube where it folds (zero-alloc) */
 function bend(from: THREE.BufferGeometry, to: THREE.BufferGeometry, angle: number, dx: number, dz: number) {
-  const [p, q] = [from.attributes.position, to.attributes.position];
+  const p = from.attributes.position;
+  const q = to.attributes.position;
+  const clampedAngle = angle < 1 ? angle : 1;
   for (let i = 0; i < p.count; i++) {
-    const [x, y, z] = [p.getX(i), p.getY(i), p.getZ(i)];
-    const [over, up, a] = curve(y, angle);
-    const pinch = Math.exp(-(((y - 0.35) / 0.16) ** 2)) * Math.min(1, angle);
+    const x = p.getX(i);
+    const y = p.getY(i);
+    const z = p.getZ(i);
+    evalCurve(y, angle);
+    const t = (y - 0.35) / 0.16;
+    const pinch = Math.exp(-(t * t)) * clampedAngle;
     const along = (x * dx + z * dz) * (1 - 0.55 * pinch);
     const across = (x * dz - z * dx) * (1 + 0.3 * pinch);
-    const c = Math.cos(a);
-    q.setXYZ(i, dx * (over + along * c) + dz * across, up - along * Math.sin(a), dz * (over + along * c) - dx * across);
+    const c = Math.cos(_curveA);
+    const s = Math.sin(_curveA);
+    const proj = _curveOver + along * c;
+    q.setXYZ(i, dx * proj + dz * across, _curveUp - along * s, dz * proj - dx * across);
   }
   q.needsUpdate = true;
   to.computeVertexNormals();
@@ -98,6 +128,11 @@ export class Breakage {
   moving = false;
   private readonly posts: Bent[] = [];
   private readonly walls: Broken[] = [];
+  private readonly activePosts: Bent[] = [];
+  private readonly dirtyWalls: Broken[] = [];
+  private readonly dirtyFences: Fence[] = [];
+  private readonly postByObs = new Map<Obstacle, Bent>();
+  private readonly fenceByObs = new Map<Obstacle, Fence>();
   private torn: Bent[] = [];
   private readonly chunks: Chunk[] = [];
   private readonly lumps: THREE.InstancedMesh[];
@@ -108,10 +143,13 @@ export class Breakage {
   private bent: Fence[] = [];
   private hats: Hat[] = [];
   private readonly masonry = new Masonry((on, at, normal, kJ) => this.spall(on, at, normal, kJ));
+  private masonryTimer = 0;
+  private feedCount = 0;
   private readonly most = COST[chosenQuality()].rubble;
   private readonly m = new THREE.Matrix4();
   private readonly v = new THREE.Vector3();
   private readonly w = new THREE.Vector3();
+  private readonly from = new THREE.Vector3();
   private readonly size = new THREE.Vector3();
   private readonly tint = new THREE.Color();
 
@@ -134,36 +172,98 @@ export class Breakage {
 
   /** @param show puts the sound one on the map, or takes it away */
   post(post: Post, parts: PostPart[], home: THREE.Matrix4, show: (on: boolean) => void) {
-    this.posts.push({ post, parts, home, show, shape: 0, wobble: 0, age: 0, glassGone: false });
+    const entry: Bent = { post, parts, home, show, shape: 0, wobble: 0, age: 0, glassGone: false, active: false };
+    this.posts.push(entry);
+    this.postByObs.set(post, entry);
   }
 
   wall(wall: Wall, look: WallLook, show: (on: boolean) => void) {
-    this.walls.push({ wall, look, show, seen: 0 });
+    const entry: Broken = { wall, look, show, seen: 0, queued: false };
+    this.walls.push(entry);
+    wall._onDirty = () => {
+      if (!entry.queued) {
+        entry.queued = true;
+        this.dirtyWalls.push(entry);
+      }
+    };
   }
 
   /** A panel of railings, modelled like a post, its length along z */
   rail(rail: Rail, geometry: THREE.BufferGeometry, material: THREE.Material, home: THREE.Matrix4, show: (on: boolean) => void) {
-    this.fences.push({ rail, geometry, material, home, show, seen: 0 });
+    const entry: Fence = { rail, geometry, material, home, show, seen: 0, queued: false };
+    this.fences.push(entry);
+    this.fenceByObs.set(rail, entry);
   }
 
   /** What the car has just done to something fixed */
   feed(b: Blow) {
+    this.feedCount++;
+    if (b.on.stone && b.push > 0) this.masonryTimer = 0.35;
     this.masonry.feed(b);
+    const p = this.postByObs.get(b.on);
+    if (p !== undefined && !p.active) {
+      p.active = true;
+      this.activePosts.push(p);
+    }
+    const f = this.fenceByObs.get(b.on);
+    if (f !== undefined && !f.queued) {
+      f.queued = true;
+      this.dirtyFences.push(f);
+    }
   }
 
   update(dt: number) {
     this.moving = false;
-    this.masonry.update(dt);
-    for (let i = 0; i < this.fences.length; i++) {
-      const f = this.fences[i];
-      if (f.rail.version !== f.seen || (f.rail.broken && !f.body)) this.fold(f);
+    if (this.masonryTimer > 0) {
+      this.masonryTimer -= dt;
+      this.masonry.update(dt);
     }
-    for (const f of this.bent) if (f.body?.awake) {
-      this.moving = true;
-      f.mesh!.matrix.compose(f.body.position, f.body.rotation, this.size.set(1, 1, 1)).multiply(this.m.makeTranslation(-0.35 * f.rail.dent, -f.rail.hy, 0));
-      f.mesh!.matrixWorldNeedsUpdate = true;
+    // Safety sweep only if car.blows hit its 12-item cap in a massive multi-object pileup
+    if (this.feedCount >= 12) {
+      const fences = this.fences;
+      for (let i = 0; i < fences.length; i++) {
+        const f = fences[i];
+        if (!f.queued && (f.rail.version !== f.seen || (f.rail.broken && !f.body))) {
+          f.queued = true;
+          this.dirtyFences.push(f);
+        }
+      }
+      const posts = this.posts;
+      for (let i = 0; i < posts.length; i++) {
+        const b = posts[i];
+        if (!b.active && (b.post.stirred || b.group)) {
+          b.active = true;
+          this.activePosts.push(b);
+        }
+      }
     }
-    for (const h of this.hats) if (h.body.awake) {
+    this.feedCount = 0;
+
+    const dirtyFences = this.dirtyFences;
+    if (dirtyFences.length > 0) {
+      for (let i = 0; i < dirtyFences.length; i++) {
+        const f = dirtyFences[i];
+        f.queued = false;
+        if (f.rail.version !== f.seen || (f.rail.broken && !f.body)) this.fold(f);
+      }
+      dirtyFences.length = 0;
+    }
+
+    const bent = this.bent;
+    for (let i = 0; i < bent.length; i++) {
+      const f = bent[i];
+      const body = f.body;
+      if (body && body.awake) {
+        this.moving = true;
+        f.mesh!.matrix.compose(body.position, body.rotation, this.size.set(1, 1, 1)).multiply(this.m.makeTranslation(-0.35 * f.rail.dent, -f.rail.hy, 0));
+        f.mesh!.matrixWorldNeedsUpdate = true;
+      }
+    }
+
+    const hats = this.hats;
+    for (let i = 0; i < hats.length; i++) {
+      const h = hats[i];
+      if (!h.body.awake) continue;
       this.moving = true;
       // It cannot stand on its tip
       const { rotation: r, velocity, spin } = h.body;
@@ -174,15 +274,35 @@ export class Breakage {
       h.mesh.matrix.compose(h.body.position, h.body.rotation, this.size.set(1, 1, 1)).multiply(h.base);
       h.mesh.matrixWorldNeedsUpdate = true;
     }
-    for (let i = 0; i < this.posts.length; i++) {
-      const b = this.posts[i];
-      if (b.post.stirred || b.group) this.sway(b, dt);
+
+    const activePosts = this.activePosts;
+    if (activePosts.length > 0) {
+      let write = 0;
+      for (let i = 0; i < activePosts.length; i++) {
+        const b = activePosts[i];
+        if (b.post.stirred || b.group) this.sway(b, dt);
+        if (b.group && !b.body) {
+          activePosts[write++] = b;
+        } else {
+          b.active = false;
+        }
+      }
+      activePosts.length = write;
     }
-    for (let i = 0; i < this.walls.length; i++) {
-      const b = this.walls[i];
-      if (b.wall.version !== b.seen) this.crumble(b);
+
+    const dirtyWalls = this.dirtyWalls;
+    if (dirtyWalls.length > 0) {
+      for (let i = 0; i < dirtyWalls.length; i++) {
+        const b = dirtyWalls[i];
+        b.queued = false;
+        if (b.wall.version !== b.seen) this.crumble(b);
+      }
+      dirtyWalls.length = 0;
     }
-    for (const b of this.torn) {
+
+    const torn = this.torn;
+    for (let i = 0; i < torn.length; i++) {
+      const b = torn[i];
       const body = b.body!;
       if (body.knock > 1.5) this.events.push({ kind: 'metal', at: body.position, v: body.velocity, size: Math.min(1, body.knock * 0.08) });
       body.knock = 0;
@@ -191,11 +311,24 @@ export class Breakage {
       b.group!.matrix.compose(body.position, body.rotation, this.size.set(1, 1, 1)).multiply(b.base!);
       b.group!.matrixWorldNeedsUpdate = true;
     }
-    let stirred = false;
-    for (const c of this.chunks) if (c.body.awake) { this.put(c); stirred = true; }
-    if (stirred) {
-      this.moving = true;
-      for (const mesh of this.lumps) mesh.instanceMatrix.needsUpdate = true;
+
+    const chunks = this.chunks;
+    if (chunks.length > 0) {
+      let dirtyLumps = 0;
+      for (let i = 0; i < chunks.length; i++) {
+        const c = chunks[i];
+        if (c.body.awake) {
+          this.put(c);
+          dirtyLumps |= 1 << c.shape;
+        }
+      }
+      if (dirtyLumps !== 0) {
+        this.moving = true;
+        const lumps = this.lumps;
+        for (let i = 0; i < lumps.length; i++) {
+          if ((dirtyLumps & (1 << i)) !== 0) lumps[i].instanceMatrix.needsUpdate = true;
+        }
+      }
     }
   }
 
@@ -210,8 +343,8 @@ export class Breakage {
       b.age = 0;
       if (!b.glassGone && post.jolt > 7000 && b.parts.some((p) => p.glass)) {
         b.glassGone = true;
-        const top = curve(post.height * 0.88, post.angle)[1];
-        this.events.push({ kind: 'glass', at: this.v.setFromMatrixPosition(b.home).clone().setY(b.home.elements[13] + top), v: new THREE.Vector3(), size: 0.35 });
+        evalCurve(post.height * 0.88, post.angle);
+        this.events.push({ kind: 'glass', at: this.v.setFromMatrixPosition(b.home).clone().setY(b.home.elements[13] + _curveUp), v: new THREE.Vector3(), size: 0.35 });
       }
       post.jolt = 0;
       if (!b.group) {
@@ -268,7 +401,8 @@ export class Breakage {
       const middle = g.boundingBox!.getCenter(new THREE.Vector3());
       const half = g.boundingBox!.getSize(new THREE.Vector3()).multiplyScalar(0.5);
       // The middle of the hat, wherever the post has got to by now
-      const [over, up, a] = curve(middle.y, post.angle);
+      evalCurve(middle.y, post.angle);
+      const over = _curveOver, up = _curveUp, a = _curveA;
       const way = this.v.copy(post.lean).setY(0);
       if (way.lengthSq() > 1e-8) way.normalize();
       const at = new THREE.Vector3().setFromMatrixPosition(b.home).addScaledVector(way, over);
@@ -308,7 +442,7 @@ export class Breakage {
     this.form(b, post.angle);
     const way = this.v.copy(post.lean).setY(0).normalize().clone();
     const foot = new THREE.Vector3().setFromMatrixPosition(b.home);
-    const at = (s: number) => { const [over, up] = curve(s, post.angle); return foot.clone().addScaledVector(way, over).setY(foot.y + Math.max(up, 0.06)); };
+    const at = (s: number) => { evalCurve(s, post.angle); return foot.clone().addScaledVector(way, _curveOver).setY(foot.y + Math.max(_curveUp, 0.06)); };
     const marks = [0, FOLD1 * 0.6, FOLD1 + (post.height - FOLD1) * 0.33, FOLD1 + (post.height - FOLD1) * 0.67, post.height].map((s) => at(Math.min(s, post.height)));
     const r = Math.max(0.05, post.hx * 0.5);
     const wood = marks.slice(1).map((p, i) => ({ a: marks[i], b: p, r, limb: null }));
@@ -366,13 +500,17 @@ export class Breakage {
     this.moving = true;
     if (f.seen !== rail.version) {
       f.seen = rail.version;
-      const [p, q] = [f.geometry.attributes.position, f.mesh.geometry.attributes.position];
+      const p = f.geometry.attributes.position;
+      const q = f.mesh.geometry.attributes.position;
       for (let i = 0; i < p.count; i++) {
-        const [x, y, z] = [p.getX(i), p.getY(i), p.getZ(i)];
+        const x = p.getX(i);
+        const y = p.getY(i);
+        const z = p.getZ(i);
         const s = rail.shift(z, y);
         // It gets no longer by folding, and bars bow a little each their own way
         const own = s * 0.12 * (hash(Math.round(z * 8), 3) - 0.5);
-        q.setXYZ(i, x + s, y - Math.min(y, (0.32 * s * s) / Math.max(0.3, y)), z + own);
+        const dy = (0.32 * s * s) / (y > 0.3 ? y : 0.3);
+        q.setXYZ(i, x + s, y - (dy < y ? dy : y), z + own);
       }
       q.needsUpdate = true;
       f.mesh.geometry.computeVertexNormals();
@@ -410,16 +548,21 @@ export class Breakage {
     if (!wall.out.length) return;
 
     const { cols, rows, layers } = wall;
-    const [dx, dy, dz] = [wall.long / cols, wall.tall / rows, wall.thick / layers];
-    const from = new THREE.Vector3();
+    const dx = wall.long / cols;
+    const dy = wall.tall / rows;
+    const dz = wall.thick / layers;
+    const from = this.from;
     const heading = Math.atan2(wall.b[0] - wall.a[0], wall.b[1] - wall.a[1]);
     let hits = 0;
-    for (const { lump: { i, j, k }, hit, by, kJ } of wall.out) {
+    const outList = wall.out;
+    for (let oi = 0; oi < outList.length; oi++) {
+      const { lump: { i, j, k }, hit, by, kJ } = outList[oi];
       wall.place((i + 0.5) / cols, (j + 0.5) / rows, (k + 0.5) / layers, from);
       if (hit) hits++;
       // A light blow leaves gravel, a hard one throws whole blocks
-      const pieces = !hit ? [0.92] : kJ < 20 ? [0.42, 0.34, 0.26] : kJ < 60 ? [0.62, 0.42] : kJ < 150 ? [0.82, 0.4] : [0.96];
-      for (const s of pieces) {
+      const pieces = !hit ? PIECES_DROP : kJ < 20 ? PIECES_LIGHT : kJ < 60 ? PIECES_MED : kJ < 150 ? PIECES_HARD : PIECES_HEAVY;
+      for (let pi = 0; pi < pieces.length; pi++) {
+        const s = pieces[pi];
         const size = this.size.set(dz * s * (0.75 + 0.25 * Math.random()), dy * s * (0.8 + 0.2 * Math.random()), dx * s * (0.8 + 0.2 * Math.random()));
         this.w.copy(by).setY(0);
         const speed = this.w.length();
@@ -434,10 +577,10 @@ export class Breakage {
         this.scatter(at, size, this.w, heading, hit ? 5 + speed * 0.2 : 1.5, look.tint);
       }
     }
-    const last = wall.out[wall.out.length - 1];
+    const last = outList[outList.length - 1];
     wall.place((last.lump.i + 0.5) / cols, (last.lump.j + 0.5) / rows, 0.5, from);
-    this.events.push({ kind: 'concrete', at: from.clone(), v: last.by.clone(), size: Math.min(1, 0.25 + 0.09 * hits + 0.04 * wall.out.length) });
-    wall.out.length = 0;
+    this.events.push({ kind: 'concrete', at: from.clone(), v: last.by.clone(), size: Math.min(1, 0.25 + 0.09 * hits + 0.04 * outList.length) });
+    outList.length = 0;
   }
 
   /** A loose lump that the car, the ground and other things feel. The oldest makes room. */
@@ -459,7 +602,9 @@ export class Breakage {
     body.airDrag = 0.01;
     body.awake = true;
     this.obstacles.add(body);
-    Object.assign(c, { body, shape, slot });
+    c.body = body;
+    c.shape = shape;
+    c.slot = slot;
     this.chunks.push(c);
     const mesh = this.lumps[shape];
     mesh.setColorAt(slot, this.tint.copy(tint).multiplyScalar(0.85 + 0.25 * Math.random()));
@@ -519,22 +664,28 @@ export class Breakage {
 
   /** Call after the obstacles themselves have been set back */
   reset() {
-    for (const b of this.posts) {
+    for (let i = 0; i < this.posts.length; i++) {
+      const b = this.posts[i];
       if (b.group || b.body) this.straighten(b);
       b.body = b.base = undefined;
       b.glassGone = b.bare = false;
       b.wobble = b.age = 0;
+      b.active = false;
     }
-    for (const b of this.walls) {
+    for (let i = 0; i < this.walls.length; i++) {
+      const b = this.walls[i];
       b.seen = 0;
+      b.queued = false;
       if (!b.mesh) continue;
       this.group.remove(b.mesh);
       b.mesh.geometry.dispose();
       b.mesh = undefined;
       b.show(true);
     }
-    for (const f of this.fences) {
+    for (let i = 0; i < this.fences.length; i++) {
+      const f = this.fences[i];
       f.seen = 0;
+      f.queued = false;
       f.body = undefined;
       if (!f.mesh) continue;
       this.group.remove(f.mesh);
@@ -542,6 +693,11 @@ export class Breakage {
       f.mesh = undefined;
       f.show(true);
     }
+    this.activePosts.length = 0;
+    this.dirtyWalls.length = 0;
+    this.dirtyFences.length = 0;
+    this.masonryTimer = 0;
+    this.feedCount = 0;
     this.bent = [];
     this.empty();
   }
@@ -555,103 +711,250 @@ export class Breakage {
   }
 }
 
+// Module-level scratch buffers for ruin() (eliminates per-crumble Vector3/array/flat churn)
+const _ruinSpot = new THREE.Vector3();
+const _ruinCrackX = new Float64Array(STEPS + 1);
+const _ruinCrackY = new Float64Array(STEPS + 1);
+const _ruinCrackZ = new Float64Array(STEPS + 1);
+const _ruinCrackW = new Float64Array(STEPS + 1);
+const _ruinPos: [number[], number[], number[], number[]] = [[], [], [], []];
+const _ruinUvs: [number[], number[], number[], number[]] = [[], [], [], []];
+const _ruinCol: [number[], number[], number[], number[]] = [[], [], [], []];
+
 /** What is left of a wall. Lumps meet at corners that are out of line, so holes get ragged edges. */
 export function ruin(wall: Wall, look: WallLook) {
   const { cols, rows, layers, long } = wall;
-  const pos: number[][] = [[], [], [], []];
-  const uvs: number[][] = [[], [], [], []];
-  const col: number[][] = [[], [], [], []];
+  const pos = _ruinPos;
+  const uvs = _ruinUvs;
+  const col = _ruinCol;
+  for (let p = 0; p < 4; p++) { pos[p].length = 0; uvs[p].length = 0; col[p].length = 0; }
   const tint = look.tint ?? WHITE;
-  const spot = new THREE.Vector3();
-  const corner = (i: number, j: number, k: number) => {
-    const w = i > 0 && i < cols ? 0.85 * (hash(i, j, k * 0.13 + 1) - 0.5) : 0;
-    const h = j > 0 && j < rows ? 0.85 * (hash(i, j, k * 0.13 + 2) - 0.5) : 0;
-    const d = k > 0 && k < layers ? 0.5 * (hash(i, j, 3) - 0.5) : 0;
-    // Its foot goes on into the ground
-    const [u, v] = [(i + w) / cols, j ? (j + h) / rows : -0.1];
-    return { p: wall.place(u, v, (k + d) / layers, spot).toArray(), u, v };
-  };
-  type C = ReturnType<typeof corner>;
-  const tri = (part: number, cs: { p: number[]; t: number[] }[], shade: THREE.Color) => {
-    for (const c of cs) { pos[part].push(...c.p); uvs[part].push(...c.t); col[part].push(shade.r, shade.g, shade.b, 1); }
-  };
-  /** An outer face; `right` says from which end its texture runs */
-  const outer = (part: number, q: C[], right: boolean) => {
-    const t = (c: C) => (look.fit ? [right ? 1 - c.u : c.u, c.v] : [right ? long * (1 - c.u) : long * c.u, c.p[1]]);
-    const [a, b, c, d] = q.map((n) => ({ p: n.p, t: t(n) }));
-    tri(part, [a, b, c, a, c, d], tint);
-  };
-  /** A face laid bare: rough, with its middle in or out */
-  const bare = (q: C[], seed: number, flat: [number, number]) => {
-    const mid = [0, 1, 2].map((n) => q.reduce((s, c) => s + c.p[n] / 4, 0));
-    const [a, b, c] = q.map((n) => new THREE.Vector3(...(n.p as [number, number, number])));
-    const n = b.sub(a).cross(c.sub(a)).normalize().multiplyScalar((hash(seed, 8) - 0.35) * 0.14);
-    const m = [mid[0] + n.x, mid[1] + n.y, mid[2] + n.z];
-    const t = (p: number[]) => [p[0] * flat[0] + p[2] * flat[1] + p[1] * 0.3, p[1] + p[0] * flat[1]];
-    for (let e = 0; e < 4; e++) {
-      const [f, g] = [q[e].p, q[(e + 1) % 4].p];
-      tri(2, [{ p: f, t: t(f) }, { p: g, t: t(g) }, { p: m, t: t(m) }], WHITE);
+  const tintR = tint.r, tintG = tint.g, tintB = tint.b;
+  const fit = !!look.fit;
+
+  // Flat corner cache: 5 floats per corner (x, y, z, u, v) so shared corners aren't recomputed or allocated
+  const cCols = cols + 1;
+  const cRows = rows + 1;
+  const cLayers = layers + 1;
+  const cornerBuf = new Float64Array(cCols * cRows * cLayers * 5);
+  const cornerDone = new Uint8Array(cCols * cRows * cLayers);
+  const invCols = 1 / cols;
+  const invRows = 1 / rows;
+  const invLayers = 1 / layers;
+
+  const getCorner = (i: number, j: number, k: number) => {
+    const idx = (j * cCols + i) * cLayers + k;
+    const off = idx * 5;
+    if (cornerDone[idx] === 0) {
+      cornerDone[idx] = 1;
+      const w = i > 0 && i < cols ? 0.85 * (hash(i, j, k * 0.13 + 1) - 0.5) : 0;
+      const h = j > 0 && j < rows ? 0.85 * (hash(i, j, k * 0.13 + 2) - 0.5) : 0;
+      const d = k > 0 && k < layers ? 0.5 * (hash(i, j, 3) - 0.5) : 0;
+      const u = (i + w) * invCols;
+      const v = j ? (j + h) * invRows : -0.1;
+      wall.place(u, v, (k + d) * invLayers, _ruinSpot);
+      cornerBuf[off] = _ruinSpot.x;
+      cornerBuf[off + 1] = _ruinSpot.y;
+      cornerBuf[off + 2] = _ruinSpot.z;
+      cornerBuf[off + 3] = u;
+      cornerBuf[off + 4] = v;
     }
+    return off;
   };
-  const [ox, oz] = [(wall.b[1] - wall.a[1]) / long, -(wall.b[0] - wall.a[0]) / long];
-  /** A dark, uneven line on the face, from one corner to the next */
-  const crack = (a: C, b: C, side: number, wide: number, seed: number) => {
-    const span = Math.hypot(b.p[0] - a.p[0], b.p[1] - a.p[1], b.p[2] - a.p[2]) || 1;
-    // It wanders on its way, within the face
-    const [dy, dl] = [(b.p[1] - a.p[1]) / span, ((b.p[2] - a.p[2]) * ox - (b.p[0] - a.p[0]) * oz) / span];
-    const at = Array.from({ length: STEPS + 1 }, (_, s) => {
+
+  const pushVert = (part: number, x: number, y: number, z: number, tu: number, tv: number, r: number, g: number, b: number) => {
+    pos[part].push(x, y, z);
+    uvs[part].push(tu, tv);
+    col[part].push(r, g, b, 1);
+  };
+
+  const outer = (part: number, o0: number, o1: number, o2: number, o3: number, right: boolean) => {
+    const u0 = cornerBuf[o0 + 3], v0 = cornerBuf[o0 + 4];
+    const u1 = cornerBuf[o1 + 3], v1 = cornerBuf[o1 + 4];
+    const u2 = cornerBuf[o2 + 3], v2 = cornerBuf[o2 + 4];
+    const u3 = cornerBuf[o3 + 3], v3 = cornerBuf[o3 + 4];
+    const tu0 = fit ? (right ? 1 - u0 : u0) : (right ? long * (1 - u0) : long * u0);
+    const tv0 = fit ? v0 : cornerBuf[o0 + 1];
+    const tu1 = fit ? (right ? 1 - u1 : u1) : (right ? long * (1 - u1) : long * u1);
+    const tv1 = fit ? v1 : cornerBuf[o1 + 1];
+    const tu2 = fit ? (right ? 1 - u2 : u2) : (right ? long * (1 - u2) : long * u2);
+    const tv2 = fit ? v2 : cornerBuf[o2 + 1];
+    const tu3 = fit ? (right ? 1 - u3 : u3) : (right ? long * (1 - u3) : long * u3);
+    const tv3 = fit ? v3 : cornerBuf[o3 + 1];
+    const pp = pos[part], uu = uvs[part], cc = col[part];
+    const x0 = cornerBuf[o0], y0 = cornerBuf[o0 + 1], z0 = cornerBuf[o0 + 2];
+    const x1 = cornerBuf[o1], y1 = cornerBuf[o1 + 1], z1 = cornerBuf[o1 + 2];
+    const x2 = cornerBuf[o2], y2 = cornerBuf[o2 + 1], z2 = cornerBuf[o2 + 2];
+    const x3 = cornerBuf[o3], y3 = cornerBuf[o3 + 1], z3 = cornerBuf[o3 + 2];
+    pp.push(x0, y0, z0, x1, y1, z1, x2, y2, z2, x0, y0, z0, x2, y2, z2, x3, y3, z3);
+    uu.push(tu0, tv0, tu1, tv1, tu2, tv2, tu0, tv0, tu2, tv2, tu3, tv3);
+    for (let k = 0; k < 6; k++) cc.push(tintR, tintG, tintB, 1);
+  };
+
+  const bare = (o0: number, o1: number, o2: number, o3: number, seed: number, f0: number, f1: number) => {
+    const x0 = cornerBuf[o0], y0 = cornerBuf[o0 + 1], z0 = cornerBuf[o0 + 2];
+    const x1 = cornerBuf[o1], y1 = cornerBuf[o1 + 1], z1 = cornerBuf[o1 + 2];
+    const x2 = cornerBuf[o2], y2 = cornerBuf[o2 + 1], z2 = cornerBuf[o2 + 2];
+    const x3 = cornerBuf[o3], y3 = cornerBuf[o3 + 1], z3 = cornerBuf[o3 + 2];
+    const ex1 = x1 - x0, ey1 = y1 - y0, ez1 = z1 - z0;
+    const ex2 = x2 - x0, ey2 = y2 - y0, ez2 = z2 - z0;
+    const nx = ey1 * ez2 - ez1 * ey2;
+    const ny = ez1 * ex2 - ex1 * ez2;
+    const nz = ex1 * ey2 - ey1 * ex2;
+    const nLen = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1;
+    const scale = ((hash(seed, 8) - 0.35) * 0.14) / nLen;
+    const mx = (x0 + x1 + x2 + x3) * 0.25 + nx * scale;
+    const my = (y0 + y1 + y2 + y3) * 0.25 + ny * scale;
+    const mz = (z0 + z1 + z2 + z3) * 0.25 + nz * scale;
+    const mu = mx * f0 + mz * f1 + my * 0.3, mv = my + mx * f1;
+    const u0 = x0 * f0 + z0 * f1 + y0 * 0.3, v0 = y0 + x0 * f1;
+    const u1 = x1 * f0 + z1 * f1 + y1 * 0.3, v1 = y1 + x1 * f1;
+    const u2 = x2 * f0 + z2 * f1 + y2 * 0.3, v2 = y2 + x2 * f1;
+    const u3 = x3 * f0 + z3 * f1 + y3 * 0.3, v3 = y3 + x3 * f1;
+    const pp = pos[2], uu = uvs[2], cc = col[2];
+    pp.push(
+      x0, y0, z0, x1, y1, z1, mx, my, mz,
+      x1, y1, z1, x2, y2, z2, mx, my, mz,
+      x2, y2, z2, x3, y3, z3, mx, my, mz,
+      x3, y3, z3, x0, y0, z0, mx, my, mz,
+    );
+    uu.push(
+      u0, v0, u1, v1, mu, mv,
+      u1, v1, u2, v2, mu, mv,
+      u2, v2, u3, v3, mu, mv,
+      u3, v3, u0, v0, mu, mv,
+    );
+    for (let k = 0; k < 12; k++) cc.push(1, 1, 1, 1);
+  };
+
+  const ox = (wall.b[1] - wall.a[1]) / long;
+  const oz = -(wall.b[0] - wall.a[0]) / long;
+  const crack = (oa: number, ob: number, side: number, wide: number, seed: number) => {
+    const ax = cornerBuf[oa], ay = cornerBuf[oa + 1], az = cornerBuf[oa + 2];
+    const dx = cornerBuf[ob] - ax, dyRaw = cornerBuf[ob + 1] - ay, dz = cornerBuf[ob + 2] - az;
+    const span = Math.sqrt(dx * dx + dyRaw * dyRaw + dz * dz) || 1;
+    const dy = dyRaw / span;
+    const dl = (dz * ox - dx * oz) / span;
+    for (let s = 0; s <= STEPS; s++) {
       const f = s / STEPS;
-      const off = s && s < STEPS ? (hash(seed, s + 20) - 0.5) * 0.26 * span * (s % 2 ? 1 : 0.6) : 0;
-      return [a.p[0] + (b.p[0] - a.p[0]) * f + oz * dy * off, a.p[1] + (b.p[1] - a.p[1]) * f + dl * off, a.p[2] + (b.p[2] - a.p[2]) * f - ox * dy * off];
-    });
-    const width = at.map((_, s) => wide * (0.3 + 0.9 * hash(seed, s + 40)));
+      const off = s > 0 && s < STEPS ? (hash(seed, s + 20) - 0.5) * 0.26 * span * (s & 1 ? 1 : 0.6) : 0;
+      _ruinCrackX[s] = ax + dx * f + oz * dy * off;
+      _ruinCrackY[s] = ay + dyRaw * f + dl * off;
+      _ruinCrackZ[s] = az + dz * f - ox * dy * off;
+      _ruinCrackW[s] = wide * (0.3 + 0.9 * hash(seed, s + 40));
+    }
+    const offX = ox * side * 0.004;
+    const offZ = oz * side * 0.004;
     for (let s = 0; s < STEPS; s++) {
-      const [p, q] = [at[s], at[s + 1]];
-      const [lx, ly, lz] = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
-      // Across it, on the face
-      const [nx, ny, nz] = [ly * oz, lz * ox - lx * oz, -ly * ox];
-      const l = Math.hypot(nx, ny, nz) || 1;
-      const e = (o: number[], f: number) => ({ p: [o[0] + (nx / l) * f + ox * side * 0.004, o[1] + (ny / l) * f, o[2] + (nz / l) * f + oz * side * 0.004], t: [0, 0] });
-      const quad = [e(p, -width[s]), e(q, -width[s + 1]), e(q, width[s + 1]), e(p, width[s])];
-      tri(3, side > 0 ? [quad[0], quad[1], quad[2], quad[0], quad[2], quad[3]] : [quad[0], quad[2], quad[1], quad[0], quad[3], quad[2]], WHITE);
+      const px = _ruinCrackX[s], py = _ruinCrackY[s], pz = _ruinCrackZ[s];
+      const qx = _ruinCrackX[s + 1], qy = _ruinCrackY[s + 1], qz = _ruinCrackZ[s + 1];
+      const lx = qx - px, ly = qy - py, lz = qz - pz;
+      const nx = ly * oz, ny = lz * ox - lx * oz, nz = -ly * ox;
+      const invL = 1 / (Math.sqrt(nx * nx + ny * ny + nz * nz) || 1);
+      const ux = nx * invL, uy = ny * invL, uz = nz * invL;
+      const ws = _ruinCrackW[s], wn = _ruinCrackW[s + 1];
+      const q0x = px - ux * ws + offX, q0y = py - uy * ws, q0z = pz - uz * ws + offZ;
+      const q1x = qx - ux * wn + offX, q1y = qy - uy * wn, q1z = qz - uz * wn + offZ;
+      const q2x = qx + ux * wn + offX, q2y = qy + uy * wn, q2z = qz + uz * wn + offZ;
+      const q3x = px + ux * ws + offX, q3y = py + uy * ws, q3z = pz + uz * ws + offZ;
+      if (side > 0) {
+        pushVert(3, q0x, q0y, q0z, 0, 0, 1, 1, 1);
+        pushVert(3, q1x, q1y, q1z, 0, 0, 1, 1, 1);
+        pushVert(3, q2x, q2y, q2z, 0, 0, 1, 1, 1);
+        pushVert(3, q0x, q0y, q0z, 0, 0, 1, 1, 1);
+        pushVert(3, q2x, q2y, q2z, 0, 0, 1, 1, 1);
+        pushVert(3, q3x, q3y, q3z, 0, 0, 1, 1, 1);
+      } else {
+        pushVert(3, q0x, q0y, q0z, 0, 0, 1, 1, 1);
+        pushVert(3, q2x, q2y, q2z, 0, 0, 1, 1, 1);
+        pushVert(3, q1x, q1y, q1z, 0, 0, 1, 1, 1);
+        pushVert(3, q0x, q0y, q0z, 0, 0, 1, 1, 1);
+        pushVert(3, q3x, q3y, q3z, 0, 0, 1, 1, 1);
+        pushVert(3, q2x, q2y, q2z, 0, 0, 1, 1, 1);
+      }
     }
   };
 
-  const along: [number, number] = [(wall.b[0] - wall.a[0]) / long, (wall.b[1] - wall.a[1]) / long];
-  for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) for (let k = 0; k < layers; k++) {
-    if (!wall.stands(i, j, k)) continue;
-    const c = (x: number, y: number, z: number) => corner(i + x, j + y, k + z);
-    const seed = wall.id(i, j, k) + 1;
-    // Anticlockwise from outside. +w is to the right of the way from a to b.
-    const right = () => [c(1, 0, 1), c(0, 0, 1), c(0, 1, 1), c(1, 1, 1)];
-    const left = () => [c(0, 0, 0), c(1, 0, 0), c(1, 1, 0), c(0, 1, 0)];
-    if (k === layers - 1) outer(0, right(), true);
-    else if (!wall.stands(i, j, k + 1)) bare(right(), seed, along);
-    if (k === 0) outer(0, left(), false);
-    else if (!wall.stands(i, j, k - 1)) bare(left(), seed + 0.1, along);
-    const top = () => [c(0, 1, 0), c(1, 1, 0), c(1, 1, 1), c(0, 1, 1)];
-    if (j === rows - 1) outer(1, top(), false);
-    else if (!wall.stands(i, j + 1, k)) bare(top(), seed + 0.2, [1, 0]);
-    if (j > 0 && !wall.stands(i, j - 1, k)) bare([c(0, 0, 1), c(1, 0, 1), c(1, 0, 0), c(0, 0, 0)], seed + 0.3, [1, 0]);
-    const far = () => [c(1, 0, 0), c(1, 0, 1), c(1, 1, 1), c(1, 1, 0)];
-    const near = () => [c(0, 0, 1), c(0, 0, 0), c(0, 1, 0), c(0, 1, 1)];
-    if (i === cols - 1) outer(1, far(), false);
-    else if (!wall.stands(i + 1, j, k)) bare(far(), seed + 0.4, [-along[1], along[0]]);
-    if (i === 0) outer(1, near(), false);
-    else if (!wall.stands(i - 1, j, k)) bare(near(), seed + 0.5, [-along[1], along[0]]);
-    const harm = wall.harm[wall.id(i, j, k)];
-    if (harm < 0.2) continue;
-    for (const [side, face, shown] of [[1, right, k === layers - 1], [-1, left, k === 0]] as const) if (shown) {
-      const q = face();
-      for (let e = 0; e < 4; e++) if (hash(seed, e, side) < harm + 0.3) crack(q[e], q[(e + 1) % 4], side, 0.001 + 0.0055 * harm ** 1.5, seed * 7 + e);
+  const along0 = (wall.b[0] - wall.a[0]) / long;
+  const along1 = (wall.b[1] - wall.a[1]) / long;
+  const harmArr = wall.harm;
+  for (let j = 0; j < rows; j++) {
+    for (let i = 0; i < cols; i++) {
+      for (let k = 0; k < layers; k++) {
+        if (!wall.stands(i, j, k)) continue;
+        const id = wall.id(i, j, k);
+        const seed = id + 1;
+        let r0 = -1, r1 = -1, r2 = -1, r3 = -1;
+        let l0 = -1, l1 = -1, l2 = -1, l3 = -1;
+        if (k === layers - 1) {
+          r0 = getCorner(i + 1, j, k + 1); r1 = getCorner(i, j, k + 1); r2 = getCorner(i, j + 1, k + 1); r3 = getCorner(i + 1, j + 1, k + 1);
+          outer(0, r0, r1, r2, r3, true);
+        } else if (!wall.stands(i, j, k + 1)) {
+          bare(getCorner(i + 1, j, k + 1), getCorner(i, j, k + 1), getCorner(i, j + 1, k + 1), getCorner(i + 1, j + 1, k + 1), seed, along0, along1);
+        }
+        if (k === 0) {
+          l0 = getCorner(i, j, k); l1 = getCorner(i + 1, j, k); l2 = getCorner(i + 1, j + 1, k); l3 = getCorner(i, j + 1, k);
+          outer(0, l0, l1, l2, l3, false);
+        } else if (!wall.stands(i, j, k - 1)) {
+          bare(getCorner(i, j, k), getCorner(i + 1, j, k), getCorner(i + 1, j + 1, k), getCorner(i, j + 1, k), seed + 0.1, along0, along1);
+        }
+        if (j === rows - 1) {
+          outer(1, getCorner(i, j + 1, k), getCorner(i + 1, j + 1, k), getCorner(i + 1, j + 1, k + 1), getCorner(i, j + 1, k + 1), false);
+        } else if (!wall.stands(i, j + 1, k)) {
+          bare(getCorner(i, j + 1, k), getCorner(i + 1, j + 1, k), getCorner(i + 1, j + 1, k + 1), getCorner(i, j + 1, k + 1), seed + 0.2, 1, 0);
+        }
+        if (j > 0 && !wall.stands(i, j - 1, k)) {
+          bare(getCorner(i, j, k + 1), getCorner(i + 1, j, k + 1), getCorner(i + 1, j, k), getCorner(i, j, k), seed + 0.3, 1, 0);
+        }
+        if (i === cols - 1) {
+          outer(1, getCorner(i + 1, j, k), getCorner(i + 1, j, k + 1), getCorner(i + 1, j + 1, k + 1), getCorner(i + 1, j + 1, k), false);
+        } else if (!wall.stands(i + 1, j, k)) {
+          bare(getCorner(i + 1, j, k), getCorner(i + 1, j, k + 1), getCorner(i + 1, j + 1, k + 1), getCorner(i + 1, j + 1, k), seed + 0.4, -along1, along0);
+        }
+        if (i === 0) {
+          outer(1, getCorner(i, j, k + 1), getCorner(i, j, k), getCorner(i, j + 1, k), getCorner(i, j + 1, k + 1), false);
+        } else if (!wall.stands(i - 1, j, k)) {
+          bare(getCorner(i, j, k + 1), getCorner(i, j, k), getCorner(i, j + 1, k), getCorner(i, j + 1, k + 1), seed + 0.5, -along1, along0);
+        }
+        const harm = harmArr[id];
+        if (harm < 0.2) continue;
+        const crackWide = 0.001 + 0.0055 * harm ** 1.5;
+        if (k === layers - 1) {
+          if (hash(seed, 0, 1) < harm + 0.3) crack(r0, r1, 1, crackWide, seed * 7);
+          if (hash(seed, 1, 1) < harm + 0.3) crack(r1, r2, 1, crackWide, seed * 7 + 1);
+          if (hash(seed, 2, 1) < harm + 0.3) crack(r2, r3, 1, crackWide, seed * 7 + 2);
+          if (hash(seed, 3, 1) < harm + 0.3) crack(r3, r0, 1, crackWide, seed * 7 + 3);
+        }
+        if (k === 0) {
+          if (hash(seed, 0, -1) < harm + 0.3) crack(l0, l1, -1, crackWide, seed * 7);
+          if (hash(seed, 1, -1) < harm + 0.3) crack(l1, l2, -1, crackWide, seed * 7 + 1);
+          if (hash(seed, 2, -1) < harm + 0.3) crack(l2, l3, -1, crackWide, seed * 7 + 2);
+          if (hash(seed, 3, -1) < harm + 0.3) crack(l3, l0, -1, crackWide, seed * 7 + 3);
+        }
+      }
     }
   }
+  let totalPos = 0, totalUvs = 0, totalCol = 0;
+  for (let p = 0; p < 4; p++) { totalPos += pos[p].length; totalUvs += uvs[p].length; totalCol += col[p].length; }
+  const flatPos = new Float32Array(totalPos);
+  const flatUvs = new Float32Array(totalUvs);
+  const flatCol = new Float32Array(totalCol);
   const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.Float32BufferAttribute(pos.flat(), 3));
-  g.setAttribute('uv', new THREE.Float32BufferAttribute(uvs.flat(), 2));
-  g.setAttribute('color', new THREE.Float32BufferAttribute(col.flat(), 4));
-  let from = 0;
-  pos.forEach((p, part) => { if (p.length) g.addGroup(from, p.length / 3, part); from += p.length / 3; });
+  let pOff = 0, uOff = 0, cOff = 0, vFrom = 0;
+  for (let p = 0; p < 4; p++) {
+    const pp = pos[p];
+    if (pp.length > 0) {
+      flatPos.set(pp, pOff); pOff += pp.length;
+      flatUvs.set(uvs[p], uOff); uOff += uvs[p].length;
+      flatCol.set(col[p], cOff); cOff += col[p].length;
+      const vCount = pp.length / 3;
+      g.addGroup(vFrom, vCount, p);
+      vFrom += vCount;
+    }
+  }
+  g.setAttribute('position', new THREE.BufferAttribute(flatPos, 3));
+  g.setAttribute('uv', new THREE.BufferAttribute(flatUvs, 2));
+  g.setAttribute('color', new THREE.BufferAttribute(flatCol, 4));
   g.computeVertexNormals();
   return g;
 }

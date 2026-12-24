@@ -1,9 +1,11 @@
 import * as THREE from 'three';
+import { chosenQuality, consumeGpuBusyForReflection, COST } from './quality';
 import { chainOnBeforeCompile } from './shaders';
 
 /**
  * The street as seen from the car, in the paint and the panes around it.
- * One of the six sides is drawn again each frame, so it costs little and lags unnoticeably.
+ * One of the six sides is drawn on a paced cadence (and skipped while parked), with mipmaps
+ * generated only once per 6-face cycle so reflections cost a fraction of a millisecond.
  */
 const none = new THREE.CubeTexture();
 export const STREET_UNIFORMS = { uStreet: { value: none as THREE.Texture }, uStreetOn: { value: 0 }, uStreetAt: { value: new THREE.Vector3() }, uStreetMips: { value: 1 } };
@@ -32,48 +34,120 @@ export function mirrorStreet<T extends THREE.Material>(mat: T): T {
   });
 }
 
+/** Minimum squared travel distance (m²) before starting a new 6-face environment sweep. */
+const RECAPTURE_DIST_SQ = 1.2 * 1.2;
+
 export class StreetMirror {
   private readonly target: THREE.WebGLCubeRenderTarget;
   private readonly camera: THREE.CubeCamera;
+  private readonly seen: boolean[] = [];
+  private readonly lastSweepAt = new THREE.Vector3(NaN, NaN, NaN);
+  private readonly interval: number;
   private side = 0;
-  private drawn = 0;
+  private initialized = false;
+  private sweeping = true;
+  private fadeFrames = 0;
+  private cadence = 0;
+  private deferred = false;
 
-  constructor(private readonly renderer: THREE.WebGLRenderer, private readonly scene: THREE.Scene, size: number, far = 400) {
+  // STREET_RADIANCE fades out completely by 70 m, and Sky renders at z = w regardless of `far`.
+  // Culling beyond 160 m skips far terrain chunks & distant `trees:far` (> 168 m) from every reflection pass!
+  constructor(private readonly renderer: THREE.WebGLRenderer, private readonly scene: THREE.Scene, size: number, far = 160) {
     this.target = new THREE.WebGLCubeRenderTarget(size, { type: THREE.HalfFloatType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });
+    // Generate full cubemap mipmaps ONLY on face 5 instead of regenerating all 6 faces every frame (6x savings).
+    this.target.texture.mipmapsAutoUpdate = false;
     this.camera = new THREE.CubeCamera(0.4, far, this.target);
     this.camera.coordinateSystem = renderer.coordinateSystem;
     this.camera.updateCoordinateSystem();
+    this.interval = Math.max(1, COST[chosenQuality()].reflectionInterval || 2);
     STREET_UNIFORMS.uStreetMips.value = Math.log2(size);
   }
 
   /** `hide` is what must not see itself: the car */
   update(at: THREE.Vector3, hide: THREE.Object3D[], sky: THREE.Object3D & { material: THREE.ShaderMaterial }) {
-    const { renderer, scene, camera, target } = this;
-    camera.position.copy(at);
-    camera.position.y += 0.35;
-    camera.updateMatrixWorld();
-    const seen = hide.map((o) => o.visible);
-    for (const o of hide) o.visible = false;
-    // A texture cannot be read while it is drawn on
     const u = STREET_UNIFORMS;
+    if (this.initialized) {
+      u.uStreetAt.value.copy(at);
+      if (this.fadeFrames < 20) {
+        this.fadeFrames++;
+        u.uStreetOn.value = Math.min(1, this.fadeFrames / 20);
+      }
+
+      const gpuBusy = consumeGpuBusyForReflection();
+      if (!this.sweeping) {
+        // Car is parked or barely moved: 0 draw calls, 0 GPU cost!
+        if (at.distanceToSquared(this.lastSweepAt) < RECAPTURE_DIST_SQ) return;
+        this.sweeping = true;
+        this.side = 0;
+        this.cadence = 0;
+      }
+
+      // Pace face updates to 1 face every `interval` frames while driving
+      if (this.cadence > 0) {
+        this.cadence--;
+        return;
+      }
+
+      // Avoid stacking a cubemap render on the same frame as a wide shadow rebuild or texture upload
+      if (gpuBusy && !this.deferred) {
+        this.deferred = true;
+        return;
+      }
+      this.deferred = false;
+    }
+
+    const { renderer, scene, camera, target, seen } = this;
+    if (this.side === 0) this.lastSweepAt.copy(at);
+    camera.position.set(at.x, at.y + 0.35, at.z);
+    camera.updateMatrixWorld();
+
+    const hideLen = hide.length;
+    seen.length = hideLen;
+    for (let i = 0; i < hideLen; i++) {
+      seen[i] = hide[i].visible;
+      hide[i].visible = false;
+    }
+
+    // A texture cannot be read while it is drawn on
+    const prevOn = u.uStreetOn.value;
     u.uStreet.value = none;
     u.uStreetOn.value = 0;
     // The sun itself would sparkle; its light on the car comes from the lamp
     const sun = sky.material.uniforms.showSunDisc;
     if (sun) sun.value = 0;
-    const update = renderer.shadowMap.autoUpdate;
+
+    const prevShadowAuto = renderer.shadowMap.autoUpdate;
+    const prevShadowNeeds = renderer.shadowMap.needsUpdate;
     renderer.shadowMap.autoUpdate = false;
+    renderer.shadowMap.needsUpdate = false;
+
+    const isFinalFace = this.side === 5;
+    target.texture.mipmapsAutoUpdate = isFinalFace;
     renderer.setRenderTarget(target, this.side);
     renderer.clear();
     renderer.render(scene, camera.children[this.side] as THREE.PerspectiveCamera);
     renderer.setRenderTarget(null);
-    renderer.shadowMap.autoUpdate = update;
+    target.texture.mipmapsAutoUpdate = false;
+
+    renderer.shadowMap.autoUpdate = prevShadowAuto;
+    renderer.shadowMap.needsUpdate = prevShadowNeeds;
     if (sun) sun.value = 1;
-    hide.forEach((o, i) => { o.visible = seen[i]; });
-    this.side = (this.side + 1) % 6;
-    this.drawn++;
+    for (let i = 0; i < hideLen; i++) hide[i].visible = seen[i];
+
+    this.side++;
+    if (this.side >= 6) {
+      this.side = 0;
+      this.initialized = true;
+      this.sweeping = false;
+    }
+    if (this.initialized) this.cadence = this.interval - 1;
+
     u.uStreet.value = target.texture;
     u.uStreetAt.value.copy(at);
-    u.uStreetOn.value = Math.min(1, Math.max(0, (this.drawn - 6) / 20));
+    u.uStreetOn.value = this.initialized ? prevOn : 0;
+  }
+
+  dispose() {
+    this.target.dispose();
   }
 }
