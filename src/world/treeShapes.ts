@@ -30,7 +30,8 @@ const PLANS: Plan[] = [
   { height: 9, spread: 2.9, clear: 2.1, trunk: 0.15, limbs: 11, twigs: 400, clumps: 48, twig: 0.8, seed: 23 },
   { height: 2.4, spread: 1.3, clear: 0.1, trunk: 0.035, limbs: 9, twigs: 190, clumps: 26, twig: 0.48, seed: 41 },
 ];
-export const TALL = 0, SMALL = 1, SHRUB = 2, PALM = 3;
+export type TreeSpecies = 'broadleaf' | 'palm' | 'pine' | 'eucalyptus' | 'gorse';
+export const TALL = 0, SMALL = 1, SHRUB = 2, PALM = 3, PINE = 4, EUCALYPTUS = 5, GORSE = 6;
 /** Number of the trunk among the parts of a tree; limbs come before it */
 export const TRUNK = 15;
 /** Columns of the picture with the foliage */
@@ -76,7 +77,7 @@ class Sheet {
 interface Limb { path: THREE.Vector3[]; r0: number; r1: number; phase: number; flex: [number, number]; level: number; part: number }
 
 /** A tapering tube along a path. The bark runs along it, in metres. */
-function tube(sheet: Sheet, { path, r0, r1, phase, flex, part }: Limb, sides: number, flare = 0) {
+function tube(sheet: Sheet, { path, r0, r1, phase, flex, part }: Limb, sides: number, flare = 0, shade?: (t: number, a: number, run: number) => number) {
   const dir = new THREE.Vector3(), side = new THREE.Vector3(), up = new THREE.Vector3(), n = new THREE.Vector3(), p = new THREE.Vector3();
   const round = Math.max(1, Math.round(r0 * 7)); // whole repeats, so the bark closes
   let run = 0, before = -1;
@@ -94,7 +95,8 @@ function tube(sheet: Sheet, { path, r0, r1, phase, flex, part }: Limb, sides: nu
       // Buttresses where the trunk meets the ground
       const r = (r0 + (r1 - r0) * t) * (1 + flare * Math.max(0, 1 - run / (r0 * 5)) ** 2 * (0.75 + 0.45 * Math.sin(a * 5 + 1)));
       n.copy(side).multiplyScalar(Math.cos(a)).addScaledVector(up, Math.sin(a));
-      sheet.add(p.copy(at).addScaledVector(n, r), n, (k / sides) * round, run, [phase, flex[0] + (flex[1] - flex[0]) * t, 1 - 0.35 * Math.min(1, flex[0] * 3), part]);
+      const tone = shade ? shade(t, a, run) : 1 - 0.35 * Math.min(1, flex[0] * 3);
+      sheet.add(p.copy(at).addScaledVector(n, r), n, (k / sides) * round, run, [phase, flex[0] + (flex[1] - flex[0]) * t, tone, part]);
     }
     if (before >= 0) for (let k = 0; k < sides; k++) sheet.index.push(before + k, first + k + 1, first + k, before + k, before + k + 1, first + k + 1);
     before = first;
@@ -102,17 +104,21 @@ function tube(sheet: Sheet, { path, r0, r1, phase, flex, part }: Limb, sides: nu
 }
 
 /** A leafy card: `out` points from its stalk to its tip, `face` is where it looks */
-function card(sheet: Sheet, at: THREE.Vector3, out: THREE.Vector3, face: THREE.Vector3, size: number, rows: number[], light: (p: THREE.Vector3) => THREE.Vector3, sway: number[], flip: boolean) {
-  const across = new THREE.Vector3().crossVectors(out, face).normalize();
+function card(sheet: Sheet, at: THREE.Vector3, out: THREE.Vector3, face: THREE.Vector3, size: number, rows: number[], light: (p: THREE.Vector3) => THREE.Vector3, sway: number[], flip: boolean, col = 0, aspect = 1, droop = 0.16) {
+  const across = new THREE.Vector3().crossVectors(out, face);
+  if (across.lengthSq() < 1e-6) across.set(-out.z, 0, out.x);
+  if (across.lengthSq() < 1e-6) across.set(1, 0, 0);
+  across.normalize();
   const p = new THREE.Vector3();
   const o = sheet.position.length / 3;
   // A twig folds along its middle and hangs at the tip; a clump stays a plain card
   const folded = rows === TWIG;
+  const halfW = (size * aspect) / 2;
   for (const [u, v] of folded ? [[-1, 0], [0, 0], [1, 0], [-1, 1], [0, 1], [1, 1]] : [[-1, 0], [1, 0], [1, 1], [-1, 1]]) {
-    p.copy(at).addScaledVector(across, (u * size) / 2).addScaledVector(out, v * size);
-    if (folded) p.addScaledVector(face, (0.2 * (1 - Math.abs(u)) - 0.12) * size).setY(p.y - v * size * 0.16);
+    p.copy(at).addScaledVector(across, u * halfW).addScaledVector(out, v * size);
+    if (folded) p.addScaledVector(face, (0.2 * (1 - Math.abs(u)) - 0.12) * size).setY(p.y - v * size * droop);
     const x = (flip ? -u : u) * 0.5 + 0.5;
-    sheet.add(p, light(p), 0.002 + x * (COLUMN - 0.004), rows[0] + 0.002 + v * (rows[1] - rows[0] - 0.004), [sway[0], sway[1] * (0.7 + 0.5 * v), sway[2], sway[3]]);
+    sheet.add(p, light(p), col * COLUMN + 0.002 + x * (COLUMN - 0.004), rows[0] + 0.002 + v * (rows[1] - rows[0] - 0.004), [sway[0], sway[1] * (0.7 + 0.5 * v), sway[2], sway[3]]);
   }
   if (folded) sheet.index.push(o, o + 1, o + 4, o, o + 4, o + 3, o + 1, o + 2, o + 5, o + 1, o + 5, o + 4);
   else sheet.index.push(o, o + 1, o + 2, o, o + 2, o + 3);
@@ -264,13 +270,393 @@ function palm(): TreeShape {
   return { height, spread, bark: bark.build(), leaves: leaves.build(), barkLight: barkLight.build(), leavesLight: leavesLight.build(), leavesFar: leavesFar.build(), limbs, trunk: { path: trunk.path, r0: trunk.r0, r1: trunk.r1 } };
 }
 
-export const treeShapes = () => [...PLANS.map(grow), palm()];
+/**
+ * Maritime Pine (Pinus pinaster — Pinheiro-bravo), iconic across Northern Portugal:
+ * tall slightly swept rough trunk clear up to ~55% height, asymmetrical tiered umbrella boughs,
+ * and flattened needle-cluster clouds catching the sun on top.
+ */
+function pine(): TreeShape {
+  const random = randomFrom(83);
+  const [height, spread, clear, trunkR, top] = [16, 4.6, 8.6, 0.25, 13.8];
+  const wood: Limb[] = [];
+  const lobes: { at: THREE.Vector3; from: THREE.Vector3; r: number; h: number; phase: number; thick: number; twigs: [THREE.Vector3, THREE.Vector3][] }[] = [];
+  const middle = new THREE.Vector3(0, 12.5, 0);
+
+  const lean = random() * 6.3;
+  const stem = (y: number) => {
+    const u = Math.max(0, y / top);
+    return new THREE.Vector3(
+      Math.cos(lean) * 0.34 * u * u + Math.sin(lean + u * 3.1) * 0.14 * u,
+      y,
+      Math.sin(lean) * 0.34 * u * u + Math.cos(lean + u * 2.7) * 0.14 * u,
+    );
+  };
+  const trunkPath = Array.from({ length: 10 }, (_, i) => stem(i ? (top * i) / 9 : -0.35));
+  wood.push({ path: trunkPath, r0: trunkR, r1: trunkR * 0.25, phase: 0, flex: [0, 0.11], level: 0, part: TRUNK });
+
+  // A few short weathered dead stubs below the live crown, typical of mature Pinus pinaster
+  for (let s = 0; s < 3; s++) {
+    const y = 6.0 + s * 0.85 + random() * 0.3;
+    const from = stem(y);
+    const a = s * 2.35 + lean + 1.1;
+    const len = 0.34 + random() * 0.22;
+    const tip = from.clone().add(new THREE.Vector3(Math.cos(a) * len, -0.08 - random() * 0.12, Math.sin(a) * len));
+    wood.push({ path: [from, tip], r0: 0.032, r1: 0.011, phase: random(), flex: [0.05, 0.08], level: 2, part: TRUNK });
+  }
+
+  // 12 asymmetrical tiered boughs: wide spreading umbrella arms + flattened upper parasol cap
+  const LIMBS = 12;
+  for (let i = 0; i < LIMBS; i++) {
+    const t = i / (LIMBS - 1);
+    const a = i * 2.39996 + (random() - 0.5) * 0.52;
+    const from = stem(clear + (top - clear) * t ** 0.92);
+    const asym = 0.8 + 0.38 * (0.5 + 0.5 * Math.cos(a - lean + 0.9));
+    // Lower boughs reach out crookedly, mid-upper form the wide parasol, top 3 form the irregular crown cap
+    const cap = i >= LIMBS - 3;
+    const baseReach = cap ? spread * (0.24 + 0.26 * (1 - (i - (LIMBS - 3)) / 2.5)) : spread * (0.48 + 0.28 * Math.sin(Math.PI * Math.min(1, 0.22 + t * 0.88)));
+    const reach = baseReach * asym * (0.86 + random() * 0.24);
+    const r = Math.min(spread * (0.35 + random() * 0.12), 1.95) * (cap ? 0.88 : 1);
+    const h = r * (cap ? 0.44 : 0.4);
+    const lift = cap ? 1.15 + random() * 0.45 : reach * (0.24 + 0.28 * t) + 0.45 + random() * 0.55;
+    const end = new THREE.Vector3(from.x + Math.cos(a) * reach, Math.min(height - h - 0.55, from.y + lift), from.z + Math.sin(a) * reach);
+    const phase = random();
+    // Pine boughs dip slightly along the mid-arm, then elbow upward at the sunlit tip
+    const path = [0, 0.34, 0.68, 1].map((s) => from.clone().lerp(end, s).add(new THREE.Vector3(0, (s === 0.34 ? -0.14 : s === 0.68 ? -0.05 : 0) * reach, 0)));
+    const r0 = trunkR * (0.43 - 0.21 * t);
+    wood.push({ path, r0, r1: r0 * 0.3, phase, flex: [0.05, 0.44], level: 1, part: i });
+    const twigs: [THREE.Vector3, THREE.Vector3][] = [];
+    lobes.push({ at: end, from, r, h, phase, thick: r0, twigs });
+    for (let k = 0; k < 3; k++) {
+      const s = 0.46 + 0.22 * k;
+      const start = path[1].clone().lerp(path[3], (s - 0.34) / 0.66);
+      const ta = a + (k - 1) * 0.85 + (random() - 0.5) * 0.4;
+      const dist = r * (0.72 + random() * 0.45);
+      const tip = end.clone().add(new THREE.Vector3(Math.cos(ta) * dist, (random() * 0.55 - 0.1) * h, Math.sin(ta) * dist));
+      twigs.push([start, tip]);
+      wood.push({ path: [start, start.clone().lerp(tip, 0.5).add(new THREE.Vector3(0, h * 0.22, 0)), tip], r0: r0 * 0.42, r1: 0.01, phase, flex: [0.28, 0.68], level: 2, part: i });
+    }
+  }
+
+  const bark = new Sheet(), barkLight = new Sheet();
+  const trunkShade = (t: number, a: number) => 0.76 + 0.3 * t + 0.05 * Math.sin(a * 3 + t * 9);
+  const limbShade = (t: number) => 0.7 + 0.24 * t;
+  for (const limb of wood) {
+    const shade = limb.level === 0 ? trunkShade : limbShade;
+    tube(bark, limb, limb.level === 0 ? 10 : limb.level === 1 ? 6 : 3, limb.level === 0 ? 0.52 : 0, shade);
+    if (limb.level < 2) {
+      tube(barkLight, { ...limb, path: limb.path.filter((_, i, all) => (limb.level ? i % 3 === 0 : i % 2 === 0 || i === all.length - 1)) }, limb.level ? 3 : 6, limb.level ? 0 : 0.48, shade);
+    }
+  }
+
+  const foliage = (sheet: Sheet, count: number, size: number, rows: number[], from: number, to: number, dim: number, col: number) => {
+    const out = new THREE.Vector3(), face = new THREE.Vector3(), at = new THREE.Vector3(), turn = random() * 6;
+    for (let i = 0; i < count; i++) {
+      const lobe = lobes[i % lobes.length];
+      const k = Math.floor(i / lobes.length), all = Math.ceil(count / lobes.length);
+      // Flattened oblate pad biased toward the flat sunlit top
+      const y = 1 - (1.58 * (k + 0.25 + random() * 0.45)) / all;
+      const a = k * 2.39996 + turn + lobe.phase * 9;
+      const flat = Math.sqrt(Math.max(0, 1 - y * y));
+      out.set(Math.cos(a) * flat, y, Math.sin(a) * flat);
+      const f = from + (to - from) * Math.sqrt(random());
+      at.set(lobe.at.x + out.x * lobe.r * f, lobe.at.y + out.y * lobe.h * f, lobe.at.z + out.z * lobe.r * f);
+      const one = size * (0.84 + random() * 0.36);
+      const depth = at.distanceTo(middle) / spread;
+      const topness = Math.min(1, Math.max(0, (at.y - (lobe.at.y - lobe.h)) / (lobe.h * 2.1)));
+      const open = dim * Math.min(1.08, 0.38 + 0.34 * depth + 0.22 * f) * (0.64 + 0.44 * topness);
+      const light = (p: THREE.Vector3) => {
+        const n = new THREE.Vector3((p.x - lobe.at.x) / lobe.r, (p.y - lobe.at.y) / lobe.h, (p.z - lobe.at.z) / lobe.r).multiplyScalar(0.85)
+          .addScaledVector(p.clone().sub(middle), 0.65 / spread);
+        n.y += 0.38;
+        return n.normalize();
+      };
+      if (rows === TWIG) {
+        // Needle tufts fan outward and gently upward along each horizontal pine tier
+        out.y = out.y * 0.42 + 0.22 + random() * 0.26;
+        out.x += (random() - 0.5) * 0.55;
+        out.z += (random() - 0.5) * 0.55;
+        out.normalize();
+        face.set((random() - 0.5) * 0.7, 0.7 + random() * 0.6, (random() - 0.5) * 0.7).normalize();
+        at.addScaledVector(out, -one * 0.48);
+      } else {
+        // Tiered horizontal cushions
+        face.set(out.x * 0.55 + (random() - 0.5) * 0.6, 0.65 + out.y * 0.4 + random() * 0.35, out.z * 0.55 + (random() - 0.5) * 0.6).normalize();
+        out.set(random() - 0.5, (random() - 0.5) * 0.35, random() - 0.5);
+        out.addScaledVector(face, -out.dot(face));
+        if (out.lengthSq() < 1e-4) out.set(1, 0, 0);
+        out.normalize();
+        at.addScaledVector(out, -one * 0.5);
+      }
+      card(sheet, at, out, face, one, rows, light, [lobe.phase, 0.45 + 0.45 * f, open, i % lobes.length], random() < 0.5, col, rows === TWIG ? 0.88 : 1.05, -0.06);
+    }
+  };
+
+  const leaves = new Sheet(), leavesLight = new Sheet(), leavesFar = new Sheet();
+  const wide = lobes[0].r;
+  foliage(leaves, 420, 1.08, TWIG, 0.38, 1, 1.04, 1);
+  foliage(leaves, 72, wide * 1.12, CLUMP, 0, 0.52, 0.68, 0);
+  foliage(leavesLight, 50, wide * 1.24, CLUMP, 0.15, 0.66, 0.94, 0);
+  foliage(leavesLight, 46, wide * 0.9, TWIG, 0.5, 1, 1.02, 1);
+  foliage(leavesFar, 18, wide * 2.15, CLUMP, 0, 0.28, 1, 0);
+  return {
+    height, spread,
+    bark: bark.build(), leaves: leaves.build(),
+    barkLight: barkLight.build(), leavesLight: leavesLight.build(), leavesFar: leavesFar.build(),
+    limbs: lobes.map((l) => ({ from: l.from, to: l.at, r: l.thick, spread: l.r, twigs: l.twigs })),
+    trunk: { path: trunkPath, r0: trunkR, r1: trunkR * 0.25 },
+  };
+}
+
+/**
+ * Blue Gum Eucalyptus (Eucalyptus globulus), ubiquitous in Serra de Fafe / Minho:
+ * tall slender sinuous pale-bark trunk with steep arching branches and high, airy drooping lanceolate foliage.
+ */
+function eucalyptus(): TreeShape {
+  const random = randomFrom(107);
+  const [height, spread, clear, trunkR, top] = [18, 3.6, 8.2, 0.215, 15.6];
+  const wood: Limb[] = [];
+  const lobes: { at: THREE.Vector3; from: THREE.Vector3; r: number; h: number; phase: number; thick: number; twigs: [THREE.Vector3, THREE.Vector3][] }[] = [];
+  const middle = new THREE.Vector3(0, 13.2, 0);
+
+  const lean = random() * 6.3;
+  const stem = (y: number) => {
+    const u = Math.max(0, y / top);
+    const wave = Math.sin(u * Math.PI * 1.35) * 0.42 * u;
+    const drift = 0.22 * u * u;
+    return new THREE.Vector3(
+      Math.cos(lean) * (wave + drift) - Math.sin(lean) * 0.18 * Math.sin(u * 4.2) * u,
+      y,
+      Math.sin(lean) * (wave + drift) + Math.cos(lean) * 0.18 * Math.sin(u * 4.2) * u,
+    );
+  };
+  const trunkPath = Array.from({ length: 11 }, (_, i) => stem(i ? (top * i) / 10 : -0.35));
+  wood.push({ path: trunkPath, r0: trunkR, r1: trunkR * 0.22, phase: 0, flex: [0, 0.16], level: 0, part: TRUNK });
+
+  const LIMBS = 11;
+  for (let i = 0; i < LIMBS; i++) {
+    const t = (i + 0.35) / LIMBS;
+    const a = i * 2.39996 + (random() - 0.5) * 0.48;
+    const from = stem(clear + (top - clear) * t ** 0.9);
+    const reach = spread * (0.36 + 0.48 * Math.sin(Math.PI * Math.min(1, 0.2 + t * 0.78))) * (0.82 + random() * 0.36) * (i === LIMBS - 1 ? 0.32 : 1);
+    const r = Math.min(spread * (0.37 + random() * 0.13), 1.62);
+    const h = r * 1.24;
+    const end = new THREE.Vector3(
+      from.x + Math.cos(a) * reach,
+      Math.min(height - 1.1, from.y + reach * (0.44 + 0.46 * t) + 0.5 + random() * 0.55),
+      from.z + Math.sin(a) * reach,
+    );
+    const phase = random();
+    // Slender eucalyptus boughs arch upward like a plume and bow over gently near their tips
+    const path = [0, 0.34, 0.68, 1].map((s) => from.clone().lerp(end, s).add(new THREE.Vector3(0, Math.sin(s * Math.PI) * reach * 0.18, 0)));
+    const r0 = trunkR * (0.41 - 0.21 * t);
+    wood.push({ path, r0, r1: r0 * 0.24, phase, flex: [0.08, 0.68], level: 1, part: i });
+    const twigs: [THREE.Vector3, THREE.Vector3][] = [];
+    // Foliage cluster hangs slightly below the ascending branch tip
+    const cluster = end.clone().add(new THREE.Vector3(0, -h * 0.18, 0));
+    lobes.push({ at: cluster, from, r, h, phase, thick: r0, twigs });
+    for (let k = 0; k < 3; k++) {
+      const s = 0.44 + 0.22 * k;
+      const start = path[1].clone().lerp(path[3], (s - 0.34) / 0.66);
+      const ta = a + (k - 1) * 0.9 + (random() - 0.5) * 0.45;
+      const dist = r * (0.62 + random() * 0.45);
+      const tip = end.clone().add(new THREE.Vector3(Math.cos(ta) * dist, -h * (0.15 + random() * 0.5), Math.sin(ta) * dist));
+      twigs.push([start, tip]);
+      wood.push({ path: [start, start.clone().lerp(tip, 0.45).add(new THREE.Vector3(0, r * 0.16, 0)), tip], r0: r0 * 0.38, r1: 0.008, phase, flex: [0.4, 0.95], level: 2, part: i });
+    }
+  }
+
+  const bark = new Sheet(), barkLight = new Sheet();
+  // Darker fibrous bark stocking near ground, peeling pale silvery-cream smooth bark higher up
+  const eucTrunkShade = (t: number, a: number, run: number) =>
+    run < 2.2 ? 0.72 + 0.14 * (run / 2.2) : 0.96 + 0.08 * t + 0.09 * Math.sin(a * 2 + run * 1.15);
+  const eucLimbShade = (t: number) => 0.84 + 0.16 * t;
+  for (const limb of wood) {
+    const shade = limb.level === 0 ? eucTrunkShade : eucLimbShade;
+    tube(bark, limb, limb.level === 0 ? 9 : limb.level === 1 ? 5 : 3, limb.level === 0 ? 0.34 : 0, shade);
+    if (limb.level < 2) {
+      tube(barkLight, { ...limb, path: limb.path.filter((_, i, all) => (limb.level ? i % 3 === 0 : i % 2 === 0 || i === all.length - 1)) }, limb.level ? 3 : 5, limb.level ? 0 : 0.3, shade);
+    }
+  }
+
+  const foliage = (sheet: Sheet, count: number, size: number, rows: number[], from: number, to: number, dim: number, col: number) => {
+    const out = new THREE.Vector3(), face = new THREE.Vector3(), at = new THREE.Vector3(), turn = random() * 6;
+    for (let i = 0; i < count; i++) {
+      const lobe = lobes[i % lobes.length];
+      const k = Math.floor(i / lobes.length), all = Math.ceil(count / lobes.length);
+      const y = 1 - (2 * (k + 0.25 + random() * 0.45)) / all;
+      const a = k * 2.39996 + turn + lobe.phase * 9;
+      const flat = Math.sqrt(Math.max(0, 1 - y * y));
+      out.set(Math.cos(a) * flat, y, Math.sin(a) * flat);
+      const f = from + (to - from) * Math.sqrt(random());
+      at.set(lobe.at.x + out.x * lobe.r * f, lobe.at.y + out.y * lobe.h * f, lobe.at.z + out.z * lobe.r * f);
+      const one = size * (0.82 + random() * 0.42);
+      const depth = at.distanceTo(middle) / spread;
+      const open = dim * Math.min(1.12, 0.52 + 0.36 * depth + 0.22 * f) * (0.82 + 0.2 * Math.min(1, Math.max(0, (at.y - clear) / (height - clear) + 0.25)));
+      const light = (p: THREE.Vector3) => {
+        const n = new THREE.Vector3((p.x - lobe.at.x) / lobe.r, (p.y - lobe.at.y) / lobe.h, (p.z - lobe.at.z) / lobe.r).multiplyScalar(0.85)
+          .addScaledVector(p.clone().sub(middle), 0.7 / spread);
+        n.y += 0.28;
+        return n.normalize();
+      };
+      if (rows === TWIG) {
+        // Long pendulous lanceolate clusters hanging outward & downward
+        out.set(out.x * 0.58 + (random() - 0.5) * 0.45, -0.56 - random() * 0.38, out.z * 0.58 + (random() - 0.5) * 0.45).normalize();
+        face.set(Math.cos(a) + (random() - 0.5) * 0.9, 0.25 + random() * 0.45, Math.sin(a) + (random() - 0.5) * 0.9).normalize();
+        at.y += one * 0.28;
+        at.addScaledVector(out, -one * 0.25);
+      } else {
+        face.copy(out).add(new THREE.Vector3(random() - 0.5, random() - 0.5, random() - 0.5)).normalize();
+        out.set((random() - 0.5) * 0.4, -0.9, (random() - 0.5) * 0.4);
+        out.addScaledVector(face, -out.dot(face));
+        if (out.lengthSq() < 1e-4) out.set(0, -1, 0);
+        out.normalize();
+        at.addScaledVector(out, -one * 0.5);
+      }
+      card(sheet, at, out, face, one, rows, light, [lobe.phase, 0.75 + 0.6 * f, open, i % lobes.length], random() < 0.5, col, rows === TWIG ? 0.62 : 0.78, 0.24);
+    }
+  };
+
+  const leaves = new Sheet(), leavesLight = new Sheet(), leavesFar = new Sheet();
+  const wide = lobes[0].r;
+  foliage(leaves, 400, 1.18, TWIG, 0.4, 1, 1.08, 1);
+  foliage(leaves, 54, wide * 1.05, CLUMP, 0, 0.45, 0.72, 0);
+  foliage(leavesLight, 42, wide * 1.15, CLUMP, 0.18, 0.68, 0.96, 0);
+  foliage(leavesLight, 52, wide * 1.02, TWIG, 0.5, 1, 1.06, 1);
+  foliage(leavesFar, 16, wide * 2.1, CLUMP, 0, 0.34, 1, 0);
+  return {
+    height, spread,
+    bark: bark.build(), leaves: leaves.build(),
+    barkLight: barkLight.build(), leavesLight: leavesLight.build(), leavesFar: leavesFar.build(),
+    limbs: lobes.map((l) => ({ from: l.from, to: l.at, r: l.thick, spread: l.r, twigs: l.twigs })),
+    trunk: { path: trunkPath, r0: trunkR, r1: trunkR * 0.22 },
+  };
+}
+
+/**
+ * Iberian Gorse / Mountain Heath (Ulex europaeus — Tojo & Urze):
+ * low, sprawling, gnarled rocky-hillside scrub cushion for mountain slopes and road embankments.
+ */
+function gorse(): TreeShape {
+  const random = randomFrom(131);
+  const [height, spread, trunkR, top] = [1.5, 1.45, 0.042, 0.28];
+  const wood: Limb[] = [];
+  const lobes: { at: THREE.Vector3; from: THREE.Vector3; r: number; h: number; phase: number; thick: number; twigs: [THREE.Vector3, THREE.Vector3][] }[] = [];
+  const middle = new THREE.Vector3(0, 0.58, 0);
+
+  const lean = random() * 6.3;
+  const stem = (y: number) => new THREE.Vector3(Math.cos(lean) * 0.06 * Math.max(0, y), y, Math.sin(lean) * 0.06 * Math.max(0, y));
+  // Extends slightly below y = 0 so shrubs seat firmly on steep granite mountain banks
+  const trunkPath = [-0.25, -0.06, 0.06, 0.17, top].map(stem);
+  wood.push({ path: trunkPath, r0: trunkR, r1: trunkR * 0.42, phase: 0, flex: [0, 0.06], level: 0, part: TRUNK });
+
+  const LIMBS = 9;
+  for (let i = 0; i < LIMBS; i++) {
+    const outer = i < 6;
+    const t = i / (LIMBS - 1);
+    const a = i * 2.39996 + (random() - 0.5) * 0.65;
+    const from = stem(outer ? 0.02 + random() * 0.14 : 0.14 + random() * 0.14);
+    const reach = outer ? spread * (0.46 + random() * 0.34) : spread * (0.18 + random() * 0.3);
+    const r = outer ? 0.46 + random() * 0.2 : 0.42 + random() * 0.16;
+    const h = r * (outer ? 0.66 : 0.72);
+    const end = new THREE.Vector3(
+      Math.cos(a) * reach,
+      outer ? 0.34 + random() * 0.48 : 0.94 + random() * 0.28,
+      Math.sin(a) * reach,
+    );
+    const phase = random();
+    // Crooked sprawling woody runners hugging rocky ground
+    const path = [0, 0.36, 0.72, 1].map((s) => from.clone().lerp(end, s).add(new THREE.Vector3((random() - 0.5) * 0.08 * s, Math.sin(s * Math.PI) * (outer ? -0.06 : 0.08), (random() - 0.5) * 0.08 * s)));
+    const r0 = trunkR * (0.62 - 0.24 * t);
+    wood.push({ path, r0, r1: 0.008, phase, flex: [0.08, 0.45], level: 1, part: i });
+    const twigs: [THREE.Vector3, THREE.Vector3][] = [];
+    lobes.push({ at: end, from, r, h, phase, thick: r0, twigs });
+    for (let k = 0; k < 2; k++) {
+      const start = path[1].clone().lerp(path[3], 0.35 + 0.35 * k);
+      const tip = end.clone().add(new THREE.Vector3((random() - 0.5) * r * 1.2, (random() * 0.7 - 0.2) * h, (random() - 0.5) * r * 1.2));
+      twigs.push([start, tip]);
+      wood.push({ path: [start, start.clone().lerp(tip, 0.5).add(new THREE.Vector3(0, 0.06, 0)), tip], r0: r0 * 0.45, r1: 0.006, phase, flex: [0.25, 0.65], level: 2, part: i });
+    }
+  }
+
+  const bark = new Sheet(), barkLight = new Sheet();
+  const woodyShade = (t: number) => 0.6 + 0.24 * t;
+  for (const limb of wood) {
+    tube(bark, limb, limb.level === 0 ? 6 : limb.level === 1 ? 4 : 3, 0, woodyShade);
+    if (limb.level < 2) tube(barkLight, { ...limb, path: limb.path.filter((_, i, all) => i === 0 || i === all.length - 1) }, limb.level ? 3 : 4, 0, woodyShade);
+  }
+
+  const foliage = (sheet: Sheet, count: number, size: number, rows: number[], from: number, to: number, dim: number) => {
+    const out = new THREE.Vector3(), face = new THREE.Vector3(), at = new THREE.Vector3(), turn = random() * 6;
+    for (let i = 0; i < count; i++) {
+      const lobe = lobes[i % lobes.length];
+      const k = Math.floor(i / lobes.length), all = Math.ceil(count / lobes.length);
+      const y = 1 - (1.8 * (k + 0.25 + random() * 0.45)) / all;
+      const a = k * 2.39996 + turn + lobe.phase * 9;
+      const flat = Math.sqrt(Math.max(0, 1 - y * y));
+      out.set(Math.cos(a) * flat, y, Math.sin(a) * flat);
+      const f = from + (to - from) * Math.sqrt(random());
+      at.set(lobe.at.x + out.x * lobe.r * f, Math.max(-0.08, lobe.at.y + out.y * lobe.h * f), lobe.at.z + out.z * lobe.r * f);
+      const one = size * (0.8 + random() * 0.44);
+      const depth = at.distanceTo(middle) / spread;
+      const open = dim * Math.min(1.16, 0.4 + 0.42 * depth + 0.24 * f) * (0.72 + 0.36 * Math.min(1, Math.max(0, at.y / height)));
+      const light = (p: THREE.Vector3) => {
+        const n = new THREE.Vector3((p.x - lobe.at.x) / lobe.r, (p.y - lobe.at.y) / lobe.h, (p.z - lobe.at.z) / lobe.r).multiplyScalar(0.8)
+          .addScaledVector(p.clone().sub(middle), 0.75 / spread);
+        n.y += 0.4;
+        return n.normalize();
+      };
+      if (rows === TWIG) {
+        out.y = out.y * 0.55 + 0.2 + random() * 0.35;
+        out.x += (random() - 0.5) * 0.7;
+        out.z += (random() - 0.5) * 0.7;
+        out.normalize();
+        face.set(random() - 0.5, 0.45 + random() * 0.7, random() - 0.5).normalize();
+        at.addScaledVector(out, -one * 0.5);
+      } else {
+        face.copy(out).add(new THREE.Vector3(random() - 0.5, 0.3 + random() * 0.5, random() - 0.5)).normalize();
+        out.set(random() - 0.5, random() - 0.5, random() - 0.5);
+        out.addScaledVector(face, -out.dot(face));
+        if (out.lengthSq() < 1e-4) out.set(1, 0, 0);
+        out.normalize();
+        at.addScaledVector(out, -one * 0.5);
+      }
+      // Mix spiky needle-like gorse shoots (col 1) and fine heath twigs (col 0)
+      const col = rows === TWIG && (i % 3 !== 0) ? 1 : 0;
+      card(sheet, at, out, face, one, rows, light, [lobe.phase, 0.38 + 0.35 * f, open, i % lobes.length], random() < 0.5, col, rows === TWIG ? 0.84 : 1.05, 0.08);
+    }
+  };
+
+  const leaves = new Sheet(), leavesLight = new Sheet(), leavesFar = new Sheet();
+  foliage(leaves, 210, 0.44, TWIG, 0.38, 1, 1.08);
+  foliage(leaves, 34, 0.68, CLUMP, 0, 0.48, 0.64);
+  foliage(leavesLight, 28, 0.76, CLUMP, 0.15, 0.65, 0.94);
+  foliage(leavesLight, 24, 0.56, TWIG, 0.52, 1, 1.04);
+  foliage(leavesFar, 10, 1.25, CLUMP, 0, 0.3, 1);
+  return {
+    height, spread,
+    bark: bark.build(), leaves: leaves.build(),
+    barkLight: barkLight.build(), leavesLight: leavesLight.build(), leavesFar: leavesFar.build(),
+    limbs: lobes.map((l) => ({ from: l.from, to: l.at, r: l.thick, spread: l.r, twigs: l.twigs })),
+    trunk: { path: trunkPath, r0: trunkR, r1: trunkR * 0.42 },
+  };
+}
+
+export const treeShapes = () => [...PLANS.map(grow), palm(), pine(), eucalyptus(), gorse()];
 
 /** Trunk radius at chest height, m */
-export const trunkRadius = (height: number, palm = false) => (palm ? 0.11 + 0.004 * height : Math.min(0.02 + 0.014 * height, 0.42));
+export const trunkRadius = (height: number, kind: boolean | TreeSpecies = false) => {
+  if (kind === true || kind === 'palm') return 0.11 + 0.004 * height;
+  if (kind === 'pine') return Math.min(0.03 + 0.0135 * height, 0.38);
+  if (kind === 'eucalyptus') return Math.min(0.025 + 0.0115 * height, 0.34);
+  if (kind === 'gorse') return Math.min(0.015 + 0.01 * height, 0.06);
+  return Math.min(0.02 + 0.014 * height, 0.42);
+};
 
 /**
  * Sideways force that brings a tree down, N. Sound green wood gives way at about 80 MPa, and a bumper
  * pushes half a metre above the ground: it takes a real crash to snap a garden tree, and an old plane never does.
  */
-export const treeStrength = (height: number, palm = false) => 125e6 * trunkRadius(height, palm) ** 3;
+export const treeStrength = (height: number, kind: boolean | TreeSpecies = false) => {
+  const wood = kind === 'pine' ? 0.85 : kind === 'eucalyptus' ? 1.12 : 1;
+  return 125e6 * wood * trunkRadius(height, kind) ** 3;
+};

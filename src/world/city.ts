@@ -15,6 +15,7 @@ import { BAY, cityMaterials, type CityMaterial, FLOOR, GROUND_FLOOR, LANCET, typ
 import { CHART, type Chart, type World } from './kit';
 import { type Decks, outline } from './decks';
 import { type Spot, Terrain } from './relief';
+import { isPortugalMap, RallyScenery } from './rallyScenery';
 import { type Planted, Trees } from './trees';
 import { addVillageBuilding, isVillage } from './village';
 
@@ -190,6 +191,7 @@ class Part {
 const FLAT_MATERIALS = new Set<CityMaterial>([
   'asphalt', 'sett', 'fan', 'walk', 'plaza', 'park', 'grass', 'lower', 'backdrop', 'base', 'kerb', 'field', 'stream', 'paint',
   'river', 'chippings', 'flags', 'cobble', 'gravel', 'earth', 'dirt', 'verge',
+  'pineFloor', 'mountainMeadow', 'graniteRock', 'dirtVerge',
 ]);
 
 /** Where one building's triangles ended up, so that they can be taken out of the picture */
@@ -473,7 +475,7 @@ export class Mesher {
   }
 
   /** The hills themselves, except where `hidden` holds all over a triangle */
-  hills(terrain: Terrain, hidden: (x: number, z: number) => boolean, hideBox?: [number, number, number, number], shore?: { bounds: CityMap['bounds']; horizon: Terrain }) {
+  hills(terrain: Terrain, hidden: (x: number, z: number) => boolean, hideBox?: [number, number, number, number], shore?: { bounds: CityMap['bounds']; horizon: Terrain }, portugal = false) {
     const { x0, z0, step, columns, h } = terrain;
     const { palette } = terrain.relief;
     const colors = palette.map((c) => new THREE.Color(c));
@@ -495,6 +497,7 @@ export class Mesher {
       }
     }
     const isHorizon = step >= 20;
+    const biomeMats: CityMaterial[] | null = portugal && !isHorizon ? colors.map(portugalHillMaterial) : null;
     const corners = new Map<Part, Map<number, number>>();
     const hb0 = hideBox ? hideBox[0] : 0;
     const hb1 = hideBox ? hideBox[1] : 0;
@@ -541,16 +544,23 @@ export class Mesher {
       const mx = (a + c + e) / 3;
       const mz = (b + d + f) / 3;
       if (step < 10 && ny < CLIFF) {
-        // Too steep for earth: the retaining walls of the terraces
+        // Too steep for earth: the retaining walls of the terraces (exposed Iberian granite on Portugal)
         const invHz = 1 / (Math.hypot(nx, nz) || 1);
-        const part = this.part('rubble', mx, mz);
+        const part = this.part(portugal ? 'graniteRock' : 'rubble', mx, mz);
         const v0 = part.corner(a, h0, b, nx, ny, nz, (a * nz - b * nx) * invHz, h0, ROCK);
         const v1 = part.corner(c, h1, d, nx, ny, nz, (c * nz - d * nx) * invHz, h1, ROCK);
         const v2 = part.corner(e, h2, f, nx, ny, nz, (e * nz - f * nx) * invHz, h2, ROCK);
         part.tri(v0, v1, v2);
         return;
       }
-      const part = this.part('field', mx, mz, isHorizon);
+      let mat: CityMaterial = 'field';
+      if (biomeMats) {
+        const m0 = biomeMats[tints[k0]];
+        const m1 = biomeMats[tints[k1]];
+        const m2 = biomeMats[tints[k2]];
+        mat = m0 === m1 || m0 === m2 ? m0 : m1 === m2 ? m1 : m0;
+      }
+      const part = this.part(mat, mx, mz, isHorizon);
       // On coarse horizon hills, blend granite cliff rock on steep faces (n.y < 0.80)
       if (step >= 10 && ny < 0.8) {
         const blend = Math.min(1, (0.8 - ny) * 4);
@@ -659,6 +669,16 @@ export class Mesher {
 
 const isWater = ({ r, g, b }: THREE.Color) => b - Math.max(r, g * 0.85) > 0.04;
 
+/** Classify Serra de Fafe relief palette colours into photographed Iberian hill PBR materials */
+function portugalHillMaterial(c: THREE.Color): CityMaterial {
+  if (isWater(c)) return 'field';
+  const lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+  if (lum < 0.105) return 'pineFloor';
+  const sat = Math.max(c.r, c.g, c.b) - Math.min(c.r, c.g, c.b);
+  if (sat < 0.095) return 'graniteRock';
+  return 'mountainMeadow';
+}
+
 /** Ground covered by something, and how far a spot is from it */
 interface Extent { x0: number; x1: number; z0: number; z1: number }
 interface Caster extends Extent { mesh: THREE.Mesh }
@@ -699,6 +719,7 @@ function gather(parts: Part[], most: number): Part[][] {
 
 const WHITE = new THREE.Color(1, 1, 1);
 const QUAY = new THREE.Color(0.86, 0.79, 0.66);
+const PINE_VERGE_TINT = new THREE.Color(0xb8936e);
 type CityStyle = 'haussmann' | 'old' | 'civic' | 'gothic';
 const TINTS: Record<CityStyle, number[]> = {
   haussmann: [0xfff4df, 0xf7ead2, 0xefe0c4, 0xfffaf0, 0xe9dcc6],
@@ -1110,6 +1131,8 @@ export class City implements World {
   readonly haze: World['haze'];
   readonly credit: string;
   readonly chart: Chart;
+  private readonly portugal: boolean;
+  private readonly rallyScenery?: RallyScenery;
   private readonly materials: Materials;
   private readonly extraMaterials: THREE.Material[] = [];
   private readonly extraGeometries: THREE.BufferGeometry[] = [];
@@ -1134,6 +1157,7 @@ export class City implements World {
   }
 
   private constructor(private readonly map: CityMap, readonly name: string) {
+    this.portugal = isPortugalMap(name);
     this.credit = map.credit;
     this.ground = new CityGround(map);
     this.start = map.start;
@@ -1142,6 +1166,15 @@ export class City implements World {
     this.streetIndex = new StreetIndex(map.streets);
     this.materials = cityMaterials();
     const materials = this.materials;
+    if (this.portugal) {
+      // Match `field` polygonOffset so draped y = 0 rally dirt/asphalt tracks never z-fight at hillside edges
+      for (const key of ['pineFloor', 'mountainMeadow', 'graniteRock'] as const) {
+        const mat = materials(key);
+        mat.polygonOffset = true;
+        mat.polygonOffsetFactor = 2;
+        mat.polygonOffsetUnits = 12;
+      }
+    }
     const m = new Mesher();
     this.surfaces(m);
     this.verges(m);
@@ -1187,6 +1220,14 @@ export class City implements World {
     this.trees = this.plant();
     this.furniture(materials);
     this.parked();
+    if (this.portugal) {
+      this.rallyScenery = new RallyScenery({
+        groundAt: (x, z) => this.ground.hump(x, z),
+        addObstacle: (o) => { this.obstacles.items.push(o); },
+        kindAt: (x, z) => this.ground.kindAt(x, z),
+      });
+      this.group.add(this.rallyScenery.group);
+    }
 
     // Initialize LOD and distance culling around start pose so frame 1 is already optimal
     this.updateLOD(map.start.x, map.start.z);
@@ -1198,7 +1239,7 @@ export class City implements World {
     const bare = decks && terrain ? new Terrain(terrain.relief, horizon) : terrain;
     if (terrain) {
       // Leave out what streets hide
-      m.hills(terrain, (x, z) => ground.paved(x, z) && !decks?.covers(x, z), undefined, horizon && { bounds: map.bounds, horizon });
+      m.hills(terrain, (x, z) => ground.paved(x, z) && !decks?.covers(x, z), undefined, horizon && { bounds: map.bounds, horizon }, this.portugal);
       if (horizon) {
         m.hills(horizon, (x, z) => terrain.covers(x, z), [terrain.x0, terrain.z0, terrain.x1, terrain.z1]);
         m.sea(horizon, 4000);
@@ -1248,9 +1289,14 @@ export class City implements World {
           if (ground.kindAt(mid[0] + n[0] * 0.4, mid[1] + n[1] * 0.4) !== 7 || ground.kindAt(mid[0] - n[0] * 0.5, mid[1] - n[1] * 0.5) >= 7 || ground.decks?.covers(...mid)) continue;
           const node = Math.round((mid[1] + n[1] * 1.5 - relief.z0) / relief.step) * relief.columns + Math.round((mid[0] + n[0] * 1.5 - relief.x0) / relief.step);
           tint.copy(colors[relief.tints[node]] ?? WHITE);
+          const dirtRoad = this.portugal && (s.k === 'park' || s.k === 'gravel' || s.k === 'earth');
+          if (dirtRoad) {
+            if (portugalHillMaterial(tint) === 'pineFloor') tint.copy(PINE_VERGE_TINT);
+            else tint.lerp(WHITE, 0.48);
+          }
           const lift = (s.k === 'asphalt' || s.k === 'chippings' || s.k === 'park' || s.k === 'gravel' || s.k === 'earth' ? 0 : KERB) + 0.018;
           const spot = (o: Spot, out: number): Point => { const [x, z] = [o[0] + n[0] * out, o[1] + n[1] * out]; return [x, terrain.at(x, z) + (out > 0 ? 0.03 : lift), z]; };
-          m.quad('verge', [spot(q, 0.12), spot(p, 0.12), spot(p, -0.55), spot(q, -0.55)], [(run + l / parts) / 4, 0, run / 4, 0, run / 4, 1, (run + l / parts) / 4, 1], tint);
+          m.quad(dirtRoad ? 'dirtVerge' : 'verge', [spot(q, 0.12), spot(p, 0.12), spot(p, -0.55), spot(q, -0.55)], [(run + l / parts) / 4, 0, run / 4, 0, run / 4, 1, (run + l / parts) / 4, 1], tint);
         }
       });
     }
@@ -1583,7 +1629,7 @@ export class City implements World {
       soil: !ground.paved(x, z),
     }));
     for (const [x, z, height] of map.palms ?? []) planted.push({ x, z, height, palm: true, y: (ground.paved(x, z) ? KERB : 0) + ground.hump(x, z), obstacle: trunks.get(`${x}/${z}`), soil: !ground.paved(x, z) });
-    const trees = new Trees(planted, this.obstacles, (x, z) => ground.hump(x, z), map.relief ? 5.2 : 3.8);
+    const trees = new Trees(planted, this.obstacles, (x, z) => ground.hump(x, z), map.relief ? 5.2 : 3.8, this.portugal ? 'portugal' : 'default');
     this.group.add(trees.group);
     return trees;
   }
@@ -1833,11 +1879,15 @@ export class City implements World {
 
   private updateLOD(px: number, pz: number) {
     this.sorted.set(px, pz);
-    for (const c of this.casters) c.mesh.castShadow = distanceSq(px, pz, c) < CAST_SQ;
+    for (let i = 0; i < this.casters.length; i++) {
+      const c = this.casters[i];
+      c.mesh.castShadow = distanceSq(px, pz, c) < CAST_SQ;
+    }
     for (let i = 0; i < this.propChunks.length; i++) {
       const ch = this.propChunks[i];
-      const vis = distanceSq(px, pz, ch) < ch.maxDistSq;
-      const near = !ch.nearSq || distanceSq(px, pz, ch) < ch.nearSq;
+      const d2 = distanceSq(px, pz, ch);
+      const vis = d2 < ch.maxDistSq;
+      const near = !ch.nearSq || d2 < ch.nearSq;
       for (let mi = 0; mi < ch.meshes.length; mi++) ch.meshes[mi].visible = vis && (!ch.nearSq || near === !mi);
     }
     for (let i = 0; i < this.carChunks.length; i++) {
@@ -1861,6 +1911,7 @@ export class City implements World {
     // Two metres change nothing
     if ((px - this.sorted.x) ** 2 + (pz - this.sorted.y) ** 2 > 4) this.updateLOD(px, pz);
     this.trees?.update(carPos, carVel, dt);
+    this.rallyScenery?.update(dt);
 
     for (let ci = 0; ci < this.carChunks.length; ci++) {
       const ch = this.carChunks[ci];
@@ -1893,10 +1944,12 @@ export class City implements World {
 
     this.breakage.update(dt);
 
-    for (const f of this.falling) {
-      const body = f.body!;
-      if (!body.awake) continue;
-      this.setFragile(f, this._mat.compose(body.position, body.rotation, this._v1.set(1, 1, 1)).multiply(f.base!));
+    if (this.falling.size > 0) {
+      for (const f of this.falling) {
+        const body = f.body!;
+        if (!body.awake) continue;
+        this.setFragile(f, this._mat.compose(body.position, body.rotation, this._v1.set(1, 1, 1)).multiply(f.base!));
+      }
     }
   }
 
@@ -1912,7 +1965,9 @@ export class City implements World {
   }
 
   get stirring() {
-    return !!this.trees?.stirring || this.breakage.moving || [...this.falling].some((f) => f.body!.awake);
+    if (this.trees?.stirring || this.breakage.moving) return true;
+    if (this.falling.size > 0) for (const f of this.falling) if (f.body!.awake) return true;
+    return false;
   }
 
   thud() {
@@ -1964,6 +2019,7 @@ export class City implements World {
   dispose() {
     this.trees?.dispose();
     this.breakage.dispose();
+    this.rallyScenery?.dispose();
     const geos = new Set<THREE.BufferGeometry>(this.extraGeometries);
     this.group.traverse((obj) => {
       const mesh = obj as THREE.Mesh;

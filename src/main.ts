@@ -1,8 +1,8 @@
 import * as THREE from 'three';
 import { CarAudio } from './audio/carAudio';
 import { Driver } from './input';
-import { ALPINE_A110 } from './physics/carSpec';
-import { createGroundSample } from './physics/ground';
+import { CAR_SPECS, type CarId } from './physics/carSpec';
+import { createGroundSample, type Ground } from './physics/ground';
 import { Vehicle } from './physics/vehicle';
 import { CameraRig } from './render/cameras';
 import { CarModel } from './render/carModel';
@@ -17,7 +17,7 @@ import { DUST, Smoke } from './render/smoke';
 import { Hud, NAMES, type Option } from './ui/hud';
 import { Touch } from './ui/touch';
 import type { Pose } from './world/landing';
-import { chosenMap, openMap } from './world/maps';
+import { chosenCar, chosenMap, openMap } from './world/maps';
 
 const canvas = document.getElementById('view') as HTMLCanvasElement;
 const renderer = new THREE.WebGLRenderer({
@@ -72,20 +72,24 @@ const mirror = cost.reflections ? new StreetMirror(renderer, scene, cost.reflect
 let shadowHold = 0;
 
 // --- World and car
-const car = new Vehicle(ALPINE_A110, world.ground, world.obstacles);
+const carId = chosenCar(mapId);
+const car = new Vehicle(CAR_SPECS[carId], world.ground, world.obstacles);
 const toStart = () => car.reset(world.start.x, world.start.z, world.start.heading);
 toStart();
 const model = new CarModel(car);
 const skids = new SkidMarks(cost.marks);
 const arrows = new ForceArrows();
 const groundScratch = createGroundSample();
-const heightAt = (x: number, z: number) => world.ground.sample(x, z, groundScratch).height;
+const heightHelper = (world.ground as Ground & { heightAt?: (x: number, z: number) => number }).heightAt;
+const heightAt = heightHelper
+  ? (x: number, z: number) => heightHelper.call(world.ground, x, z)
+  : (x: number, z: number) => world.ground.sample(x, z, groundScratch).height;
 const debris = new Debris(world.ground, world.obstacles, cost.debris, cost.nearShadow > 0, cost.dice);
 const sparks = new Sparks(heightAt, cost.debris * 5);
 const smoke = new Smoke(heightAt, cost.smoke, cost.nearShadow > 0);
 scene.add(world.group, model.root, model.loose, skids.mesh, arrows.group, debris.group, sparks.mesh, smoke.mesh);
 
-const rig = new CameraRig(canvas);
+const rig = new CameraRig(canvas, model.eye);
 const audio = new CarAudio();
 const touch = new Touch();
 // Phones allow sound only once a tap has ended
@@ -132,19 +136,29 @@ const driver = new Driver(car, touch, (code) => {
     case 'Escape': hud.escape(); break;
   }
 });
-const hud = new Hud({ onQuality: repaint, car, driver, touch, rig, world, map: mapId, options, onRepair: repair, onRestart: restart, onGo: go });
+const hud = new Hud({ onCar: chooseCar, onQuality: repaint, car, carId, driver, touch, rig, world, map: mapId, options, onRepair: repair, onRestart: restart, onGo: go });
 rig.snap(car);
 
 /** The picture is set up once, at the start: open the page again, at the same spot */
 const SPOT = 'car-simulator-spot';
-function repaint(quality: Quality) {
-  if (quality === chosenQuality()) return;
-  saveQuality(quality);
+function saveSpot() {
   facing.set(0, 0, 1).applyQuaternion(car.orientation);
   try {
     sessionStorage.setItem(SPOT, JSON.stringify({ map: mapId, x: car.position.x, z: car.position.z, heading: Math.atan2(facing.x, facing.z) }));
   } catch { /* then from the start */ }
+}
+
+function repaint(quality: Quality) {
+  if (quality === chosenQuality()) return;
+  saveQuality(quality);
+  saveSpot();
   location.reload();
+}
+
+function chooseCar(nextCar: CarId) {
+  if (nextCar === carId) return;
+  saveSpot();
+  location.search = `?map=${encodeURIComponent(mapId)}&car=${encodeURIComponent(nextCar)}`;
 }
 
 function restart() {
@@ -357,4 +371,4 @@ requestAnimationFrame((now) => {
 });
 
 // Handle for poking at the simulation from the console during development
-if (import.meta.env.DEV) Object.assign(window, { game: { hud, car, driver, rig, tick, world, renderer, scene, restart, lighting, smoke, debris, skids, model } });
+if (import.meta.env.DEV) Object.assign(window, { game: { hud, car, carId, driver, rig, tick, world, renderer, scene, restart, lighting, smoke, debris, skids, model } });

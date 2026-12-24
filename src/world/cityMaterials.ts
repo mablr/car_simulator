@@ -345,6 +345,392 @@ function verge() {
   return new THREE.MeshStandardMaterial({ map, transparent: true, depthWrite: false, roughness: 1, vertexColors: true, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2 });
 }
 
+/** Ragged gravel-and-grass verge strip tinted warm dusty earth + dry grass tufts for mountain dirt tracks. */
+function dirtVerge() {
+  const map = drawn(1024, 128, (ctx) => {
+    ctx.lineCap = 'round';
+    const wrapped = (x: number, draw: (x: number) => void) => { draw(x); if (x < 48) draw(x + 1024); if (x > 976) draw(x - 1024); };
+    const tau = 2 * Math.PI;
+    const reach = (x: number) => {
+      const a = (x / 1024) * tau;
+      return 0.48 + 0.17 * Math.sin(a * 3 + 0.4) + 0.13 * Math.sin(a * 7 + 1.5) + 0.09 * Math.sin(a * 13 + 2.6) + 0.06 * Math.sin(a * 23 + 0.8);
+    };
+    let s = 0x51f29a3b;
+    const rand = () => { s ^= s << 13; s ^= s >>> 17; s ^= s << 5; return (s >>> 0) / 4294967296; };
+
+    // Soft warm dusty-ochre earth shoulder feathering into the track
+    for (let x = 0; x < 1024; x += 2) {
+      const h = reach(x) * 62;
+      const g = ctx.createLinearGradient(0, 128, 0, 128 - h);
+      g.addColorStop(0, 'rgb(232 204 156 / 0.82)');
+      g.addColorStop(0.45, 'rgb(224 192 142 / 0.44)');
+      g.addColorStop(1, 'rgb(218 184 134 / 0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(x, 128 - h, 2, h);
+    }
+
+    // Scattered loose ochre-granite grit & pebbles spilling across the shoulder
+    for (let i = 0; i < 3600; i++) {
+      const x = rand() * 1024;
+      const t = rand();
+      const v = 135 + rand() * 98;
+      const warm = rand() < 0.65 ? 1 : 0.88;
+      const a = (0.82 * (1 - t * 0.88)) * (0.45 + 0.55 * rand());
+      ctx.fillStyle = `rgb(${Math.min(255, v * 1.08)} ${v * 0.94 * warm} ${v * 0.72 * warm} / ${a.toFixed(3)})`;
+      const rad = 0.65 + rand() ** 1.5 * 2.1;
+      wrapped(x, (at) => { ctx.beginPath(); ctx.arc(at, 128 - t * (reach(x) + 0.38) * 124, rad, 0, 7); ctx.fill(); });
+    }
+
+    // Irregular clumped dry mountain grass tufts & golden straw wisps
+    for (let i = 0; i < 9800; i++) {
+      const x = rand() * 1024;
+      const r = reach(x);
+      const t = rand() ** 1.45;
+      const y = 128 - t * r * 116;
+      const dry = rand() < 0.42;
+      const v = 138 + rand() * 108;
+      const cr = dry ? Math.min(255, v * 1.1) : v * 0.96;
+      const cg = dry ? v * 0.98 : Math.min(255, v * 1.03);
+      const cb = dry ? v * 0.7 : v * 0.78;
+      const lean = (rand() - 0.5) * 15;
+      const tall = (4.5 + rand() * 12.5) * (1 - t * 0.35);
+      ctx.strokeStyle = `rgb(${cr | 0} ${cg | 0} ${cb | 0} / ${(0.92 - t * 0.35).toFixed(2)})`;
+      ctx.lineWidth = 0.8 + rand() * 1.45;
+      wrapped(x, (at) => { ctx.beginPath(); ctx.moveTo(at, y); ctx.lineTo(at + lean, y - tall); ctx.stroke(); });
+    }
+  }, 8);
+  map.wrapS = THREE.RepeatWrapping;
+  map.userData.tile = [4, 0.67];
+  return new THREE.MeshStandardMaterial({ map, transparent: true, depthWrite: false, roughness: 1, vertexColors: true, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2 });
+}
+
+interface SurfaceSpec {
+  seed: number;
+  tile: number;
+  /** Low, mid, high organic patch colours (RGB 0..255) */
+  low: [number, number, number];
+  mid: [number, number, number];
+  high: [number, number, number];
+  /** Optional secondary accent tint (e.g. mossy lichen pockets) */
+  accent?: { color: [number, number, number]; strength: number; threshold: number };
+  /** Anisotropic streak amplitude (0 = isotropic, >0 = raked gravel / strata) */
+  streak: number;
+  /** Per-pixel fine mineral grain amplitude */
+  grain: number;
+  /** Base roughness range [firm/stone, loose/dust] */
+  rough: [number, number];
+  /** Bump scale for macro relief */
+  bumpScale: number;
+  /** Wrapped speckles/pebbles/flecks */
+  speckles: { count: number; palette: readonly { rgb: [number, number, number]; bump: number; rough: number; weight: number }[]; maxRadius: number };
+}
+
+/** Seamless multi-scale procedural PBR surface (map + bumpMap + optional roughnessMap) that stays rich past photo mip distance. */
+function seamlessSurface(spec: SurfaceSpec, withRoughness = false) {
+  const size = 512;
+  const mask = size - 1;
+  const k = (2 * Math.PI) / size;
+  const wave = (f: (v: number) => number) => Float32Array.from({ length: size }, (_, i) => f(i * k));
+  // Whole harmonics guarantee seamless tiling on [0, size)
+  const [s1, c1] = [wave((v) => Math.sin(v)), wave((v) => Math.cos(v))];
+  const [s2, c2] = [wave((v) => Math.sin(2 * v)), wave((v) => Math.cos(2 * v))];
+  const [s3, c3] = [wave((v) => Math.sin(3 * v)), wave((v) => Math.cos(3 * v))];
+  const [s5, c5] = [wave((v) => Math.sin(5 * v)), wave((v) => Math.cos(5 * v))];
+  const [s7, c7] = [wave((v) => Math.sin(7 * v)), wave((v) => Math.cos(7 * v))];
+
+  const colCanvas = document.createElement('canvas');
+  colCanvas.width = colCanvas.height = size;
+  const colCtx = colCanvas.getContext('2d')!;
+  const colImg = colCtx.createImageData(size, size);
+  const col = colImg.data;
+
+  const bmpCanvas = document.createElement('canvas');
+  bmpCanvas.width = bmpCanvas.height = size;
+  const bmpCtx = bmpCanvas.getContext('2d')!;
+  const bmpImg = bmpCtx.createImageData(size, size);
+  const bmp = bmpImg.data;
+
+  let rghCanvas: HTMLCanvasElement | undefined;
+  let rghCtx: CanvasRenderingContext2D | undefined;
+  let rghImg: ImageData | undefined;
+  let rgh: Uint8ClampedArray | undefined;
+  if (withRoughness) {
+    rghCanvas = document.createElement('canvas');
+    rghCanvas.width = rghCanvas.height = size;
+    rghCtx = rghCanvas.getContext('2d')!;
+    rghImg = rghCtx.createImageData(size, size);
+    rgh = rghImg.data;
+  }
+
+  let s = spec.seed | 0 || 1;
+  const nextRand = () => { s ^= s << 13; s ^= s >>> 17; s ^= s << 5; return (s >>> 0) / 4294967296; };
+
+  const [lr, lg, lb] = spec.low;
+  const [mr, mg, mb] = spec.mid;
+  const [hr, hg, hb] = spec.high;
+  const [rFirm, rLoose] = spec.rough;
+  const acc = spec.accent;
+  const clamp255 = (v: number) => (v < 0 ? 0 : v > 255 ? 255 : v);
+
+  for (let y = 0, idx = 0; y < size; y++) {
+    const sy1 = s1[y], cy1 = c1[y], sy2 = s2[y], cy2 = c2[y], sy3 = s3[y], cy3 = c3[y], sy5 = s5[y], cy5 = c5[y], sy7 = s7[y], cy7 = c7[y];
+    for (let x = 0; x < size; x++, idx += 4) {
+      s ^= s << 13; s ^= s >>> 17; s ^= s << 5;
+      const rnd = (s >>> 0) * (1 / 4294967296) - 0.5;
+      // Macro organic patch field (tileable sum of asymmetric cross-coupled harmonics)
+      const w1 = s1[x] * cy2 + c2[x] * sy1;
+      const w2 = s3[x] * cy1 - c1[x] * sy3;
+      const w3 = s2[x] * sy5 + c5[x] * cy2;
+      const w4 = c3[x] * cy5 - s5[x] * sy2;
+      const pRaw = w1 * 0.36 + w2 * 0.28 + w3 * 0.21 + w4 * 0.15;
+      const t = Math.max(0, Math.min(1, 0.5 + pRaw * 0.32));
+      // Piecewise blend low -> mid -> high
+      let r: number, g: number, b: number;
+      if (t < 0.5) {
+        const u = t * 2;
+        r = lr + (mr - lr) * u;
+        g = lg + (mg - lg) * u;
+        b = lb + (mb - lb) * u;
+      } else {
+        const u = (t - 0.5) * 2;
+        r = mr + (hr - mr) * u;
+        g = mg + (hg - mg) * u;
+        b = mb + (hb - mb) * u;
+      }
+      if (acc) {
+        const mField = (c2[x] * cy3 + s3[x] * sy2) * 0.55 + (s5[x] * cy7 - c7[x] * sy5) * 0.25;
+        const mMask = Math.max(0, Math.min(1, (mField - acc.threshold) * 2.2)) * acc.strength;
+        r += (acc.color[0] - r) * mMask;
+        g += (acc.color[1] - g) * mMask;
+        b += (acc.color[2] - b) * mMask;
+      }
+      // Subtle directional raked gravel / rock cleavage / needle-mat grain
+      const str = ((s7[x] * cy2 + c5[x] * sy3) * 0.6 + (s3[x] * cy5 - c2[x] * sy7) * 0.4) * spec.streak;
+      const delta = str + rnd * spec.grain;
+      col[idx] = clamp255(r + delta);
+      col[idx + 1] = clamp255(g + delta * 0.94);
+      col[idx + 2] = clamp255(b + delta * 0.86);
+      col[idx + 3] = 255;
+
+      const hVal = clamp255(128 + pRaw * 32 + str * 2.1 + rnd * 24);
+      bmp[idx] = bmp[idx + 1] = bmp[idx + 2] = hVal;
+      bmp[idx + 3] = 255;
+
+      if (rgh) {
+        const rv = clamp255((rFirm + (rLoose - rFirm) * t + rnd * 0.05) * 255);
+        rgh[idx] = rgh[idx + 1] = rgh[idx + 2] = rv;
+        rgh[idx + 3] = 255;
+      }
+    }
+  }
+
+  // Stamp wrapped aggregate stones / mineral crystals / pine needles directly into buffers
+  const { count, palette, maxRadius } = spec.speckles;
+  const totalW = palette.reduce((a, p) => a + p.weight, 0);
+  for (let i = 0; i < count; i++) {
+    const cx = (nextRand() * size) | 0;
+    const cy = (nextRand() * size) | 0;
+    let pickW = nextRand() * totalW;
+    let item = palette[0];
+    for (const p of palette) { if ((pickW -= p.weight) <= 0) { item = p; break; } }
+    const rad = nextRand() < 0.65 ? 0 : Math.min(maxRadius, 1 + ((nextRand() ** 2) * maxRadius) | 0);
+    const shade = 0.88 + nextRand() * 0.24;
+    const alpha = 0.55 + nextRand() * 0.4;
+    const [sr, sg, sb] = [item.rgb[0] * shade, item.rgb[1] * shade, item.rgb[2] * shade];
+    for (let dy = -rad; dy <= rad; dy++) {
+      const py = (cy + dy) & mask;
+      for (let dx = -rad; dx <= rad; dx++) {
+        if (rad > 0 && dx * dx + dy * dy > rad * rad + 0.5) continue;
+        const px = (cx + dx) & mask;
+        const o = (py * size + px) * 4;
+        const f = rad > 0 && (dx !== 0 || dy !== 0) ? alpha * 0.68 : alpha;
+        col[o] = clamp255(col[o] + (sr - col[o]) * f);
+        col[o + 1] = clamp255(col[o + 1] + (sg - col[o + 1]) * f);
+        col[o + 2] = clamp255(col[o + 2] + (sb - col[o + 2]) * f);
+        const bv = clamp255(bmp[o] + item.bump * f);
+        bmp[o] = bmp[o + 1] = bmp[o + 2] = bv;
+        if (rgh) {
+          const rv = clamp255(item.rough * 255);
+          rgh[o] = rgh[o + 1] = rgh[o + 2] = clamp255(rgh[o] + (rv - rgh[o]) * f);
+        }
+      }
+    }
+  }
+
+  colCtx.putImageData(colImg, 0, 0);
+  bmpCtx.putImageData(bmpImg, 0, 0);
+  const setup = (canvas: HTMLCanvasElement, color: boolean) => {
+    const t = new THREE.CanvasTexture(canvas);
+    if (color) t.colorSpace = THREE.SRGBColorSpace;
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.repeat.set(1 / spec.tile, 1 / spec.tile);
+    t.anisotropy = 8;
+    return t;
+  };
+  const map = setup(colCanvas, true);
+  map.userData.tile = [spec.tile, spec.tile];
+  const bumpMap = setup(bmpCanvas, false);
+  let roughnessMap: THREE.CanvasTexture | undefined;
+  if (rghCanvas && rghCtx && rghImg) {
+    rghCtx.putImageData(rghImg, 0, 0);
+    roughnessMap = setup(rghCanvas, false);
+  }
+  return new THREE.MeshStandardMaterial({
+    map,
+    bumpMap,
+    bumpScale: spec.bumpScale,
+    ...(roughnessMap ? { roughnessMap } : {}),
+    roughness: roughnessMap ? 1 : (rFirm + rLoose) * 0.5,
+  });
+}
+
+/** Compacted Serra de Fafe terracotta-ochre & decomposed granite rally gravel road surface. */
+function dirtRoad() {
+  return seamlessSurface({
+    seed: 0x3a91c4d7,
+    tile: 10,
+    low: [144, 106, 68],
+    mid: [171, 136, 94],
+    high: [191, 161, 122],
+    streak: 6,
+    grain: 30,
+    rough: [0.87, 0.97],
+    bumpScale: 1.2,
+    speckles: {
+      count: 5400,
+      maxRadius: 2,
+      palette: [
+        { rgb: [204, 192, 170], bump: 38, rough: 0.85, weight: 0.36 }, // pale quartz-granite grit
+        { rgb: [154, 102, 62], bump: 32, rough: 0.9, weight: 0.28 },   // terracotta-ochre pebble
+        { rgb: [126, 120, 110], bump: 30, rough: 0.88, weight: 0.22 }, // weathered grey granite
+        { rgb: [92, 74, 54], bump: -36, rough: 0.98, weight: 0.14 },   // dark stone hollow / mica
+      ],
+    },
+  }, true);
+}
+
+/** Weathered Iberian grey-golden granite with mossy-ochre lichen & quartz-mica mineral grain. */
+function graniteRockBase() {
+  return seamlessSurface({
+    seed: 0x6f2d8b13,
+    tile: 6,
+    low: [112, 110, 104],
+    mid: [134, 128, 114],
+    high: [154, 142, 118],
+    accent: { color: [110, 116, 78], strength: 0.42, threshold: 0.18 },
+    streak: 13,
+    grain: 26,
+    rough: [0.88, 0.96],
+    bumpScale: 1.45,
+    speckles: {
+      count: 3400,
+      maxRadius: 2,
+      palette: [
+        { rgb: [182, 178, 168], bump: 32, rough: 0.86, weight: 0.34 }, // pale quartz feldspar
+        { rgb: [156, 134, 92], bump: 24, rough: 0.92, weight: 0.26 },  // iron-ochre patina
+        { rgb: [108, 116, 72], bump: 18, rough: 0.96, weight: 0.16 },  // alpine olive lichen
+        { rgb: [72, 70, 66], bump: -38, rough: 0.95, weight: 0.24 },   // biotite mica / fissure
+      ],
+    },
+  });
+}
+
+/** Natural mottled olive-umber Maritime Pine needle carpet & dry bracken forest floor. */
+function pineFloorBase() {
+  return seamlessSurface({
+    seed: 0x9c4e17a5,
+    tile: 9,
+    low: [78, 75, 45],
+    mid: [104, 96, 56],
+    high: [126, 114, 66],
+    accent: { color: [94, 106, 54], strength: 0.36, threshold: 0.14 },
+    streak: 8,
+    grain: 26,
+    rough: [0.94, 0.99],
+    bumpScale: 0.95,
+    speckles: {
+      count: 3600,
+      maxRadius: 2,
+      palette: [
+        { rgb: [124, 98, 56], bump: 26, rough: 0.96, weight: 0.32 },  // weathered umber pine needles
+        { rgb: [132, 120, 68], bump: 22, rough: 0.95, weight: 0.28 }, // dry olive-gold bracken
+        { rgb: [70, 62, 40], bump: -30, rough: 0.99, weight: 0.24 },  // damp humus / bark
+        { rgb: [106, 106, 80], bump: 18, rough: 0.92, weight: 0.16 }, // lichen-flecked granite grit
+      ],
+    },
+  });
+}
+
+/** Sunlit Iberian mountain grass & dry olive-gold Serra de Fafe heath. */
+function mountainMeadowBase() {
+  return seamlessSurface({
+    seed: 0x2b7e51c9,
+    tile: 11,
+    low: [88, 104, 50],
+    mid: [118, 128, 64],
+    high: [150, 138, 76],
+    accent: { color: [134, 112, 74], strength: 0.3, threshold: 0.26 },
+    streak: 7,
+    grain: 22,
+    rough: [0.93, 0.99],
+    bumpScale: 0.85,
+    speckles: {
+      count: 3200,
+      maxRadius: 2,
+      palette: [
+        { rgb: [166, 152, 92], bump: 22, rough: 0.96, weight: 0.34 }, // sun-dried golden straw
+        { rgb: [98, 118, 54], bump: 24, rough: 0.94, weight: 0.34 },  // olive-green tuft
+        { rgb: [136, 114, 76], bump: -18, rough: 0.98, weight: 0.18 },// rocky soil fleck
+        { rgb: [72, 86, 42], bump: -24, rough: 0.98, weight: 0.14 },  // deep heath shade
+      ],
+    },
+  });
+}
+
+/** Weathered rustic Iberian pine/oak planking aligned with planks.avif (14 boards per 2 m = 2× photo SPAN). */
+function rallyTimberBase() {
+  const tile = 2;
+  const size = 512;
+  let s = 0x7d3a4b91;
+  const rand = () => { s ^= s << 13; s ^= s >>> 17; s ^= s << 5; return (s >>> 0) / 4294967296; };
+  const tones: [number, number, number][] = [
+    [144, 118, 86], [132, 106, 76], [154, 132, 102], [118, 92, 66], [148, 124, 94], [126, 102, 74],
+  ];
+  const map = drawn(size, size, (ctx) => {
+    const boards = 14;
+    const bw = size / boards;
+    for (let i = 0; i < boards; i++) {
+      const [br, bg, bb] = tones[Math.floor(rand() * tones.length)];
+      const shift = (rand() - 0.5) * 16;
+      ctx.fillStyle = `rgb(${(br + shift) | 0} ${(bg + shift * 0.9) | 0} ${(bb + shift * 0.8) | 0})`;
+      ctx.fillRect(i * bw, 0, bw + 0.5, size);
+      // Soft lengthwise woodgrain fibers
+      for (let g = 0; g < 18; g++) {
+        const gx = i * bw + rand() * bw;
+        const dark = rand() < 0.55;
+        ctx.fillStyle = dark ? 'rgb(62 46 30 / 0.13)' : 'rgb(205 186 154 / 0.10)';
+        ctx.fillRect(gx, 0, 0.8 + rand() * 1.8, size);
+      }
+      // Subtle warm knot or weathered patch
+      if (rand() < 0.45) {
+        const kx = i * bw + (0.25 + rand() * 0.5) * bw;
+        const ky = rand() * size;
+        ctx.fillStyle = 'rgb(74 54 36 / 0.28)';
+        ctx.beginPath();
+        ctx.ellipse(kx, ky, 2.5 + rand() * 3, 6 + rand() * 9, 0, 0, 7);
+        ctx.fill();
+      }
+      // Gentle board joint tint (planks.avif supplies sharp deep crevices)
+      ctx.fillStyle = 'rgb(68 52 38 / 0.25)';
+      ctx.fillRect(i * bw, 0, 1.5, size);
+    }
+  }, 8);
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+  map.repeat.set(1 / tile, 1 / tile);
+  map.userData.tile = [tile, tile];
+  return new THREE.MeshStandardMaterial({ map, roughness: 0.9 });
+}
+
 /** Balcony railing with see-through gaps; u and v in metres */
 function rail(spikes: boolean) {
   const map = drawn(256, 256, (ctx) => {
@@ -455,7 +841,12 @@ export function cityMaterials() {
     cobble: () => photo(ground([128, 122, 112], 18, 1.4, 5), 'cobble', { replace: true, ground: true, relief: 0.8 }),
     gravel: () => photo(ground([172, 162, 142], 26, 2, 6), 'gravel', floor),
     earth: () => photo(ground([140, 118, 88], 26, 2.5, 7), 'earth', floor),
-    dirt: () => photo(ground([176, 145, 102], 28, 2.6, 7), 'earth', { ...floor, colour: 1.05, relief: 1.15 }),
+    dirt: () => photo(dirtRoad(), 'earth', { loose: true, ground: true, colour: 1.15, relief: 1.38 }),
+    graniteRock: () => photo(graniteRockBase(), 'granite', { loose: true, colour: 0.95, relief: 1.35 }),
+    pineFloor: () => photo(pineFloorBase(), 'litter', { loose: true, ground: true, colour: 0.92, relief: 1.18 }),
+    mountainMeadow: () => photo(mountainMeadowBase(), 'meadow', { loose: true, ground: true, colour: 0.82, relief: 1.12 }),
+    dirtVerge: () => dirtVerge(),
+    rallyTimber: () => photo(rallyTimberBase(), 'planks', { colour: 1, relief: 1.25 }),
     verge: () => verge(),
     park: () => photo(ground([196, 180, 146], 26, 2.5, 9), 'sand', floor),
     grass: () => photo(ground([88, 112, 54], 40, 3, 12), 'grass', floor),

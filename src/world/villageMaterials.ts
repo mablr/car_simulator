@@ -22,28 +22,58 @@ function render(p: Painter) {
   }
 }
 
-/** Field stones of all sizes in lime mortar */
+/** Field stones and weathered granite courses in recessed lime mortar */
 function rubble(p: Painter, tone = 0, part: 0 | 1 = 1) {
   p.part = part;
-  p.rect(0, 0, p.width, p.height, '#c2b08f', 0.97, 0.45);
+  p.rect(0, 0, p.width, p.height, '#9a9080', 0.98, 0.24);
   for (let y = 0; y < p.height - 0.02; ) {
-    const h = Math.min(0.13 + Math.random() * 0.13, p.height - y);
-    for (let x = -Math.random() * 0.2; x < p.width; ) {
-      const w = 0.16 + Math.random() * 0.3;
-      const v = 128 + tone + Math.random() * 52;
-      const warm = pick([4, 12, 22, 30]);
+    const h = Math.min(0.14 + Math.random() * 0.14, p.height - y);
+    for (let x = -Math.random() * 0.22; x < p.width; ) {
+      const w = Math.random() < 0.2 ? 0.36 + Math.random() * 0.22 : 0.16 + Math.random() * 0.28;
+      const v = 114 + tone + Math.random() * 62;
+      const warm = pick([0, 4, 9, 15, 22]);
+      const moss = Math.random() < 0.12 ? 1 : 0;
       const j = () => (Math.random() - 0.5) * 0.045;
-      p.shape(`rgb(${v + warm} ${v} ${v - warm * 1.1})`, 0.93, 0.62 + Math.random() * 0.3, (c) => {
-        c.moveTo(x + 0.03 + j(), y + 0.015);
-        c.quadraticCurveTo(x + w / 2, y + j() * 0.6, x + w - 0.035 + j(), y + 0.02);
-        c.quadraticCurveTo(x + w + 0.01, y + h / 2, x + w - 0.03 + j(), y + h - 0.02);
+      const r = Math.max(40, Math.min(240, v + warm - moss * 4));
+      const g = Math.max(40, Math.min(240, v + moss * 4));
+      const b = Math.max(40, Math.min(240, v - warm * 1.05 - moss * 14));
+      p.shape(`rgb(${r | 0} ${g | 0} ${b | 0})`, 0.91 + Math.random() * 0.06, 0.62 + Math.random() * 0.34, (c) => {
+        c.moveTo(x + 0.03 + j(), y + 0.018);
+        c.quadraticCurveTo(x + w / 2, y + 0.006 + j() * 0.6, x + w - 0.035 + j(), y + 0.022);
+        c.quadraticCurveTo(x + w + 0.008, y + h / 2, x + w - 0.03 + j(), y + h - 0.018);
         c.quadraticCurveTo(x + w / 2, y + h + j() * 0.6, x + 0.03 + j(), y + h - 0.015);
-        c.quadraticCurveTo(x - 0.01, y + h / 2, x + 0.03 + j(), y + 0.015);
+        c.quadraticCurveTo(x - 0.008, y + h / 2, x + 0.03 + j(), y + 0.018);
       });
       x += w;
     }
     y += h;
   }
+}
+
+/** Dressed granite/limestone corner quoins along a vertical edge */
+function quoins(p: Painter, x: number, y0: number, y1: number) {
+  p.part = 0;
+  let row = 0;
+  for (let y = y0; y < y1 - 0.05; row++) {
+    const h = Math.min(0.28 + (row % 3) * 0.04, y1 - y);
+    const w = row % 2 ? 0.22 : 0.32;
+    const v = 178 + Math.random() * 20;
+    p.rect(x, y + 0.014, w, h - 0.018, `rgb(${(v + 8) | 0} ${v | 0} ${(v - 14) | 0})`, 0.93, 0.9);
+    p.rect(x, y, w, 0.014, '#8b8272', 0.96, 0.42);
+    p.rect(x + w, y + 0.014, 0.016, h - 0.018, '#7f7667', 0.96, 0.38);
+    y += h;
+  }
+}
+
+/** Weathered dark oak/chestnut timber lintel beam above a rural stone opening */
+function timberLintel(p: Painter, x: number, y: number, w: number, h: number) {
+  p.part = 0;
+  p.rect(x, y - 0.03, w, 0.03, '#44382c', 0.96, 0.32);
+  p.rect(x, y, w, h, '#6b523c', 0.9, 0.95);
+  for (let dy = 0.02; dy < h - 0.015; dy += 0.032) {
+    p.rect(x + 0.02, y + dy, w - 0.04, 0.012, dy % 0.064 < 0.032 ? '#56402d' : '#7d624a', 0.92, 0.88);
+  }
+  p.rect(x, y + h - 0.018, w, 0.018, '#8a7259', 0.88, 0.98);
 }
 
 function louvres(p: Painter, x: number, y: number, w: number, h: number) {
@@ -54,20 +84,46 @@ function louvres(p: Painter, x: number, y: number, w: number, h: number) {
   p.rect(x - 0.01, y, 0.015, h, '#5a554c', 0.9, 0.6);
 }
 
-function stoneFrame(p: Painter, x: number, y: number, w: number, h: number) {
+function stoneFrame(p: Painter, x: number, y: number, w: number, h: number, rustic = false) {
   p.part = 0;
-  p.rect(x - 0.13, y - 0.04, w + 0.26, h + 0.2, FRAME, 0.93, 0.85);
-  p.rect(x - 0.2, y - 0.13, w + 0.4, 0.11, '#ddd3bd', 0.9, 1);
-  p.rect(x - 0.2, y - 0.16, w + 0.4, 0.03, '#8d8472', 0.95, 0.5);
+  const jamb = rustic ? 0.16 : 0.13;
+  // Quoined stone jambs on left and right of opening
+  p.rect(x - jamb, y - 0.04, w + jamb * 2, h + 0.2, rustic ? '#c4baa6' : FRAME, 0.93, 0.86);
+  const blocks = Math.max(2, Math.round(h / 0.34));
+  const bh = h / blocks;
+  for (let k = 0; k < blocks; k++) {
+    const by = y + k * bh;
+    const tone = (k % 2 ? 6 : -6) + (Math.random() - 0.5) * 10;
+    const base = rustic ? 190 + tone : 206 + tone;
+    const jCol = `rgb(${(base + 8) | 0} ${base | 0} ${(base - 16) | 0})`;
+    const ext = rustic && k % 2 ? 0.05 : 0;
+    p.rect(x - jamb - ext, by + 0.014, jamb + ext, bh - 0.018, jCol, 0.93, 0.9);
+    p.rect(x + w, by + 0.014, jamb + ext, bh - 0.018, jCol, 0.93, 0.9);
+    p.rect(x - jamb - ext, by, jamb + ext, 0.014, '#8f8674', 0.96, 0.45);
+    p.rect(x + w, by, jamb + ext, 0.014, '#8f8674', 0.96, 0.45);
+  }
+  // Lintel header: weathered timber beam on rustic stone houses, dressed stone header otherwise
+  if (rustic && Math.random() < 0.6) {
+    timberLintel(p, x - jamb - 0.08, y + h, w + jamb * 2 + 0.16, 0.19);
+  } else {
+    const lw = w + jamb * 2 + (rustic ? 0.12 : 0.04);
+    const lx = x - jamb - (rustic ? 0.06 : 0.02);
+    p.rect(lx, y + h - 0.02, lw, 0.022, '#7d7463', 0.95, 0.4);
+    p.rect(lx, y + h, lw, 0.18, rustic ? '#beb4a0' : '#d8ceba', 0.92, 0.96);
+    p.rect(lx, y + h + 0.155, lw, 0.025, rustic ? '#d4cab6' : '#e4dcc8', 0.9, 1);
+  }
+  // Dressed stone sill and under-sill drip shadow
+  p.rect(x - 0.21, y - 0.13, w + 0.42, 0.11, rustic ? '#cec4af' : '#ddd3bd', 0.9, 1);
+  p.rect(x - 0.21, y - 0.175, w + 0.42, 0.045, '#7c7363', 0.95, 0.38);
 }
 
-function windowAt(p: Painter, cx: number, y: number, w: number, h: number, shut: number, bars = false) {
-  stoneFrame(p, cx - w / 2, y, w, h);
+function windowAt(p: Painter, cx: number, y: number, w: number, h: number, shut: number, bars = false, rustic = false) {
+  stoneFrame(p, cx - w / 2, y, w, h, rustic);
   if (shut < 0.12) {
     for (const s of [0, 1]) louvres(p, cx - w / 2 + (s * w) / 2, y, w / 2, h);
     return;
   }
-  sash(p, cx - w / 2, y, w, h, 3, pick(['#efeee8', '#efeee8', '#8a6a4c']));
+  sash(p, cx - w / 2, y, w, h, 3, rustic ? pick(['#efeee8', '#7d5f43', '#6b5139']) : pick(['#efeee8', '#efeee8', '#8a6a4c']));
   if (bars) for (let u = 0.1; u < w; u += 0.13) p.rect(cx - w / 2 + u, y, 0.025, h, IRON, 0.5, 1);
   else for (const s of [-1, 1]) louvres(p, cx + s * (w / 2 + 0.1 + w / 4) - w / 4, y - 0.02, w / 2, h + 0.04);
   if (!bars && shut > 0.75) {
@@ -78,21 +134,25 @@ function windowAt(p: Painter, cx: number, y: number, w: number, h: number, shut:
 }
 
 function upper(wall: (p: Painter) => void) {
+  const rustic = wall === rubble;
   const p = new Painter(B * N, F * N);
   wall(p);
-  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) windowAt(p, (i + 0.5) * B, j * F + 0.72, 0.94, 1.55, Math.random());
+  if (rustic) quoins(p, 0, 0, p.height);
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) windowAt(p, (i + 0.5) * B, j * F + 0.72, 0.94, 1.55, Math.random(), false, rustic);
   p.grain(12);
   return p.material();
 }
 
 /** The low storey under the eaves, with small square openings */
 function attic(wall: (p: Painter) => void) {
+  const rustic = wall === rubble;
   const p = new Painter(B * N, V.attic);
   wall(p);
+  if (rustic) quoins(p, 0, 0, p.height);
   for (let i = 0; i < N; i++) {
-    stoneFrame(p, (i + 0.5) * B - 0.28, 0.5, 0.56, 0.56);
+    stoneFrame(p, (i + 0.5) * B - 0.28, 0.5, 0.56, 0.56, rustic);
     p.rect((i + 0.5) * B - 0.28, 0.5, 0.56, 0.56, pick(GLASS), 0.12, 0.2);
-    p.rect((i + 0.5) * B - 0.02, 0.5, 0.04, 0.56, '#d8d6ce', 0.6, 0.4);
+    p.rect((i + 0.5) * B - 0.02, 0.5, 0.04, 0.56, rustic ? '#7c6147' : '#d8d6ce', 0.65, 0.45);
   }
   p.grain(12);
   return p.material();
@@ -103,31 +163,43 @@ const boards = (p: Painter, x: number, y: number, w: number, h: number, size: nu
 };
 
 function ground(wall: (p: Painter) => void) {
+  const rustic = wall === rubble;
   const p = new Painter(B * N, G);
   wall(p);
+  if (rustic) quoins(p, 0, 0.4, p.height);
   p.part = 0;
-  p.rect(0, 0, p.width, 0.38, '#a79f8f', 0.96, 0.8);
+  // Coursed granite/stone foundation plinth with subtle ground-contact darkening
+  p.rect(0, 0, p.width, 0.4, '#9a9282', 0.96, 0.82);
+  for (let bx = 0; bx < p.width; ) {
+    const bw = 0.42 + Math.random() * 0.36;
+    const bv = 148 + Math.random() * 24;
+    p.rect(bx + 0.014, 0.02, bw - 0.018, 0.36, `rgb(${(bv + 5) | 0} ${bv | 0} ${(bv - 10) | 0})`, 0.95, 0.88);
+    bx += bw;
+  }
+  p.rect(0, 0, p.width, 0.11, 'rgb(62 56 44 / 0.22)', 0.98, 0.75);
+  p.rect(0, 0.38, p.width, 0.03, '#c8bfaa', 0.92, 0.96);
   const at = (i: number) => (i + 0.5) * B;
   // An arched carriage door, a house door, a garage and a barred window
-  p.arch(at(0) - 1.12, 0, 2.24, 2.85, 0.95, '#cbbfa5', 0.93, 0.95);
-  for (let a = 0.2; a < 3; a += 0.36) p.rect(at(0) + Math.cos(a) * 1.04 - 0.01, 1.9 + Math.sin(a) * 0.88, 0.02, 0.12, '#8f856f', 0.95, 0.5);
+  p.arch(at(0) - 1.12, 0, 2.24, 2.85, 0.95, rustic ? '#c0b49d' : '#cbbfa5', 0.93, 0.95);
+  for (let a = 0.2; a < 3; a += 0.36) p.rect(at(0) + Math.cos(a) * 1.04 - 0.01, 1.9 + Math.sin(a) * 0.88, 0.02, 0.12, '#7d735e', 0.95, 0.45);
   p.part = 2;
   p.arch(at(0) - 0.9, 0, 1.8, 2.6, 0.75, '#e6e6e6', 0.7, 0.3);
   boards(p, at(0) - 0.9, 0, 1.8, 2.1, 0.18);
   p.part = 0;
   p.rect(at(0) - 0.015, 0, 0.03, 2.55, '#1a1613', 0.8, 0.05);
-  stoneFrame(p, at(1) - 0.48, 0.02, 0.96, 2.35);
+  stoneFrame(p, at(1) - 0.48, 0.02, 0.96, 2.35, rustic);
   p.part = 2;
   p.rect(at(1) - 0.46, 0, 0.92, 2.02, '#ececec', 0.6, 0.35);
   for (const y of [0.25, 1.1]) p.rect(at(1) - 0.32, y, 0.64, 0.65, '#cfcfcf', 0.6, 0.5);
   p.part = 0;
   p.rect(at(1) - 0.42, 2.06, 0.84, 0.26, pick(GLASS), 0.1, 0.25);
   p.rect(at(1) + 0.3, 1.0, 0.05, 0.05, '#c9b26a', 0.3, 0.8);
-  p.rect(at(2) - 1.2, 0, 2.4, 2.35, FRAME, 0.93, 0.85);
+  p.rect(at(2) - 1.2, 0, 2.4, 2.35, rustic ? '#c0b5a0' : FRAME, 0.93, 0.85);
+  if (rustic) timberLintel(p, at(2) - 1.32, 2.18, 2.64, 0.21);
   p.part = 2;
   p.rect(at(2) - 1.08, 0, 2.16, 2.18, '#e9e9e9', 0.65, 0.35);
   boards(p, at(2) - 1.08, 0, 2.16, 2.18, 0.15);
-  windowAt(p, at(3), 0.95, 0.86, 1.25, 0.5, true);
+  windowAt(p, at(3), 0.95, 0.86, 1.25, 0.5, true, rustic);
   p.part = 0;
   p.rect(at(3) + 0.72, 1.0, 0.3, 0.42, '#cfcdc4', 0.6, 0.95); // meter box
   p.grain(12);
@@ -241,23 +313,50 @@ function hall(street: boolean) {
   return p.material();
 }
 
-/** Half-round clay tiles, light enough to take the roof's own colour */
+/** Half-round clay tiles, phase-locked 2× to tiles.avif (2.9 m = 19×11 tiles) so each kiln-fired tile carries authentic sun-baked terracotta variation. */
 function canal() {
-  const p = new Painter(1.6, 1.6, 300);
-  p.rect(0, 0, 1.6, 1.6, '#7d6a5e', 0.95, 0.05);
-  for (let k = 0; k < 4; k++) {
-    for (let i = 0; i < 8; i++) {
-      const [x, y, v] = [i * 0.2, k * 0.4, 196 + Math.random() * 52];
-      for (let s = 0; s < 6; s++) {
-        const lit = Math.sin(((s + 0.5) / 6) * Math.PI);
-        const c = v * (0.72 + 0.28 * lit);
-        p.rect(x + 0.02 + s * 0.026, y + 0.03, 0.027, 0.37, `rgb(${c} ${c * 0.93} ${c * 0.88})`, 0.93, 0.25 + 0.7 * lit);
-      }
-      p.rect(x + 0.02, y, 0.16, 0.035, '#5b4a40', 0.95, 0.1);
+  const span = 5.8;
+  const cols = 38;
+  const rows = 22;
+  const tw = span / cols;
+  const th = span / rows;
+  const rowShift = 0.056 * (span * 0.5);
+  const p = new Painter(span, span, 115);
+  p.rect(0, 0, span, span, '#a89688', 0.95, 0.2);
+  let s = 0x4e7c21b9;
+  const rand = () => { s ^= s << 13; s ^= s >>> 17; s ^= s << 5; return (s >>> 0) / 4294967296; };
+  for (let k = 0; k < rows; k++) {
+    for (let i = 0; i < cols; i++) {
+      const x = i * tw;
+      const y = k * th + rowShift;
+      // Individual kiln-baked clay tile variation: darker burnt clay, classic warm terracotta, lighter sun-bleached ochre, occasional weathered lichen
+      const roll = rand();
+      const v = roll < 0.2 ? 156 + rand() * 34 : roll > 0.76 ? 216 + rand() * 32 : 186 + rand() * 34;
+      const warm = (rand() - 0.38) * 20;
+      const aged = rand() < 0.11 ? 10 : 0;
+      const rough = 0.88 + rand() * 0.09;
+      const drawTile = (ty: number) => {
+        const bw = tw - 0.016;
+        const bh = th - 0.016;
+        const br = Math.min(255, Math.max(95, (v + warm - aged * 0.5) * 0.91));
+        const bg = Math.min(255, Math.max(85, (v * 0.94 - warm * 0.15 + aged * 0.2) * 0.91));
+        const bb = Math.min(255, Math.max(75, (v * 0.88 - warm * 0.45 - aged * 0.6) * 0.91));
+        p.rect(x + 0.008, ty + 0.012, bw, bh, `rgb(${br | 0} ${bg | 0} ${bb | 0})`, rough, 0.45);
+        // Sunlit barrel crown highlight down the tile centre
+        const hr = Math.min(255, br * 1.13);
+        const hg = Math.min(255, bg * 1.13);
+        const hb = Math.min(255, bb * 1.13);
+        p.rect(x + 0.008 + bw * 0.24, ty + 0.014, bw * 0.52, bh - 0.004, `rgb(${hr | 0} ${hg | 0} ${hb | 0})`, rough, 0.88);
+        // Subtle course overlap edge
+        p.rect(x + 0.008, ty, bw, 0.016, '#8f7d70', 0.96, 0.18);
+      };
+      drawTile(y);
+      // Wrap the top straddling row identically onto y < 0 so vertical tiling has zero seam
+      if (y + th > span) drawTile(y - span);
     }
   }
-  p.grain(26);
-  return p.material({}, 3);
+  p.grain(18);
+  return p.material({}, 1.6);
 }
 
 /** Interlocking clay tiles, as made since 1850 */
@@ -325,7 +424,7 @@ export function villageMaterials() {
     return m;
   };
   const front = (h: number): PhotoOptions => ({ bay: [B, h], relief: 0.8 });
-  const stones = (h: number): PhotoOptions => ({ bay: [B, h], wall: true, replace: true });
+  const stones = (h: number): PhotoOptions => ({ bay: [B, h], wall: true, replace: true, colour: 1.08, relief: 1.28 });
   // Drawn once each; every finish is another look at the same drawing
   const drawings = {
     'village-upper': { draw: () => upper(render), bay: [B, F] },
@@ -357,16 +456,16 @@ export function villageMaterials() {
     'rubble-ground': () => photo(ground(rubble), 'granite', stones(G)),
     villa: () => dressed('villa'),
     render: () => dressed('render'),
-    rubble: () => photo(per(plain(4, (p) => rubble(p, 0, 0)), 4), 'granite', { replace: true }),
+    rubble: () => photo(per(plain(4, (p) => rubble(p, -6, 0)), 4), 'granite', { replace: true, colour: 1.1, relief: 1.32 }),
     shed: () => photo(per(shed(), 4), 'metal', { replace: true, colour: 0.6, relief: 0.25 }),
     church: () => photo(church(), 'stone'),
     'hall-upper': () => photo(hall(false), 'stone', { bay: [V.hall.bay, V.hall.floor], colour: 0.7 }),
     'hall-ground': () => photo(hall(true), 'stone', { bay: [V.hall.bay, V.hall.floor], colour: 0.7 }),
-    canal: () => photo(per(canal(), 1.6), 'tiles', { replace: true, colour: 0.8 }),
+    canal: () => photo(per(canal(), 5.8), 'tiles', { colour: 0.95, relief: 1.18 }),
     tile: () => photo(per(tile(), 2), 'flat-tile', { replace: true }),
     fan: () => photo(per(fan(), 3), 'concrete', { ground: true }),
-    wood: () => new THREE.MeshStandardMaterial({ color: 0x5a4231, roughness: 0.9 }),
-    field: () => photo(enhanceTerrainMaterial(new THREE.MeshStandardMaterial({ map: noiseTexture([232, 234, 226], 46, 1, 1 / 7), roughness: 1, vertexColors: true, polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 12 })), 'meadow', { loose: true, ground: true, colour: 0.55, shade: 'litter' }),
+    wood: () => photo(new THREE.MeshStandardMaterial({ map: noiseTexture([102, 76, 54], 24, 1.5, 1 / 2), roughness: 0.92 }), 'planks', { colour: 0.72, relief: 0.95 }),
+    field: () => photo(enhanceTerrainMaterial(new THREE.MeshStandardMaterial({ map: noiseTexture([230, 232, 224], 44, 1.8, 1 / 9), roughness: 1, vertexColors: true, polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 12 })), 'meadow', { loose: true, ground: true, colour: 0.65, relief: 1.12, shade: 'litter' }),
     stream: () => enhanceWaterMaterial(new THREE.MeshStandardMaterial({ color: 0x3a4436, roughness: 0.15, envMapIntensity: 1.3 })),
   };
 }

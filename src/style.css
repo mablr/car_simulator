@@ -93,8 +93,10 @@ canvas.plot { display: block; width: 100%; }
 
 #menu { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; width: min(640px, 100% - 2 * var(--edge)); padding: 20px; }
 #menu h2:not(:first-child) { margin-top: 18px; }
+#menu section > .for-touch + h2 { margin-top: 0; }
 .choice { display: flex; gap: 2px; padding: 3px; border-radius: 9px; background: rgb(0 0 0 / 0.28); }
 .choice > * { flex: 1; padding: 6px 8px; border-radius: 6px; text-align: center; text-decoration: none; color: var(--ink-2); white-space: nowrap; }
+#cars > * { flex: 1 1 auto; padding: 6px 10px; }
 .choice > :hover { color: var(--ink); }
 .choice [aria-current], .choice [aria-pressed="true"] { background: var(--ink); color: #14171a; font-weight: 600; }
 .option { display: flex; align-items: center; gap: 10px; width: calc(100% + 16px); margin: 0 -8px; padding: 6px 8px; border-radius: 6px; text-align: left; }
@@ -176,6 +178,10 @@ kbd { display: inline-block; min-width: 20px; padding: 1px 5px; border-radius: 4
   .tabs button { flex: 1; min-width: 0; padding: 9px 0; }
 }
 
+@media (max-width: 420px) {
+  #cars > * { white-space: normal; line-height: 1.2; }
+}
+
 /* --- Touch: thumbs own the lower corners, so everything else moves to the top */
 .for-touch, #touch { display: none; }
 body.touch {
@@ -244,6 +250,7 @@ body.touch {
 .touch .pane { right: var(--right); top: calc(var(--top) + 60px); bottom: auto; max-height: calc(100% - var(--top) - 72px - var(--low) - var(--pad) - 60px); touch-action: pan-y; }
 .touch #menu, .touch #maps { height: fit-content; max-height: calc(100% - var(--top) - 88px); }
 .touch #menu { width: min(640px, 100% - var(--left) - var(--right)); }
+.touch #menu section > .for-touch + h2 { margin-top: 18px; }
 .touch #menu button, .touch #menu a, .touch #maps button, .touch #maps a { min-height: 40px; }
 .touch #map-list a { line-height: 26px; }
 .touch #map-list button { width: 44px; }

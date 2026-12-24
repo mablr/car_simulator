@@ -66,9 +66,15 @@ export function addVillageBuilding(m: Mesher, b: VillageBuilding, ground: CityGr
       const floor = (s: number) => (raised ? b.y0 : ground.hump(c[0] + (a[0] - c[0]) * s, c[1] + (a[1] - c[1]) * s));
 
       const eaves = Math.min(ta, tc, b.y1);
-      const [ga, gc] = [floor(1), floor(0)];
+      const [ga, gc, gm] = [floor(1), floor(0), floor(0.5)];
+      const edgeMin = Math.min(ga, gc, gm);
+      const slopeDrop = Math.max(ga, gc, gm) - edgeMin;
+      // Extend wall skirts into steep hillsides so no building, shed or stone wall ever floats on 20° slopes
+      const skirt = ground.terrain && !raised
+        ? Math.min(b.y0, edgeMin - (b.s === 'wall' ? Math.min(0.95, 0.3 + slopeDrop * 0.45) : Math.min(1.8, 0.4 + slopeDrop * 0.55)))
+        : b.y0;
       if (b.s === 'wall') {
-        strip(b.f ? dressed('render', b.f) : 'rubble', 0, 1, b.y0, null, metres, 0.8);
+        strip(b.f ? dressed('render', b.f) : 'rubble', 0, 1, skirt, null, metres, 0.72);
         return;
       }
       if (b.s === 'church') {
@@ -76,16 +82,23 @@ export function addVillageBuilding(m: Mesher, b: VillageBuilding, ground: CityGr
         const bays = Math.round(len / width);
         // Windows high up, plain walls below them
         const low = Math.max(Math.min(ga, gc), eaves - height * 1.25);
-        if (shared(i) || !bays || eaves - low < 6) return strip('rubble', 0, 1, b.y0, null, metres, 0.85);
-        strip('rubble', 0, 1, b.y0, low, metres, 0.85);
+        if (shared(i) || !bays || eaves - low < 6) return strip('rubble', 0, 1, skirt, null, metres, 0.8);
+        strip('rubble', 0, 1, skirt, low, metres, 0.8);
         strip('church', 0, 1, low, eaves, (s, y) => [s * bays, (y - low) / (eaves - low)]);
         strip('rubble', 0, 1, eaves, null, metres);
         return;
       }
       if (shared(i) || len < 1.7 || eaves - Math.min(ga, gc) < 2.3) {
-        strip(bare, 0, 1, b.y0, null, metres, 0.85);
+        strip(bare, 0, 1, skirt, null, metres, 0.8);
       } else if (b.s === 'shed') {
-        strip('shed', 0, 1, b.y0, null, metres, 0.85);
+        // Ground rural sheds on steep mountain slopes with a weathered granite/rubble foundation plinth
+        const plinth = ground.terrain && !raised && eaves - edgeMin > 2.2 ? Math.min(Math.max(ga, gc) + 0.32, eaves - 1.6) : skirt;
+        if (plinth > skirt + 0.18) {
+          strip('rubble', 0, 1, skirt, plinth, metres, 0.74);
+          strip('shed', 0, 1, plinth, null, metres, 0.92);
+        } else {
+          strip('shed', 0, 1, skirt, null, metres, 0.82);
+        }
       } else {
         const hall = b.s === 'hall';
         const width = hall ? V.hall.bay : b.s === 'villa' ? 3.2 : V.bay;
@@ -127,8 +140,8 @@ export function addVillageBuilding(m: Mesher, b: VillageBuilding, ground: CityGr
             const mat: CityMaterial = hall ? 'hall-ground' : b.s === 'shop' && k === 0 ? 'village-shops' : stone ? 'rubble-ground' : dressed('village-ground', b.f);
             strip(mat, s0, s1, door, head, (s, y) => [u(s), 0.004 + ((y - door) / G) * 0.99], 0.85);
             strip(bare, s0, s1, head, line, metres);
-            strip(bare, s0, s1, b.y0, door, metres, 0.8);
-          } else strip(bare, s0, s1, b.y0, line, metres, 0.8);
+            strip(bare, s0, s1, skirt, door, metres, 0.76);
+          } else strip(bare, s0, s1, skirt, line, metres, 0.76);
         }
         if (ta > eaves + 0.01 || tc > eaves + 0.01) strip(bare, 0, 1, eaves, null, metres);
         if (street && k === 0 && len > 4 && b.rm !== 'gravel') {
@@ -149,7 +162,7 @@ export function addVillageBuilding(m: Mesher, b: VillageBuilding, ground: CityGr
       const roof = roofColor;
       const edge = (p: number[], y: number): Point => [p[0], y, p[1]];
       m.quad(COVER[b.rm], [edge(l, tc - drop + 0.06), edge(r, ta - drop + 0.06), edge(a, ta + 0.06), edge(c, tc + 0.06)], [0, 0, len, 0, len, o, 0, o], roof);
-      m.quad('wood', [edge(c, tc - 0.08), edge(a, ta - 0.08), edge(r, ta - drop - 0.06), edge(l, tc - drop - 0.06)], [0, 0, 1, 0, 1, 1, 0, 1], WHITE);
+      m.quad('wood', [edge(c, tc - 0.08), edge(a, ta - 0.08), edge(r, ta - drop - 0.06), edge(l, tc - drop - 0.06)], [0, 0, len, 0, len, o, 0, o], WHITE);
       m.quad(gable || b.rm === 'canal' ? COVER[b.rm] : 'zinc', [edge(l, tc - drop - 0.06), edge(r, ta - drop - 0.06), edge(r, ta - drop + 0.06), edge(l, tc - drop + 0.06)], [0, 0, len, 0, len, 0.12, 0, 0.12], roof);
     });
   });
@@ -180,14 +193,36 @@ export function addVillageBuilding(m: Mesher, b: VillageBuilding, ground: CityGr
     }
   }
   if (ridge && ['village', 'shop', 'rubble', 'villa'].includes(b.s) && b.solid && b.rm !== 'gravel' && b.y1 - b.y0 > 4) {
-    // Chimneys stand near the ridge, away from the end walls
-    const [cx, cz] = pairs(b.p[0]).reduce((s, p, _, all) => [s[0] + p[0] / all.length, s[1] + p[1] / all.length], [0, 0]);
+    // Chimneys stand near the ridge, aligned with the house walls and crowned with dressed stone caps / cowls
+    const outer = pairs(b.p[0]);
+    const [cx, cz] = outer.reduce((s, p, _, all) => [s[0] + p[0] / all.length, s[1] + p[1] / all.length], [0, 0]);
+    let heading = 0;
+    let bestLen = 0;
+    for (let i = 0; i < outer.length; i++) {
+      const p0 = outer[i], p1 = outer[(i + 1) % outer.length];
+      const l = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
+      if (l > bestLen) { bestLen = l; heading = Math.atan2(p1[0] - p0[0], p1[1] - p0[1]); }
+    }
     const pots = random() < 0.35 ? 2 : 1;
+    const stackMat: CityMaterial = stone ? 'rubble' : dressed('render', b.f);
     for (let q = 0; q < pots; q++) {
       const t = 0.25 + random() * 0.4 - q * 0.15;
       const [x, z] = [ridge[0] + (cx - ridge[0]) * t, ridge[2] + (cz - ridge[2]) * t];
-      m.box(stone ? 'rubble' : dressed('render', b.f), x, b.y1 - 0.3, z, 0.55, ridge[1] - b.y1 + 1.1, 0.75, random() * 0.2, tint);
-      m.box('stone', x, ridge[1] + 0.8, z, 0.3, 0.45, 0.3, 0, CLAY);
+      const stackH = Math.max(0.9, ridge[1] - b.y1 + 1.15);
+      const capY = b.y1 - 0.3 + stackH;
+      m.box(stackMat, x, b.y1 - 0.3, z, 0.58, stackH, 0.78, heading, tint);
+      // Projecting dressed stone cap ledge
+      m.box('stone', x, capY, z, 0.72, 0.11, 0.92, heading, STONE);
+      if ((stone || b.rm === 'canal') && random() < 0.62) {
+        // Traditional Minho / southern European stone rain-hood cowl over flue
+        const sH = Math.sin(heading), cH = Math.cos(heading);
+        for (const side of [-0.24, 0.24]) {
+          m.box('stone', x + sH * side, capY + 0.11, z + cH * side, 0.42, 0.24, 0.14, heading, STONE);
+        }
+        m.box(b.rm === 'canal' ? 'canal' : 'stone', x, capY + 0.35, z, 0.76, 0.09, 0.94, heading, b.rm === 'canal' ? roofColor : STONE);
+      } else {
+        m.box('stone', x, capY + 0.11, z, 0.28, 0.38, 0.28, heading, CLAY);
+      }
     }
   }
 }

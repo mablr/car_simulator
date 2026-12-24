@@ -8,6 +8,7 @@ import { localId, MAPS } from '../world/maps';
 import { landing, type Pose } from '../world/landing';
 import { Minimap } from './minimap';
 import { HINTS, STEERING, type Steering, type Touch } from './touch';
+import { CARS, type CarId } from '../physics/carSpec';
 import type { Vehicle } from '../physics/vehicle';
 import { clamp, G, RPM } from '../physics/util';
 
@@ -38,6 +39,7 @@ export interface Option {
 
 export interface HudSetup {
   car: Vehicle;
+  carId: CarId;
   driver: Driver;
   touch: Touch;
   rig: CameraRig;
@@ -45,6 +47,7 @@ export interface HudSetup {
   /** Id of the map being driven on */
   map: string;
   options: Option[];
+  onCar(car: CarId): void;
   onQuality(quality: Quality): void;
   onRepair(): void;
   onRestart(): void;
@@ -181,11 +184,15 @@ export class Hud {
   private toastTimer = 0;
   private slowTimer = 0;
   private readonly power: number[][];
+  private readonly revMaxRpm: number;
+  private readonly dynoMaxRpm: number;
+  private readonly dynoMaxTorque: number;
+  private readonly dynoMaxPower: number;
   private readonly world: World;
   private readonly map: string;
 
   constructor(setup: HudSetup) {
-    const { car, driver, touch, rig, world, map, options } = setup;
+    const { car, carId, driver, touch, rig, world, map, options } = setup;
     this.car = car;
     this.driver = driver;
     this.touch = touch;
@@ -193,7 +200,9 @@ export class Hud {
     this.options = options;
     this.world = world;
     this.map = map;
-    const { redlineRpm } = car.drivetrain.engine.spec;
+    const { redlineRpm, limiterRpm } = car.drivetrain.engine.spec;
+    this.revMaxRpm = Math.max(9000, Math.ceil((limiterRpm + 1000) / 1000) * 1000);
+    this.dynoMaxRpm = Math.max(8200, Math.ceil((limiterRpm + 200) / 200) * 200);
     const tab = (id: Pane, label: string) => `<button type="button" data-pane="${id}" aria-expanded="false" aria-controls="${id}">${ICONS[id]}<span>${label}</span></button>`;
 
     this.root.innerHTML = `
@@ -254,6 +263,8 @@ export class Hud {
             <div class="choice">${Object.entries(STEERING).map(([s, label]) => `<button type="button" data-steering="${s}">${label}</button>`).join('')}</div>
             <p id="steering-hint"></p>
           </div>
+          <h2>Car</h2>
+          <div class="choice" id="cars">${CARS.map(({ id, name }) => `<button type="button" data-car="${id}" aria-pressed="${id === carId}">${name}</button>`).join('')}</div>
           <h2>Camera ${key('KeyC')}</h2>
           <div class="choice" id="views">${Object.entries(VIEWS).map(([v, label]) => `<button type="button" data-view="${v}">${label}</button>`).join('')}</div>
           <h2>Graphics</h2>
@@ -293,7 +304,7 @@ export class Hud {
 
       <footer>
         <div id="bar" class="glass">
-          <div id="revs" style="--red:${(redlineRpm / 9000) * 100}%" aria-hidden="true"><i></i></div>
+          <div id="revs" style="--red:${(redlineRpm / this.revMaxRpm) * 100}%" aria-hidden="true"><i></i></div>
           <div class="gear"><b id="gear"></b><small id="mode"></small></div>
           <div class="speed"><b id="speed">0</b><small>km/h</small></div>
           <div id="where"><b id="street"></b><div class="lamps"><span id="l-tc">Traction</span><span id="l-esc">Stability</span><span id="l-abs">ABS</span><span id="l-hb">Handbrake</span></div></div>
@@ -411,6 +422,7 @@ export class Hud {
       const o = options[Number(b.dataset.option)];
       b.addEventListener('click', () => o.set(!o.get()));
     }
+    for (const b of this.root.querySelectorAll<HTMLElement>('[data-car]')) b.addEventListener('click', () => setup.onCar(b.dataset.car as CarId));
     for (const b of this.root.querySelectorAll<HTMLElement>('[data-quality]')) b.addEventListener('click', () => setup.onQuality(b.dataset.quality as Quality));
     for (const b of this.root.querySelectorAll<HTMLElement>('[data-steering]')) b.addEventListener('click', () => touch.choose(b.dataset.steering as Steering));
     touch.onProblem = (text) => this.toast(text, 4);
@@ -442,10 +454,17 @@ export class Hud {
 
     const e = car.drivetrain.engine;
     this.power = [];
+    let peakTorque = 0;
+    let peakPower = 0;
     for (let r = 800; r <= e.spec.limiterRpm; r += 50) {
       const t = e.fullThrottleTorque(r);
-      this.power.push([r, t, (t * r) / RPM / 1000]);
+      const kw = (t * r) / RPM / 1000;
+      if (t > peakTorque) peakTorque = t;
+      if (kw > peakPower) peakPower = kw;
+      this.power.push([r, t, kw]);
     }
+    this.dynoMaxTorque = Math.max(400, Math.ceil((peakTorque * 1.15) / 50) * 50);
+    this.dynoMaxPower = Math.max(280, Math.ceil((peakPower * 1.25) / 50) * 50);
     this.renderStaticPlots();
     this.hint();
   }
@@ -468,8 +487,9 @@ export class Hud {
     const dCtx = context(this.dynoBg, 288, 168);
     dCtx.font = '11px "Helvetica Neue", Arial, sans-serif';
     dCtx.textBaseline = 'alphabetic';
-    const x = (rpm: number) => 4 + (clamp(rpm, 0, 8200) / 8200) * 280;
-    const specs: [string, number][] = [['Nm', 400], ['kW', 280]];
+    const maxRpm = this.dynoMaxRpm;
+    const x = (rpm: number) => 4 + (clamp(rpm, 0, maxRpm) / maxRpm) * 280;
+    const specs: [string, number][] = [['Nm', this.dynoMaxTorque], ['kW', this.dynoMaxPower]];
     for (let k = 0; k < 2; k++) {
       const [unit, max] = specs[k];
       const top = k * 80 + 18;
@@ -497,9 +517,10 @@ export class Hud {
       dCtx.stroke();
     }
     dCtx.fillStyle = '#b4b9c0';
-    for (const r of [2000, 4000, 6000, 8000]) {
-      dCtx.textAlign = r === 8000 ? 'right' : 'center';
-      dCtx.fillText(r === 8000 ? '8000 rpm' : String(r), r === 8000 ? 284 : x(r), 162);
+    const topTick = Math.floor(maxRpm / 2000) * 2000;
+    for (let r = 2000; r <= topTick; r += 2000) {
+      dCtx.textAlign = r === topTick ? 'right' : 'center';
+      dCtx.fillText(r === topTick ? `${r} rpm` : String(r), r === topTick ? 284 : x(r), 162);
     }
   }
 
@@ -687,7 +708,7 @@ export class Hud {
     if (this.toastTimer > 0 && (this.toastTimer -= dt) <= 0) this.elToast.classList.remove('show');
 
     const { engine } = car.drivetrain;
-    const revsVal = Math.round(clamp(engine.rpm / 9000, 0, 1) * 1000) / 1000;
+    const revsVal = Math.round(clamp(engine.rpm / this.revMaxRpm, 0, 1) * 1000) / 1000;
     if (revsVal !== this.lastRevs) {
       this.lastRevs = revsVal;
       this.elRevsBar.style.transform = `scaleX(${revsVal})`;
@@ -953,20 +974,20 @@ export class Hud {
     ctx.textBaseline = 'alphabetic';
     ctx.textAlign = 'left';
     ctx.fillStyle = '#f4f5f6';
-    const xPos = 4 + (clamp(e.rpm, 0, 8200) / 8200) * 280;
+    const xPos = 4 + (clamp(e.rpm, 0, this.dynoMaxRpm) / this.dynoMaxRpm) * 280;
     const torque = Math.max(e.torque, 0);
     const powerKw = (torque * e.omega) / 1000;
 
     // Torque
     ctx.fillText(`Torque  ${torque.toFixed(0)} Nm`, 4, 12);
     ctx.beginPath();
-    ctx.arc(xPos, 68 - (torque / 400) * 50, 4, 0, Math.PI * 2);
+    ctx.arc(xPos, 68 - clamp(torque / this.dynoMaxTorque, 0, 1) * 50, 4, 0, Math.PI * 2);
     ctx.fill();
 
     // Power
     ctx.fillText(`Power  ${powerKw.toFixed(0)} kW`, 4, 92);
     ctx.beginPath();
-    ctx.arc(xPos, 148 - (powerKw / 280) * 50, 4, 0, Math.PI * 2);
+    ctx.arc(xPos, 148 - clamp(powerKw / this.dynoMaxPower, 0, 1) * 50, 4, 0, Math.PI * 2);
     ctx.fill();
   }
 }

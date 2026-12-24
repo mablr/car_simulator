@@ -8,7 +8,10 @@ import { type Limb, Timber, type Wood } from '../physics/timber';
 import { barkMaterial, leafMaterial, piecesDepth, TREE_FOCUS, WIND_TIME } from '../render/foliage';
 import { chosenQuality } from '../render/quality';
 import { noiseTexture } from './kit';
-import { PALM, SHRUB, SMALL, TALL, TRUNK, treeShapes, trunkRadius, type TreeShape } from './treeShapes';
+import { EUCALYPTUS, GORSE, PALM, PINE, SHRUB, SMALL, TALL, TRUNK, treeShapes, trunkRadius, type TreeShape, type TreeSpecies } from './treeShapes';
+
+export type { TreeSpecies };
+export type TreeBiome = 'default' | 'portugal';
 
 export interface Planted {
   x: number;
@@ -21,6 +24,8 @@ export interface Planted {
   /** Stands in open soil, where roots may give way before the trunk does */
   soil: boolean;
   palm?: boolean;
+  /** Optional explicit species override */
+  species?: TreeSpecies;
 }
 
 interface Tree extends Planted {
@@ -32,6 +37,7 @@ interface Tree extends Planted {
   leaf: THREE.Color;
   bark: THREE.Color;
   square: Square;
+  farCell: FarCell;
   index: number;
   farIndex: number;
   /** Place among those drawn in full, or -1 */
@@ -50,10 +56,15 @@ const GASHES = 24;
 interface Square {
   x0: number; x1: number; z0: number; z1: number;
   trees: Tree[];
-  light: { trunk: THREE.InstancedMesh; leaves: THREE.InstancedMesh }[];
-  /** Outlines on the horizon: leafy trees, palms */
-  far: (THREE.InstancedMesh | undefined)[];
+  light: ({ trunk: THREE.InstancedMesh; leaves: THREE.InstancedMesh } | undefined)[];
   casts: boolean;
+}
+
+/** Coarse spatial cell for distant horizon silhouettes (`trees:far`), never shadow-casting */
+interface FarCell {
+  x0: number; x1: number; z0: number; z1: number;
+  /** Outlines on the horizon: broadleaf/shrubs, palms, high-crown pines/eucalyptus (only non-empty groups allocated) */
+  far: (THREE.InstancedMesh | undefined)[];
 }
 
 /** Something that has come down: a tree, or a limb off one */
@@ -72,8 +83,11 @@ interface Piece {
   hushed: number;
 }
 
-const SQUARE = 160;
-const SHADE_SQ = 175 * 175;
+const SQUARE = 240;
+const FAR_CELL = 480;
+const SHADE_SQ = 135 * 135;
+const LOOK_MOVE_SQ = 16;
+const EDGE_MARGIN = 4.5;
 /** How many trees are drawn in full and how far away at most, where the mere outlines take over, m, and how many torn limbs may lie about */
 const FULL = {
   low: { most: 18, reach: 34, horizon: 130, limbs: 8 },
@@ -88,10 +102,41 @@ const ALL_PARTS = 0xffff;
 const UP = new THREE.Vector3(0, 1, 0);
 const NOWHERE = new THREE.Matrix4().makeScale(0, 0, 0);
 
+/** Horizon silhouettes: broadleaf/shrubs share TALL, palms use PALM, high-crown pines & eucalyptus share PINE */
+const FAR_SHAPES = [TALL, PALM, PINE] as const;
+const farGroupOf = (shape: number) =>
+  shape === PALM ? 1 : shape === PINE || shape === EUCALYPTUS ? 2 : 0;
+const speciesOf = (shape: number): TreeSpecies =>
+  shape === PALM ? 'palm' : shape === PINE ? 'pine' : shape === EUCALYPTUS ? 'eucalyptus' : shape === GORSE ? 'gorse' : 'broadleaf';
+
 const hash = (x: number, z: number, k: number) => {
   const s = Math.sin(x * 12.9898 + z * 78.233 + k * 37.719) * 43758.5453;
   return s - Math.floor(s);
 };
+
+function pickShape(p: Planted, luck: (k: number) => number, biome: TreeBiome) {
+  const { x, z, height } = p;
+  if (p.palm || p.species === 'palm') return PALM;
+  if (p.species === 'pine') return PINE;
+  if (p.species === 'eucalyptus') return EUCALYPTUS;
+  if (p.species === 'gorse') return GORSE;
+  if (p.species === 'broadleaf' || biome !== 'portugal') {
+    return height < 3.5 ? SHRUB : height > 11.5 + luck(0) * 2 ? TALL : SMALL;
+  }
+  // Northern Portugal / Serra de Fafe mountain flora
+  if (height < 3.4) return GORSE;
+  const mix = luck(8) < 0.32 ? hash(Math.floor(x / 40), Math.floor(z / 40), 13) : luck(9);
+  if (height >= 10) {
+    // Tall slopes: ~55% Maritime Pine, ~30% Blue Gum Eucalyptus, ~15% Iberian oak/broadleaf
+    if (mix < 0.55) return PINE;
+    if (mix < 0.85) return EUCALYPTUS;
+    return height > 12.5 + luck(0) * 2 ? TALL : SMALL;
+  }
+  // Medium trees (3.4..10 m): young Maritime Pines, Eucalyptus, and Iberian olive/scrub oaks
+  if (mix < 0.45) return PINE;
+  if (mix < 0.7) return EUCALYPTUS;
+  return SMALL;
+}
 
 /** The same shape with room for what differs from tree to tree */
 function withRoom(source: THREE.BufferGeometry, attributes: Record<string, THREE.InstancedBufferAttribute>) {
@@ -102,6 +147,83 @@ function withRoom(source: THREE.BufferGeometry, attributes: Record<string, THREE
   g.boundingSphere = source.boundingSphere;
   for (const [name, a] of Object.entries(attributes)) g.setAttribute(name, a);
   return g;
+}
+
+function uploadRange(attr: THREE.BufferAttribute, count: number) {
+  attr.clearUpdateRanges();
+  attr.addUpdateRange(0, count);
+  attr.needsUpdate = true;
+}
+
+function swapNear(trees: Tree[], d2: Float64Array, i: number, j: number) {
+  const td = d2[i];
+  d2[i] = d2[j];
+  d2[j] = td;
+  const tt = trees[i];
+  trees[i] = trees[j];
+  trees[j] = tt;
+}
+
+/** In-place zero-allocation QuickSelect partitioning [lo..hi] around the k-th smallest distance² */
+function selectK(trees: Tree[], d2: Float64Array, lo: number, hi: number, k: number) {
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (d2[mid] < d2[lo]) swapNear(trees, d2, lo, mid);
+    if (d2[hi] < d2[lo]) swapNear(trees, d2, lo, hi);
+    if (d2[mid] < d2[hi]) swapNear(trees, d2, mid, hi);
+    const pivot = d2[hi];
+    let i = lo;
+    let j = hi - 1;
+    while (true) {
+      while (i <= j && d2[i] < pivot) i++;
+      while (j >= i && d2[j] > pivot) j--;
+      if (i >= j) break;
+      swapNear(trees, d2, i, j);
+      i++;
+      j--;
+    }
+    swapNear(trees, d2, i, hi);
+    if (i === k) return;
+    if (i < k) lo = i + 1;
+    else hi = i - 1;
+  }
+}
+
+/** In-place zero-allocation sort for the small active `full` shortlist (<= 120 trees) */
+function sortNear(trees: Tree[], d2: Float64Array, lo: number, hi: number) {
+  if (hi - lo <= 16) {
+    for (let i = lo + 1; i <= hi; i++) {
+      const td = d2[i];
+      const tt = trees[i];
+      let j = i - 1;
+      while (j >= lo && d2[j] > td) {
+        d2[j + 1] = d2[j];
+        trees[j + 1] = trees[j];
+        j--;
+      }
+      d2[j + 1] = td;
+      trees[j + 1] = tt;
+    }
+    return;
+  }
+  const mid = (lo + hi) >> 1;
+  if (d2[mid] < d2[lo]) swapNear(trees, d2, lo, mid);
+  if (d2[hi] < d2[lo]) swapNear(trees, d2, lo, hi);
+  if (d2[mid] < d2[hi]) swapNear(trees, d2, mid, hi);
+  const pivot = d2[hi];
+  let i = lo;
+  let j = hi - 1;
+  while (true) {
+    while (i <= j && d2[i] < pivot) i++;
+    while (j >= i && d2[j] > pivot) j--;
+    if (i >= j) break;
+    swapNear(trees, d2, i, j);
+    i++;
+    j--;
+  }
+  swapNear(trees, d2, i, hi);
+  if (lo < i - 1) sortNear(trees, d2, lo, i - 1);
+  if (i + 1 < hi) sortNear(trees, d2, i + 1, hi);
 }
 
 /** Trees that move in the wind, shudder when hit, and snap or keel over when hit hard enough */
@@ -120,9 +242,12 @@ export class Trees {
   private readonly shapes: TreeShape[];
   private readonly trees: Tree[] = [];
   private readonly squares: Square[] = [];
+  private readonly farCells: FarCell[] = [];
+  private readonly nearTrees: Tree[] = [];
+  private nearD2 = new Float64Array(256);
   private readonly budget = FULL[chosenQuality()];
-  private readonly full: { bark: THREE.InstancedMesh; leaves: THREE.InstancedMesh; push: THREE.InstancedBufferAttribute; kind: THREE.InstancedBufferAttribute; shown: Tree[] }[] = [];
-  private readonly fallen: { bark: THREE.InstancedMesh; leaves: THREE.InstancedMesh; push: THREE.InstancedBufferAttribute; kind: THREE.InstancedBufferAttribute; cut: THREE.InstancedBufferAttribute; parts: THREE.InstancedBufferAttribute; taken: boolean[] }[] = [];
+  private readonly full: ({ bark: THREE.InstancedMesh; leaves: THREE.InstancedMesh; push: THREE.InstancedBufferAttribute; kind: THREE.InstancedBufferAttribute; shown: Tree[] } | undefined)[] = [];
+  private readonly fallen: ({ bark: THREE.InstancedMesh; leaves: THREE.InstancedMesh; push: THREE.InstancedBufferAttribute; kind: THREE.InstancedBufferAttribute; cut: THREE.InstancedBufferAttribute; parts: THREE.InstancedBufferAttribute; taken: boolean[] } | undefined)[] = [];
   private readonly roots: THREE.InstancedMesh;
   private readonly holes: THREE.InstancedMesh;
   private readonly flying: THREE.InstancedMesh;
@@ -145,7 +270,7 @@ export class Trees {
   private readonly w = new THREE.Vector3();
   private readonly one = new THREE.Vector3(1, 1, 1);
 
-  constructor(planted: Planted[], private readonly obstacles: ObstacleSet, private readonly ground: (x: number, z: number) => number, widest: number) {
+  constructor(planted: Planted[], private readonly obstacles: ObstacleSet, private readonly ground: (x: number, z: number) => number, widest: number, biome: TreeBiome = 'default') {
     this.shapes = treeShapes();
     this.group.add(this.gashes.mesh);
     const keep = <T extends THREE.BufferGeometry>(g: T) => (this.geometries.push(g), g);
@@ -156,67 +281,145 @@ export class Trees {
     for (const s of this.shapes) for (const g of [s.bark, s.leaves, s.barkLight, s.leavesLight, s.leavesFar]) keep(g);
 
     const squares = new Map<string, Tree[]>();
+    const farGroups = new Map<string, Tree[]>();
+    const countByShape = new Int32Array(this.shapes.length);
+    const breakable = new Uint8Array(this.shapes.length);
     planted.forEach((p, id) => {
       const { x, z, y, height } = p;
       const luck = (k: number) => hash(x, z, k);
-      const shape = p.palm ? PALM : height < 3.5 ? SHRUB : height > 11.5 + luck(0) * 2 ? TALL : SMALL;
+      const shape = pickShape(p, luck, biome);
       const s = this.shapes[shape];
-      const spread = p.palm ? (2 + height * 0.13) * (0.92 + luck(1) * 0.16) : Math.min(height * (shape === SHRUB ? 0.5 : 0.32), shape === SHRUB ? 1.5 : widest) * (0.88 + luck(1) * 0.26);
+      const spread = shape === PALM
+        ? (2 + height * 0.13) * (0.92 + luck(1) * 0.16)
+        : shape === PINE
+          ? Math.min(height * 0.29, widest * 0.95) * (0.86 + luck(1) * 0.28)
+          : shape === EUCALYPTUS
+            ? Math.min(height * 0.2, widest * 0.78) * (0.86 + luck(1) * 0.28)
+            : shape === GORSE
+              ? Math.min(height * 0.92, 2.2) * (0.84 + luck(1) * 0.34)
+              : Math.min(height * (shape === SHRUB ? 0.5 : 0.32), shape === SHRUB ? 1.5 : widest) * (0.88 + luck(1) * 0.26);
       const [wide, tall] = [spread / s.spread, height / s.height];
       const matrix = new THREE.Matrix4().compose(new THREE.Vector3(x, y - 0.04, z), new THREE.Quaternion().setFromAxisAngle(UP, luck(2) * 6.28), new THREE.Vector3(wide, tall, wide));
-      // Neighbours tend to be of one kind
-      const kind = p.palm ? 4 : shape === SHRUB ? 2 : (luck(3) < 0.75 ? Math.floor(hash(Math.floor(x / 70), Math.floor(z / 70), 9) * 4) : Math.floor(luck(4) * 4));
-      const [light, warm] = [0.98 + luck(5) * 0.34, luck(6)];
+      // Neighbours tend to be of one kind; pines, eucalyptus & gorse use col 3 (plus col 4 needle/shoot cards via UV offset)
+      const kind = shape === PALM
+        ? 4
+        : shape === PINE || shape === EUCALYPTUS || shape === GORSE
+          ? 3
+          : biome === 'portugal' && shape !== SHRUB
+            ? (luck(3) < 0.55 ? 3 : 2)
+            : shape === SHRUB
+              ? 2
+              : (luck(3) < 0.75 ? Math.floor(hash(Math.floor(x / 70), Math.floor(z / 70), 9) * 4) : Math.floor(luck(4) * 4));
+      let leafColor: THREE.Color;
+      let barkColor: THREE.Color;
+      if (shape === PINE) {
+        const tone = (0.84 + luck(5) * 0.28) * (height < 10 ? 1.08 : 1);
+        const warm = luck(6);
+        // Deep Mediterranean Maritime Pine green & warm cinnamon-brown rough bark
+        leafColor = new THREE.Color(tone * (0.58 + warm * 0.14), tone * (0.8 + warm * 0.12), tone * (0.84 - warm * 0.12));
+        barkColor = new THREE.Color(1.3, 0.74, 0.48).multiplyScalar(0.86 + luck(7) * 0.24);
+      } else if (shape === EUCALYPTUS) {
+        const tone = 0.88 + luck(5) * 0.24;
+        const glaucous = luck(6);
+        // Silvery blue-green eucalyptus foliage & pale grey-tan peeling bark
+        leafColor = new THREE.Color(tone * (0.86 + glaucous * 0.14), tone * (1.08 + glaucous * 0.14), tone * (2.35 + glaucous * 0.55));
+        barkColor = new THREE.Color(1.46, 1.44, 1.36).multiplyScalar(0.88 + luck(7) * 0.22);
+      } else if (shape === GORSE) {
+        const tone = 0.88 + luck(5) * 0.26;
+        const warm = luck(6);
+        const bloom = luck(10);
+        // ~35% golden-yellow flowering gorse (Tojo), ~40% warm olive-green, ~25% bronze-green mountain heather (Urze)
+        leafColor = bloom < 0.35
+          ? new THREE.Color(tone * (2.65 + warm * 0.55), tone * (1.46 + warm * 0.22), tone * (0.24 + warm * 0.08))
+          : bloom < 0.75
+            ? new THREE.Color(tone * (0.98 + warm * 0.18), tone * (0.9 + warm * 0.14), tone * (0.5 + warm * 0.14))
+            : new THREE.Color(tone * (1.36 + warm * 0.2), tone * (0.78 + warm * 0.14), tone * (0.54 + warm * 0.16));
+        barkColor = new THREE.Color(0.78, 0.7, 0.56).multiplyScalar(0.85 + luck(7) * 0.24);
+      } else if (biome === 'portugal' && shape !== PALM && shape !== SHRUB) {
+        const tone = 0.88 + luck(5) * 0.26;
+        const warm = luck(6);
+        const olive = height < 10 && luck(10) < 0.45;
+        // Iberian olive / scrub oak & cork oak tones
+        leafColor = olive
+          ? new THREE.Color(tone * (1.0 + warm * 0.12), tone * (1.06 + warm * 0.12), tone * (1.4 + warm * 0.28))
+          : new THREE.Color(tone * (0.9 + warm * 0.18), tone * (0.9 + warm * 0.12), tone * (0.72 - warm * 0.1));
+        barkColor = (olive ? new THREE.Color(0.94, 0.92, 0.86) : new THREE.Color(0.9, 0.86, 0.78)).multiplyScalar(0.85 + luck(7) * 0.24);
+      } else {
+        const [light, warm] = [0.98 + luck(5) * 0.34, luck(6)];
+        leafColor = new THREE.Color(light * (0.94 + warm * 0.24), light, light * (1.04 - warm * 0.2));
+        barkColor = [new THREE.Color(1.12, 1.08, 0.95), new THREE.Color(0.86, 0.82, 0.76), new THREE.Color(0.95, 0.93, 0.9), new THREE.Color(1.02, 1.04, 1.03), new THREE.Color(1.22, 1.16, 1.04)][kind].multiplyScalar(0.85 + luck(7) * 0.25);
+      }
       const tree: Tree = {
-        ...p, id, shape, kind, matrix, radius: spread, index: 0, farIndex: 0, slot: -1, down: false, square: undefined!,
-        leaf: new THREE.Color(light * (0.94 + warm * 0.24), light, light * (1.04 - warm * 0.2)),
-        bark: [new THREE.Color(1.12, 1.08, 0.95), new THREE.Color(0.86, 0.82, 0.76), new THREE.Color(0.95, 0.93, 0.9), new THREE.Color(1.02, 1.04, 1.03), new THREE.Color(1.22, 1.16, 1.04)][kind].multiplyScalar(0.85 + luck(7) * 0.25),
+        ...p, id, shape, kind, matrix, radius: spread, index: 0, farIndex: 0, slot: -1, down: false, square: undefined!, farCell: undefined!,
+        leaf: leafColor,
+        bark: barkColor,
       };
+      countByShape[shape]++;
+      if (p.obstacle) breakable[shape] = 1;
       this.trees.push(tree);
       if (p.obstacle) this.byTrunk.set(p.obstacle, tree);
       const key = `${Math.floor(x / SQUARE)}/${Math.floor(z / SQUARE)}`;
       (squares.get(key) ?? squares.set(key, []).get(key)!).push(tree);
+      const farKey = `${Math.floor(x / FAR_CELL)}/${Math.floor(z / FAR_CELL)}`;
+      (farGroups.get(farKey) ?? farGroups.set(farKey, []).get(farKey)!).push(tree);
     });
 
+    const addInstanced = (g: THREE.BufferGeometry, mat: THREE.Material, trees: Tree[], leaves: boolean, useFarPose = false) => {
+      const kinds = new THREE.InstancedBufferAttribute(Float32Array.from(trees, (t) => t.kind), 1);
+      const mesh = new THREE.InstancedMesh(leaves ? keep(withRoom(g, { aKind: kinds })) : g, mat, trees.length);
+      for (let i = 0; i < trees.length; i++) {
+        const t = trees[i];
+        mesh.setMatrixAt(i, useFarPose ? this.farPose(t) : t.matrix);
+        mesh.setColorAt(i, leaves ? t.leaf : t.bark);
+      }
+      mesh.computeBoundingBox();
+      mesh.computeBoundingSphere();
+      mesh.matrixAutoUpdate = false;
+      this.group.add(mesh);
+      return mesh;
+    };
+
+    const boundsOf = (list: Tree[]) => {
+      let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+      for (let i = 0; i < list.length; i++) {
+        const { x, z } = list[i];
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (z < z0) z0 = z;
+        if (z > z1) z1 = z;
+      }
+      return { x0: x0 - 6, x1: x1 + 6, z0: z0 - 6, z1: z1 + 6 };
+    };
+
     for (const list of squares.values()) {
-      const add = (g: THREE.BufferGeometry, mat: THREE.Material, trees: Tree[], leaves: boolean) => {
-        const kinds = new THREE.InstancedBufferAttribute(Float32Array.from(trees, (t) => t.kind), 1);
-        const mesh = new THREE.InstancedMesh(leaves ? keep(withRoom(g, { aKind: kinds })) : g, mat, trees.length);
-        trees.forEach((t, i) => {
-          mesh.setMatrixAt(i, t.matrix);
-          mesh.setColorAt(i, leaves ? t.leaf : t.bark);
-        });
-        mesh.computeBoundingBox();
-        mesh.computeBoundingSphere();
-        mesh.matrixAutoUpdate = false;
-        this.group.add(mesh);
-        return mesh;
-      };
       const light: Square['light'] = [];
-      const xs = list.map((t) => t.x), zs = list.map((t) => t.z);
-      const square: Square = { x0: Math.min(...xs) - 6, x1: Math.max(...xs) + 6, z0: Math.min(...zs) - 6, z1: Math.max(...zs) + 6, trees: list, light, far: [], casts: false };
+      const b = boundsOf(list);
+      const square: Square = { x0: b.x0, x1: b.x1, z0: b.z0, z1: b.z1, trees: list, light, casts: false };
       this.shapes.forEach((s, shape) => {
         const own = list.filter((t) => t.shape === shape);
-        own.forEach((t, i) => (t.index = i));
-        if (!own.length) { light.push(undefined!); return; }
-        const meshes = { trunk: add(s.barkLight, bark.light, own, false), leaves: add(s.leavesLight, leaf.light, own, true) };
+        for (let i = 0; i < own.length; i++) own[i].index = i;
+        if (!own.length) { light.push(undefined); return; }
+        const meshes = { trunk: addInstanced(s.barkLight, bark.light, own, false), leaves: addInstanced(s.leavesLight, leaf.light, own, true) };
         meshes.trunk.receiveShadow = meshes.leaves.receiveShadow = true;
         light.push(meshes);
       });
-      // One outline does for all leafy trees on the horizon, and one for the palms
-      list.forEach((t) => (t.square = square));
-      for (const shape of [TALL, PALM]) {
-        const own = list.filter((t) => (t.shape === PALM) === (shape === PALM));
-        if (!own.length) { square.far.push(undefined); continue; }
-        const far = add(this.shapes[shape].leavesFar, leaf.far, own, true);
-        own.forEach((t, i) => {
-          t.farIndex = i;
-          far.setMatrixAt(i, this.farPose(t));
-        });
-        far.computeBoundingSphere();
-        square.far.push(far);
-      }
+      for (let i = 0; i < list.length; i++) list[i].square = square;
       this.squares.push(square);
+    }
+
+    // Super-batch distant horizon silhouettes into 480 m cells (never shadow-casting, clean frustum culling)
+    for (const list of farGroups.values()) {
+      const b = boundsOf(list);
+      const cell: FarCell = { x0: b.x0, x1: b.x1, z0: b.z0, z1: b.z1, far: [] };
+      for (let i = 0; i < list.length; i++) list[i].farCell = cell;
+      FAR_SHAPES.forEach((farShape, groupIndex) => {
+        const own = list.filter((t) => farGroupOf(t.shape) === groupIndex);
+        if (!own.length) { cell.far.push(undefined); return; }
+        for (let i = 0; i < own.length; i++) own[i].farIndex = i;
+        const far = addInstanced(this.shapes[farShape].leavesFar, leaf.far, own, true, true);
+        cell.far.push(far);
+      });
+      this.farCells.push(cell);
     }
 
     const pool = (g: THREE.BufferGeometry, mat: THREE.Material, most: number, attributes: Record<string, THREE.InstancedBufferAttribute>) => {
@@ -231,10 +434,11 @@ export class Trees {
     };
     const room = (most: number, size: number) => new THREE.InstancedBufferAttribute(new Float32Array(most * size), size).setUsage(THREE.DynamicDrawUsage);
     this.shapes.forEach((s, i) => {
-      const { most } = this.budget;
-      const push = room(most, 3), kind = room(most, 1);
-      this.full.push({ push, kind, shown: [], bark: pool(s.bark, bark.full, most, { aPush: push }), leaves: pool(s.leaves, leaf.full, most, { aPush: push, aKind: kind }) });
-      if (i === SHRUB) { this.fallen.push(undefined!); return; }
+      if (!countByShape[i]) { this.full.push(undefined); this.fallen.push(undefined); return; }
+      const cap = Math.min(this.budget.most, countByShape[i]);
+      const push = room(cap, 3), kind = room(cap, 1);
+      this.full.push({ push, kind, shown: [], bark: pool(s.bark, bark.full, cap, { aPush: push }), leaves: pool(s.leaves, leaf.full, cap, { aPush: push, aKind: kind }) });
+      if (!breakable[i]) { this.fallen.push(undefined); return; }
       const size = MOST_DOWN * 2 + this.budget.limbs;
       const [p2, k2, cut, parts] = [room(size, 3), room(size, 1), room(size, 1), room(size, 1)];
       const down = { push: p2, kind: k2, cut, parts, taken: new Array<boolean>(size).fill(false), bark: pool(s.bark, bark.felled, size, { aPush: p2, aCut: cut, aParts: parts }), leaves: pool(s.leaves, leaf.felled, size, { aPush: p2, aKind: k2, aParts: parts }) };
@@ -272,65 +476,144 @@ export class Trees {
 
   /** Small trees and shrubs on the horizon wear the outline of a tall one, scaled to size */
   private farPose(t: Tree) {
-    if (t.shape === PALM) return t.matrix;
-    const tall = this.shapes[TALL];
-    return this.m.copy(t.matrix).scale(this.v.set(this.shapes[t.shape].spread / tall.spread, this.shapes[t.shape].height / tall.height, this.shapes[t.shape].spread / tall.spread));
+    const farShape = FAR_SHAPES[farGroupOf(t.shape)];
+    if (t.shape === farShape) return t.matrix;
+    const ref = this.shapes[farShape];
+    return this.m.copy(t.matrix).scale(this.v.set(this.shapes[t.shape].spread / ref.spread, this.shapes[t.shape].height / ref.height, this.shapes[t.shape].spread / ref.spread));
   }
 
   /** Decide which trees are drawn in full, and which squares in what detail */
   look(px: number, pz: number) {
     this.focus.set(px, pz);
-    const near: { t: Tree; d: number }[] = [];
     const { most, reach, horizon } = this.budget;
-    for (const s of this.squares) {
-      const dx = Math.max(s.x0 - px, px - s.x1, 0), dz = Math.max(s.z0 - pz, pz - s.z1, 0);
+    const farMin = Math.max(0, horizon * 0.72 - 5);
+    const farMinSq = farMin * farMin;
+    for (let i = 0; i < this.farCells.length; i++) {
+      const c = this.farCells[i];
+      const fx = Math.max(px - c.x0, c.x1 - px);
+      const fz = Math.max(pz - c.z0, c.z1 - pz);
+      const vis = fx * fx + fz * fz > farMinSq;
+      const far = c.far;
+      for (let g = 0; g < far.length; g++) {
+        const m = far[g];
+        if (m) m.visible = vis;
+      }
+    }
+
+    const leafVisSq = (horizon + 5) * (horizon + 5);
+    const trunkVisSq = (horizon + 95) * (horizon + 95);
+    const reachSq = reach * reach;
+    let nearCount = 0;
+    for (let i = 0; i < this.squares.length; i++) {
+      const s = this.squares[i];
+      const dx = Math.max(s.x0 - px, px - s.x1, 0);
+      const dz = Math.max(s.z0 - pz, pz - s.z1, 0);
       const d2 = dx * dx + dz * dz;
-      const farthest = Math.hypot(Math.max(px - s.x0, s.x1 - px), Math.max(pz - s.z0, s.z1 - pz));
       // Each tree fades between its ways of being drawn; a square only has to offer all that may show
-      for (const far of s.far) if (far) far.visible = farthest > horizon * 0.7;
-      const close = d2 < (horizon + 3) ** 2, casts = d2 < SHADE_SQ;
-      for (const l of s.light) if (l) {
+      const close = d2 < leafVisSq;
+      const trunkVis = d2 < trunkVisSq;
+      const casts = d2 < SHADE_SQ;
+      s.casts = casts;
+      const light = s.light;
+      for (let shape = 0; shape < light.length; shape++) {
+        const l = light[shape];
+        if (!l) continue;
+        const lowScrub = shape === SHRUB || shape === GORSE;
         l.leaves.visible = close;
-        l.trunk.visible = d2 < (horizon + 93) ** 2;
-        l.trunk.castShadow = l.leaves.castShadow = casts;
+        l.trunk.visible = lowScrub ? close : trunkVis;
+        // Skip shadows on low shrubs / gorse (< 3.4 m) to cut shadow-pass triangle count
+        if (!lowScrub) {
+          l.trunk.castShadow = l.leaves.castShadow = casts;
+        }
       }
-      if (d2 > reach * reach) continue;
-      for (const t of s.trees) {
-        const d = Math.hypot(t.x - px, t.z - pz);
-        if (d < reach) near.push({ t, d });
+      if (d2 > reachSq) continue;
+      const sTrees = s.trees;
+      for (let j = 0; j < sTrees.length; j++) {
+        const t = sTrees[j];
+        if (t.down) continue;
+        const tdx = t.x - px;
+        const tdz = t.z - pz;
+        const td2 = tdx * tdx + tdz * tdz;
+        if (td2 < reachSq) {
+          if (nearCount === this.nearD2.length) {
+            const next = new Float64Array(this.nearD2.length * 2);
+            next.set(this.nearD2);
+            this.nearD2 = next;
+          }
+          this.nearTrees[nearCount] = t;
+          this.nearD2[nearCount] = td2;
+          nearCount++;
+        }
       }
     }
-    near.sort((a, b) => a.d - b.d);
+
     // In a dense wood the circle shrinks, so none goes missing between the two ways of drawing
-    const edge = near.length > most ? near[most].d : reach;
-    this.edge = edge;
-    for (const f of this.full) { for (const t of f.shown) t.slot = -1; f.shown.length = 0; }
-    for (const { t, d } of near) {
-      if (d >= edge || t.down) continue;
-      const f = this.full[t.shape];
-      t.slot = f.shown.push(t) - 1;
-      f.bark.setMatrixAt(t.slot, t.matrix);
-      f.leaves.setMatrixAt(t.slot, t.matrix);
-      f.bark.setColorAt(t.slot, t.bark);
-      f.leaves.setColorAt(t.slot, t.leaf);
-      f.kind.setX(t.slot, t.kind);
-      this.bend(t);
+    let edgeSq = reachSq;
+    let limit = nearCount;
+    if (nearCount > most) {
+      selectK(this.nearTrees, this.nearD2, 0, nearCount - 1, most);
+      edgeSq = this.nearD2[most];
+      limit = most;
     }
-    for (const f of this.full) {
-      f.bark.count = f.leaves.count = f.shown.length;
-      f.bark.visible = f.leaves.visible = f.shown.length > 0;
-      for (const mesh of [f.bark, f.leaves]) { mesh.instanceMatrix.needsUpdate = true; mesh.instanceColor!.needsUpdate = true; }
-      f.push.needsUpdate = f.kind.needsUpdate = true;
+    if (limit > 1) sortNear(this.nearTrees, this.nearD2, 0, limit - 1);
+    this.edge = nearCount > most ? Math.sqrt(edgeSq) : reach;
+
+    for (let i = 0; i < this.full.length; i++) {
+      const f = this.full[i];
+      if (!f) continue;
+      const shown = f.shown;
+      for (let j = 0; j < shown.length; j++) shown[j].slot = -1;
+      shown.length = 0;
+    }
+    for (let i = 0; i < limit; i++) {
+      if (this.nearD2[i] >= edgeSq) break;
+      const t = this.nearTrees[i];
+      const f = this.full[t.shape]!;
+      const slot = f.shown.push(t) - 1;
+      t.slot = slot;
+      f.bark.setMatrixAt(slot, t.matrix);
+      f.leaves.setMatrixAt(slot, t.matrix);
+      f.bark.setColorAt(slot, t.bark);
+      f.leaves.setColorAt(slot, t.leaf);
+      f.kind.setX(slot, t.kind);
+      this.writeBend(t, f.push);
+    }
+    for (let i = 0; i < this.full.length; i++) {
+      const f = this.full[i];
+      if (!f) continue;
+      const prevCount = f.bark.count;
+      const count = f.shown.length;
+      if (count === 0 && prevCount === 0) continue;
+      f.bark.count = f.leaves.count = count;
+      f.bark.visible = f.leaves.visible = count > 0;
+      if (count === 0) continue;
+      const matLen = count * 16;
+      const colLen = count * 3;
+      uploadRange(f.bark.instanceMatrix, matLen);
+      uploadRange(f.leaves.instanceMatrix, matLen);
+      uploadRange(f.bark.instanceColor!, colLen);
+      uploadRange(f.leaves.instanceColor!, colLen);
+      uploadRange(f.push, colLen);
+      uploadRange(f.kind, count);
+    }
+  }
+
+  private writeBend(t: Tree, push: THREE.InstancedBufferAttribute) {
+    const s = t.shake;
+    if (s) {
+      const k = 1 / (t.height * t.height);
+      push.setXYZ(t.slot, s.x * k, s.z * k, s.rattle);
+    } else {
+      push.setXYZ(t.slot, 0, 0, 0);
     }
   }
 
   private bend(t: Tree) {
     if (t.slot < 0) return;
-    const { push } = this.full[t.shape];
-    const s = t.shake;
-    const k = 1 / (t.height * t.height);
-    push.setXYZ(t.slot, s ? s.x * k : 0, s ? s.z * k : 0, s ? s.rattle : 0);
-    push.needsUpdate = true;
+    const f = this.full[t.shape];
+    if (!f) return;
+    this.writeBend(t, f.push);
+    uploadRange(f.push, f.shown.length * 3);
   }
 
   private shake(t: Tree) {
@@ -342,66 +625,77 @@ export class Trees {
     WIND_TIME.value += dt;
     const focus = TREE_FOCUS.value;
     const fresh = this.focus.x === Infinity;
-    // Two metres change nothing
-    if ((car.x - this.focus.x) ** 2 + (car.z - this.focus.y) ** 2 > 4) this.look(car.x, car.z);
-    // The lists are up to two metres old: fade a little inside them. In a wood the circle opens gently.
-    const edge = Math.max(1, this.edge - 2.5);
+    // Four metres change nothing
+    const fdx = car.x - this.focus.x;
+    const fdz = car.z - this.focus.y;
+    if (fresh || fdx * fdx + fdz * fdz > LOOK_MOVE_SQ) this.look(car.x, car.z);
+    // The lists are up to four metres old: fade a little inside them. In a wood the circle opens gently.
+    const edge = Math.max(1, this.edge - EDGE_MARGIN);
     focus.set(car.x, car.z, fresh ? edge : Math.min(edge, focus.z + dt * 14), this.budget.horizon);
     if (dt <= 0) return;
 
-    for (const f of this.full) for (let i = 0; i < f.shown.length; i++) {
-      const t = f.shown[i];
-      const dx = t.x - car.x, dz = t.z - car.z;
-      const d2 = dx * dx + dz * dz;
-      if (d2 > 100) continue;
-      const o = t.obstacle;
-      if (!o) this.brush(t, dx, dz, Math.sqrt(d2), car, velocity, dt);
-      else if (o.broken) this.falls.push({ t, v: o.broken });
-      else if (o.jolt > 0) {
-        const s = this.shake(t);
-        const hit = Math.min(1, o.jolt / o.breakForce);
-        o.jolt = 0;
-        // Only what a blow adds to the one before: leaning on a tree does not shake it
-        if (hit > s.last + 0.01) {
-          const more = hit - s.last;
-          const d = Math.sqrt(d2) || 1;
-          s.vx += (dx / d) * more * t.height * 0.42;
-          s.vz += (dz / d) * more * t.height * 0.42;
-          s.rattle = Math.min(0.16, s.rattle + more * 0.2);
-          s.last = hit;
-          this.shed(t, Math.round(more * 45));
+    for (let fi = 0; fi < this.full.length; fi++) {
+      const f = this.full[fi];
+      if (!f) continue;
+      const shown = f.shown;
+      for (let i = 0; i < shown.length; i++) {
+        const t = shown[i];
+        const dx = t.x - car.x, dz = t.z - car.z;
+        const d2 = dx * dx + dz * dz;
+        if (d2 > 100) continue;
+        const o = t.obstacle;
+        if (!o) this.brush(t, dx, dz, d2, car, velocity, dt);
+        else if (o.broken) this.falls.push({ t, v: o.broken });
+        else if (o.jolt > 0) {
+          const s = this.shake(t);
+          const hit = Math.min(1, o.jolt / o.breakForce);
+          o.jolt = 0;
+          // Only what a blow adds to the one before: leaning on a tree does not shake it
+          if (hit > s.last + 0.01) {
+            const more = hit - s.last;
+            const d = Math.sqrt(d2) || 1;
+            s.vx += (dx / d) * more * t.height * 0.42;
+            s.vz += (dz / d) * more * t.height * 0.42;
+            s.rattle = Math.min(0.16, s.rattle + more * 0.2);
+            s.last = hit;
+            this.shed(t, Math.round(more * 45));
+          }
         }
       }
     }
     // Fells take trees out of the lists above: do it once those are done
     if (this.falls.length) {
-      for (const f of this.falls) this.drop(f);
+      for (let i = 0; i < this.falls.length; i++) this.drop(this.falls[i]);
       this.falls.length = 0;
       this.look(car.x, car.z);
     }
 
-    for (const t of this.shaking) {
-      const s = t.shake!;
-      const w = Math.max(3.2, 9 - t.height * 0.3) * (t.obstacle ? 1 : 1.6); // tall ones swing slowly
-      const loss = Math.exp(-dt * (t.obstacle ? 0.75 : 3));
-      s.vx = (s.vx - s.x * w * w * dt) * loss;
-      s.vz = (s.vz - s.z * w * w * dt) * loss;
-      s.x += s.vx * dt;
-      s.z += s.vz * dt;
-      s.rattle *= Math.exp(-dt * 2.2);
-      s.last *= Math.exp(-dt * 1.5);
-      if (Math.abs(s.x) + Math.abs(s.z) + Math.abs(s.vx) + Math.abs(s.vz) < 0.004 && s.rattle < 0.001) {
-        t.shake = undefined;
-        this.shaking.delete(t);
+    if (this.shaking.size > 0) {
+      const rattleDecay = Math.exp(-dt * 2.2);
+      const lastDecay = Math.exp(-dt * 1.5);
+      for (const t of this.shaking) {
+        const s = t.shake!;
+        const w = Math.max(3.2, 9 - t.height * 0.3) * (t.obstacle ? 1 : 1.6); // tall ones swing slowly
+        const loss = Math.exp(-dt * (t.obstacle ? 0.75 : 3));
+        s.vx = (s.vx - s.x * w * w * dt) * loss;
+        s.vz = (s.vz - s.z * w * w * dt) * loss;
+        s.x += s.vx * dt;
+        s.z += s.vz * dt;
+        s.rattle *= rattleDecay;
+        s.last *= lastDecay;
+        if (Math.abs(s.x) + Math.abs(s.z) + Math.abs(s.vx) + Math.abs(s.vz) < 0.004 && s.rattle < 0.001) {
+          t.shake = undefined;
+          this.shaking.delete(t);
+        }
+        this.bend(t);
       }
-      this.bend(t);
     }
 
-    this.splinter(dt);
+    if (this.hurt.length > 0) this.splinter(dt);
     this.stirring = false;
-    for (const f of this.down) this.follow(f, velocity, dt);
-    for (const f of this.torn) this.follow(f, velocity, dt);
-    this.settle(dt);
+    for (let i = 0; i < this.down.length; i++) this.follow(this.down[i], velocity, dt);
+    for (let i = 0; i < this.torn.length; i++) this.follow(this.torn[i], velocity, dt);
+    if (this.settling.size > 0) this.settle(dt);
     if (this.bitsAlive) this.blow(dt);
   }
 
@@ -468,11 +762,13 @@ export class Trees {
   }
 
   /** The car ploughs through a shrub */
-  private brush(t: Tree, dx: number, dz: number, d: number, car: THREE.Vector3, velocity: THREE.Vector3, dt: number) {
+  private brush(t: Tree, dx: number, dz: number, d2: number, car: THREE.Vector3, velocity: THREE.Vector3, dt: number) {
     const reach = t.radius * 0.75 + 1;
-    if (d > reach || Math.abs(car.y - t.y) > 2) return;
-    const speed = Math.hypot(velocity.x, velocity.z);
-    if (speed < 0.5) return;
+    if (d2 > reach * reach || Math.abs(car.y - t.y) > 2) return;
+    const speedSq = velocity.x * velocity.x + velocity.z * velocity.z;
+    if (speedSq < 0.25) return;
+    const d = Math.sqrt(d2);
+    const speed = Math.sqrt(speedSq);
     const s = this.shake(t);
     const k = (1 - d / reach) * Math.min(speed, 12) * dt * 14;
     s.vx += ((dx / (d || 1)) * 0.5 + velocity.x / speed) * k * 0.6;
@@ -487,18 +783,23 @@ export class Trees {
   private readonly falls: { t: Tree; v: THREE.Vector3 }[] = [];
 
   private show(t: Tree) {
-    const { light, far } = t.square;
-    const { trunk, leaves } = light[t.shape];
-    trunk.setMatrixAt(t.index, t.down ? NOWHERE : t.matrix);
-    leaves.setMatrixAt(t.index, t.down ? NOWHERE : t.matrix);
-    const outline = far[t.shape === PALM ? 1 : 0]!;
+    const { light } = t.square;
+    const { trunk, leaves } = light[t.shape]!;
+    const pose = t.down ? NOWHERE : t.matrix;
+    trunk.setMatrixAt(t.index, pose);
+    leaves.setMatrixAt(t.index, pose);
+    const outline = t.farCell.far[farGroupOf(t.shape)]!;
     outline.setMatrixAt(t.farIndex, t.down ? NOWHERE : this.farPose(t));
+    const matOff = t.index * 16;
+    trunk.instanceMatrix.addUpdateRange(matOff, 16);
+    leaves.instanceMatrix.addUpdateRange(matOff, 16);
+    outline.instanceMatrix.addUpdateRange(t.farIndex * 16, 16);
     trunk.instanceMatrix.needsUpdate = leaves.instanceMatrix.needsUpdate = outline.instanceMatrix.needsUpdate = true;
   }
 
   /** Take a place among the fallen of a shape, and show `parts` of the tree there */
   private lay(t: Tree, parts: number, cut: number) {
-    const set = this.fallen[t.shape];
+    const set = this.fallen[t.shape]!;
     const slot = set.taken.indexOf(false);
     set.taken[slot] = true;
     set.kind.setX(slot, t.kind);
@@ -512,14 +813,21 @@ export class Trees {
     return slot;
   }
 
-  private refresh(set: (typeof this.fallen)[number]) {
-    set.bark.count = set.leaves.count = set.taken.lastIndexOf(true) + 1;
-    set.bark.visible = set.leaves.visible = set.bark.count > 0;
-    for (const a of [set.kind, set.cut, set.parts, set.push, set.bark.instanceColor!, set.leaves.instanceColor!]) a.needsUpdate = true;
+  private refresh(set: NonNullable<(typeof this.fallen)[number]>) {
+    const count = set.taken.lastIndexOf(true) + 1;
+    set.bark.count = set.leaves.count = count;
+    set.bark.visible = set.leaves.visible = count > 0;
+    if (count === 0) return;
+    uploadRange(set.kind, count);
+    uploadRange(set.cut, count);
+    uploadRange(set.parts, count);
+    uploadRange(set.push, count * 3);
+    uploadRange(set.bark.instanceColor!, count * 3);
+    uploadRange(set.leaves.instanceColor!, count * 3);
   }
 
   private pose(t: Tree, slot: number, matrix: THREE.Matrix4) {
-    const set = this.fallen[t.shape];
+    const set = this.fallen[t.shape]!;
     set.bark.setMatrixAt(slot, matrix);
     set.leaves.setMatrixAt(slot, matrix);
     set.bark.instanceMatrix.needsUpdate = set.leaves.instanceMatrix.needsUpdate = true;
@@ -533,7 +841,9 @@ export class Trees {
     t.shake = undefined;
     this.show(t);
     const s = this.shapes[t.shape];
-    const uprooted = t.soil && hash(t.x, t.z, 11) < (t.palm ? 0.35 : 0.65);
+    const isPalm = t.shape === PALM;
+    const uprootChance = isPalm ? 0.35 : t.shape === PINE ? 0.48 : t.shape === EUCALYPTUS ? 0.56 : 0.65;
+    const uprooted = t.soil && hash(t.x, t.z, 11) < uprootChance;
     const [wide, tall] = [t.radius / s.spread, t.height / s.height];
     const at = (p: THREE.Vector3) => p.clone().applyMatrix4(t.matrix);
     const wood: Wood[] = [];
@@ -543,7 +853,7 @@ export class Trees {
     // The trunk, in four lengths
     const { path, r0, r1 } = s.trunk;
     const last = path.length - 1;
-    const r = Math.max(trunkRadius(t.height, t.palm), r0 * wide);
+    const r = Math.max(trunkRadius(t.height, speciesOf(t.shape)), r0 * wide);
     const foot = path[0].clone().lerp(path[1], -path[0].y / (path[1].y - path[0].y)).setY(uprooted ? 0 : BREAK_AT / tall);
     let from = at(foot);
     const bottom = from.clone(), top = at(path[last]);
@@ -561,8 +871,8 @@ export class Trees {
     s.limbs.forEach((l, part) => {
       const [a, b] = [at(l.from), at(l.to)];
       const [thick, long, bushy] = [l.r * wide, a.distanceTo(b), l.spread * wide];
-      const mass = 350 * Math.PI * thick * thick * long + (t.palm ? 5 : 3 * bushy * bushy);
-      const limb: Limb = { part, strength: t.palm ? 900 : Math.max(400, (32e6 * Math.PI * thick ** 3) / (4 * long)), mass, load: 0, torn: false, byCar: false };
+      const mass = 350 * Math.PI * thick * thick * long + (isPalm ? 5 : 3 * bushy * bushy);
+      const limb: Limb = { part, strength: isPalm ? 900 : Math.max(400, (32e6 * Math.PI * thick ** 3) / (4 * long)), mass, load: 0, torn: false, byCar: false };
       wood.push({ a, b, r: thick * 0.7, limb });
       for (const [c, d] of l.twigs) wood.push({ a: at(c), b: at(d), r: 0.02, limb });
       weights.push({ at: b.clone(), mass });
@@ -622,7 +932,7 @@ export class Trees {
     }
     if (f.plate < 0) return;
     const s = this.shapes[t.shape];
-    const r = Math.max(trunkRadius(t.height, t.palm), s.trunk.r0 * (t.radius / s.spread)) * 5.2;
+    const r = Math.max(trunkRadius(t.height, speciesOf(t.shape)), s.trunk.r0 * (t.radius / s.spread)) * 5.2;
     this.m.scale(this.v.set((r * s.spread) / t.radius, (r * s.height) / t.height, (r * s.spread) / t.radius));
     this.roots.setMatrixAt(f.plate, this.m);
     this.roots.instanceMatrix.needsUpdate = true;
@@ -651,7 +961,7 @@ export class Trees {
   private tear(f: Piece, limb: Limb, car: THREE.Vector3) {
     const { tree: t, body } = f;
     f.parts &= ~(1 << limb.part);
-    const set = this.fallen[t.shape];
+    const set = this.fallen[t.shape]!;
     set.parts.setX(f.slot, f.parts);
     set.parts.needsUpdate = true;
     if (this.torn.length >= this.budget.limbs) this.clear(this.torn.shift()!);
@@ -674,7 +984,7 @@ export class Trees {
   }
 
   private rustle(f: Piece, much: number) {
-    const { push } = this.fallen[f.tree.shape];
+    const { push } = this.fallen[f.tree.shape]!;
     push.setXYZ(f.slot, 0, 0, much);
     push.needsUpdate = true;
     this.settling.add(f);
@@ -682,9 +992,10 @@ export class Trees {
   private readonly settling = new Set<Piece>();
 
   private settle(dt: number) {
+    const decay = Math.exp(-dt * 2.5);
     for (const f of this.settling) {
-      const { push } = this.fallen[f.tree.shape];
-      const left = push.getZ(f.slot) * Math.exp(-dt * 2.5);
+      const { push } = this.fallen[f.tree.shape]!;
+      const left = push.getZ(f.slot) * decay;
       push.setZ(f.slot, left < 0.002 ? 0 : left);
       push.needsUpdate = true;
       if (left < 0.002) this.settling.delete(f);
@@ -693,10 +1004,13 @@ export class Trees {
 
   /** Leaves come off, from the crown or from around a fallen piece */
   private shed(t: Tree, count: number, f?: Timber) {
-    if (t.palm) count = Math.round(count * 0.15);
+    if (t.shape === PALM) count = Math.round(count * 0.15);
+    else if (t.shape === PINE) count = Math.round(count * 0.55);
     for (let i = 0; i < count; i++) {
-      const b = this.bits[this.nextBit];
+      const slot = this.nextBit;
+      const b = this.bits[slot];
       this.nextBit = (this.nextBit + 1) % FLYING;
+      this.flying.setColorAt(slot, t.leaf);
       const a = Math.random() * 6.28, out = Math.sqrt(Math.random()) * t.radius;
       b.at.set(t.x + Math.cos(a) * out, t.y + t.height * (t.obstacle ? 0.32 + Math.random() * 0.5 : 0.2 + Math.random() * 0.8), t.z + Math.sin(a) * out);
       if (f) {
@@ -710,7 +1024,10 @@ export class Trees {
       b.size = 0.75 + Math.random() * 0.6;
       b.floor = this.ground(b.at.x, b.at.z) + 0.015;
     }
-    if (count > 0) this.bitsAlive = this.flying.visible = true;
+    if (count > 0) {
+      this.flying.instanceColor!.needsUpdate = true;
+      this.bitsAlive = this.flying.visible = true;
+    }
   }
 
   private blow(dt: number) {
@@ -742,15 +1059,21 @@ export class Trees {
 
   private clear(f: Piece) {
     if (f.stump !== -2) this.hurt = this.hurt.filter((g) => g.t !== f.tree || void this.gashes.hide(g.slot));
-    const set = this.fallen[f.tree.shape];
-    for (const slot of [f.slot, f.stump]) if (slot >= 0) {
-      set.taken[slot] = false;
-      this.pose(f.tree, slot, NOWHERE);
+    const set = this.fallen[f.tree.shape]!;
+    if (f.slot >= 0) {
+      set.taken[f.slot] = false;
+      this.pose(f.tree, f.slot, NOWHERE);
+    }
+    if (f.stump >= 0) {
+      set.taken[f.stump] = false;
+      this.pose(f.tree, f.stump, NOWHERE);
     }
     this.refresh(set);
-    if (f.plate >= 0) for (const mesh of [this.roots, this.holes]) {
-      mesh.setMatrixAt(f.plate, NOWHERE);
-      mesh.instanceMatrix.needsUpdate = true;
+    if (f.plate >= 0) {
+      this.roots.setMatrixAt(f.plate, NOWHERE);
+      this.roots.instanceMatrix.needsUpdate = true;
+      this.holes.setMatrixAt(f.plate, NOWHERE);
+      this.holes.instanceMatrix.needsUpdate = true;
     }
     this.settling.delete(f);
     this.obstacles.remove(f.body);
@@ -777,6 +1100,7 @@ export class Trees {
   }
 
   dispose() {
+    this.nearTrees.length = 0;
     for (const g of this.geometries) g.dispose();
     for (const m of this.materials) m.dispose();
     this.bark.dispose();
