@@ -268,11 +268,14 @@ ${shader.fragmentShader}`
         const slide = 0.72 * smoothstep(1.2, 8.5, tire.slideSpeed) * clamp(w.load / 2600, 0.35, 1.25) + 0.25 * car.gravelSpray;
         const thick = clamp(Math.max(roll, slide) + 0.2 * Math.min(roll, slide), 0, 1);
         if (thick < 0.02) continue;
-        const axleBias = i >= 2 ? 1.1 : 0.35;
-        this.due[i] = Math.min(this.due[i] + (6 + 22 * thick + 0.42 * car.speed * Math.min(1, thick * 2.5)) * axleBias * plenty * dt, 5);
         ahead.set(Math.sin(w.steerAngle), 0, Math.cos(w.steerAngle)).applyQuaternion(car.orientation);
         right.set(w.side, 0, 0).applyQuaternion(car.orientation);
         const spin = car.wheelSpeed(i) * tire.radius - car.velocity.dot(ahead);
+        const frontDrive = i < 2 && car.spec.drive === 'awd'
+          ? smoothstep(1.2, 6.0, Math.abs(spin)) * 0.42 + smoothstep(2.0, 7.0, tire.slideSpeed) * 0.25
+          : 0;
+        const axleBias = i >= 2 ? 1.1 : car.spec.drive === 'awd' ? 0.38 + frontDrive : 0.35;
+        this.due[i] = Math.min(this.due[i] + (6 + 22 * thick + 0.42 * car.speed * Math.min(1, thick * 2.5)) * axleBias * plenty * dt, 5);
         for (; this.due[i] >= 1; this.due[i]--) {
           const thrown = -clamp(spin, -14, 14) * (0.12 + 0.2 * Math.random());
           pos.copy(w.contact).addScaledVector(ahead, -0.32 + about(0.18)).addScaledVector(right, about(0.2) + 0.04);

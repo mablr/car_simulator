@@ -1,4 +1,4 @@
-import { Vector3 } from 'three';
+import { Quaternion, Vector3 } from 'three';
 import { describe, expect, it } from 'vitest';
 import { TractionControl } from '../src/physics/assists';
 import { AutoShifter } from '../src/physics/automatic';
@@ -9,7 +9,7 @@ import { FLAT, createGroundSample, type Ground } from '../src/physics/ground';
 import { Obstacle, ObstacleSet } from '../src/physics/obstacles';
 import { PANELS, QUATTRO_PANELS, panelsFor } from '../src/physics/parts';
 import { Tire } from '../src/physics/tire';
-import { G, RPM } from '../src/physics/util';
+import { clamp, G, RPM, smoothstep } from '../src/physics/util';
 import { Vehicle, type Controls } from '../src/physics/vehicle';
 
 const DT = 0.001;
@@ -146,8 +146,8 @@ describe('permanent 4WD drivetrain solver', () => {
     const rearAvg = (wOpen[2] + wOpen[3]) * 0.5;
     expect(frontAvg).toBeGreaterThan(20);
     expect(rearAvg).toBeGreaterThan(20);
-    // Exact 45% : 55% static split
-    expect(frontAvg / (frontAvg + rearAvg)).toBeCloseTo(0.45, 2);
+    // Exact 40% : 60% playful rally static split
+    expect(frontAvg / (frontAvg + rearAvg)).toBeCloseTo(0.4, 2);
 
     // With Quattro's center diff preload & ramp engaged on boost, unequal road resistance stays tightly coupled
     const dLocked = new Drivetrain(AUDI_QUATTRO.drivetrain, AUDI_QUATTRO.engine, AUDI_QUATTRO);
@@ -400,6 +400,72 @@ describe('Group B rally pace, gravel traction & hairpin handling', () => {
     expect(left.position.x).toBeGreaterThan(3);
     expect(left.position.x + right.position.x).toBeCloseTo(0, 1);
     expect(left.position.z - right.position.z).toBeCloseTo(0, 1);
+  });
+
+  it('accelerates and turns crisply under full throttle on dirt with TC/ESC enabled (never chokes or stalls)', () => {
+    const cornerDrive = (startKmh: number, input: number, durationMs: number) => {
+      const car = makeQuattro(FLAT_DIRT);
+      car.tcEnabled = true;
+      const auto = new AutoShifter();
+      if (startKmh > 0) {
+        car.velocity.set(0, 0, startKmh / 3.6);
+        car.drivetrain.gear = car.drivetrain.targetGear = startKmh > 50 ? 2 : 1;
+        car.drivetrain.engine.omega = 400;
+        for (let i = 0; i < 4; i++) (car as unknown as { wheelSpeeds: number[] }).wheelSpeeds[i] = (startKmh / 3.6) / car.wheels[i].axle.tire.radius;
+      }
+      let minTcLim = 1;
+      let minEscTh = 1;
+      let peakKmh = startKmh;
+      let maxYaw = 0;
+      let minYawAfterTurn = Infinity;
+      const wb = AUDI_QUATTRO.front.z - AUDI_QUATTRO.rear.z;
+      const local = new Vector3();
+      const invQ = new Quaternion();
+      let steer = 0;
+      for (let ms = 0; ms < durationMs; ms++) {
+        local.copy(car.velocity).applyQuaternion(invQ.copy(car.orientation).invert());
+        const v = Math.hypot(local.x, Math.max(local.z, 0));
+        const limit = Math.min(AUDI_QUATTRO.steering.maxAngle, Math.atan((wb * 6.2) / Math.max(v * v, 1)) + AUDI_QUATTRO.front.tire.peakSlipY * 1.05 * 1.65);
+        const slide = smoothstep(2.5, 6, v) * clamp(Math.atan2(local.x, Math.max(local.z, 0.5)), -0.78, 0.78);
+        const target = clamp((input * limit + slide * 0.92) / AUDI_QUATTRO.steering.maxAngle, -1, 1);
+        const returning = Math.abs(target) < Math.abs(steer) || target * steer < 0;
+        const rate = (returning ? 4.0 : 2.35) / (1 + v * 0.018);
+        steer += clamp(target - steer, -rate * DT, rate * DT);
+        const c: Controls = { throttle: 1, brake: 0, steer, handbrake: 0 };
+        auto.update(car, c.throttle, c.brake, DT);
+        car.step(c, DT);
+        const kmh = car.speed * 3.6;
+        if (kmh > peakKmh) peakKmh = kmh;
+        if (ms >= 500) {
+          minTcLim = Math.min(minTcLim, car.tc.limit);
+          minEscTh = Math.min(minEscTh, car.esc.throttle);
+          maxYaw = Math.max(maxYaw, car.angularVelocity.y);
+          minYawAfterTurn = Math.min(minYawAfterTurn, car.angularVelocity.y);
+        }
+      }
+      return { endKmh: car.speed * 3.6, peakKmh, minTcLim, minEscTh, maxYaw, minYawAfterTurn };
+    };
+
+    const launch = cornerDrive(0, 1, 3000);
+    expect(launch.endKmh).toBeGreaterThan(30);
+    expect(launch.peakKmh).toBeGreaterThan(35);
+    expect(launch.minTcLim).toBeGreaterThanOrEqual(0.55);
+    expect(launch.minEscTh).toBeGreaterThanOrEqual(0.7);
+    expect(launch.maxYaw).toBeGreaterThan(1.2);
+
+    const mid = cornerDrive(50, 1, 2000);
+    expect(mid.endKmh).toBeGreaterThan(65);
+    expect(mid.minTcLim).toBeGreaterThanOrEqual(0.55);
+    expect(mid.minEscTh).toBeGreaterThanOrEqual(0.7);
+    expect(mid.maxYaw).toBeGreaterThan(0.75);
+    expect(mid.minYawAfterTurn).toBeGreaterThan(0.25);
+
+    const fast = cornerDrive(80, 1, 2000);
+    expect(fast.endKmh).toBeGreaterThan(82);
+    expect(fast.minTcLim).toBeGreaterThanOrEqual(0.55);
+    expect(fast.minEscTh).toBeGreaterThanOrEqual(0.7);
+    expect(fast.maxYaw).toBeGreaterThan(0.65);
+    expect(fast.minYawAfterTurn).toBeGreaterThan(0.25);
   });
 });
 

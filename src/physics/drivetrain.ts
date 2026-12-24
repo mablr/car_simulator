@@ -94,12 +94,12 @@ export class Drivetrain {
     if (g === 0) {
       this.clutchEngagement = 0;
     } else if (isAwd) {
-      // Group B rally launch in 1st gear: slip clutch cleanly into the turbo powerband under throttle,
-      // while engaging smoothly from just above idle (zero idle creep) and staying locked in gears 2-5.
+      // Group B rally launch in 1st gear: slip clutch cleanly into the turbo powerband from rest
+      // (zero idle creep, clean ABS disengagement below 1050 rpm), while staying solidly locked once rolling.
       const launchBias = this.gear === 1 ? throttle : 0;
       const launchStart = engine.spec.idleRpm + 150 + launchBias * 2100;
       const launch = 0.8 * smoothstep(launchStart, launchStart + 1800, engine.omega * RPM);
-      const rolling = smoothstep(900 + launchBias * 1400, 1500 + launchBias * 1700, inputRpm);
+      const rolling = smoothstep(1050, 1650, inputRpm);
       const target = launch > rolling ? launch : rolling;
       this.clutchEngagement += clamp(target - this.clutchEngagement, -12 * dt, 10 * dt);
     } else {
@@ -333,7 +333,7 @@ export class Drivetrain {
       const launchBias = this.gear === 1 ? throttle : 0;
       const launchStart = engine.spec.idleRpm + 150 + launchBias * 2100;
       const launch = 0.8 * smoothstep(launchStart, launchStart + 1800, engine.omega * RPM);
-      const rolling = smoothstep(900 + launchBias * 1400, 1500 + launchBias * 1700, inputRpm);
+      const rolling = smoothstep(1050, 1650, inputRpm);
       const target = launch > rolling ? launch : rolling;
       this.clutchEngagement += clamp(target - this.clutchEngagement, -12 * dt, 10 * dt);
     } else {

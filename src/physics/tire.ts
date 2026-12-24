@@ -32,8 +32,8 @@ const DIRT_PEAK_SLIP_Y = 2.25;
 const DIRT_SHAPE_MULT = 0.72;
 const DIRT_RELAX_MULT = 1.45;
 const DIRT_PLOW_SLIP_THRESHOLD = 0.22;
-const DIRT_PLOW_DRAG_GAIN = 10.0;
-const DIRT_PLOW_FORCE_GAIN = 0.26;
+const DIRT_PLOW_DRAG_GAIN = 8.0;
+const DIRT_PLOW_FORCE_GAIN = 0.25;
 const DIRT_DIG_IN_BOOST = 0.08;
 
 export class Tire {
@@ -53,6 +53,8 @@ export class Tire {
   gripX = 0;
   gripY = 0;
   fx = 0;
+  /** Pure Pacejka longitudinal traction force before loose-gravel sidewall plowing drag */
+  driveFx = 0;
   fy = 0;
   aligningTorque = 0;
   /** Speed of the rubber across the road, m/s (skid marks, sound) */
@@ -90,6 +92,7 @@ export class Tire {
   renew() {
     this.wear = this.flat = 0;
     this.plowingDrag = 0;
+    this.driveFx = 0;
     this.cool();
   }
 
@@ -235,6 +238,7 @@ export class Tire {
     this.gripX = nx;
     this.gripY = ny;
     this.fx = fx;
+    this.driveFx = pacejkaFx;
     this.fy = fy;
     this.aligningTorque = aligningTorque;
     this.slideSpeed = slideSpeed;

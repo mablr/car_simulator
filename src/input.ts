@@ -1,7 +1,7 @@
 import { Quaternion, Vector3 } from 'three';
 import { AutoShifter } from './physics/automatic';
 import type { Controls, Vehicle } from './physics/vehicle';
-import { clamp } from './physics/util';
+import { clamp, smoothstep } from './physics/util';
 import type { Touch } from './ui/touch';
 
 const approach = (v: number, target: number, step: number) => v + clamp(target - v, -step, step);
@@ -120,17 +120,31 @@ export class Driver {
     const { car, controls } = this;
     const { front, rear, steering } = car.spec;
     const local = this.localVel.copy(car.velocity).applyQuaternion(this.invQuat.copy(car.orientation).invert());
-    const v = Math.max(local.z, 0);
-    const wheelbase = front.z - rear.z;
     const onDirt = car.surfaceKind === 'dirt';
-    const slipMargin = onDirt ? 1.05 * 1.45 : 1.05;
-    const limit = Math.min(steering.maxAngle, Math.atan((wheelbase * 9.5) / Math.max(v * v, 1)) + front.tire.peakSlipY * slipMargin);
-    const slideCap = onDirt ? 0.62 : 0.5;
-    const slide = v > 5 ? clamp(Math.atan2(local.x, local.z), -slideCap, slideCap) : 0;
-    const counterGain = onDirt ? 0.75 + 0.12 : 0.75;
+    const awdDirt = onDirt && car.spec.drive === 'awd';
+    const v = onDirt ? Math.hypot(local.x, Math.max(local.z, 0)) : Math.max(local.z, 0);
+    const wheelbase = front.z - rear.z;
+    const slipMargin = awdDirt ? 1.05 * 1.65 : onDirt ? 1.05 * 1.45 : 1.05;
+    const latG = awdDirt ? 6.2 : onDirt ? 7.0 : 9.5;
+    const limit = Math.min(steering.maxAngle, Math.atan((wheelbase * latG) / Math.max(v * v, 1)) + front.tire.peakSlipY * slipMargin);
+    const slideCap = awdDirt ? 0.78 : onDirt ? 0.62 : 0.5;
+    const slide = onDirt
+      ? smoothstep(2.5, 6, v) * clamp(Math.atan2(local.x, Math.max(local.z, 0.5)), -slideCap, slideCap)
+      : v > 5
+        ? clamp(Math.atan2(local.x, local.z), -slideCap, slideCap)
+        : 0;
+    const counterGain = awdDirt ? 0.92 : onDirt ? 0.75 + 0.12 : 0.75;
     const target = clamp((input * limit + slide * counterGain) / steering.maxAngle, -1, 1);
     const returning = Math.abs(target) < Math.abs(controls.steer) || target * controls.steer < 0;
-    const baseRate = onDirt ? (analog ? 5 : returning ? 3.6 : 1.85) : analog ? 5 : returning ? 3.2 : 2;
+    const baseRate = awdDirt
+      ? (analog ? 5.2 : returning ? 4.0 : 2.35)
+      : onDirt
+        ? (analog ? 5 : returning ? 3.6 : 1.85)
+        : analog
+          ? 5
+          : returning
+            ? 3.2
+            : 2;
     const rate = baseRate / (1 + v * 0.018);
     controls.steer = approach(controls.steer, target, rate * dt);
   }
