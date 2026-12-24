@@ -51,11 +51,14 @@ export class Abs {
     const regulating = speed > CRAWL;
     const slowing = -(tires[0].fx + tires[1].fx + tires[2].fx + tires[3].fx) / spec.mass;
     const slipScale = onDirt ? 1.45 : 1;
+    const isAwd = spec.drive === 'awd';
+    const frontCoupled = isAwd ? (spec.frontTorqueShare ?? 0.45) ** 2 * coupled : 0;
+    const rearCoupled = isAwd ? (1 - (spec.frontTorqueShare ?? 0.45)) ** 2 * coupled : coupled;
     for (let i = 0; i < 4; i++) {
       const tire = tires[i];
       const axle = i < 2 ? spec.front : spec.rear;
       const radius = axle.tire.radius;
-      const inertia = axle.wheelInertia + (i < 2 ? 0 : coupled);
+      const inertia = axle.wheelInertia + (i < 2 ? frontCoupled : rearCoupled);
       // Grip already spent on cornering is not available for braking, unless stability control
       // wants this wheel to pull the car round. The rear keeps some in reserve.
       const free = aids.brakes[i] > 0 ? 1 : 1 - tire.gripY * tire.gripY;
@@ -75,7 +78,7 @@ export class Abs {
     let active = false;
     for (let i = 0; i < 4; i++) {
       const foot = pedal * (i < 2 ? spec.front : spec.rear).brakeTorque;
-      const extra = aids.brakes[i] + (i < 2 ? 0 : tc.brakes[i - 2]);
+      const extra = aids.brakes[i] + (i < 2 ? tc.frontBrakes[i] : tc.brakes[i - 2]);
       let want = foot + extra;
       if (regulating && want > cap[i]) {
         if (enabled) {
@@ -98,6 +101,8 @@ export class TractionControl {
   limit = 1;
   /** Brake torque asked for at the rear, Nm */
   readonly brakes = new Float64Array(2);
+  /** Brake torque asked for at the front on AWD cars, Nm */
+  readonly frontBrakes = new Float64Array(2);
   active = false;
 
   constructor(private readonly spec: CarSpec) {}
@@ -105,6 +110,7 @@ export class TractionControl {
   reset() {
     this.limit = 1;
     this.brakes.fill(0);
+    this.frontBrakes.fill(0);
     this.active = false;
   }
 
@@ -125,8 +131,9 @@ export class TractionControl {
     buf: Float64Array,
     onDirt = false,
   ) {
-    const { brakes, spec } = this;
+    const { brakes, frontBrakes, spec } = this;
     brakes[0] = brakes[1] = 0;
+    frontBrakes[0] = frontBrakes[1] = 0;
     this.active = false;
     const g = ratio < 0 ? -ratio : ratio;
     if (!enabled || g === 0 || throttle < 0.02) {
@@ -134,26 +141,64 @@ export class TractionControl {
       return;
     }
     const speed = buf[0];
+    const dt = buf[1];
     const way = ratio < 0 ? -1 : 1;
+    const pace = speed > 5 ? speed : 5;
+    const slipScale = onDirt ? 1.75 : 1;
+    const apartThresh = 0.4 * slipScale;
+    const spinThresh = 0.8 * slipScale;
+
+    if (spec.drive === 'awd') {
+      const f = spec.frontTorqueShare ?? 0.45;
+      const r = 1 - f;
+      const fL = tires[0].gripX * way;
+      const fR = tires[1].gripX * way;
+      const rL = tires[2].gripX * way;
+      const rR = tires[3].gripX * way;
+      const frontAvg = 0.5 * (fL + fR);
+      const rearAvg = 0.5 * (rL + rR);
+      const avgSlip = f * frontAvg + r * rearAvg;
+      const peakAxle = frontAvg > rearAvg ? frontAvg : rearAvg;
+      const slip = avgSlip > 0.85 * peakAxle ? avgSlip : 0.85 * peakAxle;
+
+      const frontFx = (tires[0].fx + tires[1].fx) * way;
+      const rearFx = (tires[2].fx + tires[3].fx) * way;
+      const avgRadius = f * spec.front.tire.radius + r * spec.rear.tire.radius;
+      const peakSlipX = f * spec.front.tire.peakSlipX + r * spec.rear.tire.peakSlipX;
+      const inertia = (2 * spec.front.wheelInertia + 2 * spec.rear.wheelInertia) / g + spec.engine.inertia * g;
+      const road = (frontFx * spec.front.tire.radius + rearFx * spec.rear.tire.radius) / (g * spec.drivetrain.efficiency);
+      const gaining = (frontFx + rearFx) / spec.mass;
+      const more = (inertia * (gaining + 12 * pace * peakSlipX * (0.95 * slipScale - slip))) / avgRadius;
+      const least = 0.45 * (1 - clutch);
+      const wanted = clamp((road + more) / full, least, 1);
+      this.limit += clamp(wanted - this.limit, -25 * dt, 8 * dt);
+
+      const apartF = fL - fR;
+      if (apartF > apartThresh && fL > spinThresh) frontBrakes[0] = clamp((apartF - apartThresh) * 500, 0, 1000);
+      else if (apartF < -apartThresh && fR > spinThresh) frontBrakes[1] = clamp((-apartF - apartThresh) * 500, 0, 1000);
+
+      const apartR = rL - rR;
+      if (apartR > apartThresh && rL > spinThresh) brakes[0] = clamp((apartR - apartThresh) * 500, 0, 1000);
+      else if (apartR < -apartThresh && rR > spinThresh) brakes[1] = clamp((-apartR - apartThresh) * 500, 0, 1000);
+
+      this.active = this.limit < throttle - 0.05 && slip > 0.7 * slipScale;
+      return;
+    }
+
     const { tire, wheelInertia } = spec.rear;
     const left = tires[2].gripX * way;
     const right = tires[3].gripX * way;
-    const pace = speed > 5 ? speed : 5;
     const inertia = (2 * wheelInertia) / g + spec.engine.inertia * g;
     const road = ((tires[2].fx + tires[3].fx) * way * tire.radius) / (g * spec.drivetrain.efficiency);
     // Taking engine and wheels up to speed with the car costs torque too, on top of the push itself
     const gaining = ((tires[2].fx + tires[3].fx) * way) / spec.mass;
-    const slipScale = onDirt ? 1.75 : 1;
     const more = (inertia * (gaining + 12 * pace * tire.peakSlipX * (0.95 * slipScale - (left + right) / 2))) / tire.radius;
     // The clutch needs some revs to pull away
     const least = 0.45 * (1 - clutch);
     const wanted = clamp((road + more) / full, least, 1);
-    const dt = buf[1];
     this.limit += clamp(wanted - this.limit, -25 * dt, 8 * dt);
 
     const apart = left - right;
-    const apartThresh = 0.4 * slipScale;
-    const spinThresh = 0.8 * slipScale;
     if (apart > apartThresh && left > spinThresh) brakes[0] = clamp((apart - apartThresh) * 500, 0, 1000);
     else if (apart < -apartThresh && right > spinThresh) brakes[1] = clamp((-apart - apartThresh) * 500, 0, 1000);
     this.active = this.limit < throttle - 0.05 && left + right > 1.4 * slipScale;

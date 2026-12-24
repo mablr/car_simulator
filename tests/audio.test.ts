@@ -2,7 +2,7 @@ import { Vector3 } from 'three';
 import { describe, expect, it, vi } from 'vitest';
 import { CarAudio } from '../src/audio/carAudio';
 import { CarVoice, crash, SILENT, type SoundState } from '../src/audio/voice';
-import { ALPINE_A110 } from '../src/physics/carSpec';
+import { ALPINE_A110, AUDI_QUATTRO } from '../src/physics/carSpec';
 import { FLAT, type Ground, type GroundSample } from '../src/physics/ground';
 import { Vehicle, type Controls } from '../src/physics/vehicle';
 
@@ -167,5 +167,253 @@ describe('sound', () => {
     expect(dirtSlide.dirtIntensity).toBeGreaterThan(0.25);
     expect(dirtSlide.gravelSpray).toBeGreaterThan(0.15);
     expect(dirtSlide.slide).toBeGreaterThan(1);
+    expect(dirtSlide.engineProfile).toBe(0);
+  });
+
+  it('forwards engineProfile=1 for AUDI_QUATTRO and tracks manual rally upshifts cleanly', () => {
+    const car = new Vehicle(AUDI_QUATTRO, FLAT);
+    car.reset(0, 0, 0);
+    car.drivetrain.gear = car.drivetrain.targetGear = 2;
+
+    const audio = new CarAudio();
+    let sent: SoundState = { ...SILENT };
+    (audio as unknown as { car: { port: { postMessage(m: SoundState): void } } }).car = {
+      port: { postMessage(m: SoundState) { sent = { ...m }; } },
+    };
+
+    audio.update(car);
+    expect(sent.engineProfile).toBe(1);
+    expect(sent.shifts).toBe(0);
+
+    // Upshift 2 -> 3 on non-dual-clutch gearbox drops gear to 0 during shiftTimer; must still count as upshift
+    car.drivetrain.shiftTo(3);
+    car.step({ throttle: 1, brake: 0, steer: 0, handbrake: 0 }, 0.001);
+    audio.update(car);
+    expect(sent.shifts).toBe(1);
+
+    // Finish shift into gear 3, then downshift 3 -> 2 must NOT count as power upshift
+    for (let i = 0; i < 160; i++) car.step({ throttle: 0, brake: 0, steer: 0, handbrake: 0 }, 0.001);
+    audio.update(car);
+    expect(car.drivetrain.gear).toBe(3);
+    car.drivetrain.shiftTo(2);
+    car.step({ throttle: 0, brake: 0, steer: 0, handbrake: 0 }, 0.001);
+    audio.update(car);
+    expect(sent.shifts).toBe(1);
+  });
+});
+
+describe('Audi Sport Quattro S1 inline-5 turbo sound (engineProfile = 1)', () => {
+  it('is silent when nothing moves', () => {
+    expect(loudness(listen({ engineProfile: 1 }))).toBeLessThan(1e-4);
+  });
+
+  it('produces unmistakable 2.5x inline-5 firing warble, chest growl, and straight-pipe bark under load', () => {
+    const rand = seededRandom(1985);
+    try {
+      for (const rpm of [1050, 3000, 4800, 6000, 7500]) {
+        const x = listen({ engineProfile: 1, rpm, load: 1, boost: 1 });
+        const order = (k: number) => tone(x, (rpm / 60) * k);
+        // 2.5x inline-5 primary firing order strongly dominates inline-4 orders (2.0x, 4.0x)
+        const i5Dominant = Math.max(order(2.5), order(5.0), order(7.5));
+        expect(order(2.5)).toBeGreaterThan(order(2.0) * 3);
+        expect(i5Dominant).toBeGreaterThan(order(4.0) * 3);
+        // Rich odd/half-order five-cylinder harmonics (1.25x, 3.75x, 5.0x, 7.5x) are present
+        expect(order(1.25) + order(3.75)).toBeGreaterThan(0.015);
+        expect(order(5.0) + order(7.5)).toBeGreaterThan(0.04);
+      }
+
+      // Throatier 160-420 Hz chest growl than Alpine A110 & raw 900-2200 Hz straight-pipe bark under load
+      const chestFreqs = [180, 220, 270, 330, 390];
+      const barkFreqs = [950, 1200, 1500, 1850, 2100];
+      const a110 = listen({ engineProfile: 0, rpm: 4500, load: 1, boost: 0.9 });
+      const qLow = listen({ engineProfile: 1, rpm: 4500, load: 0.12, boost: 0.1 });
+      const qHigh = listen({ engineProfile: 1, rpm: 4500, load: 1, boost: 0.9 });
+
+      expect(bandEnergy(qHigh, chestFreqs)).toBeGreaterThan(bandEnergy(a110, chestFreqs) * 2.0);
+      expect(bandEnergy(qHigh, barkFreqs)).toBeGreaterThan(bandEnergy(qLow, barkFreqs) * 4.0);
+      expect(loudness(qHigh)).toBeGreaterThan(loudness(qLow) * 2.0);
+    } finally {
+      rand.mockRestore();
+    }
+  });
+
+  it('produces rising KKK K27 turbocharger spool whistle (1,900 -> 6,800 Hz) with boost and rpm', () => {
+    const rand = seededRandom(2727);
+    try {
+      const noBoost = listen({ engineProfile: 1, rpm: 5500, load: 0.5, boost: 0 });
+      const midBoost = listen({ engineProfile: 1, rpm: 4500, load: 0.8, boost: 0.55 });
+      const fullBoost = listen({ engineProfile: 1, rpm: 7000, load: 1, boost: 1 });
+
+      const midWhine = [3000, 3400, 3800, 4200, 4600];
+      const highWhine = [5600, 6000, 6300, 6600, 6800];
+
+      expect(bandEnergy(midBoost, midWhine)).toBeGreaterThan(bandEnergy(noBoost, midWhine) * 2.2);
+      expect(bandEnergy(fullBoost, highWhine)).toBeGreaterThan(bandEnergy(noBoost, highWhine) * 8.0);
+    } finally {
+      rand.mockRestore();
+    }
+  });
+
+  it('triggers Group B 14-18 Hz downward-sweeping compressor surge flutter on lift-off and boosted shifts', () => {
+    const rand = seededRandom(851);
+    try {
+      // 1) Rapid throttle lift-off from high boost (> 0.35)
+      const vLift = new CarVoice(RATE);
+      const vCtrl = new CarVoice(RATE);
+      const warm = new Float32Array(128);
+      for (let i = 0; i < 300; i++) {
+        vLift.render(warm, { ...SILENT, engineProfile: 1, rpm: 5500, load: 1, boost: 0.95 });
+        vCtrl.render(warm, { ...SILENT, engineProfile: 1, rpm: 5500, load: 0.15, boost: 0.05 });
+      }
+      const flutterRec = new Float32Array(RATE);
+      const ctrlRec = new Float32Array(RATE);
+      for (let i = 0; i < RATE; i += 128) {
+        vLift.render(flutterRec.subarray(i, i + 128), { ...SILENT, engineProfile: 1, rpm: 3200, load: 0.02, boost: 0.65 });
+        vCtrl.render(ctrlRec.subarray(i, i + 128), { ...SILENT, engineProfile: 1, rpm: 3200, load: 0.02, boost: 0.05 });
+      }
+
+      const early = flutterRec.subarray(0, Math.round(RATE * 0.2));
+      const mid = flutterRec.subarray(Math.round(RATE * 0.2), Math.round(RATE * 0.45));
+      const late = flutterRec.subarray(Math.round(RATE * 0.6), RATE);
+      const ctrlEarly = ctrlRec.subarray(0, Math.round(RATE * 0.2));
+
+      const hiBand = [1750, 1950, 2150, 2350];
+      const loBand = [1050, 1200, 1350, 1500];
+      const fullBand = [...loBand, ...hiBand];
+
+      // Strong air-chop burst in 1,100-2,400 Hz that decays back to baseline after ~0.45 s
+      expect(bandEnergy(early, fullBand)).toBeGreaterThan(bandEnergy(ctrlEarly, fullBand) * 4.0);
+      expect(bandEnergy(early, fullBand)).toBeGreaterThan(bandEnergy(late, fullBand) * 5.0);
+
+      // Downward-sweeping pitch envelope: higher band dominates early, lower band dominates mid-tail
+      const earlyRatio = bandEnergy(early, hiBand) / Math.max(1e-9, bandEnergy(early, loBand));
+      const midRatio = bandEnergy(mid, hiBand) / Math.max(1e-9, bandEnergy(mid, loBand));
+      expect(earlyRatio).toBeGreaterThan(midRatio * 1.4);
+
+      // 14-18 Hz amplitude-modulation chop rate in the ~0.45 s burst envelope
+      const winN = Math.round(RATE * 0.46);
+      const env = new Float32Array(winN);
+      let lp = 0;
+      const lpAlpha = 1 - Math.exp(-1 / (0.004 * RATE));
+      for (let i = 2; i < winN; i++) {
+        const hp = flutterRec[i] - 1.4 * flutterRec[i - 1] + 0.5 * flutterRec[i - 2];
+        lp += (Math.abs(hp) - lp) * lpAlpha;
+        env[i] = lp;
+      }
+      let mean = 0;
+      for (let i = 0; i < winN; i++) mean += env[i];
+      mean /= winN;
+      for (let i = 0; i < winN; i++) env[i] -= mean;
+      const amPeak = Math.max(tone(env, 14), tone(env, 16), tone(env, 18));
+      expect(amPeak).toBeGreaterThan(tone(env, 28) * 2.0);
+      expect(amPeak).toBeGreaterThan(tone(env, 7) * 1.25);
+
+      // 2) Boosted upshift also triggers flutter burst
+      const vShift = new CarVoice(RATE);
+      const vNoShift = new CarVoice(RATE);
+      for (let i = 0; i < 300; i++) {
+        vShift.render(warm, { ...SILENT, engineProfile: 1, rpm: 6500, load: 1, boost: 0.9, shifts: 0 });
+        vNoShift.render(warm, { ...SILENT, engineProfile: 1, rpm: 6500, load: 1, boost: 0.9, shifts: 0 });
+      }
+      const shiftRec = new Float32Array(Math.round(RATE * 0.25));
+      const noShiftRec = new Float32Array(Math.round(RATE * 0.25));
+      for (let i = 0; i < shiftRec.length; i += 128) {
+        const n = Math.min(128, shiftRec.length - i);
+        vShift.render(shiftRec.subarray(i, i + n), { ...SILENT, engineProfile: 1, rpm: 4800, load: 0.35, boost: 0.85, shifts: 1 });
+        vNoShift.render(noShiftRec.subarray(i, i + n), { ...SILENT, engineProfile: 1, rpm: 4800, load: 0.35, boost: 0.85, shifts: 0 });
+      }
+      expect(bandEnergy(shiftRec, hiBand)).toBeGreaterThan(bandEnergy(noShiftRec, hiBand) * 3.0);
+    } finally {
+      rand.mockRestore();
+    }
+  });
+
+  it('adds woody 120-450 Hz exhaust overrun anti-lag pops only at high RPM off-throttle', () => {
+    const rand = seededRandom(5500);
+    try {
+      const vHot = new CarVoice(RATE);
+      const warm = new Float32Array(128);
+      for (let i = 0; i < 300; i++) {
+        vHot.render(warm, { ...SILENT, engineProfile: 1, rpm: 6200, load: 1, boost: 0.2 });
+      }
+      const hotOverrun = new Float32Array(RATE);
+      for (let i = 0; i < RATE; i += 128) {
+        vHot.render(hotOverrun.subarray(i, i + 128), { ...SILENT, engineProfile: 1, rpm: 5500, load: 0.02, boost: 0.05 });
+      }
+
+      const noPopCtrl = listen({ engineProfile: 1, rpm: 5500, load: 0.12, boost: 0.05 });
+      const lowRpmCtrl = listen({ engineProfile: 1, rpm: 2500, load: 0.02, boost: 0.05 });
+
+      const popBand = [140, 200, 260, 330, 410];
+      expect(bandEnergy(hotOverrun, popBand)).toBeGreaterThan(bandEnergy(noPopCtrl, popBand) * 2.0);
+
+      let hotPeak = 0;
+      let ctrlPeak = 0;
+      let lowPeak = 0;
+      for (let i = 0; i < RATE; i++) {
+        hotPeak = Math.max(hotPeak, Math.abs(hotOverrun[i]));
+        ctrlPeak = Math.max(ctrlPeak, Math.abs(noPopCtrl[i]));
+        lowPeak = Math.max(lowPeak, Math.abs(lowRpmCtrl[i]));
+      }
+      expect(hotPeak / loudness(hotOverrun)).toBeGreaterThan((ctrlPeak / loudness(noPopCtrl)) * 1.5);
+      expect(hotPeak).toBeGreaterThan(lowPeak * 1.8);
+    } finally {
+      rand.mockRestore();
+    }
+  });
+
+  it('stays strictly bounded (|s| <= 1.5) and finite across idle, boost, flutter, and dirt drift for both profiles', () => {
+    const rand = seededRandom(99);
+    try {
+      const scenarios = (profile: number): SoundState[] => [
+        // Idle
+        { ...SILENT, engineProfile: profile, rpm: profile === 1 ? 1050 : 850, load: 0.08, boost: 0 },
+        // Full boost WOT
+        { ...SILENT, engineProfile: profile, rpm: profile === 1 ? 7800 : 6800, load: 1, boost: 1, speed: 62 },
+        // Rapid lift-off flutter + overrun pops
+        { ...SILENT, engineProfile: profile, rpm: 5600, load: 0.01, boost: 0.85, shifts: 1, speed: 52 },
+        // High-slip dirt gravel drift with wheel-arch stone spray
+        {
+          ...SILENT, engineProfile: profile, rpm: 6400, load: 0.95, boost: 0.9, shifts: 2,
+          speed: 38, skid: 0.8, slide: 14, rough: 1, dirtIntensity: 0.95, gravelSpray: 0.95,
+        },
+      ];
+
+      for (const profile of [0, 1]) {
+        const voice = new CarVoice(RATE);
+        const block = new Float32Array(128);
+        let peak = 0;
+        for (const state of scenarios(profile)) {
+          for (let i = 0; i < 200; i++) {
+            voice.render(block, state);
+            for (let k = 0; k < block.length; k++) {
+              const v = block[k];
+              expect(Number.isFinite(v)).toBe(true);
+              const a = Math.abs(v);
+              if (a > peak) peak = a;
+            }
+          }
+        }
+        expect(peak).toBeLessThanOrEqual(1.5);
+        expect(peak).toBeGreaterThan(0.2);
+      }
+
+      // Live profile switching (0 <-> 1) stays finite and bounded
+      const switcher = new CarVoice(RATE);
+      const block = new Float32Array(128);
+      for (let i = 0; i < 120; i++) {
+        const p = i % 20 < 10 ? 0 : 1;
+        switcher.render(block, {
+          ...SILENT, engineProfile: p, rpm: 6500, load: i % 10 < 5 ? 1 : 0.02,
+          boost: 0.9, shifts: i >> 4, speed: 45, dirtIntensity: 0.7, gravelSpray: 0.8,
+        });
+        for (let k = 0; k < block.length; k++) {
+          expect(Number.isFinite(block[k])).toBe(true);
+          expect(Math.abs(block[k])).toBeLessThanOrEqual(1.5);
+        }
+      }
+    } finally {
+      rand.mockRestore();
+    }
   });
 });

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { createGroundSample } from '../physics/ground';
+import { createGroundSample, type Ground } from '../physics/ground';
 import type { Obstacle } from '../physics/obstacles';
 import type { Vehicle } from '../physics/vehicle';
 import { EYE } from './interior';
@@ -37,6 +37,8 @@ export class CameraRig {
   private joltTime = 0;
   /** The driver's head gives way to the forces, and looks into bends */
   private readonly head = { x: 0, z: 0, turn: 0 };
+  /** Driver eye position in car axes with y = 0 on the road */
+  private eye: readonly [number, number, number];
 
   // Reusable scratch objects (zero per-frame allocations)
   private readonly fwd = new THREE.Vector3();
@@ -50,7 +52,11 @@ export class CameraRig {
   private readonly nearBuf: Obstacle[] = [];
   private readonly wallsBuf: Obstacle[] = [];
 
-  constructor(canvas: Pick<HTMLElement, 'addEventListener' | 'setPointerCapture'>) {
+  constructor(
+    canvas: Pick<HTMLElement, 'addEventListener' | 'setPointerCapture'>,
+    eye: readonly [number, number, number] = EYE,
+  ) {
+    this.eye = eye;
     canvas.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
       canvas.setPointerCapture(e.pointerId);
@@ -122,6 +128,11 @@ export class CameraRig {
   show(view: View) {
     this.view = view;
     this.look.yaw = this.look.pitch = 0;
+  }
+
+  /** Set driver eye position (car axes, y = 0 on the road) for cockpit view */
+  setEye(eye: readonly [number, number, number]) {
+    this.eye = eye;
   }
 
   /** Jump straight to the normal view */
@@ -229,7 +240,10 @@ export class CameraRig {
       head.x += (clamp(-car.acceleration.x * 0.0035, -0.045, 0.045) - head.x) * settle;
       head.z += (clamp(-car.acceleration.z * 0.003, -0.03, 0.04) - head.z) * settle;
       head.turn += (((car.wheels[0].steerAngle + car.wheels[1].steerAngle) / 2) * 0.35 * smoothstep(car.forwardSpeed, 1, 10) - head.turn) * settle;
-      const [x, y, z] = [EYE[0] + head.x, EYE[1] - car.spec.cgHeight, EYE[2] + head.z];
+      const [ex, ey, ez] = this.eye;
+      const x = ex + head.x;
+      const y = ey - car.spec.cgHeight;
+      const z = ez + head.z;
       const yaw = clamp(look.yaw + head.turn, -2.2, 2.2);
       const pitch = clamp(-0.1 - look.pitch, -0.9, 0.5);
       cam.position.copy(this.toWorld(car, x, y, z, this.tmpPos));
@@ -260,7 +274,10 @@ export class CameraRig {
       // Come in at once when a wall is in the way, ease back out
       this.distance = clear < wanted && clear < this.distance ? clear : this.distance + (clear - this.distance) * (1 - Math.exp(-5 * dt));
       cam.position.copy(focus).addScaledVector(away, this.distance);
-      const groundH = car.ground.sample(cam.position.x, cam.position.z, this.groundSample).height;
+      const ground = car.ground as Ground & { heightAt?: (x: number, z: number) => number };
+      const groundH = ground.heightAt
+        ? ground.heightAt(cam.position.x, cam.position.z)
+        : car.ground.sample(cam.position.x, cam.position.z, this.groundSample).height;
       if (cam.position.y < groundH + 0.3) cam.position.y = groundH + 0.3;
       // Look past the nose from behind, but at the car itself from the side or above
       const ahead = 3 * Math.max(0, Math.cos(look.yaw)) * (1 - THREE.MathUtils.smoothstep(lift, 0.4, 1));

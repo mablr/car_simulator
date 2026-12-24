@@ -1,11 +1,13 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { PANELS, type LoosePart } from '../physics/parts';
+import { PANELS, panelsFor, type LoosePart } from '../physics/parts';
 import type { TireSpec } from '../physics/carSpec';
 import type { Vehicle } from '../physics/vehicle';
 import { smoothstep } from '../physics/util';
 import { Deformer } from './deform';
-import { Interior } from './interior';
+import { EYE, Interior } from './interior';
+import { QUATTRO_EYE, QuattroInterior } from './quattroInterior';
+import { buildQuattroExterior, quattroEncloses, quattroPanelAt } from './quattroModel';
 import { mirrorStreet } from './reflections';
 import { breakable, enhanceCarGlass, enhanceCarPaint } from './shaders';
 import { curve, loft, type Point, Projector, range, type View } from './surface';
@@ -66,17 +68,21 @@ function panelAt(x: number, y: number, z: number) {
 }
 
 /** Whole details go with the panel they sit on; the skin itself is divided triangle by triangle. */
-function owners(mesh: THREE.Mesh) {
+function owners(mesh: THREE.Mesh, panelAtFn: (x: number, y: number, z: number) => number) {
   const { index, attributes: { position } } = mesh.geometry;
   const { panel } = mesh.userData as { panel?: number | 'skin' };
   const list = new Int8Array(index!.count / 3);
   if (panel !== 'skin') return list.fill(panel ?? -1);
   const middle = (t: number, get: (i: number) => number) => (get(index!.getX(t * 3)) + get(index!.getX(t * 3 + 1)) + get(index!.getX(t * 3 + 2))) / 3;
-  return list.map((_, t) => panelAt(middle(t, (i) => position.getX(i)), middle(t, (i) => position.getY(i)), middle(t, (i) => position.getZ(i))));
+  return list.map((_, t) => panelAtFn(middle(t, (i) => position.getX(i)), middle(t, (i) => position.getY(i)), middle(t, (i) => position.getZ(i))));
 }
 
 /** Join meshes that look the same: one draw call for each material instead of one for each detail */
-function merged(meshes: THREE.Mesh[]) {
+function merged(
+  meshes: THREE.Mesh[],
+  panelAtFn: (x: number, y: number, z: number) => number = panelAt,
+  enclosesFn: (x: number, y: number, z: number) => boolean = encloses,
+) {
   const groups = new Map<string, THREE.Mesh[]>();
   for (const m of meshes) {
     const key = `${(m.material as THREE.Material).uuid}/${m.castShadow}`;
@@ -84,11 +90,13 @@ function merged(meshes: THREE.Mesh[]) {
   }
   return [...groups.values()].map((group) => {
     const { material, castShadow } = group[0];
+    const mat = material as THREE.MeshStandardMaterial;
+    const keepUv = !!mat.map || !!(mat.defines && 'USE_UV' in mat.defines);
     const geometry = mergeGeometries(group.map((m) => {
       m.removeFromParent();
       m.updateMatrix();
       m.geometry.applyMatrix4(m.matrix);
-      if (!(material as THREE.MeshStandardMaterial).map) m.geometry.deleteAttribute('uv');
+      if (!keepUv) m.geometry.deleteAttribute('uv');
       return m.geometry;
     }));
     const mesh = new THREE.Mesh(geometry, material);
@@ -96,12 +104,12 @@ function merged(meshes: THREE.Mesh[]) {
     // What surrounds the driver comes last in the list, so that it can be left out
     const { array } = geometry.index!;
     const { position } = geometry.attributes;
-    const owner = group.flatMap((m) => [...owners(m)]);
+    const owner = group.flatMap((m) => [...owners(m, panelAtFn)]);
     const inside = group.flatMap((m) => Array<boolean>(m.geometry.index!.count / 3).fill(!!m.userData.cabin));
     const order = owner.map((_, t) => t);
     const hidden = order.map((t) => {
       const [x, y, z] = [0, 1, 2].map((c) => [0, 1, 2].reduce((sum, k) => sum + position.getComponent(array[t * 3 + k], c), 0) / 3);
-      return inside[t] || encloses(x, y, z);
+      return inside[t] || enclosesFn(x, y, z);
     });
     order.sort((a, b) => +hidden[a] - +hidden[b]);
     geometry.setIndex(order.flatMap((t) => [array[t * 3], array[t * 3 + 1], array[t * 3 + 2]]));
@@ -111,7 +119,15 @@ function merged(meshes: THREE.Mesh[]) {
   });
 }
 
+interface CockpitView {
+  readonly group: THREE.Group;
+  readonly frame: THREE.Mesh;
+  update(now: number, broken: boolean): void;
+}
+
 export class CarModel {
+  /** Driver eye position in car axes with y = 0 on the road */
+  readonly eye: readonly [number, number, number];
   /** Moves with the sprung body */
   readonly body = new THREE.Group();
   readonly root = new THREE.Group();
@@ -126,13 +142,19 @@ export class CarModel {
   /** Windscreen, rear window, left and right side windows, as in `Damage.glass` */
   private readonly windows: { material: THREE.MeshPhysicalMaterial; look: ReturnType<typeof breakable> }[];
   private readonly skins: THREE.Mesh[] = [];
-  private readonly makeInterior: () => Interior;
-  private interior?: Interior;
+  private readonly makeInterior: () => CockpitView;
+  private interior?: CockpitView;
   private seated = false;
   private readonly reverseLights: THREE.MeshStandardMaterial;
   private readonly brakeBroken = [false, false];
   private readonly lampPt = new THREE.Vector3();
   private readonly lampOff = new THREE.Vector3();
+  private readonly isQuattro: boolean;
+  private readonly headlightColor: number;
+  private readonly headlightIntensity: number;
+  private readonly lampFrontZ: number;
+  private readonly lampRearZ: number;
+  private brakeHeat = 0;
   private readonly wheelMaterials: {
     rubber: THREE.MeshStandardMaterial;
     alloy: THREE.MeshStandardMaterial;
@@ -142,22 +164,94 @@ export class CarModel {
 
   constructor(private readonly car: Vehicle) {
     const { spec } = car;
-    const paint = mirrorStreet(enhanceCarPaint(new THREE.MeshPhysicalMaterial({ color: 0x0053a6, metalness: 0.35, roughness: 0.34, clearcoat: 1, clearcoatRoughness: 0.05, side: THREE.DoubleSide })));
+    const isQuattro = spec.id === 'quattro';
+    this.isQuattro = isQuattro;
+    this.eye = isQuattro ? QUATTRO_EYE : EYE;
+    this.headlightColor = isQuattro ? 0xfff3d4 : 0xdfe8f2;
+    this.headlightIntensity = isQuattro ? 0.72 : 0.55;
+    this.lampFrontZ = isQuattro ? 1.96 : 2;
+    this.lampRearZ = isQuattro ? -1.95 : -1.85;
+
     this.windows = [0, 1, 2, 3].map(() => {
       const material = mirrorStreet(enhanceCarGlass(new THREE.MeshPhysicalMaterial({ color: 0x0b0e12, metalness: 0.2, roughness: 0.06, clearcoat: 1 })));
       return { material, look: breakable(material) };
     });
-    const black = new THREE.MeshStandardMaterial({ color: 0x0c0d0f, roughness: 0.75 });
-    const liner = new THREE.MeshStandardMaterial({ color: 0x07080a, roughness: 0.95, side: THREE.DoubleSide });
-    const chrome = mirrorStreet(new THREE.MeshStandardMaterial({ color: 0xc9ccd1, metalness: 1, roughness: 0.25 }));
     this.brakeLights = [0, 1].map(() => new THREE.MeshStandardMaterial({ color: 0x8a0a0a, emissive: 0xff1408, emissiveIntensity: 0.15, roughness: 0.25 }));
     this.reverseLights = new THREE.MeshStandardMaterial({ color: 0xb8b8b8, emissive: 0xffffff, emissiveIntensity: 0, roughness: 0.3 });
-    this.headlights = [0, 1].map(() => new THREE.MeshStandardMaterial({ color: 0xdfe8f2, emissive: 0xdfeaff, emissiveIntensity: 0.55, roughness: 0.1 }));
+    this.headlights = [0, 1].map(
+      () =>
+        new THREE.MeshStandardMaterial({
+          color: this.headlightColor,
+          emissive: isQuattro ? 0xffd88c : 0xdfeaff,
+          emissiveIntensity: this.headlightIntensity,
+          roughness: 0.1,
+        }),
+    );
 
     // Everything below is modelled with y = 0 on the road.
     const shell = new THREE.Group();
     shell.position.y = -spec.cgHeight;
     this.body.add(shell);
+
+    if (isQuattro) {
+      const quattro = buildQuattroExterior({
+        car,
+        shell,
+        windows: this.windows.map((w) => w.material),
+        brakeLights: this.brakeLights,
+        headlights: this.headlights,
+        reverseLights: this.reverseLights,
+      });
+      this.makeInterior = () => {
+        const q = new QuattroInterior(quattro.makeInteriorShell());
+        return {
+          group: q.group,
+          frame: q.frame,
+          update: (now: number, broken: boolean) => q.update(car, now, broken),
+        };
+      };
+
+      this.deformer = new Deformer(car.bodywork, spec.cgHeight);
+      for (const part of merged(shell.children as THREE.Mesh[], quattroPanelAt, quattroEncloses)) {
+        part.matrixAutoUpdate = false;
+        part.updateMatrix();
+        shell.add(part);
+        this.deformer.bind(part, part.userData.owners);
+        this.skins.push(part);
+      }
+      shell.matrixAutoUpdate = false;
+      shell.updateMatrix();
+      this.body.matrixAutoUpdate = false;
+      this.body.updateMatrix();
+      this.root.add(this.body);
+
+      quattro.wheelMaterials.steel.emissive.setHex(0xff4510);
+      quattro.wheelMaterials.steel.emissiveIntensity = 0;
+      this.wheelMaterials = quattro.wheelMaterials;
+      for (const w of car.wheels) {
+        const hub = new THREE.Group();
+        const spin = new THREE.Group();
+        hub.add(spin);
+        const rubber = quattro.buildWheel(spin, hub, w.axle.tire, w.side, 0.155);
+        for (const part of [hub, spin]) {
+          const meshes = merged(part.children.filter((c) => c !== spin) as THREE.Mesh[], quattroPanelAt, quattroEncloses);
+          for (const m of meshes) {
+            m.matrixAutoUpdate = false;
+            m.updateMatrix();
+          }
+          part.add(...meshes);
+        }
+        this.body.add(hub);
+        const tyre = spin.children.find((c) => (c as THREE.Mesh).material === rubber) as THREE.Mesh;
+        this.wheels.push({ hub, spin, tyre, whole: tyre.geometry });
+      }
+      return;
+    }
+
+    const paint = mirrorStreet(enhanceCarPaint(new THREE.MeshPhysicalMaterial({ color: 0x0053a6, metalness: 0.35, roughness: 0.34, clearcoat: 1, clearcoatRoughness: 0.05, side: THREE.DoubleSide })));
+    const black = new THREE.MeshStandardMaterial({ color: 0x0c0d0f, roughness: 0.75 });
+    const liner = new THREE.MeshStandardMaterial({ color: 0x07080a, roughness: 0.95, side: THREE.DoubleSide });
+    const chrome = mirrorStreet(new THREE.MeshStandardMaterial({ color: 0xc9ccd1, metalness: 1, roughness: 0.25 }));
     const add = (geo: THREE.BufferGeometry, mat: THREE.Material, x = 0, y = 0, z = 0) => {
       const m = new THREE.Mesh(geo, mat);
       m.position.set(x, y, z);
@@ -516,6 +610,11 @@ export class CarModel {
     this.brakeLights[0].emissiveIntensity = this.brakeBroken[0] ? 0 : brakeIntensity;
     this.brakeLights[1].emissiveIntensity = this.brakeBroken[1] ? 0 : brakeIntensity;
     this.reverseLights.emissiveIntensity = car.drivetrain.gear < 0 ? 1.5 : 0;
+    if (this.isQuattro) {
+      const load = smoothstep(0.08, 0.9, brake) * smoothstep(4, 32, car.speed);
+      this.brakeHeat += (load - this.brakeHeat) * (load > this.brakeHeat ? 0.14 : 0.025);
+      this.wheelMaterials.steel.emissiveIntensity = smoothstep(0.18, 0.95, this.brakeHeat) * 2.2;
+    }
   }
 
   /** Move torn-off parts from the car into the world, and back after a repair. */
@@ -536,6 +635,7 @@ export class CarModel {
       this.loose.clear();
       this.deformer.mend();
     }
+    const panels = panelsFor(this.car.spec.bodyProfile);
     for (let i = 0; i < loose.length; i++) {
       const part = loose[i];
       let object = this.shown.get(part);
@@ -544,7 +644,7 @@ export class CarModel {
           object = this.wheels[part.index].spin;
         } else {
           const { cgHeight } = this.car.spec;
-          const { at, thick, spring } = PANELS[part.index];
+          const { at, thick, spring } = panels[part.index];
           const centre = part.centre.clone().setY(part.centre.y + cgHeight);
           object = new THREE.Group().add(...this.deformer.cut(part.index, centre, centre.clone().sub(at), thick, spring));
         }
@@ -562,13 +662,13 @@ export class CarModel {
   }
 
   private breakParts() {
-    this.brakeBroken[0] = this.lampBroken(0, -1.85);
-    this.brakeBroken[1] = this.lampBroken(1, -1.85);
+    this.brakeBroken[0] = this.lampBroken(0, this.lampRearZ);
+    this.brakeBroken[1] = this.lampBroken(1, this.lampRearZ);
     for (let i = 0; i < this.headlights.length; i++) {
       const m = this.headlights[i];
-      const broken = this.lampBroken(i, 2);
-      m.emissiveIntensity = broken ? 0 : 0.55;
-      m.color.setHex(broken ? 0x3a3d40 : 0xdfe8f2);
+      const broken = this.lampBroken(i, this.lampFrontZ);
+      m.emissiveIntensity = broken ? 0 : this.headlightIntensity;
+      m.color.setHex(broken ? 0x3a3d40 : this.headlightColor);
     }
   }
 }

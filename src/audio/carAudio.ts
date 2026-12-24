@@ -17,8 +17,9 @@ export class CarAudio {
   private lastImpact = 0;
   private shifts = 0;
   private shifting = false;
+  private prevGear = 0;
   private readonly msg: SoundState = {
-    rpm: 0, load: 0, boost: 0, shifts: 0, speed: 0, skid: 0, slide: 0, rough: 0, dirtIntensity: 0, gravelSpray: 0,
+    rpm: 0, load: 0, boost: 0, shifts: 0, speed: 0, skid: 0, slide: 0, rough: 0, dirtIntensity: 0, gravelSpray: 0, engineProfile: 0,
   };
   muted = false;
 
@@ -117,7 +118,9 @@ export class CarAudio {
 
   update(car: Vehicle) {
     const { drivetrain } = car;
-    if (drivetrain.shifting && !this.shifting && drivetrain.targetGear > drivetrain.gear) this.shifts++;
+    if (drivetrain.gear !== 0) this.prevGear = drivetrain.gear;
+    const fromGear = drivetrain.gear !== 0 ? drivetrain.gear : this.prevGear;
+    if (drivetrain.shifting && !this.shifting && drivetrain.targetGear > fromGear) this.shifts++;
     this.shifting = drivetrain.shifting;
     if (!this.car || this.muted) return;
     const { engine } = drivetrain;
@@ -149,6 +152,7 @@ export class CarAudio {
     m.rough = rough;
     m.dirtIntensity = clamp(car.dirtIntensity, 0, 1);
     m.gravelSpray = clamp(car.gravelSpray, 0, 1);
+    m.engineProfile = car.spec.engineSound === 'i5-turbo' ? 1 : 0;
     this.car.port.postMessage(m);
   }
 }

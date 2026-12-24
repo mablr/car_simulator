@@ -18,10 +18,12 @@ export interface SoundState {
   dirtIntensity?: number;
   /** Sharp gravel stone-spray intensity off driven/sliding wheels, 0..1 */
   gravelSpray?: number;
+  /** Engine acoustic profile: 0 = Alpine A110 inline-4 (default), 1 = Audi Sport Quattro S1 inline-5 turbo */
+  engineProfile?: number;
 }
 
 export const SILENT: SoundState = {
-  rpm: 0, load: 0, boost: 0, shifts: 0, speed: 0, skid: 0, slide: 0, rough: 0, dirtIntensity: 0, gravelSpray: 0,
+  rpm: 0, load: 0, boost: 0, shifts: 0, speed: 0, skid: 0, slide: 0, rough: 0, dirtIntensity: 0, gravelSpray: 0, engineProfile: 0,
 };
 
 const noise = () => Math.random() * 2 - 1;
@@ -277,6 +279,474 @@ class EngineVoice {
     this.at = at;
     this.pop = pop;
     this.turbine = turbine;
+  }
+}
+
+/**
+ * 1985 Audi Sport Quattro S1 2.1L 20V inline-5 (firing order 1-2-4-5-3).
+ * Relative combustion pulse gain and exhaust-runner transit delay (s) to the KKK K27 collector
+ * (at ~850°C hot exhaust speed of sound ~657 m/s: cyl 1 furthest front, cyl 4 right beside turbo).
+ */
+const I5_CYLINDERS = [
+  [1.06, 0.00084], // Cyl 1 - front, longest runner
+  [0.95, 0.00063], // Cyl 2
+  [1.04, 0.00034], // Cyl 4 - nearest K27 turbine scroll
+  [0.93, 0.00055], // Cyl 5 - rear
+  [1.01, 0.00042], // Cyl 3 - center-close
+] as const;
+const FIVE_TWO_PI = TWO_PI * 5;
+
+/**
+ * 1985 Audi Sport Quattro S1 2.1L 20V Inline-5 Group B Turbo voice (zero-GC inside render loop).
+ * Combines 2.5x uneven 5-cylinder firing pulses & odd/half-order header warble (0.5x, 1.25x, 2.5x,
+ * 3.75x, 5.0x, 7.5x), throaty 160-420 Hz chest growl, raw 900-2200 Hz rally straight-pipe bark,
+ * KKK K27 turbo spool whistle (1,900-6,800 Hz), Group B 14-18 Hz compressor-surge flutter
+ * ("stu-tu-tu-tu-tu!"), and high-RPM overrun anti-lag exhaust pops.
+ */
+class QuattroEngineVoice {
+  private cycle2 = 0; // Master 4-crank-rev phase (0.25x crank order) -> exact 0.5x/1.25x/2.5x/3.75x/5x/7.5x
+  private rpm = 0;
+  private load = 0;
+  private heat = 0;
+  private spool = 0;
+  private peakBoost = 0;
+  private recentLoad = 0;
+  private flutterArmed = false;
+  private flutterActive = false;
+  private flutterFromLift = false;
+  private flutterAge = 0;
+  private flutterPhase = 0;
+  private flutterStrength = 0;
+  private shifts = 0;
+  private turbine = 0;
+
+  // Rally overrun / anti-lag exhaust pop & dry crackle state
+  private popEnv = 0;
+  private popDecay = 0.999;
+  private popPhase = 0;
+  private popFreq = 220;
+  private crackleEnv = 0;
+  private crackleDecay = 0.996;
+  private popCooldown = 0;
+
+  private readonly strength = new Float64Array([1, 1, 1, 1, 1]);
+  private readonly cylGain = new Float64Array(5);
+  private readonly cylDelay = new Int32Array(5);
+  private readonly collector = new Float32Array(512);
+  private at = 0;
+
+  private readonly invRate: number;
+  private readonly inv240Rate: number;
+  private readonly rpmAlpha: number;
+  private readonly loadAlpha: number;
+  private readonly popDroop: number;
+  private readonly exhaust: Pipe;
+  private readonly sidepipe: Pipe;
+  private readonly plenum: Pipe;
+  private readonly bodyFilters: Filter[];
+  private readonly bodyLevels: Float64Array;
+  private readonly bark: Filter;
+  private readonly straightPipe: Filter;
+  private readonly roar0: Filter;
+  private readonly roar1: Filter;
+  private readonly valvetrain: Filter;
+  private readonly turboWhine: Filter;
+  private readonly whoosh: Filter;
+  private readonly flutterMain: Filter;
+  private readonly flutterBody: Filter;
+  private readonly popThump: Filter;
+  private readonly popCrackle: Filter;
+  private readonly rumble: Filter;
+  private turbineFreq = 1900;
+
+  constructor(rate: number) {
+    this.invRate = 1 / rate;
+    this.inv240Rate = 1 / (240 * rate);
+    this.rpmAlpha = 52 / rate;
+    this.loadAlpha = 64 / rate;
+    this.popDroop = Math.exp(-1 / (0.045 * rate));
+    for (let i = 0; i < 5; i++) {
+      this.cylGain[i] = I5_CYLINDERS[i][0];
+      const d = Math.round(I5_CYLINDERS[i][1] * rate);
+      this.cylDelay[i] = d < 510 ? d : 510;
+    }
+    this.exhaust = new Pipe(rate, 0.0112, -0.46, 0.30);
+    this.sidepipe = new Pipe(rate, 0.0038, 0.35, 0.44);
+    this.plenum = new Pipe(rate, 0.0026, -0.50, 0.38);
+
+    // Throaty 160-420 Hz five-cylinder chest growl + 900-2200 Hz raw Group B straight-pipe presence
+    const bodySpecs = [
+      [115, 1.1, 0.65],
+      [215, 1.5, 1.35],
+      [355, 1.6, 1.15],
+      [680, 1.4, 0.72],
+      [1260, 1.35, 0.82],
+      [1950, 1.25, 0.56],
+    ] as const;
+    this.bodyFilters = bodySpecs.map(([f, q]) => new Filter(rate, f, q));
+    this.bodyLevels = Float64Array.from(bodySpecs, (s) => s[2]);
+
+    this.bark = new Filter(rate, 1350, 1.35);
+    this.straightPipe = new Filter(rate, 1450, 0.72);
+    this.roar0 = new Filter(rate, 260, 2.0);
+    this.roar1 = new Filter(rate, 580, 1.9);
+    this.valvetrain = new Filter(rate, 4200, 0.7);
+    this.turboWhine = new Filter(rate, 2200, 12.0);
+    this.whoosh = new Filter(rate, 2200, 1.15);
+    this.flutterMain = new Filter(rate, 2350, 3.6);
+    this.flutterBody = new Filter(rate, 1820, 2.6);
+    this.popThump = new Filter(rate, 250, 1.45);
+    this.popCrackle = new Filter(rate, 1180, 1.1);
+    this.rumble = new Filter(rate, 28, 0.7);
+  }
+
+  /** Reset transient state cleanly when switching engine profiles (zero allocations) */
+  onSwitch(s: SoundState) {
+    this.shifts = s.shifts;
+    this.flutterArmed = false;
+    this.flutterActive = false;
+    this.flutterAge = 0;
+    this.flutterStrength = 0;
+    this.peakBoost = 0;
+    this.recentLoad = 0;
+    this.popEnv = 0;
+    this.crackleEnv = 0;
+    this.popCooldown = 0;
+    this.collector.fill(0);
+    this.at = 0;
+  }
+
+  private triggerFlutter(strength: number, fromLift: boolean) {
+    const lvl = limit((strength - 0.2) / 0.8);
+    const nextStrength = 0.62 + 0.38 * lvl;
+    if (nextStrength > this.flutterStrength || !this.flutterActive) {
+      this.flutterStrength = nextStrength;
+    }
+    this.flutterAge = 0;
+    this.flutterPhase = 0.04;
+    this.flutterFromLift = fromLift;
+    this.flutterActive = true;
+  }
+
+  private triggerPop(amp: number, big: boolean) {
+    const invRate = this.invRate;
+    const nextPop = this.popEnv + amp;
+    this.popEnv = nextPop > 1.25 ? 1.25 : nextPop;
+    this.popFreq = big ? 145 + Math.random() * 145 : 235 + Math.random() * 185;
+    this.popPhase = 0;
+    this.popDecay = Math.exp(-invRate / (big ? 0.024 + Math.random() * 0.014 : 0.012 + Math.random() * 0.008));
+    const nextCrackle = this.crackleEnv + amp * 1.05;
+    this.crackleEnv = nextCrackle > 1.3 ? 1.3 : nextCrackle;
+    this.crackleDecay = Math.exp(-invRate / (0.0045 + Math.random() * 0.0045));
+  }
+
+  /** Slow-moving controls and filter retuning, once per audio block */
+  prepare(s: SoundState, dt: number) {
+    const safeRpm = s.rpm > 0 && s.rpm < 20000 ? s.rpm : 0;
+    const safeLoad = limit(s.load || 0);
+    const safeBoost = limit(s.boost || 0);
+
+    // Exhaust thermal energy for rally overrun pops
+    this.heat += (safeLoad - this.heat) * (1 - Math.exp(-dt / (safeLoad > this.heat ? 0.45 : 1.5)));
+
+    // KKK K27 turbocharger shaft spool speed
+    const rpmNorm = limit((safeRpm - 1400) / 5800);
+    const targetSpool = safeRpm > 500
+      ? limit(safeBoost * (0.42 + 0.58 * rpmNorm) + 0.10 * rpmNorm * safeLoad)
+      : 0;
+    const spoolTau = targetSpool > this.spool ? 0.20 : 0.36;
+    this.spool += (targetSpool - this.spool) * (1 - Math.exp(-dt / spoolTau));
+
+    // Peak boost & recent load tracking for Group B lift-off / shift compressor surge flutter
+    if (safeBoost > this.peakBoost) {
+      this.peakBoost = safeBoost;
+    } else {
+      this.peakBoost *= Math.exp(-dt / 0.55);
+    }
+    if (safeLoad > this.recentLoad) {
+      this.recentLoad = safeLoad;
+    } else {
+      this.recentLoad *= Math.exp(-dt / 0.18);
+    }
+    if (safeLoad > 0.45 && (safeBoost > 0.35 || this.peakBoost > 0.35)) {
+      this.flutterArmed = true;
+    }
+
+    let triggered = false;
+    if (s.shifts !== this.shifts) {
+      this.shifts = s.shifts;
+      const shiftBoost = Math.max(safeBoost, this.peakBoost, this.spool);
+      if (shiftBoost > 0.35) {
+        this.triggerFlutter(shiftBoost, false);
+        this.flutterArmed = false;
+        triggered = true;
+      }
+      if (safeLoad > 0.4) {
+        this.triggerPop(0.75 + 0.25 * Math.random(), true);
+      }
+    }
+
+    if (!triggered && this.flutterArmed) {
+      const loadDrop = this.recentLoad - safeLoad;
+      const activeBoost = Math.max(safeBoost, this.peakBoost);
+      if (loadDrop > 0.28 && safeLoad < 0.32 && activeBoost > 0.35) {
+        this.triggerFlutter(activeBoost, true);
+        this.flutterArmed = false;
+      }
+    }
+
+    // Dynamic filter tuning
+    const revFrac = limit(safeRpm / 7800);
+    this.bark.tune(mix(980, 2120, limit(revFrac * 0.65 + safeLoad * 0.45)), 1.35);
+    this.straightPipe.tune(mix(1250, 2400, revFrac) + 4600 * this.load, 0.72);
+
+    const turboCurve = limit(this.spool * 0.82 + rpmNorm * 0.18 * limit(safeBoost * 1.4));
+    const turboFreq = mix(1900, 6800, turboCurve);
+    this.turbineFreq = turboFreq;
+    this.turboWhine.tune(turboFreq, 12.0);
+    this.whoosh.tune(1250 + 2500 * this.spool, 1.15);
+
+    if (this.flutterActive) {
+      const p = limit(this.flutterAge / 0.46);
+      const sweepMain = mix(2380, 1100, p * (0.72 + 0.28 * p));
+      const sweepBody = sweepMain * 0.78;
+      this.flutterMain.tune(sweepMain, 3.6);
+      this.flutterBody.tune(sweepBody, 2.6);
+    }
+  }
+
+  fill(out: Float32Array, s: SoundState) {
+    const {
+      collector, cylGain, cylDelay, strength, bodyFilters, bodyLevels,
+      invRate, inv240Rate, rpmAlpha, loadAlpha, popDroop,
+    } = this;
+    const targetRpm = s.rpm > 0 && s.rpm < 20000 ? s.rpm : 0;
+    const targetLoad = limit(s.load || 0);
+    const heat = this.heat;
+    const spool = this.spool;
+    const spoolSq = spool * spool;
+    const turbineStep = this.turbineFreq * invRate;
+
+    const exhaust = this.exhaust;
+    const sidepipe = this.sidepipe;
+    const plenum = this.plenum;
+    const rumble = this.rumble;
+    const bark = this.bark;
+    const straightPipe = this.straightPipe;
+    const roar0 = this.roar0;
+    const roar1 = this.roar1;
+    const valvetrain = this.valvetrain;
+    const turboWhine = this.turboWhine;
+    const whoosh = this.whoosh;
+    const flutterMain = this.flutterMain;
+    const flutterBody = this.flutterBody;
+    const popThump = this.popThump;
+    const popCrackle = this.popCrackle;
+
+    const b0 = bodyFilters[0], b1 = bodyFilters[1], b2 = bodyFilters[2];
+    const b3 = bodyFilters[3], b4 = bodyFilters[4], b5 = bodyFilters[5];
+    const l0 = bodyLevels[0], l1 = bodyLevels[1], l2 = bodyLevels[2];
+    const l3 = bodyLevels[3], l4 = bodyLevels[4], l5 = bodyLevels[5];
+
+    let rpm = this.rpm;
+    let load = this.load;
+    let cycle2 = this.cycle2;
+    let at = this.at;
+    let turbine = this.turbine;
+    let flutterActive = this.flutterActive;
+    const flutterFromLift = this.flutterFromLift;
+    let flutterAge = this.flutterAge;
+    let flutterPhase = this.flutterPhase;
+    const flutterStrength = this.flutterStrength;
+    let popEnv = this.popEnv;
+    let popDecay = this.popDecay;
+    let popPhase = this.popPhase;
+    let popFreq = this.popFreq;
+    let crackleEnv = this.crackleEnv;
+    let crackleDecay = this.crackleDecay;
+    let popCooldown = this.popCooldown;
+
+    for (let k = 0; k < out.length; k++) {
+      rpm += (targetRpm - rpm) * rpmAlpha;
+      load += (targetLoad - load) * loadAlpha;
+      const rpmGate = limit(rpm / 380);
+
+      let hotSound = 0;
+      let coldSound = 0;
+
+      if (rpmGate > 1e-5) {
+        const cycle2Step = rpm * inv240Rate;
+        cycle2 += cycle2Step;
+        if (cycle2 >= 1) cycle2 -= Math.floor(cycle2);
+        const phase2 = cycle2 * 2;
+        const cylPhase = phase2 >= 1 ? phase2 - 1 : phase2;
+        const phaseStep = cycle2Step * 2;
+
+        // Exact phase-locked five-cylinder harmonic family via Chebyshev identities
+        // 0.5x (cycle), 1.25x (sub-fifth warble), 2.5x (dominant firing), 3.75x (odd-half), 5.0x, 7.5x
+        const a125 = cycle2 * FIVE_TWO_PI;
+        const s125 = Math.sin(a125);
+        const c125 = Math.cos(a125);
+        const s250 = 2 * s125 * c125;
+        const c250 = 2 * c125 * c125 - 1;
+        const s375 = s250 * c125 + c250 * s125;
+        const s500 = 2 * s250 * c250;
+        const c500 = 2 * c250 * c250 - 1;
+        const s750 = s500 * c250 + c500 * s250;
+        const s050 = Math.sin(cylPhase * TWO_PI);
+
+        // 5-cylinder uneven combustion pressure pulses (1-2-4-5-3 unequal runner delays)
+        const width = Math.min((mix(0.00095, 0.00028, load) * rpm) / 120, 0.03);
+        const invWidth = width > 0 ? 1 / width : Infinity;
+        let push = 0;
+        for (let i = 0; i < 5; i++) {
+          let age = cylPhase + i * 0.2;
+          if (age >= 1) age -= 1;
+          if (age < phaseStep) {
+            const jitter = 1 + noise() * mix(0.17, 0.045, limit(rpm / 3200));
+            strength[i] = cylGain[i] * jitter * (1 + 0.07 * c125);
+          }
+          const x = age * invWidth;
+          if (!(x < 14)) continue;
+          const pulse = x * Math.exp(1 - x) * strength[i];
+          push += pulse;
+          collector[(at + cylDelay[i]) & 511] += pulse;
+        }
+        const gas = collector[at];
+        collector[at] = 0;
+        at = (at + 1) & 511;
+
+        const rpmNorm = limit(rpm / 7500);
+        const lowEnd = 1 - limit((rpm - 1200) / 4800);
+        const headerWave =
+          s250 * (0.56 + 0.36 * load) +
+          s500 * (0.28 + 0.30 * load + 0.18 * rpmNorm) +
+          s750 * (0.12 + 0.24 * load * (0.35 + 0.65 * rpmNorm)) +
+          s125 * (0.22 + 0.14 * lowEnd + 0.08 * load) +
+          s375 * (0.15 + 0.16 * load + 0.08 * rpmNorm) +
+          s050 * (0.15 + 0.16 * lowEnd);
+
+        const force = (0.20 + 0.96 * load) / (1 + 0.42 * rpmNorm);
+        const gasNoise = noise();
+        const torn = gasNoise * gas * (0.09 + 0.48 * load);
+        const exhaustIn =
+          (gas * force + headerWave * (0.055 + 0.135 * load)) * (1 + 0.06 * gasNoise * load) +
+          torn * 0.28;
+        let x = sidepipe.run(exhaust.run(exhaustIn));
+        rumble.run(x);
+        x -= rumble.low;
+
+        // Throaty 160-420 Hz chest growl + 900-2200 Hz raw Group B straight-pipe bark under load
+        const body =
+          b0.run(x) * l0 + b1.run(x) * l1 + b2.run(x) * l2 +
+          b3.run(x) * l3 + b4.run(x) * l4 + b5.run(x) * l5;
+        const barkDrive = Math.tanh(x * (1.35 + 1.65 * load));
+        const rawBark = bark.run(barkDrive) * (0.06 + 0.56 * load);
+        straightPipe.run(body + rawBark);
+        let engineSound = straightPipe.low;
+
+        // Front-mounted 20V aluminum plenum breathing & mechanical valvetrain grit
+        const breath = plenum.run((push - 0.42) * (0.04 + 0.85 * load) + noise() * push * 0.22 * load);
+        engineSound += (roar0.run(breath) * 0.42 + roar1.run(breath) * 0.52) * (0.22 + 0.78 * limit(rpm / 5400));
+        engineSound += valvetrain.run(noise() * push) * (0.025 + 0.045 * rpmNorm);
+
+        hotSound += engineSound * rpmGate;
+      }
+
+      // KKK K27 Turbocharger Spool Whistle (1,900 -> 6,800 Hz resonant air whine + subtle harmonic blade-pass)
+      if (spool > 0.01) {
+        const whiteTurbo = noise();
+        turbine += turbineStep * (1 + 0.008 * whiteTurbo);
+        if (turbine >= 1) turbine -= Math.floor(turbine);
+        const bladeWhistle = (Math.sin(turbine * TWO_PI) * 0.72 + Math.sin(turbine * 2 * TWO_PI) * 0.22) * 0.026 * spoolSq;
+        const airWhine = turboWhine.run(whiteTurbo) * 0.48 * spool * (0.25 + 0.75 * spool);
+        const intakeWhoosh = whoosh.run(noise()) * 0.16 * spool * (0.2 + 0.8 * load);
+        coldSound += bladeWhistle + airWhine + intakeWhoosh;
+      }
+
+      // Iconic Group B Compressor Surge / Wastegate Flutter ("stu-tu-tu-tu-tu!")
+      // ~0.45 s decaying 14-18 Hz amplitude-modulated bandpassed air-chop burst sweeping 2,400 -> 1,100 Hz
+      if (flutterActive) {
+        const ageStep = flutterFromLift && load > 0.65 ? invRate * 4.5 : invRate;
+        flutterAge += ageStep;
+        if (flutterAge >= 0.49) {
+          flutterActive = false;
+        } else {
+          const p = flutterAge * 2.127659574468085; // flutterAge / 0.47
+          const pClamped = p < 1 ? p : 1;
+          const chopHz = mix(17.5, 14.2, pClamped);
+          flutterPhase += chopHz * invRate;
+          if (flutterPhase >= 1) flutterPhase -= Math.floor(flutterPhase);
+
+          // Crisp percussive compressor blade-stall chop envelope (deep 14-18 Hz AM)
+          const chop = flutterPhase < 0.2
+            ? flutterPhase * 5
+            : Math.exp(-(flutterPhase - 0.2) * 3.8);
+          const am = 0.06 + 0.94 * chop;
+          const attack = flutterAge < 0.006 ? flutterAge * 166.66666666666666 : 1;
+          const p2 = pClamped * pClamped;
+          const tailFade = 1 - p2 * p2;
+          const env = attack * Math.exp(-flutterAge * 3.2) * tailFade;
+
+          const air = noise();
+          const burst = flutterMain.run(air) * 2.45 + flutterBody.run(air) * 1.1;
+          coldSound += burst * env * am * flutterStrength * 0.88;
+        }
+      }
+
+      // Rally Exhaust Overrun Crackle / Anti-Lag Pops (high-RPM off-throttle: rpm > 3500 && load < 0.08)
+      if (popCooldown > 0) popCooldown -= invRate;
+      if (rpm > 3500 && load < 0.08 && popCooldown <= 0) {
+        const rpmExc = limit((rpm - 3500) / 3500);
+        const rateHz = (7.5 + 12.5 * heat) * (0.50 + 0.50 * rpmExc);
+        if (Math.random() < rateHz * invRate) {
+          const big = Math.random() < 0.48 + 0.25 * heat;
+          const amp = (big ? 0.82 + 0.38 * Math.random() : 0.45 + 0.35 * Math.random()) * (0.62 + 0.38 * rpmExc);
+          popEnv = popEnv + amp > 1.35 ? 1.35 : popEnv + amp;
+          popFreq = big ? 145 + Math.random() * 145 : 235 + Math.random() * 185;
+          popPhase = 0;
+          popDecay = Math.exp(-invRate / (big ? 0.024 + Math.random() * 0.014 : 0.013 + Math.random() * 0.008));
+          crackleEnv = crackleEnv + amp * 1.15 > 1.4 ? 1.4 : crackleEnv + amp * 1.15;
+          crackleDecay = Math.exp(-invRate / (0.005 + Math.random() * 0.0045));
+          popCooldown = Math.random() < 0.38 ? 0.026 + Math.random() * 0.024 : 0.058 + Math.random() * 0.082;
+        }
+      }
+
+      if (popEnv > 1e-4 || crackleEnv > 1e-4) {
+        popPhase += popFreq * invRate;
+        if (popPhase >= 1) popPhase -= Math.floor(popPhase);
+        popFreq *= popDroop;
+        if (popFreq < 120) popFreq = 120;
+        const popNoise = noise();
+        const woody = (Math.sin(popPhase * TWO_PI) * 0.78 + popThump.run(popNoise) * 3.8) * popEnv;
+        const drySnap = popCrackle.run(popNoise) * crackleEnv * 2.8;
+        hotSound += woody * 0.72 + drySnap * 0.46;
+        popEnv *= popDecay;
+        crackleEnv *= crackleDecay;
+        if (popEnv <= 1e-4) popEnv = 0;
+        if (crackleEnv <= 1e-4) crackleEnv = 0;
+      }
+
+      // Separate hot exhaust saturation from cold K27 intake/compressor whistle & surge flutter
+      const saturatedExhaust = Math.tanh(hotSound * 0.78) * 0.80;
+      out[k] = Math.tanh(saturatedExhaust + coldSound) * 0.88;
+    }
+
+    this.rpm = rpm;
+    this.load = load;
+    this.cycle2 = cycle2;
+    this.at = at;
+    this.turbine = turbine;
+    this.flutterActive = flutterActive;
+    this.flutterAge = flutterAge;
+    this.flutterPhase = flutterPhase;
+    this.popEnv = popEnv;
+    this.popDecay = popDecay;
+    this.popPhase = popPhase;
+    this.popFreq = popFreq;
+    this.crackleEnv = crackleEnv;
+    this.crackleDecay = crackleDecay;
+    this.popCooldown = popCooldown;
   }
 }
 
@@ -557,23 +1027,48 @@ class GravelVoice {
 /** Everything that sounds without a break, one sample at a time. Runs in the audio thread. */
 export class CarVoice {
   private readonly engine: EngineVoice;
+  private readonly quattro: QuattroEngineVoice;
   private readonly road: RoadVoice;
   private readonly gravel: GravelVoice;
+  private activeProfile = 0;
 
   constructor(private readonly rate: number) {
     this.engine = new EngineVoice(rate);
+    this.quattro = new QuattroEngineVoice(rate);
     this.road = new RoadVoice(rate);
     this.gravel = new GravelVoice(rate);
   }
 
   render(out: Float32Array, state: SoundState) {
     const dt = out.length / this.rate;
-    this.engine.prepare(state, dt);
+    const profile = state.engineProfile === 1 ? 1 : 0;
+    if (profile !== this.activeProfile) {
+      this.activeProfile = profile;
+      if (profile === 1) this.quattro.onSwitch(state);
+    }
+    if (profile === 1) {
+      this.quattro.prepare(state, dt);
+    } else {
+      this.engine.prepare(state, dt);
+    }
     this.road.prepare(state, dt);
     this.gravel.prepare(state, dt);
-    this.engine.fill(out, state);
+    if (profile === 1) {
+      this.quattro.fill(out, state);
+    } else {
+      this.engine.fill(out, state);
+    }
     this.road.add(out);
     this.gravel.add(out, state);
+    // Transparent soft ceiling above unity so extreme road+engine+gravel mixes stay finite and <= 1.45
+    for (let k = 0; k < out.length; k++) {
+      const v = out[k];
+      if (v > 1) {
+        out[k] = 1 + 0.45 * Math.tanh((v - 1) * 2.2222222222222223);
+      } else if (v < -1) {
+        out[k] = -1 + 0.45 * Math.tanh((v + 1) * 2.2222222222222223);
+      }
+    }
   }
 }
 

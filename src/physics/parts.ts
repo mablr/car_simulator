@@ -24,6 +24,8 @@ const panel = (name: string, [x, y, z]: number[], [hx, hy, hz]: number[], mass: 
   name, at: new Vector3(x, y, z), half: new Vector3(hx, hy, hz), mass, crush, g, thick, spring,
 });
 
+export type BodyProfile = 'a110' | 'quattro';
+
 /** Panels of the A110 that can come off. Mostly aluminium, so light. */
 export const PANELS: readonly PartSpec[] = [
   panel('front bumper', [0, 0.32, 2.02], [0.78, 0.15, 0.16], 7, 0.42, 140, 0.05, 0.8),
@@ -39,6 +41,26 @@ export const PANELS: readonly PartSpec[] = [
     ];
   }),
 ];
+
+/** Panels of the 1985 Audi Sport Quattro S1 (Group B). Same names & order as PANELS. */
+export const QUATTRO_PANELS: readonly PartSpec[] = [
+  panel('front bumper', [0, 0.44, 1.98], [0.86, 0.2, 0.16], 8, 0.44, 155, 0.05, 0.75),
+  panel('rear bumper', [0, 0.46, -1.94], [0.84, 0.18, 0.14], 7, 0.42, 300, 0.05, 0.75),
+  panel('bonnet', [0, 0.86, 1.38], [0.68, 0.05, 0.54], 9, 0.36, 185, 0.035),
+  panel('engine lid', [0, 0.95, -1.68], [0.68, 0.1, 0.32], 10, 0.34, 260, 0.035),
+  ...[1, -1].flatMap((s) => {
+    const side = s > 0 ? 'left' : 'right';
+    return [
+      panel(`${side} door`, [s * 0.88, 0.6, 0.02], [0.05, 0.33, 0.56], 20, 0.28, 340, 0.11),
+      panel(`${side} wing`, [s * 0.87, 0.66, 1.24], [0.11, 0.2, 0.56], 5, 0.36, 250, 0.035, 0.6),
+      panel(`${side} mirror`, [s * 0.91, 1.0, 0.42], [0.09, 0.06, 0.08], 1, 0.13, 115),
+    ];
+  }),
+];
+
+export function panelsFor(profile: BodyProfile = 'a110'): readonly PartSpec[] {
+  return profile === 'quattro' ? QUATTRO_PANELS : PANELS;
+}
 /** A wheel takes its upright and broken links along */
 const WHEEL_CRUSH = 0.42;
 const WHEEL_G = 500;
@@ -117,11 +139,16 @@ const EVERY = 4;
  */
 export class Parts {
   readonly loose: LoosePart[] = [];
+  readonly panels: readonly PartSpec[];
+  private readonly profile: BodyProfile;
   private tick = 0;
   private sinceSearch = 0;
   private panelLooseMask = 0;
 
-  constructor(private readonly car: Vehicle) {}
+  constructor(private readonly car: Vehicle, profile: BodyProfile = 'a110') {
+    this.profile = profile;
+    this.panels = panelsFor(profile);
+  }
 
   isLoose(kind: LoosePart['kind'], index: number) {
     if (kind === 'panel') return (this.panelLooseMask & (1 << index)) !== 0;
@@ -169,9 +196,10 @@ export class Parts {
       this.release({ kind: 'wheel', index: i, centre: car.hubPosition(wheel), body, others: [] }, pulse, turn, car.wheelSpeed(i));
       harm.lost = true;
     }
-    for (let index = 0; index < PANELS.length; index++) {
+    const panels = this.panels;
+    for (let index = 0; index < panels.length; index++) {
       if ((this.panelLooseMask & (1 << index)) !== 0) continue;
-      const p = PANELS[index];
+      const p = panels[index];
       _strainAt.set(p.at.x, p.at.y - spec.cgHeight, p.at.z);
       bodywork.offsetNear(_strainAt, 0.55, _strainOffset);
       if (_strainOffset.length() / p.crush + pulse / p.g < 1) continue;
@@ -218,9 +246,12 @@ export class Parts {
     if (body.position.distanceToSquared(car.position) > 7) return;
     _keepInvQ.copy(car.orientation).conjugate();
     _keepP.subVectors(body.position, car.position).applyQuaternion(_keepInvQ);
-    const long = _keepP.z > 0 ? 2.15 - car.bodywork.maxNoseCrush() : 1.9 - car.bodywork.maxTailCrush();
-    const dx = 0.85 - Math.abs(_keepP.x);
-    const dy = 0.5 - Math.abs(_keepP.y);
+    const isQuattro = this.profile === 'quattro';
+    const long = _keepP.z > 0
+      ? (isQuattro ? 2.08 : 2.15) - car.bodywork.maxNoseCrush()
+      : (isQuattro ? 2.02 : 1.9) - car.bodywork.maxTailCrush();
+    const dx = (isQuattro ? 0.89 : 0.85) - Math.abs(_keepP.x);
+    const dy = (isQuattro ? 0.62 : 0.5) - Math.abs(_keepP.y);
     const dz = long - Math.abs(_keepP.z);
     let depth = dx;
     let axis = 0;

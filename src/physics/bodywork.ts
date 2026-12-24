@@ -29,6 +29,7 @@ const MAX_DEPTH = 0.15;
  * with depth, which is how real crash-test cars behave.
  */
 export class Bodywork {
+  readonly profile: 'a110' | 'quattro';
   readonly nodes: CrushNode[] = [];
   /** Pre-filtered subsets for hot paths (no per-step filtering or closures) */
   readonly shellNodes: CrushNode[] = [];
@@ -47,7 +48,8 @@ export class Bodywork {
   maxZ = 0;
   private boundsVersion = -1;
 
-  constructor(cgHeight: number) {
+  constructor(cgHeight: number, profile: 'a110' | 'quattro' = 'a110') {
+    this.profile = profile;
     const add = (x: number, y: number, z: number, strength: number, hardening: number, solidAt: number, underside = false, core = false) => {
       const node: CrushNode = { rest: new Vector3(x, y - cgHeight, z), offset: new Vector3(), strength, hardening, solidAt, underside, core };
       this.nodes.push(node);
@@ -58,6 +60,68 @@ export class Bodywork {
         if (z < -1.6 && Math.abs(x) < 0.45) this.tailNodes.push(node);
       }
     };
+
+    if (profile === 'quattro') {
+      // 1985 Audi Sport Quattro S1 (Group B): shortened boxy coupe with Kevlar wide arches,
+      // deep front air dam, high gravel ride clearance (0.27 m) and full welded steel roll cage.
+      for (let i = -4; i <= 4; i++) {
+        const x = i * 0.215;
+        const k = Math.abs(i) / 4;
+        // Boxy deep Group B front air dam & bumper beam (nose z ~ +2.10)
+        for (const [y, share] of [[0.27, 1.8], [0.5, 1.2], [0.74, 0.45]]) {
+          add(x, y, 2.1 - 0.09 * k ** 2.4, 3000, 28000 * share, 0.56, y < 0.3 && Math.abs(i) === 4);
+        }
+        // Chopped Kammback rear panel & bumper (tail z ~ -2.06)
+        for (const y of [0.27, 0.56, 0.86]) {
+          add(x, y, -2.06 + 0.07 * k ** 2.4, 2900, 29000, 0.55, y < 0.3 && Math.abs(i) === 4);
+        }
+      }
+      for (const s of [1, -1]) {
+        // Wide blister box-arch flanks (half-width 0.91 across arches, 0.88 at doors)
+        for (let z = -1.82; z <= 1.84; z += 0.244) {
+          const wing = z > 0.55 || z < -0.7;
+          const x = wing ? 0.91 : 0.88;
+          for (const y of [0.28, 0.57, 0.89]) {
+            add(s * x, y, z, y < 0.4 ? 7200 : 4100, 44000, wing ? 0.38 : 0.3);
+          }
+        }
+        // Steep Ur-Quattro A-pillars, boxy flat roof rails (y ~ 1.34) & angular C-pillars
+        for (const [z, y] of [[0.78, 0.96], [0.54, 1.15], [0.24, 1.32], [-0.15, 1.34], [-0.52, 1.34], [-0.84, 1.28], [-1.18, 1.12], [-1.44, 0.96]]) {
+          add(s * 0.61, y, z, 11500, 110000, 0.24);
+        }
+      }
+      // Roll-caged flat-ish roof crown
+      for (const x of [-0.3, 0.3]) {
+        for (const [z, y] of [[0.22, 1.34], [-0.2, 1.35], [-0.66, 1.34]]) {
+          add(x, y, z, 9000, 95000, 0.26);
+        }
+      }
+      // Louvered bonnet and rear deck
+      for (const x of [-0.6, 0, 0.6]) {
+        const drop = x ? 0.03 : 0;
+        for (const [z, y] of [[1.94, 0.78], [1.54, 0.84], [1.14, 0.89], [0.78, 0.92]]) {
+          add(x, y - drop, z, 2300, 35000, 0.28);
+        }
+        for (const [z, y] of [[-1.92, 0.89], [-1.66, 0.93], [-1.44, 0.96]]) {
+          add(x, y - drop / 2, z, 2400, 36000, 0.28);
+        }
+      }
+      // Stiff Group B steel floor pan, front longitudinal inline-5 subframe & welded roll-cage core
+      const core = (x: number, z: number, y = 0.38) => add(x, y, z, 90000, 1550000, 0.13, false, true);
+      for (let x = -0.54; x <= 0.55; x += 0.135) {
+        for (const z of [1.18, 0.84, 0.48, 0.12, -0.24, -0.6, -0.96, -1.32]) core(x, z);
+      }
+      for (let z = -1.18; z < 1.06; z += 0.16) {
+        core(-0.54, z);
+        core(0.54, z);
+      }
+      // Upper welded steel roll-cage cabin protection hoop
+      for (const s of [1, -1]) {
+        for (const z of [0.3, -0.18, -0.68]) add(s * 0.52, 1.18, z, 80000, 1350000, 0.14, false, true);
+      }
+      this.ensureBounds();
+      return;
+    }
 
     // Alpine A110. A light aluminium body, so it gives way at lower forces than a steel saloon.
     // Nose and tail, both bowed in plan

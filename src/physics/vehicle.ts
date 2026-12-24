@@ -119,7 +119,7 @@ export class Vehicle {
 
   readonly bodywork: Bodywork;
   readonly damage: Damage;
-  readonly parts = new Parts(this);
+  readonly parts: Parts;
   /**
    * The latest impact: speed when it began (m/s) and peak deceleration (g).
    * `frameG` is the peak since a listener last set it to 0; `point` is where, in the world.
@@ -194,17 +194,18 @@ export class Vehicle {
       (i) => new Wheel(i, i < 2 ? front : rear, i < 2 ? frontCorner : rearCorner, spec.cgHeight),
     );
     this.tires = this.wheels.map((w) => w.tire);
-    this.bodywork = new Bodywork(spec.cgHeight);
+    this.bodywork = new Bodywork(spec.cgHeight, spec.bodyProfile);
     this.damage = new Damage(
       this.bodywork,
       this.wheels.map((w) => new Vector3(w.side * w.axle.halfTrack, w.hubY, w.axle.z)), spec.cgHeight);
+    this.parts = new Parts(this, spec.bodyProfile);
     this.wheelInertias = new Float64Array(this.wheels.map((w) => w.axle.wheelInertia));
     // Wheels move with the body in yaw, so their mass counts there.
     this.yawInertia =
       spec.inertia.y +
       2 * front.unsprungMass * (front.z ** 2 + front.halfTrack ** 2) +
       2 * rear.unsprungMass * (rear.z ** 2 + rear.halfTrack ** 2);
-    this.drivetrain = new Drivetrain(spec.drivetrain, spec.engine);
+    this.drivetrain = new Drivetrain(spec.drivetrain, spec.engine, spec);
     this.reset();
   }
 
@@ -514,7 +515,7 @@ export class Vehicle {
         const wheelDirt = rollDirt + slipDirt;
         dirtIntensitySum += wheelDirt < 1 ? wheelDirt : 1;
 
-        const isDriven = index >= 2;
+        const isDriven = spec.drive === 'awd' || index >= 2;
         const spinOver = isDriven ? this.wheelSpeeds[index] * tire.radius - vLong : 0;
         const spinSpray = spinOver > 0 ? smoothstep(1.2, 8.5, spinOver) : 0;
         const slideSpray =
@@ -1104,7 +1105,8 @@ export class Vehicle {
    */
   private shoveLoose(o: Obstacle, dt: number) {
     const { bodywork: b, position: p, spec, _la: at, _lb: n, _colPoint: point, _colNormal: normal } = this;
-    const low = 0.16 - spec.cgHeight;
+    const isQuattro = spec.bodyProfile === 'quattro';
+    const low = (isQuattro ? 0.24 : 0.16) - spec.cgHeight;
     const { hx, hy, hz } = o;
     const turn = 3 / (hx * hx + hy * hy + hz * hz);
     for (let c = 0; c < 9; c++) {
@@ -1112,8 +1114,8 @@ export class Vehicle {
       else point.set(c & 1 ? hx : -hx, c & 2 ? hy : -hy, c & 4 ? hz : -hz).applyQuaternion(o.rotation).add(o.position);
       const [dx, dy, dz] = [point.x - p.x, point.y - p.y, point.z - p.z];
       at.set(this._ux * dx + this._uy * dy + this._uz * dz, this._vx * dx + this._vy * dy + this._vz * dz, this._wx * dx + this._wy * dy + this._wz * dz);
-      let depth = this.sunk(at, n, 0, low + 0.33, (b.minZ + b.maxZ) / 2, 0.84, 0.33, (b.maxZ - b.minZ) / 2 - 0.1);
-      if (!depth) depth = this.sunk(at, n, 0, 1 - spec.cgHeight, -0.15, 0.58, 0.2, 0.85);
+      let depth = this.sunk(at, n, 0, low + 0.33, (b.minZ + b.maxZ) / 2, isQuattro ? 0.88 : 0.84, 0.33, (b.maxZ - b.minZ) / 2 - 0.1);
+      if (!depth) depth = this.sunk(at, n, 0, (isQuattro ? 1.12 : 1) - spec.cgHeight, isQuattro ? -0.25 : -0.15, isQuattro ? 0.62 : 0.58, isQuattro ? 0.24 : 0.2, 0.85);
       for (let i = 0; !depth && i < 4; i++) {
         if (this.damage.wheels[i].lost) continue;
         const w = this.wheels[i];

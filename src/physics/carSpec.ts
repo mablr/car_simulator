@@ -65,7 +65,20 @@ export interface AxleSpec {
   handbrakeTorque: number;
 }
 
+export type CarId = 'a110' | 'quattro';
+
 export interface CarSpec {
+  id?: CarId;
+  name?: string;
+  drive?: 'rwd' | 'awd';
+  /** AWD static torque share to the front axle (0..1, e.g. 0.45) */
+  frontTorqueShare?: number;
+  /** Center differential preload torque, Nm */
+  centerDiffPreload?: number;
+  /** Center differential lock ratio per Nm of total driveline torque */
+  centerDiffRamp?: number;
+  engineSound?: 'i4' | 'i5-turbo';
+  bodyProfile?: 'a110' | 'quattro';
   /** Kerb mass plus driver */
   mass: number;
   cgHeight: number;
@@ -101,6 +114,10 @@ export interface CarSpec {
     transverse?: boolean;
   };
   drivetrain: {
+    drive?: 'rwd' | 'awd';
+    frontTorqueShare?: number;
+    centerDiffPreload?: number;
+    centerDiffRamp?: number;
     gears: number[];
     reverse: number;
     finalDrive: number;
@@ -126,6 +143,11 @@ const deg = Math.PI / 180;
  * Estimated: weight split, centre of gravity, springs and dampers, gear ratios, redline, inertias.
  */
 export const ALPINE_A110: CarSpec = {
+  id: 'a110',
+  name: 'Alpine A110',
+  drive: 'rwd',
+  engineSound: 'i4',
+  bodyProfile: 'a110',
   mass: 1178,
   cgHeight: 0.45,
   inertia: { x: 1250, y: 1400, z: 360 },
@@ -243,3 +265,153 @@ export const ALPINE_A110: CarSpec = {
     lsdRampCoast: 0.06,
   },
 };
+
+/**
+ * Audi Sport Quattro S1 (1985 Group B Rally), ~476 hp / 350 kW, with driver.
+ *
+ * Published: 1090 kg dry homologation weight (+75 kg driver = 1165 kg), shortened 2.224 m wheelbase,
+ * permanent 4WD with mechanical LSDs and center diff, 2.1L 20V turbocharged inline-5 (350 kW @ 7500 rpm,
+ * 480 Nm @ 5500 rpm), 5-speed close-ratio rally gearbox, 15-inch gravel rally tyres, high-downforce
+ * Group B front air dam and bi-plane rear wing.
+ */
+export const AUDI_QUATTRO: CarSpec = {
+  id: 'quattro',
+  name: 'Audi Sport Quattro S1',
+  drive: 'awd',
+  frontTorqueShare: 0.45,
+  centerDiffPreload: 120,
+  centerDiffRamp: 0.45,
+  engineSound: 'i5-turbo',
+  bodyProfile: 'quattro',
+  mass: 1165,
+  cgHeight: 0.52,
+  inertia: { x: 1180, y: 1360, z: 390 },
+  front: {
+    z: 1.023,
+    halfTrack: 0.785,
+    unsprungMass: 36,
+    wheelInertia: 1.05,
+    suspension: {
+      springRate: 22000,
+      bumpSlow: 2150,
+      bumpFast: 1850,
+      reboundSlow: 3700,
+      reboundFast: 2800,
+      kneeVelocity: 0.18,
+      antiRollRate: 9500,
+      bumpTravel: 0.14,
+      droopTravel: 0.15,
+      rollCentreHeight: 0.1,
+      antiPitch: 0.06,
+      camber: -1.5 * deg,
+      camberGain: -0.45,
+    },
+    tire: {
+      radius: 0.325,
+      rimRadius: 0.195,
+      width: 0.215,
+      verticalStiffness: 185000,
+      verticalDamping: 520,
+      muX: 1.24,
+      muY: 1.05,
+      nominalLoad: 3060,
+      loadSensitivity: 0.08,
+      peakSlipX: 0.13,
+      peakSlipY: 0.17,
+      shape: 1.32,
+      relaxationX: 0.24,
+      relaxationY: 0.48,
+      rollingResistance: 0.015,
+      pneumaticTrail: 0.036,
+    },
+    brakeTorque: 2150,
+    handbrakeTorque: 0,
+  },
+  rear: {
+    z: -1.201,
+    halfTrack: 0.785,
+    unsprungMass: 35,
+    wheelInertia: 1.05,
+    suspension: {
+      springRate: 20500,
+      bumpSlow: 2000,
+      bumpFast: 1750,
+      reboundSlow: 3450,
+      reboundFast: 2600,
+      kneeVelocity: 0.18,
+      antiRollRate: 8500,
+      bumpTravel: 0.14,
+      droopTravel: 0.15,
+      rollCentreHeight: 0.12,
+      antiPitch: -0.08,
+      camber: -1.4 * deg,
+      camberGain: -0.4,
+    },
+    tire: {
+      radius: 0.325,
+      rimRadius: 0.195,
+      width: 0.215,
+      verticalStiffness: 185000,
+      verticalDamping: 520,
+      muX: 1.24,
+      muY: 1.04,
+      nominalLoad: 2650,
+      loadSensitivity: 0.08,
+      peakSlipX: 0.13,
+      peakSlipY: 0.17,
+      shape: 1.32,
+      relaxationX: 0.24,
+      relaxationY: 0.48,
+      rollingResistance: 0.015,
+      pneumaticTrail: 0.036,
+    },
+    brakeTorque: 1550,
+    handbrakeTorque: 2600,
+  },
+  steering: { maxAngle: 37 * deg },
+  topSpeed: 225 / 3.6,
+  aero: { dragArea: 0.88, liftAreaFront: -0.22, liftAreaRear: -0.34, height: 0.58 },
+  engine: {
+    // 2.1L 20V Inline-5 KKK K27 Turbo: modest off-boost low end, ferocious surge 3500-5500 rpm (480 Nm),
+    // holding hard to 7500 rpm (~350 kW / 476 PS).
+    torqueCurve: [
+      [0, 75], [1000, 125], [2000, 175], [3000, 230], [3500, 290], [4200, 395],
+      [5000, 468], [5500, 480], [6200, 474], [7000, 460], [7500, 445], [7800, 415], [8200, 320],
+    ],
+    idleRpm: 1050,
+    redlineRpm: 7800,
+    limiterRpm: 8000,
+    inertia: 0.16,
+    frictionBase: 22,
+    frictionPerRpm: 0.007,
+    response: 0.045,
+    turbo: { offBoost: 0.38, lag: 0.36 },
+    transverse: false,
+  },
+  drivetrain: {
+    drive: 'awd',
+    frontTorqueShare: 0.45,
+    centerDiffPreload: 120,
+    centerDiffRamp: 0.45,
+    gears: [2.85, 2.02, 1.5, 1.16, 0.92],
+    reverse: -3.2,
+    finalDrive: 4.35,
+    efficiency: 0.88,
+    clutchCapacity: 780,
+    shiftTime: 0.13,
+    dualClutch: false,
+    lsdPreload: 90,
+    lsdRampPower: 0.45,
+    lsdRampCoast: 0.3,
+  },
+};
+
+export const CAR_SPECS: Record<CarId, CarSpec> = {
+  a110: ALPINE_A110,
+  quattro: AUDI_QUATTRO,
+};
+
+export const CARS: readonly { id: CarId; name: string }[] = [
+  { id: 'a110', name: 'Alpine A110' },
+  { id: 'quattro', name: 'Audi Sport Quattro S1' },
+];
