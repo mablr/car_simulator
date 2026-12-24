@@ -298,6 +298,7 @@ body.phone-wheel #loading {
 
 #pw-status[data-state="direct"]::before { background: #35d07f; box-shadow: 0 0 6px #35d07f; }
 #pw-status[data-state="relay"]::before { background: #3996ff; box-shadow: 0 0 6px #3996ff; }
+#pw-status[data-state="disconnected"] { cursor: pointer; border-color: rgb(239 83 80 / 0.55); color: #ffb4b2; }
 #pw-status[data-state="disconnected"]::before { background: #ef5350; }
 
 #pw-car {

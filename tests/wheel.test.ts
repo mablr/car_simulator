@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { buildWheelUrl, WheelHost, type ControlMsg } from '../src/wheel/link';
 import {
+  BROKERS,
   decodeVarInt,
   encodeConnect,
   encodePublish,
@@ -73,13 +74,21 @@ describe('MQTT 3.1.1 wire codec', () => {
     }
   });
 
-  it('encodes valid CONNECT and SUBSCRIBE frames', () => {
+  it('encodes valid CONNECT (with optional auth) and SUBSCRIBE frames and puts port-443 broker first', () => {
+    expect(BROKERS[0].url).toBe('wss://public.cloud.shiftr.io');
+    expect(BROKERS[1].url).toBe('wss://broker.emqx.io:8084/mqtt');
+
     const conn = encodeConnect('csim_test1', 60);
     expect(conn[0]).toBe(0x10);
     // "MQTT" protocol name starts at byte 4
     expect(new TextDecoder().decode(conn.subarray(4, 8))).toBe('MQTT');
     expect(conn[8]).toBe(0x04); // MQTT 3.1.1
     expect(conn[9]).toBe(0x02); // CleanSession
+
+    const connAuth = encodeConnect('csim_test1', 60, 'public', 'public');
+    expect(connAuth[0]).toBe(0x10);
+    expect(connAuth[9]).toBe(0xc2); // CleanSession (0x02) + User (0x80) + Pass (0x40)
+    expect(new TextDecoder().decode(connAuth)).toContain('public');
 
     const sub = encodeSubscribe(42, 'csim-wheel-v1/abc/h');
     expect(sub[0]).toBe(0x82); // SUBSCRIBE with QoS 1 header bits

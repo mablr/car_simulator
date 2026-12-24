@@ -3,9 +3,17 @@
  * Used for fast zero-backend WebRTC signaling and automatic WSS relay fallback.
  */
 
-export const BROKERS = [
-  'wss://broker.hivemq.com:8884/mqtt',
-  'wss://broker.emqx.io:8884/mqtt',
+export interface BrokerConfig {
+  readonly url: string;
+  readonly username?: string;
+  readonly password?: string;
+}
+
+export const BROKERS: readonly BrokerConfig[] = [
+  // Primary on standard HTTPS port 443 so corporate firewalls, VPNs, Chrome, Safari & 5G never block it
+  { url: 'wss://public.cloud.shiftr.io', username: 'public', password: 'public' },
+  { url: 'wss://broker.emqx.io:8084/mqtt' },
+  { url: 'wss://broker.hivemq.com:8884/mqtt' },
 ] as const;
 
 const encoder = new TextEncoder();
@@ -55,12 +63,29 @@ function buildPacket(headerByte: number, body: Uint8Array): Uint8Array<ArrayBuff
   return out;
 }
 
-export function encodeConnect(clientId: string, keepAlive = 60): Uint8Array<ArrayBuffer> {
+export function encodeConnect(
+  clientId: string,
+  keepAlive = 60,
+  username?: string,
+  password?: string,
+): Uint8Array<ArrayBuffer> {
   const idField = utf8Field(clientId);
-  // Protocol Name "MQTT" (6) + Level 4 (1) + CleanSession 0x02 (1) + KeepAlive (2) = 10 bytes
-  const body = new Uint8Array(10 + idField.length);
-  body.set([0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, 0x04, 0x02, (keepAlive >>> 8) & 0xff, keepAlive & 0xff], 0);
-  body.set(idField, 10);
+  const userField = username !== undefined ? utf8Field(username) : new Uint8Array(0);
+  const passField = password !== undefined ? utf8Field(password) : new Uint8Array(0);
+  const flags = 0x02 | (username !== undefined ? 0x80 : 0) | (password !== undefined ? 0x40 : 0);
+  // Protocol Name "MQTT" (6) + Level 4 (1) + Flags (1) + KeepAlive (2) = 10 bytes
+  const body = new Uint8Array(10 + idField.length + userField.length + passField.length);
+  body.set([0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, 0x04, flags, (keepAlive >>> 8) & 0xff, keepAlive & 0xff], 0);
+  let off = 10;
+  body.set(idField, off);
+  off += idField.length;
+  if (userField.length) {
+    body.set(userField, off);
+    off += userField.length;
+  }
+  if (passField.length) {
+    body.set(passField, off);
+  }
   return buildPacket(0x10, body);
 }
 
@@ -172,7 +197,12 @@ export class MqttClient {
     return this._connected && !this.closed && this.ws?.readyState === WebSocket.OPEN;
   }
 
-  connect(url: string, clientId = randomClientId(), timeoutMs = 4000): Promise<void> {
+  connect(
+    url: string,
+    clientId = randomClientId(),
+    timeoutMs = 4500,
+    auth?: { username?: string; password?: string },
+  ): Promise<void> {
     return new Promise((resolve, reject) => {
       let settled = false;
       const done = (err?: Error) => {
@@ -199,7 +229,7 @@ export class MqttClient {
       this.ws = ws;
 
       ws.onopen = () => {
-        ws.send(encodeConnect(clientId, 60));
+        ws.send(encodeConnect(clientId, 60, auth?.username, auth?.password));
       };
 
       ws.onerror = () => {
@@ -334,21 +364,33 @@ export class MqttClient {
 
 export async function connectAnyBroker(
   preferredIdx?: number,
-  timeoutMs = 3500,
+  timeoutMs = 4500,
 ): Promise<{ client: MqttClient; brokerIdx: number }> {
-  const order: number[] = [];
+  // When the phone receives an explicit broker index from the QR URL, stick to that exact
+  // broker with retries so desktop and phone never end up on different brokers (split-brain).
   if (preferredIdx !== undefined && Number.isInteger(preferredIdx) && preferredIdx >= 0 && preferredIdx < BROKERS.length) {
-    order.push(preferredIdx);
-  }
-  for (let i = 0; i < BROKERS.length; i++) {
-    if (!order.includes(i)) order.push(i);
+    const broker = BROKERS[preferredIdx];
+    let lastErr: Error = new Error(`Unable to reach broker ${broker.url}`);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) await new Promise((r) => setTimeout(r, 400 * attempt));
+      const client = new MqttClient();
+      try {
+        await client.connect(broker.url, undefined, timeoutMs, broker);
+        return { client, brokerIdx: preferredIdx };
+      } catch (e) {
+        client.close();
+        lastErr = e instanceof Error ? e : new Error(String(e));
+      }
+    }
+    throw lastErr;
   }
 
   let lastErr: Error = new Error('No signaling broker reachable');
-  for (const idx of order) {
+  for (let idx = 0; idx < BROKERS.length; idx++) {
+    const broker = BROKERS[idx];
     const client = new MqttClient();
     try {
-      await client.connect(BROKERS[idx], undefined, timeoutMs);
+      await client.connect(broker.url, undefined, timeoutMs, broker);
       return { client, brokerIdx: idx };
     } catch (e) {
       client.close();

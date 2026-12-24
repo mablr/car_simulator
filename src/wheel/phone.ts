@@ -197,63 +197,26 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
     elHb.classList.toggle('on', hbHeld);
   };
 
-  // Multi-touch progressive pedals (vertical position inside pedal: bottom ~0.25, top 1.0)
-  const bindPedal = (el: HTMLElement, setVal: (v: number) => void) => {
-    let activePointer: number | null = null;
-    const readLevel = (clientY: number) => {
-      const rect = el.getBoundingClientRect();
-      if (rect.height <= 0) return 1;
-      const rel = (rect.bottom - clientY) / rect.height;
-      // Touching anywhere near bottom already gives crisp 0.25 response; sliding up hits 1.0 cleanly
-      return clamp(0.2 + rel * 0.9, 0.15, 1);
-    };
-
-    el.addEventListener('pointerdown', (e) => {
-      e.preventDefault();
-      activePointer = e.pointerId;
-      try { el.setPointerCapture?.(e.pointerId); } catch { /* synthetic or detached pointer */ }
-      setVal(readLevel(e.clientY));
-      syncVisualsAndSend();
-    });
-    el.addEventListener('pointermove', (e) => {
-      if (e.pointerId !== activePointer) return;
-      e.preventDefault();
-      setVal(readLevel(e.clientY));
-      syncVisualsAndSend();
-    });
-    const end = (e: PointerEvent) => {
-      if (e.pointerId !== activePointer) return;
-      activePointer = null;
-      setVal(0);
-      syncVisualsAndSend();
-    };
-    el.addEventListener('pointerup', end);
-    el.addEventListener('pointercancel', end);
+  // Window-tracked multi-touch pedals & controls (avoids iOS Safari setPointerCapture bugs)
+  const preventTouch = (el: Element) => {
+    el.addEventListener('touchstart', (e) => e.preventDefault(), { passive: false });
+    el.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
   };
+  for (const el of [elGas, elBrake, elHb, elUp, elDown, elSlider]) preventTouch(el);
 
-  bindPedal(elGas, (v) => { gasVal = v; });
-  bindPedal(elBrake, (v) => { brakeVal = v; });
-
-  // Handbrake hold button
+  let gasPointer: number | null = null;
+  let brakePointer: number | null = null;
   let hbPointer: number | null = null;
-  elHb.addEventListener('pointerdown', (e) => {
-    e.preventDefault();
-    hbPointer = e.pointerId;
-    try { elHb.setPointerCapture?.(e.pointerId); } catch { /* synthetic or detached pointer */ }
-    hbHeld = true;
-    syncVisualsAndSend();
-  });
-  const endHb = (e: PointerEvent) => {
-    if (e.pointerId !== hbPointer) return;
-    hbPointer = null;
-    hbHeld = false;
-    syncVisualsAndSend();
-  };
-  elHb.addEventListener('pointerup', endHb);
-  elHb.addEventListener('pointercancel', endHb);
-
-  // Fallback horizontal steering slider (also ideal for desktop 2-tab E2E!)
   let sliderPointer: number | null = null;
+
+  const readPedalLevel = (el: HTMLElement, clientY: number) => {
+    const rect = el.getBoundingClientRect();
+    if (rect.height <= 0) return 1;
+    const rel = (rect.bottom - clientY) / rect.height;
+    // Touching anywhere near bottom already gives crisp 0.25 response; sliding up hits 1.0 cleanly
+    return clamp(0.2 + rel * 0.9, 0.15, 1);
+  };
+
   const updateSlider = (clientX: number) => {
     const rect = elSlider.getBoundingClientRect();
     if (rect.width <= 0) return;
@@ -264,26 +227,69 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
     elSliderKnob.style.transform = `translateX(${(norm * travel).toFixed(1)}px)`;
     syncVisualsAndSend();
   };
+
+  elGas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    gasPointer = e.pointerId;
+    gasVal = readPedalLevel(elGas, e.clientY);
+    syncVisualsAndSend();
+  });
+  elBrake.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    brakePointer = e.pointerId;
+    brakeVal = readPedalLevel(elBrake, e.clientY);
+    syncVisualsAndSend();
+  });
+  elHb.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    hbPointer = e.pointerId;
+    hbHeld = true;
+    syncVisualsAndSend();
+  });
   elSlider.addEventListener('pointerdown', (e) => {
     e.preventDefault();
     sliderPointer = e.pointerId;
-    try { elSlider.setPointerCapture?.(e.pointerId); } catch { /* synthetic or detached pointer */ }
     updateSlider(e.clientX);
   });
-  elSlider.addEventListener('pointermove', (e) => {
-    if (e.pointerId !== sliderPointer) return;
-    e.preventDefault();
-    updateSlider(e.clientX);
+
+  addEventListener('pointermove', (e) => {
+    if (e.pointerId === gasPointer) {
+      gasVal = readPedalLevel(elGas, e.clientY);
+      syncVisualsAndSend();
+    } else if (e.pointerId === brakePointer) {
+      brakeVal = readPedalLevel(elBrake, e.clientY);
+      syncVisualsAndSend();
+    } else if (e.pointerId === sliderPointer) {
+      updateSlider(e.clientX);
+    }
   });
-  const endSlider = (e: PointerEvent) => {
-    if (e.pointerId !== sliderPointer) return;
-    sliderPointer = null;
+
+  const endPointer = (e: PointerEvent) => {
+    let changed = false;
+    if (e.pointerId === gasPointer) { gasPointer = null; gasVal = 0; changed = true; }
+    if (e.pointerId === brakePointer) { brakePointer = null; brakeVal = 0; changed = true; }
+    if (e.pointerId === hbPointer) { hbPointer = null; hbHeld = false; changed = true; }
+    if (e.pointerId === sliderPointer) {
+      sliderPointer = null;
+      sliderSteer = 0;
+      elSliderKnob.style.transform = 'translateX(0px)';
+      changed = true;
+    }
+    if (changed) syncVisualsAndSend();
+  };
+  addEventListener('pointerup', endPointer);
+  addEventListener('pointercancel', endPointer);
+
+  const releaseAll = () => {
+    gasPointer = brakePointer = hbPointer = sliderPointer = null;
+    gasVal = 0;
+    brakeVal = 0;
+    hbHeld = false;
     sliderSteer = 0;
     elSliderKnob.style.transform = 'translateX(0px)';
     syncVisualsAndSend();
   };
-  elSlider.addEventListener('pointerup', endSlider);
-  elSlider.addEventListener('pointercancel', endSlider);
+  addEventListener('blur', releaseAll);
 
   // Action paddles & pills
   elUp.addEventListener('pointerdown', (e) => { e.preventDefault(); controller?.shiftUp(); });
@@ -335,10 +341,24 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
       }
       case 'disconnected':
         elStatus.dataset.state = 'disconnected';
-        elStatus.textContent = s.reason || 'Disconnected';
+        elStatus.textContent = `${s.reason || 'Disconnected'} — tap to retry`;
         break;
     }
   };
+
+  const startLink = () => {
+    controller?.close();
+    controller = new WheelController(room, brokerIdx, {
+      onStatus: renderStatus,
+      onTelemetry: renderTelemetry,
+    });
+    syncVisualsAndSend();
+    void controller.start();
+  };
+
+  elStatus.addEventListener('click', () => {
+    if (elStatus.dataset.state === 'disconnected') startLink();
+  });
 
   // Wake Lock helper
   const requestWakeLock = async () => {
@@ -350,7 +370,8 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
     }
   };
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && controller) void requestWakeLock();
+    if (document.hidden) releaseAll();
+    else if (controller) void requestWakeLock();
   });
 
   // Single-tap start gate: requests iOS motion permission + wake lock + starts link
@@ -398,11 +419,7 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
       if (!gyroSeen) elSliderWrap.hidden = false;
     }, tiltAllowed ? 1500 : 0);
 
-    controller = new WheelController(room, brokerIdx, {
-      onStatus: renderStatus,
-      onTelemetry: renderTelemetry,
-    });
-    void controller.start();
+    startLink();
   });
 
   addEventListener('beforeunload', () => {

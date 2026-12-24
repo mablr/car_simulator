@@ -82,7 +82,6 @@ type SignalMsg =
 const TOPIC_PREFIX = 'csim-wheel-v1';
 const DEADMAN_MS = 450;
 const TELEMETRY_INTERVAL_MS = 1000 / 15;
-const DIRECT_STEADY_MS = 2000;
 const ICE_SERVERS: RTCIceServer[] = [
   { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] },
 ];
@@ -151,7 +150,6 @@ export class WheelHost {
   private remoteDescSet = false;
   private sessionId = '';
   private mode: 'none' | 'relay' | 'direct' = 'none';
-  private directSince = 0;
   private lastPacketAt = 0;
   private lastPollAt = 0;
   private stallGraced = false;
@@ -256,17 +254,11 @@ export class WheelHost {
     if (via === 'direct') {
       if (this.mode !== 'direct') {
         this.mode = 'direct';
-        this.directSince = now;
         this.emitStatus({ state: 'connected', mode: 'direct', rttMs: this.rttMs });
         if (!this.connectedFired) {
           this.connectedFired = true;
           this.cb.onConnect?.('direct');
         }
-      } else if (this.mqtt && this.directSince > 0 && now - this.directSince >= DIRECT_STEADY_MS) {
-        // Direct UDP P2P is steady: close signaling WebSocket cleanly
-        const m = this.mqtt;
-        this.mqtt = null;
-        m.close();
       }
     } else if (this.mode === 'none') {
       this.mode = 'relay';
@@ -391,7 +383,6 @@ export class WheelHost {
       this.lastD = -1;
       this.lastC = -1;
       this.lastR = -1;
-      this.directSince = 0;
       this.closeRtc();
     }
 
@@ -421,16 +412,17 @@ export class WheelHost {
       const dc = pc.createDataChannel('wheel', { ordered: false, maxRetransmits: 0 });
       this.dc = dc;
 
-      dc.onopen = () => {
+      const onOpen = () => {
         if (this.closed || this.sessionId !== sid) return;
         this.mode = 'direct';
-        this.directSince = performance.now();
         this.emitStatus({ state: 'connected', mode: 'direct', rttMs: this.rttMs });
         if (!this.connectedFired) {
           this.connectedFired = true;
           this.cb.onConnect?.('direct');
         }
       };
+      if (dc.readyState === 'open') onOpen();
+      else dc.onopen = onOpen;
 
       dc.onmessage = (ev) => {
         if (typeof ev.data !== 'string') return;
@@ -536,7 +528,6 @@ export class WheelController {
   private helloTimer: ReturnType<typeof setInterval> | null = null;
   private sendTimer: ReturnType<typeof setInterval> | null = null;
   private mode: 'waiting' | 'relay' | 'direct' = 'waiting';
-  private directSince = 0;
   private seq = 0;
   private u = 0;
   private d = 0;
@@ -660,17 +651,21 @@ export class WheelController {
   }
 
   private sendTick(): void {
-    if (this.closed || this.mode === 'waiting') return;
+    if (this.closed) return;
+    if (this.mode === 'waiting' && this.dc && this.dc.readyState === 'open') {
+      this.mode = 'direct';
+      if (this.helloTimer !== null) {
+        clearInterval(this.helloTimer);
+        this.helloTimer = null;
+      }
+      this.emitStatus({ state: 'connected', mode: 'direct', rttMs: this.rttMs });
+    }
+    if (this.mode === 'waiting') return;
     const now = performance.now();
-    const minInterval = this.mode === 'direct' ? 14 : 40; // 60 Hz direct UDP, 25 Hz WSS relay
+    const useDirect = this.dc?.readyState === 'open';
+    const minInterval = useDirect ? 14 : 40; // 60 Hz direct UDP, 25 Hz WSS relay
     if (now - this.lastSentAt < minInterval) return;
     this.sendPacket(now);
-
-    if (this.mode === 'direct' && this.mqtt && this.directSince > 0 && now - this.directSince >= DIRECT_STEADY_MS) {
-      const m = this.mqtt;
-      this.mqtt = null;
-      m.close();
-    }
   }
 
   private sendNow(): void {
@@ -783,10 +778,9 @@ export class WheelController {
       pc.ondatachannel = (ev) => {
         const dc = ev.channel;
         this.dc = dc;
-        dc.onopen = () => {
+        const onOpen = () => {
           if (this.closed) return;
           this.mode = 'direct';
-          this.directSince = performance.now();
           if (this.helloTimer !== null) {
             clearInterval(this.helloTimer);
             this.helloTimer = null;
@@ -794,6 +788,8 @@ export class WheelController {
           this.emitStatus({ state: 'connected', mode: 'direct', rttMs: this.rttMs });
           this.sendNow();
         };
+        if (dc.readyState === 'open') onOpen();
+        else dc.onopen = onOpen;
         dc.onmessage = (mev) => {
           if (typeof mev.data !== 'string') return;
           const m = safeParse(mev.data);
