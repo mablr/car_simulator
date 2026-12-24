@@ -116,6 +116,17 @@ kbd { display: inline-block; min-width: 20px; padding: 1px 5px; border-radius: 4
 .solid kbd { background: rgb(0 0 0 / 0.12); color: inherit; }
 .solid:disabled { background: var(--line); color: var(--ink-2); cursor: default; }
 
+#phone-wheel { display: grid; gap: 8px; }
+#phone-wheel-box { display: grid; gap: 8px; justify-items: center; padding: 10px; border-radius: 10px; background: rgb(0 0 0 / 0.28); border: 1px solid var(--line); }
+#phone-wheel-qr { width: 144px; height: 144px; padding: 6px; border-radius: 10px; background: #ffffff; box-shadow: 0 4px 14px rgb(0 0 0 / 0.35); }
+#phone-wheel-qr svg { display: block; width: 100%; height: 100%; }
+#phone-wheel-status { margin: 0; font-size: 12px; color: var(--ink-2); text-align: center; }
+#phone-wheel-status[data-state="direct"] { color: var(--good); font-weight: 600; }
+#phone-wheel-status[data-state="relay"] { color: var(--series); font-weight: 600; }
+#phone-wheel-status[data-state="error"] { color: var(--bad); }
+.phone-wheel-actions { display: flex; gap: 6px; width: 100%; }
+.phone-wheel-actions button { flex: 1; padding: 6px 8px; font-size: 12px; }
+
 #maps { width: 270px; }
 #maps p { margin: 0 0 10px; font-size: 12px; color: var(--ink-2); }
 #maps-add { margin-bottom: 8px; }

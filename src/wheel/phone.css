@@ -1,0 +1,512 @@
+/* Dedicated zero-Three.js iPhone landscape steering wheel cockpit */
+
+body.phone-wheel {
+  margin: 0;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  background: radial-gradient(120% 90% at 50% 25%, #1d2530 0%, #10141a 55%, #090c10 100%);
+  color: #f4f5f6;
+  font: 14px/1.3 "Helvetica Neue", -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif;
+  font-variant-numeric: tabular-nums;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
+}
+
+body.phone-wheel #view,
+body.phone-wheel #hud,
+body.phone-wheel #loading {
+  display: none !important;
+}
+
+#pw-root {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  padding:
+    max(10px, env(safe-area-inset-top))
+    max(12px, env(safe-area-inset-right))
+    max(10px, env(safe-area-inset-bottom))
+    max(12px, env(safe-area-inset-left));
+  gap: 8px;
+}
+
+/* --- Pre-connect single-tap gate (iOS DeviceOrientation permission + Wake Lock) */
+#pw-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: radial-gradient(120% 90% at 50% 45%, #202b3b 0%, #0e131a 60%, #080a0e 100%);
+}
+
+.pw-card {
+  width: min(400px, 100%);
+  padding: 24px 22px;
+  border-radius: 18px;
+  background: rgb(22 27 34 / 0.9);
+  border: 1px solid rgb(255 255 255 / 0.14);
+  box-shadow: 0 20px 50px rgb(0 0 0 / 0.55);
+  text-align: center;
+  display: grid;
+  gap: 12px;
+  justify-items: center;
+}
+
+.pw-card svg {
+  width: 64px;
+  height: 64px;
+}
+
+.pw-card h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.pw-card p {
+  margin: 0;
+  font-size: 13px;
+  color: #b4bcc6;
+  line-height: 1.45;
+  max-width: 310px;
+}
+
+#pw-start {
+  width: 100%;
+  margin-top: 6px;
+  padding: 15px 18px;
+  border-radius: 12px;
+  background: #ff6a3d;
+  color: #fff;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  box-shadow: 0 8px 22px rgb(255 106 61 / 0.35);
+}
+
+#pw-start:active {
+  transform: scale(0.98);
+  background: #f05a2d;
+}
+
+/* --- RPM shift-light LED strip */
+#pw-leds {
+  display: grid;
+  grid-template-columns: repeat(12, 1fr);
+  gap: 5px;
+  height: 10px;
+  width: min(520px, 100%);
+  margin: 0 auto;
+  flex-shrink: 0;
+}
+
+#pw-leds i {
+  display: block;
+  border-radius: 5px;
+  background: rgb(255 255 255 / 0.1);
+  transition: background 0.06s, box-shadow 0.06s;
+}
+
+#pw-leds i.on.g { background: #35d07f; box-shadow: 0 0 8px rgb(53 208 127 / 0.7); }
+#pw-leds i.on.y { background: #f5b935; box-shadow: 0 0 8px rgb(245 185 53 / 0.75); }
+#pw-leds i.on.r { background: #ff4747; box-shadow: 0 0 10px rgb(255 71 71 / 0.85); }
+#pw-leds.flash i.on { background: #ff3b3b; box-shadow: 0 0 14px #ff3b3b; }
+
+/* --- Main 3-column cockpit */
+#pw-cockpit {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(112px, 24%) 1fr minmax(112px, 24%);
+  gap: 10px;
+  align-items: stretch;
+}
+
+.pw-side {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+
+.pw-top-row {
+  display: flex;
+  gap: 8px;
+  height: 46px;
+  flex-shrink: 0;
+}
+
+.pw-btn {
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  background: rgb(255 255 255 / 0.09);
+  border: 1px solid rgb(255 255 255 / 0.16);
+  color: #f4f5f6;
+  font-weight: 700;
+  touch-action: none;
+}
+
+.pw-btn:active,
+.pw-btn.on {
+  background: rgb(255 255 255 / 0.28);
+  border-color: rgb(255 255 255 / 0.5);
+}
+
+.pw-paddle {
+  flex: 1;
+  font-size: 24px;
+  line-height: 1;
+}
+
+#pw-hb {
+  flex: 1.15;
+  font-size: 13px;
+  letter-spacing: 0.05em;
+  color: #f5c352;
+  border-color: rgb(245 195 82 / 0.35);
+}
+
+#pw-hb.on {
+  background: rgb(245 185 53 / 0.42);
+  color: #fff;
+  border-color: #f5b935;
+}
+
+/* --- Progressive pedals */
+.pw-pedal {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  border-radius: 16px;
+  background: rgb(16 20 26 / 0.85);
+  border: 1.5px solid rgb(255 255 255 / 0.18);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: center;
+  padding: 12px 8px;
+  touch-action: none;
+}
+
+.pw-pedal .pw-fill {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: calc(var(--lvl, 0) * 100%);
+  pointer-events: none;
+  transition: opacity 0.08s;
+}
+
+#pw-gas .pw-fill {
+  background: linear-gradient(180deg, rgb(57 185 118 / 0.85) 0%, rgb(35 128 214 / 0.55) 100%);
+}
+
+#pw-brake .pw-fill {
+  background: linear-gradient(180deg, rgb(239 75 72 / 0.9) 0%, rgb(170 35 35 / 0.55) 100%);
+}
+
+.pw-pedal .pw-treads {
+  position: relative;
+  z-index: 1;
+  width: 68%;
+  display: grid;
+  gap: 8px;
+  opacity: 0.32;
+  pointer-events: none;
+}
+
+.pw-pedal .pw-treads i {
+  display: block;
+  height: 4px;
+  border-radius: 2px;
+  background: #fff;
+}
+
+.pw-pedal .pw-label {
+  position: relative;
+  z-index: 1;
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  text-shadow: 0 1px 4px rgb(0 0 0 / 0.7);
+  pointer-events: none;
+}
+
+.pw-pedal .pw-pct {
+  position: relative;
+  z-index: 1;
+  font-size: 11px;
+  color: rgb(255 255 255 / 0.72);
+  pointer-events: none;
+}
+
+#pw-gas.on { border-color: #35d07f; }
+#pw-brake.on { border-color: #ef5350; }
+
+/* --- Center console */
+#pw-center {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 0;
+  gap: 6px;
+  padding: 2px 4px;
+}
+
+.pw-header {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+#pw-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.08);
+  border: 1px solid rgb(255 255 255 / 0.12);
+  color: #cfd6df;
+  font-weight: 600;
+  font-size: 11.5px;
+}
+
+#pw-status::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f0b429;
+}
+
+#pw-status[data-state="direct"]::before { background: #35d07f; box-shadow: 0 0 6px #35d07f; }
+#pw-status[data-state="relay"]::before { background: #3996ff; box-shadow: 0 0 6px #3996ff; }
+#pw-status[data-state="disconnected"]::before { background: #ef5350; }
+
+#pw-car {
+  color: #9ba5b3;
+  font-weight: 600;
+  font-size: 11.5px;
+}
+
+.pw-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: grid;
+  place-items: center;
+}
+
+#pw-wheel-svg {
+  height: min(176px, 100%);
+  max-width: 100%;
+  aspect-ratio: 1;
+  will-change: transform;
+  filter: drop-shadow(0 8px 18px rgb(0 0 0 / 0.55));
+}
+
+.pw-readout {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  text-shadow: 0 2px 8px rgb(0 0 0 / 0.85);
+}
+
+.pw-gear-row {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+}
+
+#pw-gear {
+  font-size: 34px;
+  font-weight: 800;
+  line-height: 1;
+  color: #ff6a3d;
+}
+
+#pw-mode {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #a9b2be;
+  text-transform: uppercase;
+}
+
+.pw-speed-row {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+#pw-speed {
+  font-size: 28px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.02em;
+}
+
+.pw-speed-row small {
+  font-size: 11px;
+  color: #9ba5b3;
+}
+
+/* Steering bar gauge */
+#pw-bar {
+  position: relative;
+  width: min(220px, 90%);
+  height: 6px;
+  border-radius: 3px;
+  background: rgb(255 255 255 / 0.14);
+  flex-shrink: 0;
+}
+
+#pw-bar::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  margin-left: -1px;
+  background: rgb(255 255 255 / 0.35);
+}
+
+#pw-bar i {
+  position: absolute;
+  left: 50%;
+  top: -3px;
+  width: 14px;
+  height: 12px;
+  margin-left: -7px;
+  border-radius: 4px;
+  background: #f5c352;
+  box-shadow: 0 0 8px rgb(245 195 82 / 0.65);
+  will-change: transform;
+}
+
+/* Fallback horizontal touch steering slider (shown automatically when no gyroscope) */
+#pw-slider-wrap {
+  width: min(280px, 96%);
+  display: grid;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+#pw-slider-wrap[hidden] {
+  display: none !important;
+}
+
+#pw-slider-label {
+  text-align: center;
+  font-size: 10.5px;
+  color: #9ba5b3;
+}
+
+#pw-slider {
+  position: relative;
+  height: 36px;
+  border-radius: 18px;
+  background: rgb(255 255 255 / 0.1);
+  border: 1px solid rgb(255 255 255 / 0.22);
+  touch-action: none;
+}
+
+#pw-slider i {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 44px;
+  height: 28px;
+  margin: -14px -22px;
+  border-radius: 14px;
+  background: #f4f5f6;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.45);
+  pointer-events: none;
+}
+
+/* Bottom pills */
+.pw-pills {
+  display: flex;
+  gap: 6px;
+  flex-wrap: nowrap;
+  justify-content: center;
+  width: 100%;
+  flex-shrink: 0;
+}
+
+.pw-pill {
+  flex: 1;
+  max-width: 82px;
+  padding: 7px 6px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.09);
+  border: 1px solid rgb(255 255 255 / 0.15);
+  color: #e6ebf1;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.pw-pill:active {
+  background: rgb(255 255 255 / 0.25);
+}
+
+#pw-portrait-tip {
+  display: none;
+  text-align: center;
+  font-size: 11.5px;
+  color: #f5c352;
+  background: rgb(245 185 53 / 0.14);
+  border: 1px solid rgb(245 185 53 / 0.3);
+  border-radius: 8px;
+  padding: 4px 10px;
+}
+
+@media (orientation: portrait) {
+  #pw-portrait-tip {
+    display: block;
+  }
+  #pw-cockpit {
+    grid-template-columns: 1fr 1fr;
+    grid-template-rows: auto 1fr;
+  }
+  #pw-center {
+    grid-column: 1 / -1;
+    grid-row: 1;
+  }
+  #pw-left {
+    grid-column: 1;
+    grid-row: 2;
+  }
+  #pw-right {
+    grid-column: 2;
+    grid-row: 2;
+  }
+  #pw-wheel-svg {
+    height: 140px;
+  }
+}

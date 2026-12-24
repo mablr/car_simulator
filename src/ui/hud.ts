@@ -11,6 +11,7 @@ import { HINTS, STEERING, type Steering, type Touch } from './touch';
 import { CARS, type CarId } from '../physics/carSpec';
 import type { Vehicle } from '../physics/vehicle';
 import { clamp, G, RPM } from '../physics/util';
+import type { WheelHostStatus } from '../wheel/link';
 
 export const NAMES = ['Front left', 'Front right', 'Rear left', 'Rear right'];
 
@@ -52,6 +53,8 @@ export interface HudSetup {
   onRepair(): void;
   onRestart(): void;
   onGo(to: Pose): void;
+  onPhoneWheel?: () => void;
+  onPhoneWheelStop?: () => void;
 }
 
 const PANES = ['telemetry', 'damage', 'maps', 'menu'] as const;
@@ -138,6 +141,12 @@ export class Hud {
   private readonly elImpact: HTMLElement;
   private readonly elRepair: HTMLButtonElement;
   private readonly elMenuRepair: HTMLButtonElement;
+  private readonly elPhoneBtn: HTMLButtonElement;
+  private readonly elPhoneBox: HTMLElement;
+  private readonly elPhoneQr: HTMLElement;
+  private readonly elPhoneStatus: HTMLElement;
+  private readonly elPhoneCopy: HTMLButtonElement;
+  private phoneWheelUrl = '';
   private readonly elDamageTab: HTMLElement;
   private readonly elSteeringHint: HTMLElement;
   private readonly elGx: HTMLElement;
@@ -295,6 +304,18 @@ export class Hud {
             <dt>Maps</dt><dd>${key('KeyL')}</dd>
             <dt>Menu</dt><dd>${key('KeyH')} or <kbd>Esc</kbd></dd>
           </dl>
+          <h2 class="for-keys">Phone wheel</h2>
+          <div class="for-keys" id="phone-wheel">
+            <button type="button" id="phone-wheel-btn" class="soft">Use iPhone as wheel</button>
+            <div id="phone-wheel-box" hidden>
+              <div id="phone-wheel-qr" hidden></div>
+              <p id="phone-wheel-status"></p>
+              <div class="phone-wheel-actions">
+                <button type="button" id="phone-wheel-copy" class="soft" hidden>Copy link</button>
+                <button type="button" id="phone-wheel-stop" class="soft">Disconnect</button>
+              </div>
+            </div>
+          </div>
           <div class="actions">
             <button type="button" id="restart" class="solid">Back to start ${key('KeyR')}</button>
             <button type="button" id="menu-repair" class="solid">Repair car ${key('KeyP')}</button>
@@ -341,6 +362,11 @@ export class Hud {
     this.elImpact = this.el<HTMLElement>('impact');
     this.elRepair = this.el<HTMLButtonElement>('repair');
     this.elMenuRepair = this.el<HTMLButtonElement>('menu-repair');
+    this.elPhoneBtn = this.el<HTMLButtonElement>('phone-wheel-btn');
+    this.elPhoneBox = this.el<HTMLElement>('phone-wheel-box');
+    this.elPhoneQr = this.el<HTMLElement>('phone-wheel-qr');
+    this.elPhoneStatus = this.el<HTMLElement>('phone-wheel-status');
+    this.elPhoneCopy = this.el<HTMLButtonElement>('phone-wheel-copy');
     this.elDamageTab = this.root.querySelector<HTMLElement>('[data-pane="damage"]')!;
     this.elSteeringHint = this.el<HTMLElement>('steering-hint');
     this.elGx = this.el<HTMLElement>('gx');
@@ -387,6 +413,17 @@ export class Hud {
     click('repair', setup.onRepair);
     click('menu-repair', setup.onRepair);
     click('restart', setup.onRestart);
+    click('phone-wheel-btn', () => setup.onPhoneWheel?.());
+    click('phone-wheel-stop', () => setup.onPhoneWheelStop?.());
+    click('phone-wheel-copy', async () => {
+      if (!this.phoneWheelUrl) return;
+      try {
+        await navigator.clipboard.writeText(this.phoneWheelUrl);
+        this.toast('Wheel link copied', 2.2);
+      } catch {
+        this.toast('Could not copy link', 3);
+      }
+    });
     click('recentre', () => rig.recentre());
     click('camera', () => this.nextCamera());
     click('maps-add', async () => this.load(await pickFile()));
@@ -600,6 +637,59 @@ export class Hud {
     if (this.pane === 'maps') void this.listMaps();
     if (this.pane) this.minimap.large = false;
     this.show();
+  }
+
+  /** Close the menu pane if it is currently open (e.g. when a phone wheel connects). */
+  closeMenu() {
+    if (this.pane === 'menu') {
+      this.pane = null;
+      this.show();
+    }
+  }
+
+  /** Update the iPhone steering wheel pairing panel inside the Menu pane. */
+  setPhoneWheelStatus(status: WheelHostStatus, qrSvgHtml?: string) {
+    if (status.state === 'closed') {
+      this.phoneWheelUrl = '';
+      this.elPhoneBox.hidden = true;
+      this.elPhoneQr.hidden = true;
+      this.elPhoneQr.innerHTML = '';
+      this.elPhoneCopy.hidden = true;
+      this.elPhoneBtn.hidden = false;
+      this.elPhoneBtn.textContent = 'Use iPhone as wheel';
+      return;
+    }
+
+    this.elPhoneBtn.hidden = status.state !== 'error';
+    if (status.state === 'error') {
+      this.elPhoneBtn.textContent = 'Retry iPhone wheel';
+    }
+    this.elPhoneBox.hidden = false;
+
+    if (status.state === 'connecting') {
+      this.elPhoneQr.hidden = true;
+      this.elPhoneCopy.hidden = true;
+      this.elPhoneStatus.textContent = 'Connecting…';
+      this.elPhoneStatus.dataset.state = 'waiting';
+    } else if (status.state === 'waiting') {
+      this.phoneWheelUrl = status.url;
+      if (qrSvgHtml) this.elPhoneQr.innerHTML = qrSvgHtml;
+      this.elPhoneQr.hidden = false;
+      this.elPhoneCopy.hidden = false;
+      this.elPhoneStatus.textContent = 'Scan with iPhone Camera to steer';
+      this.elPhoneStatus.dataset.state = 'waiting';
+    } else if (status.state === 'connected') {
+      this.elPhoneQr.hidden = true;
+      this.elPhoneCopy.hidden = true;
+      const mode = status.mode === 'direct' ? 'Direct P2P' : 'Relay';
+      this.elPhoneStatus.textContent = `Connected (${mode})`;
+      this.elPhoneStatus.dataset.state = status.mode;
+    } else if (status.state === 'error') {
+      this.elPhoneQr.hidden = true;
+      this.elPhoneCopy.hidden = true;
+      this.elPhoneStatus.textContent = status.message;
+      this.elPhoneStatus.dataset.state = 'error';
+    }
   }
 
   /** Esc: close whatever is open, or open the menu */

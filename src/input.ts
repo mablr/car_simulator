@@ -6,10 +6,20 @@ import type { Touch } from './ui/touch';
 
 const approach = (v: number, target: number, step: number) => v + clamp(target - v, -step, step);
 
-/** Turns keyboard, gamepad or touch into pedals, steering and gear requests. */
+/** Optional live input stream from a paired phone steering wheel. */
+export interface RemoteWheel {
+  readonly steer: number;
+  readonly gas: number;
+  readonly brake: number;
+  readonly handbrake: number;
+  readonly active: boolean;
+}
+
+/** Turns keyboard, gamepad, remote phone wheel or touch into pedals, steering and gear requests. */
 export class Driver {
   readonly controls: Controls = { throttle: 0, brake: 0, steer: 0, handbrake: 0 };
   automatic = true;
+  remote?: RemoteWheel;
   private readonly keys = new Set<string>();
   private readonly auto = new AutoShifter();
   private padShiftUp = false;
@@ -87,6 +97,19 @@ export class Driver {
       analog = finger.analog;
     }
 
+    let remoteSteer = false;
+    const remote = this.remote;
+    if (remote?.active) {
+      gas = Math.max(gas, remote.gas);
+      brake = Math.max(brake, remote.brake);
+      handbrake = Math.max(handbrake, remote.handbrake);
+      if (!keySteer && !steer) {
+        steer = remote.steer;
+        analog = true;
+        remoteSteer = true;
+      }
+    }
+
     // In automatic, holding brake at a standstill selects reverse and swaps the pedals.
     if (this.automatic) {
       const d = car.drivetrain;
@@ -107,7 +130,7 @@ export class Driver {
     c.throttle = approach(c.throttle, gas, (gas > c.throttle ? 4 : 8) * dt);
     c.brake = approach(c.brake, brake, (brake > c.brake ? 5 : 10) * dt);
     c.handbrake = approach(c.handbrake, handbrake, 10 * dt);
-    this.steer(steer, analog, dt);
+    this.steer(steer, analog, remoteSteer, dt);
     if (this.automatic) this.auto.update(car, c.throttle, c.brake, dt);
   }
 
@@ -116,7 +139,7 @@ export class Driver {
    * angle that reaches peak front grip, and lean into the slide the way a caster-driven
    * steering wheel does on its own.
    */
-  private steer(input: number, analog: boolean, dt: number) {
+  private steer(input: number, analog: boolean, remoteSteer: boolean, dt: number) {
     const { car, controls } = this;
     const { front, rear, steering } = car.spec;
     const local = this.localVel.copy(car.velocity).applyQuaternion(this.invQuat.copy(car.orientation).invert());
@@ -136,16 +159,18 @@ export class Driver {
     const counterGain = awdDirt ? 0.92 : onDirt ? 0.75 + 0.12 : 0.75;
     const target = clamp((input * limit + slide * counterGain) / steering.maxAngle, -1, 1);
     const returning = Math.abs(target) < Math.abs(controls.steer) || target * controls.steer < 0;
-    const baseRate = awdDirt
-      ? (analog ? 5.2 : returning ? 4.0 : 2.35)
-      : onDirt
-        ? (analog ? 5 : returning ? 3.6 : 1.85)
-        : analog
-          ? 5
-          : returning
-            ? 3.2
-            : 2;
-    const rate = baseRate / (1 + v * 0.018);
+    const baseRate = remoteSteer
+      ? 9.0
+      : awdDirt
+        ? (analog ? 5.2 : returning ? 4.0 : 2.35)
+        : onDirt
+          ? (analog ? 5 : returning ? 3.6 : 1.85)
+          : analog
+            ? 5
+            : returning
+              ? 3.2
+              : 2;
+    const rate = baseRate / (1 + v * (remoteSteer ? 0.008 : 0.018));
     controls.steer = approach(controls.steer, target, rate * dt);
   }
 }
