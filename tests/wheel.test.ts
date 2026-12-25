@@ -9,7 +9,13 @@ import {
   encodeVarInt,
   parsePackets,
 } from '../src/wheel/mqtt';
-import { shapeWheelSteer } from '../src/wheel/phone';
+import {
+  effectiveScreenAngle,
+  pedalLevelFromPoint,
+  shapeWheelSteer,
+  sliderNormFromPoint,
+} from '../src/wheel/phone';
+import { wheelAngle } from '../src/ui/touch';
 import { qrMatrix, qrSvg } from '../src/wheel/qr';
 
 describe('QR code generator (ISO/IEC 18004 Level L)', () => {
@@ -147,6 +153,43 @@ describe('Steering curve & WheelHost protocol', () => {
     // Custom center offset
     expect(shapeWheelSteer(10, 10, 45)).toBe(0);
     expect(shapeWheelSteer(-35, 10, 45)).toBeCloseTo(1, 5);
+  });
+
+  it('aligns gravity steering angle and touch coordinates when portrait-locked phone is CSS-rotated horizontal', () => {
+    // Portrait-locked iOS reports nativeAngle=0, while CSS rotation holds the cockpit horizontal (+90 or -90)
+    expect(effectiveScreenAngle(0, 90)).toBe(90);
+    expect(effectiveScreenAngle(0, -90)).toBe(-90);
+    expect(effectiveScreenAngle(90, 0)).toBe(90);
+
+    // Turning physical landscape-left phone (cssRot=+90) clockwise 30° -> positive raw angle -> steer RIGHT (< 0)
+    const cwRight = wheelAngle(30, -70, effectiveScreenAngle(0, 90));
+    expect(cwRight).toBeCloseTo(30, 1);
+    expect(shapeWheelSteer(cwRight, 0, 45)).toBeLessThan(-0.5);
+
+    // Turning counter-clockwise 30° -> negative raw angle -> steer LEFT (> 0)
+    const ccwLeft = wheelAngle(-30, -70, effectiveScreenAngle(0, 90));
+    expect(ccwLeft).toBeCloseTo(-30, 1);
+    expect(shapeWheelSteer(ccwLeft, 0, 45)).toBeGreaterThan(0.5);
+
+    // Flipped 180° (cssRot=-90, camera on right): turning clockwise 30° still steers RIGHT (< 0)
+    const flippedCwRight = wheelAngle(-30, 70, effectiveScreenAngle(0, -90));
+    expect(flippedCwRight).toBeCloseTo(30, 1);
+    expect(shapeWheelSteer(flippedCwRight, 0, 45)).toBeLessThan(-0.5);
+
+    // Pedal hit-testing across native landscape (0), portrait-locked (+90), and flipped (-90)
+    const box = { left: 100, right: 300, top: 50, bottom: 250, width: 200, height: 200 };
+    expect(pedalLevelFromPoint(box, 200, 60, 0)).toBeCloseTo(1, 3); // top of vertical pedal
+    expect(pedalLevelFromPoint(box, 200, 240, 0)).toBeLessThan(0.3); // bottom of vertical pedal
+    expect(pedalLevelFromPoint(box, 290, 150, 90)).toBeCloseTo(1, 3); // visual top = portrait right (+X)
+    expect(pedalLevelFromPoint(box, 110, 150, 90)).toBeLessThan(0.3); // visual bottom = portrait left (-X)
+    expect(pedalLevelFromPoint(box, 110, 150, -90)).toBeCloseTo(1, 3); // flipped visual top = portrait left (-X)
+
+    // Slider hit-testing across 0, +90, and -90
+    expect(sliderNormFromPoint(box, 100, 150, 0)).toBe(-1);
+    expect(sliderNormFromPoint(box, 300, 150, 0)).toBe(1);
+    expect(sliderNormFromPoint(box, 200, 50, 90)).toBe(-1); // visual left = portrait top (-Y)
+    expect(sliderNormFromPoint(box, 200, 250, 90)).toBe(1); // visual right = portrait bottom (+Y)
+    expect(sliderNormFromPoint(box, 200, 250, -90)).toBe(-1); // flipped visual left = portrait bottom (+Y)
   });
 
   it('builds compact wheel pairing URLs stripping map/car query params', () => {

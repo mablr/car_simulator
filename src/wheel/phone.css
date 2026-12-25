@@ -36,9 +36,34 @@ body.phone-wheel #loading {
   gap: 8px;
 }
 
+/* Portrait-locked phones (e.g. iOS Portrait Orientation Lock ON):
+   rotate the entire cockpit 90° so it is ALWAYS horizontal landscape */
+body.phone-wheel.force-landscape #pw-root {
+  inset: auto;
+  top: 50%;
+  left: 50%;
+  width: 100dvh;
+  height: 100dvw;
+  transform: translate(-50%, -50%) rotate(90deg);
+  padding:
+    max(10px, env(safe-area-inset-right))
+    max(12px, env(safe-area-inset-bottom))
+    max(10px, env(safe-area-inset-left))
+    max(12px, env(safe-area-inset-top));
+}
+
+body.phone-wheel.force-landscape.flip-landscape #pw-root {
+  transform: translate(-50%, -50%) rotate(-90deg);
+  padding:
+    max(10px, env(safe-area-inset-left))
+    max(12px, env(safe-area-inset-top))
+    max(10px, env(safe-area-inset-right))
+    max(12px, env(safe-area-inset-bottom));
+}
+
 /* --- Pre-connect single-tap gate (iOS DeviceOrientation permission + Wake Lock) */
 #pw-gate {
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: 20;
   display: grid;
@@ -307,6 +332,28 @@ body.phone-wheel #loading {
   font-size: 11.5px;
 }
 
+.pw-flip {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 24px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.1);
+  border: 1px solid rgb(255 255 255 / 0.16);
+  color: #e6ebf1;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.pw-flip:active {
+  background: rgb(255 255 255 / 0.25);
+}
+
+body.phone-wheel.force-landscape .pw-flip {
+  display: inline-flex;
+}
+
 .pw-stage {
   position: relative;
   flex: 1;
@@ -474,40 +521,4 @@ body.phone-wheel #loading {
 
 .pw-pill:active {
   background: rgb(255 255 255 / 0.25);
-}
-
-#pw-portrait-tip {
-  display: none;
-  text-align: center;
-  font-size: 11.5px;
-  color: #f5c352;
-  background: rgb(245 185 53 / 0.14);
-  border: 1px solid rgb(245 185 53 / 0.3);
-  border-radius: 8px;
-  padding: 4px 10px;
-}
-
-@media (orientation: portrait) {
-  #pw-portrait-tip {
-    display: block;
-  }
-  #pw-cockpit {
-    grid-template-columns: 1fr 1fr;
-    grid-template-rows: auto 1fr;
-  }
-  #pw-center {
-    grid-column: 1 / -1;
-    grid-row: 1;
-  }
-  #pw-left {
-    grid-column: 1;
-    grid-row: 2;
-  }
-  #pw-right {
-    grid-column: 2;
-    grid-row: 2;
-  }
-  #pw-wheel-svg {
-    height: 140px;
-  }
 }
