@@ -74,6 +74,7 @@ type SignalMsg =
   | { t: 'offer'; sid: string; sdp: string }
   | { t: 'answer'; sid: string; sdp: string }
   | { t: 'ice'; sid: string; cand: RTCIceCandidateInit }
+  | { t: 'ices'; sid: string; cands: RTCIceCandidateInit[] }
   | { t: 'bye'; sid: string }
   | { t: 'e'; p: number }
   | ControlMsg
@@ -82,9 +83,33 @@ type SignalMsg =
 const TOPIC_PREFIX = 'csim-wheel-v1';
 const DEADMAN_MS = 450;
 const TELEMETRY_INTERVAL_MS = 1000 / 15;
+const ICE_GATHER_WAIT_MS = 450;
+const ICE_BATCH_MS = 60;
+const RTC_RETRY_MS = 4000;
+const RTC_MAX_ATTEMPTS = 3;
 const ICE_SERVERS: RTCIceServer[] = [
-  { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] },
+  { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302', 'stun:stun2.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] },
 ];
+
+/** Wait briefly for host/mDNS/STUN ICE candidates to be embedded directly in the SDP. */
+function waitForIceGathering(pc: RTCPeerConnection, maxMs = ICE_GATHER_WAIT_MS): Promise<void> {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      pc.removeEventListener('icegatheringstatechange', onState);
+      resolve();
+    };
+    const onState = () => {
+      if (pc.iceGatheringState === 'complete') finish();
+    };
+    const timer = setTimeout(finish, maxMs);
+    pc.addEventListener('icegatheringstatechange', onState);
+  });
+}
 
 export function randomRoomCode(length = 8): string {
   const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789';
@@ -147,6 +172,10 @@ export class WheelHost {
   private pc: RTCPeerConnection | null = null;
   private dc: RTCDataChannel | null = null;
   private pendingIce: RTCIceCandidateInit[] = [];
+  private outIce: RTCIceCandidateInit[] = [];
+  private outIceTimer: ReturnType<typeof setTimeout> | null = null;
+  private rtcRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private rtcAttempts = 0;
   private remoteDescSet = false;
   private sessionId = '';
   private mode: 'none' | 'relay' | 'direct' = 'none';
@@ -303,6 +332,7 @@ export class WheelHost {
     const raw = JSON.stringify(msg);
 
     if (this.dc && this.dc.readyState === 'open') {
+      if (this.dc.bufferedAmount > 1024) return;
       try {
         this.dc.send(raw);
         return;
@@ -310,7 +340,9 @@ export class WheelHost {
         /* fall through to relay */
       }
     }
-    this.mqtt?.publish(phoneTopic(this.room), raw);
+    if (this.mqtt && this.mqtt.bufferedAmount <= 1024) {
+      this.mqtt.publish(phoneTopic(this.room), raw);
+    }
   }
 
   close(): void {
@@ -353,11 +385,12 @@ export class WheelHost {
         break;
       case 'ice':
         if (msg.sid === this.sessionId && this.pc) {
-          if (this.remoteDescSet) {
-            void this.pc.addIceCandidate(msg.cand).catch(() => {});
-          } else {
-            this.pendingIce.push(msg.cand);
-          }
+          this.addRemoteIce([msg.cand]);
+        }
+        break;
+      case 'ices':
+        if (msg.sid === this.sessionId && this.pc && Array.isArray(msg.cands)) {
+          this.addRemoteIce(msg.cands);
         }
         break;
       case 'bye':
@@ -383,6 +416,7 @@ export class WheelHost {
       this.lastD = -1;
       this.lastC = -1;
       this.lastR = -1;
+      this.rtcAttempts = 0;
       this.closeRtc();
     }
 
@@ -402,18 +436,48 @@ export class WheelHost {
     }
   }
 
+  private addRemoteIce(cands: RTCIceCandidateInit[]): void {
+    if (!this.pc) return;
+    if (this.remoteDescSet) {
+      for (const cand of cands) void this.pc.addIceCandidate(cand).catch(() => {});
+    } else {
+      this.pendingIce.push(...cands);
+    }
+  }
+
+  private queueOutIce(sid: string, cand: RTCIceCandidateInit): void {
+    this.outIce.push(cand);
+    if (this.outIceTimer !== null) return;
+    this.outIceTimer = setTimeout(() => {
+      this.outIceTimer = null;
+      if (this.closed || this.sessionId !== sid || this.outIce.length === 0) {
+        this.outIce.length = 0;
+        return;
+      }
+      const cands = this.outIce.splice(0);
+      this.mqtt?.publish(phoneTopic(this.room), JSON.stringify({ t: 'ices', sid, cands }));
+    }, ICE_BATCH_MS);
+  }
+
   private async startOffer(sid: string): Promise<void> {
+    this.closeRtc();
+    this.rtcAttempts++;
     try {
-      const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+      const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS, bundlePolicy: 'max-bundle' });
       this.pc = pc;
       this.remoteDescSet = false;
       this.pendingIce = [];
+      let offerSent = false;
 
       const dc = pc.createDataChannel('wheel', { ordered: false, maxRetransmits: 0 });
       this.dc = dc;
 
       const onOpen = () => {
         if (this.closed || this.sessionId !== sid) return;
+        if (this.rtcRetryTimer !== null) {
+          clearTimeout(this.rtcRetryTimer);
+          this.rtcRetryTimer = null;
+        }
         this.mode = 'direct';
         this.emitStatus({ state: 'connected', mode: 'direct', rttMs: this.rttMs });
         if (!this.connectedFired) {
@@ -444,21 +508,30 @@ export class WheelHost {
       };
 
       pc.onicecandidate = (ev) => {
-        if (ev.candidate && !this.closed && this.sessionId === sid) {
-          this.mqtt?.publish(
-            phoneTopic(this.room),
-            JSON.stringify({ t: 'ice', sid, cand: ev.candidate.toJSON() }),
-          );
+        if (ev.candidate && offerSent && !this.closed && this.sessionId === sid) {
+          this.queueOutIce(sid, ev.candidate.toJSON());
         }
       };
 
       const offer = await pc.createOffer();
-      if (this.closed || this.sessionId !== sid) return;
+      if (this.closed || this.sessionId !== sid || this.pc !== pc) return;
       await pc.setLocalDescription(offer);
+      await waitForIceGathering(pc, ICE_GATHER_WAIT_MS);
+      if (this.closed || this.sessionId !== sid || this.pc !== pc) return;
+      offerSent = true;
       this.mqtt?.publish(
         phoneTopic(this.room),
-        JSON.stringify({ t: 'offer', sid, sdp: offer.sdp ?? '' }),
+        JSON.stringify({ t: 'offer', sid, sdp: pc.localDescription?.sdp ?? offer.sdp ?? '' }),
       );
+
+      if (this.rtcAttempts < RTC_MAX_ATTEMPTS) {
+        this.rtcRetryTimer = setTimeout(() => {
+          this.rtcRetryTimer = null;
+          if (!this.closed && this.sessionId === sid && this.dc?.readyState !== 'open') {
+            void this.startOffer(sid);
+          }
+        }, RTC_RETRY_MS);
+      }
     } catch {
       /* Stay seamlessly on MQTT relay */
     }
@@ -479,6 +552,15 @@ export class WheelHost {
   }
 
   private closeRtc(): void {
+    if (this.rtcRetryTimer !== null) {
+      clearTimeout(this.rtcRetryTimer);
+      this.rtcRetryTimer = null;
+    }
+    if (this.outIceTimer !== null) {
+      clearTimeout(this.outIceTimer);
+      this.outIceTimer = null;
+    }
+    this.outIce = [];
     try {
       this.dc?.close();
     } catch {
@@ -524,6 +606,8 @@ export class WheelController {
   private pc: RTCPeerConnection | null = null;
   private dc: RTCDataChannel | null = null;
   private pendingIce: RTCIceCandidateInit[] = [];
+  private outIce: RTCIceCandidateInit[] = [];
+  private outIceTimer: ReturnType<typeof setTimeout> | null = null;
   private remoteDescSet = false;
   private helloTimer: ReturnType<typeof setInterval> | null = null;
   private sendTimer: ReturnType<typeof setInterval> | null = null;
@@ -537,7 +621,12 @@ export class WheelController {
   private gas = 0;
   private brake = 0;
   private handbrake: 0 | 1 = 0;
+  private lastSentSteer = NaN;
+  private lastSentGas = NaN;
+  private lastSentBrake = NaN;
+  private lastSentHb = -1;
   private lastSentAt = 0;
+  private lastPingAt = 0;
   private rttMs = 0;
   private lastStatusEmit = 0;
   private closed = false;
@@ -579,8 +668,9 @@ export class WheelController {
       sendHello();
       this.helloTimer = setInterval(sendHello, 1200);
 
-      // Single 60 Hz tick: sends every tick over direct UDP, or throttled to 25 Hz over MQTT relay
-      this.sendTimer = setInterval(() => this.sendTick(), 16);
+      // Fast 12 ms scheduler: pushes changes immediately (and at 60-70 Hz Direct / 40 Hz Relay),
+      // while idling at 120 ms keepalive when unchanged to eliminate TCP bufferbloat.
+      this.sendTimer = setInterval(() => this.sendTick(), 12);
     } catch (e) {
       if (!this.closed) {
         this.emitStatus({ state: 'disconnected', reason: e instanceof Error ? e.message : 'Unable to connect' });
@@ -589,10 +679,28 @@ export class WheelController {
   }
 
   setControls(steer: number, gas: number, brake: number, handbrake: boolean): void {
-    this.steer = Math.round(clamp(steer, -1, 1) * 1000) / 1000;
-    this.gas = Math.round(clamp(gas, 0, 1) * 1000) / 1000;
-    this.brake = Math.round(clamp(brake, 0, 1) * 1000) / 1000;
-    this.handbrake = handbrake ? 1 : 0;
+    const s = Math.round(clamp(steer, -1, 1) * 1000) / 1000;
+    const g = Math.round(clamp(gas, 0, 1) * 1000) / 1000;
+    const b = Math.round(clamp(brake, 0, 1) * 1000) / 1000;
+    const h: 0 | 1 = handbrake ? 1 : 0;
+    this.steer = s;
+    this.gas = g;
+    this.brake = b;
+    this.handbrake = h;
+
+    if (this.closed || this.mode === 'waiting') return;
+    const significant =
+      Math.abs(s - this.lastSentSteer) >= 0.025 ||
+      Math.abs(g - this.lastSentGas) >= 0.03 ||
+      Math.abs(b - this.lastSentBrake) >= 0.03 ||
+      h !== this.lastSentHb;
+    if (!significant) return;
+    const now = performance.now();
+    const useDirect = this.dc?.readyState === 'open';
+    const minImmediate = useDirect ? 8 : 18;
+    if (now - this.lastSentAt >= minImmediate) {
+      this.sendPacket(now, false);
+    }
   }
 
   shiftUp(): void {
@@ -620,8 +728,11 @@ export class WheelController {
     this.closed = true;
     if (this.helloTimer !== null) clearInterval(this.helloTimer);
     if (this.sendTimer !== null) clearInterval(this.sendTimer);
+    if (this.outIceTimer !== null) clearTimeout(this.outIceTimer);
     this.helloTimer = null;
     this.sendTimer = null;
+    this.outIceTimer = null;
+    this.outIce = [];
     const bye = JSON.stringify({ t: 'bye', sid: this.sid });
     if (this.dc && this.dc.readyState === 'open') {
       try {
@@ -654,27 +765,45 @@ export class WheelController {
     if (this.closed) return;
     if (this.mode === 'waiting' && this.dc && this.dc.readyState === 'open') {
       this.mode = 'direct';
+      this.rttMs = 0;
+      this.lastPingAt = 0;
       if (this.helloTimer !== null) {
         clearInterval(this.helloTimer);
         this.helloTimer = null;
       }
-      this.emitStatus({ state: 'connected', mode: 'direct', rttMs: this.rttMs });
+      this.emitStatus({ state: 'connected', mode: 'direct', rttMs: 0 });
     }
     if (this.mode === 'waiting') return;
     const now = performance.now();
     const useDirect = this.dc?.readyState === 'open';
-    const minInterval = useDirect ? 14 : 40; // 60 Hz direct UDP, 25 Hz WSS relay
+    const dirty =
+      this.steer !== this.lastSentSteer ||
+      this.gas !== this.lastSentGas ||
+      this.brake !== this.lastSentBrake ||
+      this.handbrake !== this.lastSentHb;
+    const minInterval = dirty ? (useDirect ? 14 : 25) : 120;
     if (now - this.lastSentAt < minInterval) return;
-    this.sendPacket(now);
+    this.sendPacket(now, false);
   }
 
   private sendNow(): void {
     if (this.closed || this.mode === 'waiting') return;
-    this.sendPacket(performance.now());
+    this.sendPacket(performance.now(), true);
   }
 
-  private sendPacket(now: number): void {
+  private sendPacket(now: number, force: boolean): void {
+    const useDirect = !!(this.dc && this.dc.readyState === 'open');
+    // Backpressure guard: drop non-action frames if socket buffer is backed up (prevents TCP bufferbloat)
+    if (!force) {
+      if (useDirect && this.dc!.bufferedAmount > 512) return;
+      if (!useDirect && this.mqtt && this.mqtt.bufferedAmount > 512) return;
+    }
+
     this.lastSentAt = now;
+    this.lastSentSteer = this.steer;
+    this.lastSentGas = this.gas;
+    this.lastSentBrake = this.brake;
+    this.lastSentHb = this.handbrake;
     this.seq++;
     const msg: ControlMsg = {
       t: 'c',
@@ -688,12 +817,15 @@ export class WheelController {
       r: this.r,
       q: this.seq,
     };
-    if (this.seq % 30 === 1) msg.p = Math.round(now);
+    if (now - this.lastPingAt >= 800) {
+      msg.p = Math.round(now);
+      this.lastPingAt = now;
+    }
     const raw = JSON.stringify(msg);
 
-    if (this.dc && this.dc.readyState === 'open') {
+    if (useDirect) {
       try {
-        this.dc.send(raw);
+        this.dc!.send(raw);
         return;
       } catch {
         /* fallback */
@@ -723,11 +855,12 @@ export class WheelController {
         break;
       case 'ice':
         if (msg.sid === this.sid && this.pc) {
-          if (this.remoteDescSet) {
-            void this.pc.addIceCandidate(msg.cand).catch(() => {});
-          } else {
-            this.pendingIce.push(msg.cand);
-          }
+          this.addRemoteIce([msg.cand]);
+        }
+        break;
+      case 'ices':
+        if (msg.sid === this.sid && this.pc && Array.isArray(msg.cands)) {
+          this.addRemoteIce(msg.cands);
         }
         break;
       case 'e': {
@@ -765,15 +898,44 @@ export class WheelController {
     }
   }
 
+  private addRemoteIce(cands: RTCIceCandidateInit[]): void {
+    if (!this.pc) return;
+    if (this.remoteDescSet) {
+      for (const cand of cands) void this.pc.addIceCandidate(cand).catch(() => {});
+    } else {
+      this.pendingIce.push(...cands);
+    }
+  }
+
+  private queueOutIce(cand: RTCIceCandidateInit): void {
+    this.outIce.push(cand);
+    if (this.outIceTimer !== null) return;
+    this.outIceTimer = setTimeout(() => {
+      this.outIceTimer = null;
+      if (this.closed || this.outIce.length === 0) {
+        this.outIce.length = 0;
+        return;
+      }
+      const cands = this.outIce.splice(0);
+      this.mqtt?.publish(hostTopic(this.room), JSON.stringify({ t: 'ices', sid: this.sid, cands }));
+    }, ICE_BATCH_MS);
+  }
+
   private async acceptOffer(sdp: string): Promise<void> {
     try {
+      if (this.outIceTimer !== null) {
+        clearTimeout(this.outIceTimer);
+        this.outIceTimer = null;
+      }
+      this.outIce = [];
       if (this.pc) {
         try { this.pc.close(); } catch { /* ignore */ }
       }
-      const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+      const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS, bundlePolicy: 'max-bundle' });
       this.pc = pc;
       this.remoteDescSet = false;
       this.pendingIce = [];
+      let answerSent = false;
 
       pc.ondatachannel = (ev) => {
         const dc = ev.channel;
@@ -781,11 +943,13 @@ export class WheelController {
         const onOpen = () => {
           if (this.closed) return;
           this.mode = 'direct';
+          this.rttMs = 0;
+          this.lastPingAt = 0;
           if (this.helloTimer !== null) {
             clearInterval(this.helloTimer);
             this.helloTimer = null;
           }
-          this.emitStatus({ state: 'connected', mode: 'direct', rttMs: this.rttMs });
+          this.emitStatus({ state: 'connected', mode: 'direct', rttMs: 0 });
           this.sendNow();
         };
         if (dc.readyState === 'open') onOpen();
@@ -798,9 +962,11 @@ export class WheelController {
         dc.onclose = () => {
           if (this.closed) return;
           if (this.mode === 'direct') {
+            this.rttMs = 0;
+            this.lastPingAt = 0;
             if (this.mqtt?.connected) {
               this.mode = 'relay';
-              this.emitStatus({ state: 'connected', mode: 'relay', rttMs: this.rttMs });
+              this.emitStatus({ state: 'connected', mode: 'relay', rttMs: 0 });
             } else {
               this.emitStatus({ state: 'disconnected', reason: 'Direct link closed' });
             }
@@ -809,26 +975,27 @@ export class WheelController {
       };
 
       pc.onicecandidate = (ev) => {
-        if (ev.candidate && !this.closed) {
-          this.mqtt?.publish(
-            hostTopic(this.room),
-            JSON.stringify({ t: 'ice', sid: this.sid, cand: ev.candidate.toJSON() }),
-          );
+        if (ev.candidate && answerSent && !this.closed) {
+          this.queueOutIce(ev.candidate.toJSON());
         }
       };
 
       await pc.setRemoteDescription({ type: 'offer', sdp });
+      if (this.closed || this.pc !== pc) return;
       this.remoteDescSet = true;
       const queued = this.pendingIce.splice(0);
       for (const cand of queued) {
         await pc.addIceCandidate(cand).catch(() => {});
       }
       const answer = await pc.createAnswer();
-      if (this.closed) return;
+      if (this.closed || this.pc !== pc) return;
       await pc.setLocalDescription(answer);
+      await waitForIceGathering(pc, ICE_GATHER_WAIT_MS);
+      if (this.closed || this.pc !== pc) return;
+      answerSent = true;
       this.mqtt?.publish(
         hostTopic(this.room),
-        JSON.stringify({ t: 'answer', sid: this.sid, sdp: answer.sdp ?? '' }),
+        JSON.stringify({ t: 'answer', sid: this.sid, sdp: pc.localDescription?.sdp ?? answer.sdp ?? '' }),
       );
     } catch {
       /* Stay seamlessly on MQTT relay */

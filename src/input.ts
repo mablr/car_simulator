@@ -127,9 +127,14 @@ export class Driver {
     }
 
     // A foot takes a moment to travel; releasing is quicker.
-    c.throttle = approach(c.throttle, gas, (gas > c.throttle ? 4 : 8) * dt);
-    c.brake = approach(c.brake, brake, (brake > c.brake ? 5 : 10) * dt);
-    c.handbrake = approach(c.handbrake, handbrake, 10 * dt);
+    // Remote phone pedals are already progressive analog inputs, so track them near-instantly.
+    const remotePedals = !!remote?.active;
+    const throttleRate = remotePedals ? (gas > c.throttle ? 30 : 45) : (gas > c.throttle ? 4 : 8);
+    const brakeRate = remotePedals ? (brake > c.brake ? 32 : 48) : (brake > c.brake ? 5 : 10);
+    const hbRate = remotePedals ? 40 : 10;
+    c.throttle = approach(c.throttle, gas, throttleRate * dt);
+    c.brake = approach(c.brake, brake, brakeRate * dt);
+    c.handbrake = approach(c.handbrake, handbrake, hbRate * dt);
     this.steer(steer, analog, remoteSteer, dt);
     if (this.automatic) this.auto.update(car, c.throttle, c.brake, dt);
   }
@@ -160,7 +165,7 @@ export class Driver {
     const target = clamp((input * limit + slide * counterGain) / steering.maxAngle, -1, 1);
     const returning = Math.abs(target) < Math.abs(controls.steer) || target * controls.steer < 0;
     const baseRate = remoteSteer
-      ? 9.0
+      ? 24.0
       : awdDirt
         ? (analog ? 5.2 : returning ? 4.0 : 2.35)
         : onDirt
@@ -170,7 +175,7 @@ export class Driver {
             : returning
               ? 3.2
               : 2;
-    const rate = baseRate / (1 + v * (remoteSteer ? 0.008 : 0.018));
+    const rate = baseRate / (1 + v * (remoteSteer ? 0.003 : 0.018));
     controls.steer = approach(controls.steer, target, rate * dt);
   }
 }

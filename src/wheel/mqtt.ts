@@ -10,10 +10,12 @@ export interface BrokerConfig {
 }
 
 export const BROKERS: readonly BrokerConfig[] = [
-  // Primary on standard HTTPS port 443 so corporate firewalls, VPNs, Chrome, Safari & 5G never block it
+  // Primary on standard HTTPS port 443 (EU ~19 ms) so firewalls, VPNs, Chrome, Safari & 5G never block it
   { url: 'wss://public.cloud.shiftr.io', username: 'public', password: 'public' },
-  { url: 'wss://broker.emqx.io:8084/mqtt' },
+  // Fast EU fallback (~6 ms)
   { url: 'wss://broker.hivemq.com:8884/mqtt' },
+  // Global fallback (US-East)
+  { url: 'wss://broker.emqx.io:8084/mqtt' },
 ] as const;
 
 const encoder = new TextEncoder();
@@ -195,6 +197,10 @@ export class MqttClient {
 
   get connected(): boolean {
     return this._connected && !this.closed && this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  get bufferedAmount(): number {
+    return this.ws?.bufferedAmount ?? 0;
   }
 
   connect(
@@ -385,17 +391,35 @@ export async function connectAnyBroker(
     throw lastErr;
   }
 
+  // Try port-443 EU primary first (fast 3s timeout); if unreachable, race remaining fallbacks in parallel
+  const primary = BROKERS[0];
+  const primaryClient = new MqttClient();
   let lastErr: Error = new Error('No signaling broker reachable');
-  for (let idx = 0; idx < BROKERS.length; idx++) {
-    const broker = BROKERS[idx];
-    const client = new MqttClient();
-    try {
-      await client.connect(broker.url, undefined, timeoutMs, broker);
-      return { client, brokerIdx: idx };
-    } catch (e) {
-      client.close();
-      lastErr = e instanceof Error ? e : new Error(String(e));
-    }
+  try {
+    await primaryClient.connect(primary.url, undefined, Math.min(timeoutMs, 3000), primary);
+    return { client: primaryClient, brokerIdx: 0 };
+  } catch (e) {
+    primaryClient.close();
+    lastErr = e instanceof Error ? e : new Error(String(e));
   }
-  throw lastErr;
+
+  const racers = BROKERS.slice(1).map((broker, offset) => {
+    const idx = offset + 1;
+    const client = new MqttClient();
+    const promise = client
+      .connect(broker.url, undefined, timeoutMs, broker)
+      .then(() => ({ client, brokerIdx: idx }));
+    return { client, promise };
+  });
+
+  try {
+    const winner = await Promise.any(racers.map((r) => r.promise));
+    for (const r of racers) {
+      if (r.client !== winner.client) r.client.close();
+    }
+    return winner;
+  } catch {
+    for (const r of racers) r.client.close();
+    throw lastErr;
+  }
 }

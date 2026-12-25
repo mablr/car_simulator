@@ -496,7 +496,8 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
           elSliderWrap.hidden = true;
         }
         const target = shapeWheelSteer(raw, zeroDeg, LOCK_OPTIONS[lockIdx]);
-        smoothTiltSteer += (target - smoothTiltSteer) * 0.45;
+        const alpha = Math.abs(target - smoothTiltSteer) > 0.08 ? 0.88 : 0.72;
+        smoothTiltSteer += (target - smoothTiltSteer) * alpha;
         if (Math.abs(smoothTiltSteer) < 0.002 && target === 0) smoothTiltSteer = 0;
         syncVisualsAndSend();
       });

@@ -82,7 +82,8 @@ describe('MQTT 3.1.1 wire codec', () => {
 
   it('encodes valid CONNECT (with optional auth) and SUBSCRIBE frames and puts port-443 broker first', () => {
     expect(BROKERS[0].url).toBe('wss://public.cloud.shiftr.io');
-    expect(BROKERS[1].url).toBe('wss://broker.emqx.io:8084/mqtt');
+    expect(BROKERS[1].url).toBe('wss://broker.hivemq.com:8884/mqtt');
+    expect(BROKERS[2].url).toBe('wss://broker.emqx.io:8084/mqtt');
 
     const conn = encodeConnect('csim_test1', 60);
     expect(conn[0]).toBe(0x10);
