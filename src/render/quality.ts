@@ -3,7 +3,6 @@ export const QUALITIES = { low: 'Low', high: 'High' };
 export type Quality = keyof typeof QUALITIES;
 
 const STORE = 'car-simulator-graphics';
-const handheld = () => typeof matchMedia !== 'undefined' && matchMedia('(pointer: coarse)').matches;
 
 export function chosenQuality(): Quality {
   try {
@@ -12,7 +11,7 @@ export function chosenQuality(): Quality {
     // There used to be a step in between
     if (saved === 'medium') return 'low';
   } catch { /* private window */ }
-  return handheld() ? 'low' : 'high';
+  return 'high';
 }
 
 export function saveQuality(quality: Quality) {
