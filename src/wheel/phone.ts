@@ -72,6 +72,48 @@ export function shapeWheelSteer(rawDeg: number, zeroDeg: number, lockDeg: number
   return -Math.sign(delta) * norm ** 1.15;
 }
 
+function smoothingFactor(dt: number, cutoffHz: number): number {
+  const r = 2 * Math.PI * cutoffHz * dt;
+  return r / (r + 1);
+}
+
+/**
+ * 1 Euro Filter (Casiez et al., CHI 2012): adaptive low-pass filter that suppresses
+ * hand tremor & IMU jitter during steady or fine steering while opening cutoff
+ * frequency on rapid turns for minimal latency.
+ */
+export class OneEuroFilter {
+  private x: number | null = null;
+  private dx = 0;
+
+  constructor(
+    private readonly minCutoff = 2.4,
+    private readonly beta = 4.0,
+    private readonly dCutoff = 1.0,
+  ) {}
+
+  reset(value?: number): void {
+    this.x = value ?? null;
+    this.dx = 0;
+  }
+
+  filter(raw: number, dtSec: number): number {
+    if (this.x === null || !(dtSec > 0)) {
+      this.x = raw;
+      this.dx = 0;
+      return raw;
+    }
+    const dt = clamp(dtSec, 1 / 240, 0.1);
+    const alphaD = smoothingFactor(dt, this.dCutoff);
+    const dRaw = (raw - this.x) / dt;
+    this.dx += (dRaw - this.dx) * alphaD;
+    const cutoff = this.minCutoff + this.beta * Math.abs(this.dx);
+    const alpha = smoothingFactor(dt, cutoff);
+    this.x += (raw - this.x) * alpha;
+    return this.x;
+  }
+}
+
 const WHEEL_SVG = `
   <svg id="pw-wheel-svg" viewBox="0 0 200 200" aria-hidden="true">
     <defs>
@@ -250,6 +292,8 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
   let zeroDeg = 0;
   let lastRawDeg = 0;
   let smoothTiltSteer = 0;
+  const steerFilter = new OneEuroFilter(2.4, 4.0, 1.0);
+  let lastGyroAt = 0;
   let sliderSteer = 0;
   let gyroSeen = false;
   let gasVal = 0;
@@ -376,6 +420,8 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
   elCenterBtn.addEventListener('click', () => {
     zeroDeg = lastRawDeg;
     smoothTiltSteer = 0;
+    steerFilter.reset(0);
+    lastGyroAt = 0;
     syncVisualsAndSend();
   });
   elLockBtn.addEventListener('click', () => {
@@ -389,6 +435,8 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
     } catch { /* private window */ }
     zeroDeg = 0;
     smoothTiltSteer = 0;
+    steerFilter.reset(0);
+    lastGyroAt = 0;
     syncOrientation();
     syncVisualsAndSend();
   });
@@ -495,10 +543,15 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
           gyroSeen = true;
           elSliderWrap.hidden = true;
         }
+        const now = performance.now();
+        const dtSec = lastGyroAt > 0 ? (now - lastGyroAt) * 0.001 : 1 / 60;
+        lastGyroAt = now;
         const target = shapeWheelSteer(raw, zeroDeg, LOCK_OPTIONS[lockIdx]);
-        const alpha = Math.abs(target - smoothTiltSteer) > 0.08 ? 0.88 : 0.72;
-        smoothTiltSteer += (target - smoothTiltSteer) * alpha;
-        if (Math.abs(smoothTiltSteer) < 0.002 && target === 0) smoothTiltSteer = 0;
+        smoothTiltSteer = steerFilter.filter(target, dtSec);
+        if (target === 0 && Math.abs(smoothTiltSteer) < 0.0015) {
+          smoothTiltSteer = 0;
+          steerFilter.reset(0);
+        }
         syncVisualsAndSend();
       });
     }

@@ -12,6 +12,32 @@ export const EYE: Spot = [0.36, 1.075, -0.1];
 /** Turns of the steering wheel for one of the front wheels */
 const STEERING_RATIO = 12;
 
+export interface WheelSpring {
+  angle: number;
+  vel: number;
+}
+
+const WHEEL_SPRING_OMEGA = 52;
+
+/**
+ * Critically damped spring step (C1 velocity-continuous, zero overshoot, unconditionally stable).
+ * Animates the 1st-person steering wheel smoothly at 60–120 FPS without adding physics lag.
+ */
+export function stepWheelSpring(state: WheelSpring, target: number, dt: number, omega = WHEEL_SPRING_OMEGA): number {
+  if (!(dt > 0)) return state.angle;
+  const x = omega * dt;
+  const exp = Math.exp(-x);
+  const diff = state.angle - target;
+  const temp = (state.vel + omega * diff) * dt;
+  state.vel = (state.vel - omega * temp) * exp;
+  state.angle = target + (diff + temp) * exp;
+  if (Math.abs(state.angle - target) < 1e-4 && Math.abs(state.vel) < 1e-3) {
+    state.angle = target;
+    state.vel = 0;
+  }
+  return state.angle;
+}
+
 /** What the inside takes over from the body around it */
 export interface Shell {
   glasshouse: THREE.BufferGeometry;
@@ -197,6 +223,8 @@ export class Interior {
   private readonly dials: THREE.CanvasTexture;
   private readonly display: THREE.CanvasTexture;
   private readonly cracks: THREE.LineSegments;
+  private lastTime = -1;
+  private readonly wheelSpring: WheelSpring = { angle: 0, vel: 0 };
   private shownAt = -1;
   private shown = '';
   private minute = '';
@@ -499,7 +527,16 @@ export class Interior {
   /** Everything that moves. `now` in seconds. */
   update(now: number, broken: boolean) {
     const { car } = this;
-    this.wheel.rotation.z = ((car.wheels[0].steerAngle + car.wheels[1].steerAngle) / 2) * STEERING_RATIO;
+    const targetWheel = ((car.wheels[0].steerAngle + car.wheels[1].steerAngle) * 0.5) * STEERING_RATIO;
+    const rawDt = this.lastTime < 0 ? -1 : now - this.lastTime;
+    this.lastTime = now;
+    if (rawDt < 0 || rawDt > 0.15) {
+      this.wheelSpring.angle = targetWheel;
+      this.wheelSpring.vel = 0;
+    } else if (rawDt > 0) {
+      stepWheelSpring(this.wheelSpring, targetWheel, Math.min(rawDt, 0.05));
+    }
+    this.wheel.rotation.z = this.wheelSpring.angle;
     this.cracks.visible = broken;
     // Twenty pictures a second are plenty for the instruments
     if (now - this.shownAt < 0.05 && now >= this.shownAt) return;

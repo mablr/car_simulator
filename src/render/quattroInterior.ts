@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Vehicle } from '../physics/vehicle';
-import type { Shell } from './interior';
+import { stepWheelSpring, type Shell, type WheelSpring } from './interior';
 import { type Point, Projector, range } from './surface';
 import { drawn, lettering } from './texture';
 
@@ -684,6 +684,7 @@ export class QuattroInterior {
 
   // Smoothed analog animation states (zero per-frame allocations)
   private lastTime = -1;
+  private readonly wheelSpring: WheelSpring = { angle: 0, vel: 0 };
   private smoothRpm = 1050;
   private smoothSpeed = 0;
   private smoothBoostBar = -0.38;
@@ -1704,12 +1705,19 @@ export class QuattroInterior {
 
   /** Animate steering wheel, 5 live VDO analog needles, shift/warning lamps, dog-leg shifter, hydraulic handbrake & Halda. */
   update(car: Vehicle, time: number, broken = car.damage.glass[0] > 0) {
-    const dt = this.lastTime < 0 ? 0.016 : THREE.MathUtils.clamp(time - this.lastTime, 0, 0.1);
+    const rawDt = this.lastTime < 0 ? -1 : time - this.lastTime;
+    const dt = rawDt < 0 ? 0.016 : THREE.MathUtils.clamp(rawDt, 0, 0.1);
     this.lastTime = time;
 
-    // 1. Deep-dish rally steering wheel rotation
-    const steerAngle = (car.wheels[0].steerAngle + car.wheels[1].steerAngle) * 0.5;
-    this.wheel.rotation.z = steerAngle * STEERING_RATIO;
+    // 1. Deep-dish rally steering wheel rotation (critically damped spring for silky 60–120 FPS motion)
+    const targetWheel = (car.wheels[0].steerAngle + car.wheels[1].steerAngle) * 0.5 * STEERING_RATIO;
+    if (rawDt < 0 || rawDt > 0.15) {
+      this.wheelSpring.angle = targetWheel;
+      this.wheelSpring.vel = 0;
+    } else if (rawDt > 0) {
+      stepWheelSpring(this.wheelSpring, targetWheel, Math.min(rawDt, 0.05));
+    }
+    this.wheel.rotation.z = this.wheelSpring.angle;
 
     // 2. Windscreen crack visibility
     this.cracks.visible = broken;

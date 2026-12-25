@@ -163,10 +163,13 @@ export class Driver {
         : 0;
     const counterGain = awdDirt ? 0.92 : onDirt ? 0.75 + 0.12 : 0.75;
     const target = clamp((input * limit + slide * counterGain) / steering.maxAngle, -1, 1);
-    const returning = Math.abs(target) < Math.abs(controls.steer) || target * controls.steer < 0;
-    const baseRate = remoteSteer
-      ? 24.0
-      : awdDirt
+    if (remoteSteer) {
+      const rate = 34 / (1 + v * 0.003);
+      controls.steer += (target - controls.steer) * (1 - Math.exp(-rate * dt));
+      if (Math.abs(target - controls.steer) < 1e-4) controls.steer = target;
+    } else {
+      const returning = Math.abs(target) < Math.abs(controls.steer) || target * controls.steer < 0;
+      const baseRate = awdDirt
         ? (analog ? 5.2 : returning ? 4.0 : 2.35)
         : onDirt
           ? (analog ? 5 : returning ? 3.6 : 1.85)
@@ -175,7 +178,8 @@ export class Driver {
             : returning
               ? 3.2
               : 2;
-    const rate = baseRate / (1 + v * (remoteSteer ? 0.003 : 0.018));
-    controls.steer = approach(controls.steer, target, rate * dt);
+      const rate = baseRate / (1 + v * 0.018);
+      controls.steer = approach(controls.steer, target, rate * dt);
+    }
   }
 }

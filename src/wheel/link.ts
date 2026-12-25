@@ -182,6 +182,8 @@ export class WheelHost {
   private lastPacketAt = 0;
   private lastPollAt = 0;
   private stallGraced = false;
+  private targetSteer = 0;
+  private pktIntervalMs = 20;
   private lastSeq = -1;
   private lastU = -1;
   private lastD = -1;
@@ -193,6 +195,11 @@ export class WheelHost {
   private closed = false;
 
   constructor(private readonly cb: WheelHostCallbacks = {}) {}
+
+  /** Latest in-order unfiltered steering value received from the phone (-1..+1). */
+  get rawSteer(): number {
+    return this.targetSteer;
+  }
 
   async start(baseHref?: string): Promise<{ url: string; room: string; brokerIdx: number }> {
     this.closed = false;
@@ -256,8 +263,18 @@ export class WheelHost {
 
     // Ignore stale out-of-order analog values (UDP can reorder)
     if (msg.q > this.lastSeq || this.lastSeq - msg.q > 1000) {
+      if (this.input.active && this.lastPacketAt > 0) {
+        const pktGap = now - this.lastPacketAt;
+        if (pktGap >= 6 && pktGap <= 120) {
+          this.pktIntervalMs += (pktGap - this.pktIntervalMs) * 0.25;
+        }
+      }
       this.lastSeq = msg.q;
-      this.input.steer = clamp(Number.isFinite(msg.s) ? msg.s : 0, -1, 1);
+      const nextSteer = clamp(Number.isFinite(msg.s) ? msg.s : 0, -1, 1);
+      this.targetSteer = nextSteer;
+      if (!this.input.active) {
+        this.input.steer = nextSteer;
+      }
       this.input.gas = clamp(Number.isFinite(msg.g) ? msg.g : 0, 0, 1);
       this.input.brake = clamp(Number.isFinite(msg.b) ? msg.b : 0, 0, 1);
       this.input.handbrake = msg.h ? 1 : 0;
@@ -299,7 +316,7 @@ export class WheelHost {
     }
   }
 
-  /** Call once per frame on desktop to enforce dead-man's switch when packets stop. */
+  /** Call once per frame on desktop to smooth inter-packet steering and enforce dead-man's switch. */
   poll(now = performance.now()): void {
     const gap = this.lastPollAt > 0 ? now - this.lastPollAt : 0;
     this.lastPollAt = now;
@@ -310,6 +327,16 @@ export class WheelHost {
         return;
       }
       this.zeroInput();
+      return;
+    }
+    if (this.input.active && gap > 0) {
+      const dt = Math.min(gap, 50) * 0.001;
+      const tau = clamp(this.pktIntervalMs * 0.001 * 0.9, 0.015, 0.045);
+      const alpha = 1 - Math.exp(-dt / tau);
+      this.input.steer += (this.targetSteer - this.input.steer) * alpha;
+      if (Math.abs(this.targetSteer - this.input.steer) < 1e-4) {
+        this.input.steer = this.targetSteer;
+      }
     }
   }
 
@@ -416,6 +443,9 @@ export class WheelHost {
       this.lastD = -1;
       this.lastC = -1;
       this.lastR = -1;
+      this.targetSteer = 0;
+      this.pktIntervalMs = 20;
+      this.lastPacketAt = 0;
       this.rtcAttempts = 0;
       this.closeRtc();
     }
@@ -578,6 +608,8 @@ export class WheelHost {
   }
 
   private zeroInput(): void {
+    this.targetSteer = 0;
+    this.pktIntervalMs = 20;
     this.input.steer = 0;
     this.input.gas = 0;
     this.input.brake = 0;
@@ -690,14 +722,14 @@ export class WheelController {
 
     if (this.closed || this.mode === 'waiting') return;
     const significant =
-      Math.abs(s - this.lastSentSteer) >= 0.025 ||
+      Math.abs(s - this.lastSentSteer) >= 0.003 ||
       Math.abs(g - this.lastSentGas) >= 0.03 ||
       Math.abs(b - this.lastSentBrake) >= 0.03 ||
       h !== this.lastSentHb;
     if (!significant) return;
     const now = performance.now();
     const useDirect = this.dc?.readyState === 'open';
-    const minImmediate = useDirect ? 8 : 18;
+    const minImmediate = useDirect ? 10 : 18;
     if (now - this.lastSentAt >= minImmediate) {
       this.sendPacket(now, false);
     }
@@ -781,7 +813,7 @@ export class WheelController {
       this.gas !== this.lastSentGas ||
       this.brake !== this.lastSentBrake ||
       this.handbrake !== this.lastSentHb;
-    const minInterval = dirty ? (useDirect ? 14 : 25) : 120;
+    const minInterval = dirty ? (useDirect ? 12 : 20) : 120;
     if (now - this.lastSentAt < minInterval) return;
     this.sendPacket(now, false);
   }
