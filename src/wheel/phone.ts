@@ -5,6 +5,59 @@ import './phone.css';
 
 const DEADZONE_DEG = 1.2;
 const LOCK_OPTIONS = [30, 45, 65] as const;
+const FLIP_STORE = 'car-simulator-wheel-flip';
+
+export type LandscapeRot = 0 | 90 | -90;
+
+export interface BoxRect {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Effective screen orientation angle (degrees) for gravity-based wheel steering.
+ * When a portrait-locked phone is CSS-rotated ±90° to stay horizontal, use that
+ * physical landscape angle instead of the portrait-locked OS angle (0°).
+ */
+export function effectiveScreenAngle(nativeAngle: number, cssRot: LandscapeRot): number {
+  return cssRot !== 0 ? cssRot : nativeAngle;
+}
+
+/** Map a viewport pointer coordinate onto a pedal's visual bottom (0.2) .. top (1.0) axis. */
+export function pedalLevelFromPoint(rect: BoxRect, clientX: number, clientY: number, cssRot: LandscapeRot): number {
+  let rel: number;
+  if (cssRot === 90) {
+    if (rect.width <= 0) return 1;
+    rel = (clientX - rect.left) / rect.width;
+  } else if (cssRot === -90) {
+    if (rect.width <= 0) return 1;
+    rel = (rect.right - clientX) / rect.width;
+  } else {
+    if (rect.height <= 0) return 1;
+    rel = (rect.bottom - clientY) / rect.height;
+  }
+  return clamp(0.2 + rel * 0.9, 0.15, 1);
+}
+
+/** Map a viewport pointer coordinate onto the fallback steering slider's visual left (-1) .. right (+1) axis. */
+export function sliderNormFromPoint(rect: BoxRect, clientX: number, clientY: number, cssRot: LandscapeRot): number {
+  let frac: number;
+  if (cssRot === 90) {
+    if (rect.height <= 0) return 0;
+    frac = (clientY - rect.top) / rect.height;
+  } else if (cssRot === -90) {
+    if (rect.height <= 0) return 0;
+    frac = (rect.bottom - clientY) / rect.height;
+  } else {
+    if (rect.width <= 0) return 0;
+    frac = (clientX - rect.left) / rect.width;
+  }
+  return clamp(frac * 2 - 1, -1, 1);
+}
 
 /**
  * Map a raw phone steering angle (degrees, clockwise positive from `wheelAngle`)
@@ -17,6 +70,48 @@ export function shapeWheelSteer(rawDeg: number, zeroDeg: number, lockDeg: number
   const span = Math.max(1, lockDeg - DEADZONE_DEG);
   const norm = clamp((abs - DEADZONE_DEG) / span, 0, 1);
   return -Math.sign(delta) * norm ** 1.15;
+}
+
+function smoothingFactor(dt: number, cutoffHz: number): number {
+  const r = 2 * Math.PI * cutoffHz * dt;
+  return r / (r + 1);
+}
+
+/**
+ * 1 Euro Filter (Casiez et al., CHI 2012): adaptive low-pass filter that suppresses
+ * hand tremor & IMU jitter during steady or fine steering while opening cutoff
+ * frequency on rapid turns for minimal latency.
+ */
+export class OneEuroFilter {
+  private x: number | null = null;
+  private dx = 0;
+
+  constructor(
+    private readonly minCutoff = 2.4,
+    private readonly beta = 4.0,
+    private readonly dCutoff = 1.0,
+  ) {}
+
+  reset(value?: number): void {
+    this.x = value ?? null;
+    this.dx = 0;
+  }
+
+  filter(raw: number, dtSec: number): number {
+    if (this.x === null || !(dtSec > 0)) {
+      this.x = raw;
+      this.dx = 0;
+      return raw;
+    }
+    const dt = clamp(dtSec, 1 / 240, 0.1);
+    const alphaD = smoothingFactor(dt, this.dCutoff);
+    const dRaw = (raw - this.x) / dt;
+    this.dx += (dRaw - this.dx) * alphaD;
+    const cutoff = this.minCutoff + this.beta * Math.abs(this.dx);
+    const alpha = smoothingFactor(dt, cutoff);
+    this.x += (raw - this.x) * alpha;
+    return this.x;
+  }
 }
 
 const WHEEL_SVG = `
@@ -64,12 +159,10 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
       <div class="pw-card">
         ${GATE_ICON_SVG}
         <h1>iPhone Steering Wheel</h1>
-        <p>Hold your phone sideways like a steering wheel. Left thumb brakes, right thumb accelerates.</p>
+        <p>Hold your phone sideways like a steering wheel. Tip: keep iPhone Portrait Lock ON so the screen never flips while steering.</p>
         <button type="button" id="pw-start">Tap to start steering</button>
       </div>
     </div>
-
-    <div id="pw-portrait-tip">Rotate phone to landscape for the best steering grip</div>
 
     <div id="pw-leds" aria-hidden="true">
       ${Array.from({ length: 12 }, (_, i) => {
@@ -96,6 +189,7 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
         <div class="pw-header">
           <span id="pw-status" data-state="waiting">Connecting…</span>
           <span id="pw-car"></span>
+          <button type="button" class="pw-flip" id="pw-flip-btn" aria-label="Flip 180°" title="Flip 180°">↻</button>
         </div>
 
         <div class="pw-stage">
@@ -162,12 +256,44 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
   const elSliderWrap = $<HTMLElement>('pw-slider-wrap');
   const elSlider = $<HTMLElement>('pw-slider');
   const elSliderKnob = elSlider.querySelector<HTMLElement>('i')!;
+  const elFlipBtn = $<HTMLButtonElement>('pw-flip-btn');
+
+  // Always-horizontal layout: when viewport is portrait (e.g. iOS Portrait Lock ON),
+  // CSS-rotate #pw-root ±90° and align both gravity steering and touch hit-testing.
+  let cssRot: LandscapeRot = 0;
+  let flipped = false;
+  try {
+    flipped = localStorage.getItem(FLIP_STORE) === '1';
+  } catch { /* private window */ }
+
+  const syncOrientation = () => {
+    const vw = window.visualViewport?.width ?? window.innerWidth;
+    const vh = window.visualViewport?.height ?? window.innerHeight;
+    if (vh > vw) {
+      cssRot = flipped ? -90 : 90;
+      document.body.classList.add('force-landscape');
+      document.body.classList.toggle('flip-landscape', flipped);
+      root.style.width = `${Math.round(vh)}px`;
+      root.style.height = `${Math.round(vw)}px`;
+    } else {
+      cssRot = 0;
+      document.body.classList.remove('force-landscape', 'flip-landscape');
+      root.style.width = '';
+      root.style.height = '';
+    }
+  };
+  syncOrientation();
+  addEventListener('resize', syncOrientation);
+  addEventListener('orientationchange', syncOrientation);
+  window.visualViewport?.addEventListener('resize', syncOrientation);
 
   // Control state
   let lockIdx = 1; // 45 deg default
   let zeroDeg = 0;
   let lastRawDeg = 0;
   let smoothTiltSteer = 0;
+  const steerFilter = new OneEuroFilter(2.4, 4.0, 1.0);
+  let lastGyroAt = 0;
   let sliderSteer = 0;
   let gyroSeen = false;
   let gasVal = 0;
@@ -209,21 +335,16 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
   let hbPointer: number | null = null;
   let sliderPointer: number | null = null;
 
-  const readPedalLevel = (el: HTMLElement, clientY: number) => {
-    const rect = el.getBoundingClientRect();
-    if (rect.height <= 0) return 1;
-    const rel = (rect.bottom - clientY) / rect.height;
-    // Touching anywhere near bottom already gives crisp 0.25 response; sliding up hits 1.0 cleanly
-    return clamp(0.2 + rel * 0.9, 0.15, 1);
-  };
+  const readPedalLevel = (el: HTMLElement, clientX: number, clientY: number) =>
+    pedalLevelFromPoint(el.getBoundingClientRect(), clientX, clientY, cssRot);
 
-  const updateSlider = (clientX: number) => {
+  const updateSlider = (clientX: number, clientY: number) => {
     const rect = elSlider.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const norm = clamp(((clientX - rect.left) / rect.width) * 2 - 1, -1, 1);
+    const norm = sliderNormFromPoint(rect, clientX, clientY, cssRot);
     // Left on screen (norm < 0) => positive steer (+1)
     sliderSteer = -norm;
-    const travel = Math.max(10, rect.width / 2 - 24);
+    const axisLen = cssRot === 0 ? rect.width : rect.height;
+    const travel = Math.max(10, axisLen / 2 - 24);
     elSliderKnob.style.transform = `translateX(${(norm * travel).toFixed(1)}px)`;
     syncVisualsAndSend();
   };
@@ -231,13 +352,13 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
   elGas.addEventListener('pointerdown', (e) => {
     e.preventDefault();
     gasPointer = e.pointerId;
-    gasVal = readPedalLevel(elGas, e.clientY);
+    gasVal = readPedalLevel(elGas, e.clientX, e.clientY);
     syncVisualsAndSend();
   });
   elBrake.addEventListener('pointerdown', (e) => {
     e.preventDefault();
     brakePointer = e.pointerId;
-    brakeVal = readPedalLevel(elBrake, e.clientY);
+    brakeVal = readPedalLevel(elBrake, e.clientX, e.clientY);
     syncVisualsAndSend();
   });
   elHb.addEventListener('pointerdown', (e) => {
@@ -249,18 +370,18 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
   elSlider.addEventListener('pointerdown', (e) => {
     e.preventDefault();
     sliderPointer = e.pointerId;
-    updateSlider(e.clientX);
+    updateSlider(e.clientX, e.clientY);
   });
 
   addEventListener('pointermove', (e) => {
     if (e.pointerId === gasPointer) {
-      gasVal = readPedalLevel(elGas, e.clientY);
+      gasVal = readPedalLevel(elGas, e.clientX, e.clientY);
       syncVisualsAndSend();
     } else if (e.pointerId === brakePointer) {
-      brakeVal = readPedalLevel(elBrake, e.clientY);
+      brakeVal = readPedalLevel(elBrake, e.clientX, e.clientY);
       syncVisualsAndSend();
     } else if (e.pointerId === sliderPointer) {
-      updateSlider(e.clientX);
+      updateSlider(e.clientX, e.clientY);
     }
   });
 
@@ -299,11 +420,25 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
   elCenterBtn.addEventListener('click', () => {
     zeroDeg = lastRawDeg;
     smoothTiltSteer = 0;
+    steerFilter.reset(0);
+    lastGyroAt = 0;
     syncVisualsAndSend();
   });
   elLockBtn.addEventListener('click', () => {
     lockIdx = (lockIdx + 1) % LOCK_OPTIONS.length;
     elLockBtn.textContent = `${LOCK_OPTIONS[lockIdx]}°`;
+  });
+  elFlipBtn.addEventListener('click', () => {
+    flipped = !flipped;
+    try {
+      localStorage.setItem(FLIP_STORE, flipped ? '1' : '0');
+    } catch { /* private window */ }
+    zeroDeg = 0;
+    smoothTiltSteer = 0;
+    steerFilter.reset(0);
+    lastGyroAt = 0;
+    syncOrientation();
+    syncVisualsAndSend();
   });
 
   // Telemetry rendering
@@ -398,7 +533,8 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
       let firstSample = true;
       addEventListener('deviceorientation', (e) => {
         if (e.beta === null || e.gamma === null) return;
-        const screenAngle = (window.orientation as number | undefined) ?? screen.orientation?.angle ?? 0;
+        const nativeAngle = (window.orientation as number | undefined) ?? screen.orientation?.angle ?? 0;
+        const screenAngle = effectiveScreenAngle(nativeAngle, cssRot);
         const raw = wheelAngle(e.beta, e.gamma, screenAngle);
         if (!Number.isFinite(raw)) return;
         lastRawDeg = raw;
@@ -407,9 +543,15 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
           gyroSeen = true;
           elSliderWrap.hidden = true;
         }
+        const now = performance.now();
+        const dtSec = lastGyroAt > 0 ? (now - lastGyroAt) * 0.001 : 1 / 60;
+        lastGyroAt = now;
         const target = shapeWheelSteer(raw, zeroDeg, LOCK_OPTIONS[lockIdx]);
-        smoothTiltSteer += (target - smoothTiltSteer) * 0.45;
-        if (Math.abs(smoothTiltSteer) < 0.002 && target === 0) smoothTiltSteer = 0;
+        smoothTiltSteer = steerFilter.filter(target, dtSec);
+        if (target === 0 && Math.abs(smoothTiltSteer) < 0.0015) {
+          smoothTiltSteer = 0;
+          steerFilter.reset(0);
+        }
         syncVisualsAndSend();
       });
     }

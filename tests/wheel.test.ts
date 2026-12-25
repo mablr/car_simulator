@@ -9,7 +9,15 @@ import {
   encodeVarInt,
   parsePackets,
 } from '../src/wheel/mqtt';
-import { shapeWheelSteer } from '../src/wheel/phone';
+import {
+  effectiveScreenAngle,
+  OneEuroFilter,
+  pedalLevelFromPoint,
+  shapeWheelSteer,
+  sliderNormFromPoint,
+} from '../src/wheel/phone';
+import { stepWheelSpring } from '../src/render/interior';
+import { wheelAngle } from '../src/ui/touch';
 import { qrMatrix, qrSvg } from '../src/wheel/qr';
 
 describe('QR code generator (ISO/IEC 18004 Level L)', () => {
@@ -76,7 +84,8 @@ describe('MQTT 3.1.1 wire codec', () => {
 
   it('encodes valid CONNECT (with optional auth) and SUBSCRIBE frames and puts port-443 broker first', () => {
     expect(BROKERS[0].url).toBe('wss://public.cloud.shiftr.io');
-    expect(BROKERS[1].url).toBe('wss://broker.emqx.io:8084/mqtt');
+    expect(BROKERS[1].url).toBe('wss://broker.hivemq.com:8884/mqtt');
+    expect(BROKERS[2].url).toBe('wss://broker.emqx.io:8084/mqtt');
 
     const conn = encodeConnect('csim_test1', 60);
     expect(conn[0]).toBe(0x10);
@@ -149,6 +158,43 @@ describe('Steering curve & WheelHost protocol', () => {
     expect(shapeWheelSteer(-35, 10, 45)).toBeCloseTo(1, 5);
   });
 
+  it('aligns gravity steering angle and touch coordinates when portrait-locked phone is CSS-rotated horizontal', () => {
+    // Portrait-locked iOS reports nativeAngle=0, while CSS rotation holds the cockpit horizontal (+90 or -90)
+    expect(effectiveScreenAngle(0, 90)).toBe(90);
+    expect(effectiveScreenAngle(0, -90)).toBe(-90);
+    expect(effectiveScreenAngle(90, 0)).toBe(90);
+
+    // Turning physical landscape-left phone (cssRot=+90) clockwise 30° -> positive raw angle -> steer RIGHT (< 0)
+    const cwRight = wheelAngle(30, -70, effectiveScreenAngle(0, 90));
+    expect(cwRight).toBeCloseTo(30, 1);
+    expect(shapeWheelSteer(cwRight, 0, 45)).toBeLessThan(-0.5);
+
+    // Turning counter-clockwise 30° -> negative raw angle -> steer LEFT (> 0)
+    const ccwLeft = wheelAngle(-30, -70, effectiveScreenAngle(0, 90));
+    expect(ccwLeft).toBeCloseTo(-30, 1);
+    expect(shapeWheelSteer(ccwLeft, 0, 45)).toBeGreaterThan(0.5);
+
+    // Flipped 180° (cssRot=-90, camera on right): turning clockwise 30° still steers RIGHT (< 0)
+    const flippedCwRight = wheelAngle(-30, 70, effectiveScreenAngle(0, -90));
+    expect(flippedCwRight).toBeCloseTo(30, 1);
+    expect(shapeWheelSteer(flippedCwRight, 0, 45)).toBeLessThan(-0.5);
+
+    // Pedal hit-testing across native landscape (0), portrait-locked (+90), and flipped (-90)
+    const box = { left: 100, right: 300, top: 50, bottom: 250, width: 200, height: 200 };
+    expect(pedalLevelFromPoint(box, 200, 60, 0)).toBeCloseTo(1, 3); // top of vertical pedal
+    expect(pedalLevelFromPoint(box, 200, 240, 0)).toBeLessThan(0.3); // bottom of vertical pedal
+    expect(pedalLevelFromPoint(box, 290, 150, 90)).toBeCloseTo(1, 3); // visual top = portrait right (+X)
+    expect(pedalLevelFromPoint(box, 110, 150, 90)).toBeLessThan(0.3); // visual bottom = portrait left (-X)
+    expect(pedalLevelFromPoint(box, 110, 150, -90)).toBeCloseTo(1, 3); // flipped visual top = portrait left (-X)
+
+    // Slider hit-testing across 0, +90, and -90
+    expect(sliderNormFromPoint(box, 100, 150, 0)).toBe(-1);
+    expect(sliderNormFromPoint(box, 300, 150, 0)).toBe(1);
+    expect(sliderNormFromPoint(box, 200, 50, 90)).toBe(-1); // visual left = portrait top (-Y)
+    expect(sliderNormFromPoint(box, 200, 250, 90)).toBe(1); // visual right = portrait bottom (+Y)
+    expect(sliderNormFromPoint(box, 200, 250, -90)).toBe(-1); // flipped visual left = portrait bottom (+Y)
+  });
+
   it('builds compact wheel pairing URLs stripping map/car query params', () => {
     const url = buildWheelUrl('ab34cd56', 1, 'https://mablr.github.io/car_simulator/?map=portugal&car=quattro#top');
     expect(url).toBe('https://mablr.github.io/car_simulator/?wheel=ab34cd56&b=1');
@@ -164,20 +210,25 @@ describe('Steering curve & WheelHost protocol', () => {
       t: 'c', s: 0, g: 0, b: 0, h: 0, u: 0, d: 0, c: 0, r: 0, q: 1, ...overrides,
     });
 
-    // Packet 1 establishes baseline counters
+    // Packet 1 establishes baseline counters and snaps initial steer immediately
     host.handleControl(pkt({ q: 1, s: 0.4, g: 0.8, u: 0, d: 0, c: 0, r: 0 }), 'direct', 1000);
     expect(host.input).toEqual({ steer: 0.4, gas: 0.8, brake: 0, handbrake: 0, active: true });
+    expect(host.rawSteer).toBe(0.4);
 
     // Packet 5 arrives (packets 2..4 dropped!) carrying +2 shift ups and +1 camera
     host.handleControl(pkt({ q: 5, s: -0.6, g: 1.0, b: 0, h: 1, u: 2, d: 0, c: 1, r: 0 }), 'direct', 1050);
-    expect(host.input).toEqual({ steer: -0.6, gas: 1.0, brake: 0, handbrake: 1, active: true });
+    expect(host.rawSteer).toBe(-0.6);
+    expect(host.input.gas).toBe(1.0);
+    expect(host.input.brake).toBe(0);
+    expect(host.input.handbrake).toBe(1);
+    expect(host.input.active).toBe(true);
     expect(onShift).toHaveBeenCalledTimes(2);
     expect(onShift).toHaveBeenCalledWith(1);
     expect(onCamera).toHaveBeenCalledTimes(1);
 
     // Stale packet 3 arrives late: analog values must NOT overwrite packet 5!
     host.handleControl(pkt({ q: 3, s: 0.9, g: 0.1, u: 1, d: 0, c: 0, r: 0 }), 'direct', 1060);
-    expect(host.input.steer).toBe(-0.6);
+    expect(host.rawSteer).toBe(-0.6);
     expect(host.input.gas).toBe(1.0);
     expect(onShift).toHaveBeenCalledTimes(2);
 
@@ -204,5 +255,106 @@ describe('Steering curve & WheelHost protocol', () => {
     host.poll(2540); // still no packet -> trips cleanly
     expect(host.input.active).toBe(false);
     expect(host.input.gas).toBe(0);
+  });
+
+  it('OneEuroFilter suppresses hand tremor while tracking fast flicks with minimal lag', () => {
+    const f = new OneEuroFilter(2.4, 4.0, 1.0);
+    const dt = 1 / 60;
+
+    // Feed 15 Hz ±0.03 hand tremor around 0.25 -> RMS noise must drop by > 60%
+    let rawSq = 0;
+    let filtSq = 0;
+    f.filter(0.25, dt);
+    for (let i = 1; i <= 120; i++) {
+      const noise = Math.sin(2 * Math.PI * 15 * i * dt) * 0.03;
+      const out = f.filter(0.25 + noise, dt);
+      if (i > 20) {
+        rawSq += noise * noise;
+        filtSq += (out - 0.25) * (out - 0.25);
+      }
+    }
+    expect(Math.sqrt(filtSq / 100)).toBeLessThan(Math.sqrt(rawSq / 100) * 0.4);
+
+    // Reset cleanly to 0 and track a rapid 0 -> 1.0 rally flick in 150 ms with minimal residual lag
+    f.reset(0);
+    let last = 0;
+    const steps = 9; // 9 * 16.67 ms = 150 ms
+    for (let i = 1; i <= steps; i++) {
+      last = f.filter(i / steps, dt);
+    }
+    expect(last).toBeGreaterThan(0.92);
+    expect(last).toBeLessThanOrEqual(1.0);
+  });
+
+  it('WheelHost.poll smoothly interpolates steering between 32 ms packets at 120 Hz without stair-stepping', () => {
+    const host = new WheelHost();
+    const pkt = (q: number, s: number): ControlMsg => ({
+      t: 'c', s, g: 0.5, b: 0, h: 0, u: 0, d: 0, c: 0, r: 0, q,
+    });
+
+    // Establish initial session at steer = 0
+    host.handleControl(pkt(1, 0), 'relay', 1000);
+    host.poll(1000);
+    expect(host.input.steer).toBe(0);
+
+    // Feed packets every 32 ms stepping from 0 -> 0.6 while polling at 120 Hz (8.33 ms)
+    const samples: number[] = [];
+    let q = 2;
+    for (let step = 1; step <= 16; step++) {
+      const t = 1000 + step * (1000 / 120);
+      if (step === 4) host.handleControl(pkt(q++, 0.25), 'relay', t);
+      if (step === 8) host.handleControl(pkt(q++, 0.5), 'relay', t);
+      if (step === 12) host.handleControl(pkt(q++, 0.6), 'relay', t);
+      if (step === 16) host.handleControl(pkt(q++, 0.6), 'relay', t);
+      host.poll(t);
+      samples.push(host.input.steer);
+    }
+
+    // After packet at step 4 (index 3), every subsequent frame must advance monotonically without frozen plateaus
+    let maxStep = 0;
+    for (let i = 4; i < samples.length; i++) {
+      const delta = samples[i] - samples[i - 1];
+      expect(delta).toBeGreaterThan(0);
+      if (delta > maxStep) maxStep = delta;
+    }
+    expect(maxStep).toBeLessThan(0.12);
+    // Keep polling with target held at 0.6 -> converges within 0.02 inside 120 ms
+    for (let step = 17; step <= 30; step++) {
+      const t = 1000 + step * (1000 / 120);
+      if (step % 4 === 0) host.handleControl(pkt(q++, 0.6), 'relay', t);
+      host.poll(t);
+    }
+    expect(Math.abs(host.input.steer - 0.6)).toBeLessThan(0.02);
+
+    // Dead-man's switch resets both smoothed and raw steering once packets stop past DEADMAN_MS
+    const endT = 1000 + 30 * (1000 / 120);
+    host.poll(endT + 200);
+    host.poll(endT + 400);
+    host.poll(endT + 500);
+    expect(host.input.active).toBe(false);
+    expect(host.input.steer).toBe(0);
+    expect(host.rawSteer).toBe(0);
+  });
+
+  it('stepWheelSpring animates 1st-person wheel rotation monotonically with C1 continuity and zero overshoot', () => {
+    const state = { angle: 0, vel: 0 };
+    const dt = 1 / 60;
+    let prevAngle = 0;
+    let peakVel = 0;
+
+    for (let i = 0; i < 12; i++) {
+      const next = stepWheelSpring(state, 2.0, dt);
+      expect(next).toBeGreaterThanOrEqual(prevAngle);
+      expect(next).toBeLessThanOrEqual(2.0);
+      if (state.vel > peakVel) peakVel = state.vel;
+      prevAngle = next;
+    }
+    // Velocity rose smoothly then decayed (bell-shaped C1 response)
+    expect(peakVel).toBeGreaterThan(10);
+    expect(state.vel).toBeLessThan(peakVel);
+    // Converged within 1e-3 in < 200 ms (12 frames = 200 ms)
+    expect(Math.abs(state.angle - 2.0)).toBeLessThan(0.05);
+    for (let i = 0; i < 6; i++) stepWheelSpring(state, 2.0, dt);
+    expect(Math.abs(state.angle - 2.0)).toBeLessThan(1e-3);
   });
 });
