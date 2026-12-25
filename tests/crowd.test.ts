@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import { Crowd } from '../src/world/crowd';
-import { parkedCar, parkedCarFar } from '../src/world/parkedCar';
+import { halfSize, KINDS, parkedCar, parkedCarFar } from '../src/world/parkedCar';
 import { railing, railingFar } from '../src/world/railing';
 
 describe('things drawn in the detail that shows', () => {
@@ -63,8 +63,18 @@ describe('things drawn in the detail that shows', () => {
 
   it('keeps the outline of the simpler forms', () => {
     const size = (g: THREE.BufferGeometry) => { g.computeBoundingBox(); return g.boundingBox!.getSize(new THREE.Vector3()); };
-    const [near, far] = [parkedCar(), parkedCarFar()];
-    for (const part of ['paint', 'glass', 'trim'] as const) expect(size(near[part]).distanceTo(size(far[part]))).toBeLessThan(0.1);
+    for (const kind of KINDS) {
+      const [close, near, far] = [parkedCar(kind, 2), parkedCar(kind, 1), parkedCarFar(kind)];
+      for (const part of ['paint', 'glass', 'trim'] as const) expect(size(close[part]).distanceTo(size(near[part])), `${kind} ${part}`).toBeLessThan(0.1);
+      const outline = size(close.trim.clone()).max(size(close.paint));
+      expect(Math.hypot(size(far).z - outline.z, size(far).y - outline.y), kind).toBeLessThan(0.12);
+      // What is seen is what is hit
+      expect(Math.abs(size(close.paint).z - halfSize(kind).z * 2), kind).toBeLessThan(0.2);
+      const triangles = (...of: THREE.BufferGeometry[]) => of.reduce((n, g) => n + g.index!.count / 3, 0);
+      expect(triangles(close.paint, close.glass, close.trim), kind).toBeLessThan(6500);
+      expect(triangles(near.paint, near.glass, near.trim), kind).toBeLessThan(2500);
+      expect(triangles(far), kind).toBeLessThan(640);
+    }
     expect(size(railing(2)).distanceTo(size(railingFar(2)))).toBeLessThan(0.01);
     expect(railingFar(2).attributes.position.count).toBeLessThan(railing(2).attributes.position.count * 0.6);
   });

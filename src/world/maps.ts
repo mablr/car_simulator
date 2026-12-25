@@ -1,4 +1,5 @@
 import { CAR_SPECS, type CarId } from '../physics/carSpec';
+import { defaultCarForMap, MAPS } from './catalog';
 import { City } from './city';
 import type { World } from './kit';
 import { localMap } from './localMaps';
@@ -12,16 +13,13 @@ declare global {
   }
 }
 
-/** The maps that come with the game. To add one, add a line here. */
-export const MAPS: { id: string; name: string; defaultCar?: CarId; open(): World | Promise<World> }[] = [
-  { id: 'cite', name: 'Île de la Cité', open: async () => City.open(await download(window.cityFile ?? fetch(`${import.meta.env.BASE_URL}maps/cite.bin`)), 'Île de la Cité') },
-  { id: 'copacabana', name: 'Copacabana, Rio de Janeiro', open: async () => City.open(await download(fetch(`${import.meta.env.BASE_URL}maps/copacabana.bin`)), 'Copacabana, Rio de Janeiro') },
-  { id: 'portugal', name: 'Rally de Portugal — Fafe', defaultCar: 'quattro', open: async () => City.open(await download(fetch(`${import.meta.env.BASE_URL}maps/portugal.bin`)), 'Rally de Portugal — Fafe') },
-  { id: 'test', name: 'Test track', open: () => loadLeaves().then(() => new ProvingGround()) },
-];
-
-/** The player's own maps have a number, so their names never show up in an address. */
-export const localId = (key: number) => `local-${key}`;
+/** How each map of the game opens */
+const file = (id: string, name: string, request = () => fetch(`${import.meta.env.BASE_URL}maps/${id}.bin`)) => async () => City.open(await download(request()), name);
+const OPEN: Record<string, () => World | Promise<World>> = {
+  ...Object.fromEntries(MAPS.map(({ id, name }) => [id, file(id, name)])),
+  cite: file('cite', MAPS[0].name, () => window.cityFile ?? fetch(`${import.meta.env.BASE_URL}maps/cite.bin`)),
+  test: () => loadLeaves().then(() => new ProvingGround()),
+};
 
 async function download(request: Promise<Response>) {
   const file = await request;
@@ -33,11 +31,6 @@ async function download(request: Promise<Response>) {
 export function chosenMap() {
   const id = new URLSearchParams(location.search).get('map') ?? '';
   return /^local-\d+$/.test(id) || MAPS.some((m) => m.id === id) ? id : MAPS[0].id;
-}
-
-/** The car a map opens with when no ?car= query override is present */
-export function defaultCarForMap(mapId: string): CarId {
-  return MAPS.find((m) => m.id === mapId)?.defaultCar ?? 'a110';
 }
 
 /** Which car the address asks for: ?car=quattro, ?car=a110, otherwise the map's default */
@@ -52,7 +45,7 @@ export async function openMap(id: string, ready: (name: string) => Promise<void>
   const own = MAPS.find((m) => m.id === id);
   if (own) {
     await ready(own.name);
-    return own.open();
+    return OPEN[id]();
   }
   const map = await localMap(Number(id.slice('local-'.length)));
   if (!map) throw new Error('It is not stored in this browser.');

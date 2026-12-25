@@ -14,7 +14,7 @@ let pictures: { map: THREE.Texture; relief?: THREE.Texture } | undefined;
 /** Foliage made of photographed leaves. Without it (no network, old browser) leaves are drawn. */
 export async function loadLeaves() {
   if (pictures) return;
-  const size = COST[chosenQuality()].photos || 512;
+  const size = COST[chosenQuality()].photos;
   const fetchOne = async (file: string, colour: boolean) => {
     const image = new Image();
     image.src = `${import.meta.env.BASE_URL}textures/${size}/${file}.avif`;

@@ -7,18 +7,18 @@ import { Rail } from '../physics/rail';
 import type { Wall } from '../physics/wall';
 import { smashable } from '../render/glazing';
 import { mirrorStreet } from '../render/reflections';
-import { enhanceBackdropMaterial } from '../render/shaders';
+import { chainOnBeforeCompile, enhanceBackdropMaterial } from '../render/shaders';
 import { loadLeaves } from '../render/foliage';
 import { Breakage, type PostPart } from './breakage';
 import { readCity } from './cityFile';
 import { type BackdropBox, BREAK, type Bridge, type Building, CityGround, type CityMap, cityWalls, isShrub, KERB, pairs, PARAPET, solidBox } from './cityGround';
 import { BAY, cityMaterials, type CityMaterial, FLOOR, GROUND_FLOOR, LANCET, type Materials, PAINT, VARIANTS, WEST_FRONT } from './cityMaterials';
 import { CHART, type Chart, type World } from './kit';
-import { Crowd, type Level } from './crowd';
+import { Crowd, type Level, type Member } from './crowd';
 import { type Decks, outline } from './decks';
 import { type Spot, Terrain } from './relief';
 import { PowerLines } from './powerLines';
-import { parkedCar, parkedCarFar } from './parkedCar';
+import { halfSize, type Kind, kindOf, parkedCar, parkedCarFar } from './parkedCar';
 import { isPortugalMap, RallyScenery } from './rallyScenery';
 import { colorGeo, openBox, welded } from './shapes';
 import { type Planted, Trees } from './trees';
@@ -948,7 +948,9 @@ interface Fallen {
 
 /** Things that can be knocked about, looked after only when the car is near */
 interface Reach<T> extends Extent { all: T[]; awakened?: boolean }
-interface Parked { x: number; z: number; obstacle: Obstacle; index: number }
+interface Parked { x: number; z: number; obstacle: Obstacle; kind: Kind; /** Among those of its kind */ index: number }
+/** Of parked cars, kg */
+const MASS: Record<Kind, number> = { mini: 930, hatch: 1180, saloon: 1380, crossover: 1420, van: 1350 };
 
 /** O(1) spatial hash for streetAt(x, z) — avoids linear scan over all map streets every frame */
 class StreetIndex {
@@ -1108,7 +1110,7 @@ export class City implements World {
   /** Where the car was when distances were last looked at */
   private readonly sorted = new THREE.Vector2(Infinity, Infinity);
   private readonly crowds: Crowd[] = [];
-  private cars?: Crowd;
+  private readonly cars = new Map<Kind, Crowd>();
   private readonly props: Reach<Fallen>[] = [];
   private readonly fragile: Fallen[] = [];
   private readonly falling = new Set<Fallen>();
@@ -1766,31 +1768,48 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
 
   private parked() {
     if (!this.map.cars.length) return;
-    const paint = mirrorStreet(new THREE.MeshPhysicalMaterial({ roughness: 0.45, metalness: 0.2, clearcoat: 1, clearcoatRoughness: 0.08 }));
-    const glass = smashable(mirrorStreet(new THREE.MeshStandardMaterial({ color: 0x14181b, roughness: 0.08 })));
-    const trim = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.65 });
-    this.extraMaterials.push(paint, glass, trim);
-    // The body's shadow holds those of the glass and the wheels
-    const level = (upTo: number, shape: ReturnType<typeof parkedCar>): Level => ({
-      upTo,
-      pieces: [{ geometry: shape.paint, material: paint, casts: true, tinted: true }, { geometry: shape.glass, material: glass, marked: 'aSmashed' }, { geometry: shape.trim, material: trim }],
+    const coat = { roughness: 0.42, metalness: 0.2, clearcoat: 1, clearcoatRoughness: 0.06 };
+    const paint = mirrorStreet(new THREE.MeshPhysicalMaterial(coat));
+    const whole = mirrorStreet(new THREE.MeshPhysicalMaterial({ ...coat, vertexColors: true }));
+    const glass = smashable(mirrorStreet(new THREE.MeshStandardMaterial({ color: 0x0d1012, roughness: 0.06 })));
+    // Rubber is dull, rims and lamps shine
+    const trim = chainOnBeforeCompile(new THREE.MeshStandardMaterial({ vertexColors: true }), 'car-trim', (shader) => {
+      shader.fragmentShader = shader.fragmentShader.replace('#include <roughnessmap_fragment>', 'float roughnessFactor = mix( 0.8, 0.22, smoothstep( 0.1, 0.35, max( vColor.r, vColor.g ) ) );');
     });
-    const colors = [0xe9e9e6, 0x2a2c2f, 0x8c9196, 0x55595e, 0x27364f, 0x7a1f1f, 0xb9bcbe, 0x1c1d1f].map((c) => new THREE.Color(c));
+    this.extraMaterials.push(paint, whole, glass, trim);
+    // The body's shadow holds those of the glass and the wheels
+    const level = (kind: Kind, detail: 1 | 2, upTo: number): Level => {
+      const shape = parkedCar(kind, detail);
+      return { upTo, pieces: [{ geometry: shape.paint, material: paint, casts: true, tinted: true }, { geometry: shape.glass, material: glass, marked: 'aSmashed' }, { geometry: shape.trim, material: trim }] };
+    };
+    // Mostly white, black and greys, as on any street
+    const colors = [0xe9e9e6, 0xe9e9e6, 0x141517, 0x141517, 0x8c9196, 0x8c9196, 0x4a4e53, 0x4a4e53, 0xb9bcbe, 0x1f3560, 0x2f5d8c, 0x7a1717, 0xa8231c, 0x33473a, 0xb5a78c, 0xc46a1f].map((c) => new THREE.Color(c));
     const { terrain } = this.ground;
-    const cars = this.map.cars.map(([x, z, heading], index): Parked => {
+    /** The same car at the same place every time */
+    const chance = (index: number, of: number) => {
+      const s = Math.sin(index * 127.1 + of * 311.7) * 43758.5453;
+      return s - Math.floor(s);
+    };
+    const members = new Map<Kind, Member[]>();
+    const cars = this.map.cars.map(([x, z, heading], i): Parked => {
+      const kind = kindOf(chance(i, 1));
       const up = new THREE.Vector3(0, 1, 0);
       if (terrain) up.set(-terrain.gradientX(x, z), 1, -terrain.gradientZ(x, z)).normalize();
-      const obstacle = new Obstacle({ kind: 'box', half: new THREE.Vector3(0.88, 0.72, 2.0) }, new THREE.Vector3(x, this.ground.hump(x, z), z).addScaledVector(up, 0.72), { heading, mass: 1150, up });
+      const half = halfSize(kind);
+      const obstacle = new Obstacle({ kind: 'box', half }, new THREE.Vector3(x, this.ground.hump(x, z), z).addScaledVector(up, half.y), { heading, mass: MASS[kind], up });
       this.obstacles.items.push(obstacle);
-      return { x, z, obstacle, index };
+      let same = members.get(kind);
+      if (!same) members.set(kind, (same = []));
+      const color = colors[kind === 'van' && chance(i, 2) < 0.7 ? 0 : Math.floor(chance(i, 3) * colors.length)];
+      return { x, z, obstacle, kind, index: same.push({ at: this.carAt(obstacle).clone(), color }) - 1 };
     });
-    this.cars = this.crowd([level(60, parkedCar()), level(560, parkedCarFar())], cars.map(({ obstacle, index }) => ({ at: this.carAt(obstacle).clone(), color: colors[(index * 5) % colors.length] })));
+    for (const [kind, same] of members) this.cars.set(kind, this.crowd([level(kind, 2, 24), level(kind, 1, 70), { upTo: 560, pieces: [{ geometry: parkedCarFar(kind), material: whole, casts: true, tinted: true }] }], same));
     this.parks.push(...squares(cars, (c) => c, 2.5));
   }
 
   /** Where the picture of a parked car goes */
   private carAt(o: Obstacle) {
-    return this._mat.makeRotationFromQuaternion(o.rotation).setPosition(this._v1.set(0, -0.72, 0).applyQuaternion(o.rotation).add(o.position));
+    return this._mat.makeRotationFromQuaternion(o.rotation).setPosition(this._v1.set(0, -o.hy, 0).applyQuaternion(o.rotation).add(o.position));
   }
 
   private updateLOD(px: number, pz: number) {
@@ -1818,15 +1837,16 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
 
     for (const park of this.parks) {
       if (!park.awakened && distanceSq(px, pz, park) > HIT_SQ) continue;
-      for (const { obstacle, index } of park.all) {
-        if (obstacle.jolt > 9000 && !this.cars!.marked(index)) {
+      for (const { obstacle, kind, index } of park.all) {
+        const crowd = this.cars.get(kind)!;
+        if (obstacle.jolt > 9000 && !crowd.marked(index)) {
           const side = this._v1.copy(carPos).sub(obstacle.position).applyQuaternion(this._turn.copy(obstacle.rotation).conjugate()).x;
-          this.cars!.mark(index, 0.55 + 0.4 * THREE.MathUtils.clamp(side / 1.5, -1, 1));
+          crowd.mark(index, 0.55 + 0.4 * THREE.MathUtils.clamp(side / 1.5, -1, 1));
           this.breakage.events.push({ kind: 'window', at: obstacle.position.clone().setY(obstacle.position.y + 0.5), v: obstacle.velocity, size: 0.9 });
         }
         if (!obstacle.awake) continue;
         park.awakened = true;
-        this.cars!.move(index, this.carAt(obstacle));
+        crowd.move(index, this.carAt(obstacle));
       }
     }
 
@@ -1882,10 +1902,10 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
       f.crowd.move(f.index, f.home);
     }
     for (const park of this.parks) {
-      for (const { index } of park.all) this.cars!.mark(index, 0);
+      for (const { kind, index } of park.all) this.cars.get(kind)!.mark(index, 0);
       if (!park.awakened) continue;
       park.awakened = false;
-      for (const { obstacle, index } of park.all) this.cars!.move(index, this.carAt(obstacle));
+      for (const { obstacle, kind, index } of park.all) this.cars.get(kind)!.move(index, this.carAt(obstacle));
     }
   }
 

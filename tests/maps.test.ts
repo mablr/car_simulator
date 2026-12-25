@@ -5,7 +5,7 @@ import { Vehicle } from '../src/physics/vehicle';
 import { encode, readCity } from '../src/world/cityFile';
 import { CityGround, cityWalls } from '../src/world/cityGround';
 import { inspect } from '../src/world/localMaps';
-import { MAPS } from '../src/world/maps';
+import { MAPS } from '../src/world/catalog';
 
 // @ts-expect-error node types are not installed; tests run in node
 const { readFileSync } = await import('node:fs');

@@ -33,8 +33,9 @@ export const range = (a: number, b: number, n: number) => Array.from({ length: n
 /**
  * Skin a mirrored half-section (sill to centreline) along Z, with closed ends.
  * `bow(x, z)` bends the skin along the car, which gives nose and tail their plan shape.
+ * @param across steps from side to side on the closed ends
  */
-export function loft(zs: number[], section: (z: number) => Point[], bow: (x: number, z: number) => number) {
+export function loft(zs: number[], section: (z: number) => Point[], bow: (x: number, z: number) => number, across = 28) {
   const half = section(zs[0]).length;
   const cols = half * 2 - 1;
   const pos: number[] = [];
@@ -54,7 +55,6 @@ export function loft(zs: number[], section: (z: number) => Point[], bow: (x: num
     }
   }
   // Ends: rows straight across from one side to the other, sharing the rim so it shades smoothly
-  const across = 28;
   for (const [ring, front] of [[0, false], [zs.length - 1, true]] as const) {
     const z = zs[ring];
     const s = section(z);

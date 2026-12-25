@@ -59,7 +59,7 @@ export async function startGame(): Promise<void> {
     loading.querySelector('h1')!.textContent = name;
     return say('Building the streets');
   }).catch((e: unknown) => {
-    const back = Object.assign(document.createElement('a'), { href: '?', textContent: 'Open the Île de la Cité' });
+    const back = Object.assign(document.createElement('a'), { href: './', textContent: 'Main menu' });
     loading.classList.add('stopped');
     status.textContent = `The map could not be loaded. ${e instanceof Error ? e.message : ''}`;
     loading.append(back);
@@ -103,15 +103,16 @@ export async function startGame(): Promise<void> {
   for (const type of ['pointerup', 'touchend', 'click']) addEventListener(type, () => audio.start());
 
   const options: Option[] = [
-    { label: 'Automatic gearbox', key: 'KeyX', get: () => driver.automatic, set: (on) => { driver.automatic = on; } },
-    { label: 'Traction and stability', key: 'KeyT', get: () => car.tcEnabled, set: (on) => { car.tcEnabled = on; } },
-    { label: 'ABS', key: 'KeyB', get: () => car.absEnabled, set: (on) => { car.absEnabled = on; } },
-    { label: 'Sound', key: 'KeyN', get: () => !audio.muted, set: (on) => { if (on === audio.muted) audio.toggle(); } },
-    { label: 'Tyre force arrows', key: 'KeyF', get: () => arrows.group.visible, set: (on) => { arrows.group.visible = on; } },
+    { group: 'aids', label: 'Automatic gearbox', key: 'KeyX', get: () => driver.automatic, set: (on) => { driver.automatic = on; } },
+    { group: 'aids', label: 'Traction and stability', key: 'KeyT', get: () => car.tcEnabled, set: (on) => { car.tcEnabled = on; } },
+    { group: 'aids', label: 'ABS', key: 'KeyB', get: () => car.absEnabled, set: (on) => { car.absEnabled = on; } },
+    { group: 'extras', label: 'Sound', key: 'KeyN', get: () => !audio.muted, set: (on) => { if (on === audio.muted) audio.toggle(); } },
+    { group: 'extras', label: 'Tyre force arrows', key: 'KeyF', get: () => arrows.group.visible, set: (on) => { arrows.group.visible = on; } },
   ];
 
   if (document.fullscreenEnabled && matchMedia('(any-pointer: coarse)').matches) {
     options.push({
+      group: 'extras',
       label: 'Full screen',
       get: () => !!document.fullscreenElement,
       set: (on) => void (on ? fillScreen() : document.exitFullscreen()),

@@ -6,7 +6,7 @@ import { CRATER, Marks, sleeve, stage } from '../render/wounds';
 import type { Break } from './breakage';
 import { type Limb, Timber, type Wood } from '../physics/timber';
 import { barkMaterial, leafMaterial, piecesDepth, TREE_FOCUS, WIND_TIME } from '../render/foliage';
-import { chosenQuality } from '../render/quality';
+import { chosenQuality, COST } from '../render/quality';
 import { noiseTexture } from './kit';
 import { EUCALYPTUS, GORSE, PALM, PINE, SHRUB, SMALL, TALL, TRUNK, treeShapes, trunkRadius, type TreeShape, type TreeSpecies } from './treeShapes';
 
@@ -47,7 +47,6 @@ interface Shake { x: number; z: number; vx: number; vz: number; rattle: number; 
 
 /** Bark and wood knocked off a trunk. `kJ` is all it has taken there, `fresh` what has not yet thrown out chips. */
 interface Gash { t: Tree; m: THREE.Matrix4; at: THREE.Vector3; way: THREE.Vector3; kJ: number; fresh: number; quiet: number; age: number; slot: number }
-const GASHES = 24;
 
 /** Trees that stand close together, to find those around the car quickly */
 interface Square { x0: number; x1: number; z0: number; z1: number; trees: Tree[] }
@@ -85,14 +84,11 @@ const FAR_CELL = 480;
 const AWAY = 420;
 const LOOK_MOVE_SQ = 16;
 const EDGE_MARGIN = 4.5;
-/** How many trees are drawn in full and how far away at most, where the mere outlines take over, m, and how many torn limbs may lie about */
+/** How many trees are drawn in full and how far away at most, where the mere outlines take over, m */
 const FULL = {
-  low: { most: 18, reach: 34, horizon: 130, limbs: 8 },
-  medium: { most: 50, reach: 54, horizon: 185, limbs: 20 },
-  high: { most: 120, reach: 80, horizon: 240, limbs: 40 },
+  low: { most: 18, reach: 34, horizon: 130 },
+  high: { most: 120, reach: 80, horizon: 240 },
 };
-const MOST_DOWN = 12;
-const FLYING = 170;
 /** The trunk snaps this far above the ground, m */
 const BREAK_AT = 0.2;
 const ALL_PARTS = 0xffff;
@@ -249,7 +245,9 @@ export class Trees {
   stirring = false;
   /** What has cracked, fallen or rustled since somebody last emptied the list */
   readonly events: Break[] = [];
-  private readonly gashes = new Marks(sleeve(), true, GASHES);
+  private readonly budget = FULL[chosenQuality()];
+  private readonly cost = COST[chosenQuality()];
+  private readonly gashes = new Marks(sleeve(), true, this.cost.gashes);
   private hurt: Gash[] = [];
   private nextGash = 0;
   private readonly byTrunk = new Map<Obstacle, Tree>();
@@ -259,7 +257,6 @@ export class Trees {
   private readonly farCells: FarCell[] = [];
   private readonly nearTrees: Tree[] = [];
   private nearD2 = new Float64Array(256);
-  private readonly budget = FULL[chosenQuality()];
   private readonly full: (Required<Drawn> & { shown: Tree[] } | undefined)[] = [];
   /** Lighter ones for the middle distance */
   private readonly light: (Drawn | undefined)[] = [];
@@ -477,7 +474,7 @@ export class Trees {
       // Low scrub throws none worth the work
       this.shade.forEach((list, lamp) => list.push(i === SHRUB || i === GORSE ? undefined : this.caster(share({ bark: pool(s.barkLight, bark.light, count, {}), leaves: pool(s.leavesLight, leaf.light, count, {}) }, count), i, lamp)));
       if (!breakable[i]) { this.fallen.push(undefined); return; }
-      const size = MOST_DOWN * 2 + this.budget.limbs;
+      const size = this.cost.trees * 2 + this.cost.limbs;
       const [p2, k2, cut, parts] = [room(size, 3), room(size, 1), room(size, 1), room(size, 1)];
       const down = { push: p2, kind: k2, cut, parts, taken: new Array<boolean>(size).fill(false), bark: pool(s.bark, bark.felled, size, { aPush: p2, aCut: cut, aParts: parts }), leaves: pool(s.leaves, leaf.felled, size, { aPush: p2, aKind: k2, aParts: parts }) };
       down.bark.castShadow = down.leaves.castShadow = true;
@@ -502,13 +499,13 @@ export class Trees {
       this.group.add(mesh);
       return mesh;
     };
-    this.roots = still(rootPlate(), soil, MOST_DOWN);
+    this.roots = still(rootPlate(), soil, this.cost.trees);
     this.roots.castShadow = true;
-    this.holes = still(hole(), pit, MOST_DOWN);
+    this.holes = still(hole(), pit, this.cost.trees);
     const bit = singleLeaf();
-    bit.setAttribute('aKind', new THREE.InstancedBufferAttribute(Float32Array.from({ length: FLYING }, (_, i) => i % 4), 1));
-    this.flying = still(bit, flying, FLYING);
-    for (let i = 0; i < FLYING; i++) {
+    bit.setAttribute('aKind', new THREE.InstancedBufferAttribute(Float32Array.from({ length: this.cost.leaves }, (_, i) => i % 4), 1));
+    this.flying = still(bit, flying, this.cost.leaves);
+    for (let i = 0; i < this.cost.leaves; i++) {
       this.flying.setColorAt(i, new THREE.Color(1.1, 1.05, 0.8));
       this.bits.push({ at: new THREE.Vector3(), v: new THREE.Vector3(), spin: new THREE.Vector3(), turn: new THREE.Euler(), life: 0, size: 1, floor: 0 });
     }
@@ -812,7 +809,7 @@ export class Trees {
     const way = this.w.copy(b.normal).setY(0).normalize();
     let g = this.hurt.find((o) => o.t === t && o.way.dot(way) > 0.6);
     if (!g) {
-      const slot = this.nextGash++ % GASHES;
+      const slot = this.nextGash++ % this.cost.gashes;
       this.hurt = this.hurt.filter((o) => o.slot !== slot);
       this.hurt.push((g = { t, m: new THREE.Matrix4(), at: at.clone(), way: way.clone(), kJ: 0, fresh: 0, quiet: 0, age: 0, slot }));
     }
@@ -934,7 +931,7 @@ export class Trees {
 
   /** The tree gives way: from here on it is a body of its own */
   private drop({ t, v }: (typeof this.falls)[number]) {
-    if (this.down.length >= MOST_DOWN) this.clear(this.down.shift()!);
+    if (this.down.length >= this.cost.trees) this.clear(this.down.shift()!);
     t.down = true;
     this.shaking.delete(t);
     t.shake = undefined;
@@ -1070,7 +1067,7 @@ export class Trees {
     const set = this.fallen[t.shape]!;
     set.parts.setX(f.slot, f.parts);
     set.parts.needsUpdate = true;
-    if (this.torn.length >= this.budget.limbs) this.clear(this.torn.shift()!);
+    if (this.torn.length >= this.cost.limbs) this.clear(this.torn.shift()!);
     const own = body.sticks.filter((s) => s.limb === limb);
     const wood = own.map((s) => ({ a: s.A.clone(), b: s.B.clone(), r: s.r, limb: null }));
     const feet = [{ at: wood[0].a.clone(), r: wood[0].r, limb: null, grip: 0.6 }, ...wood.map((w) => ({ at: w.b.clone(), r: 0.07, limb: null, grip: 0.6 }))];
@@ -1115,7 +1112,7 @@ export class Trees {
     for (let i = 0; i < count; i++) {
       const slot = this.nextBit;
       const b = this.bits[slot];
-      this.nextBit = (this.nextBit + 1) % FLYING;
+      this.nextBit = (this.nextBit + 1) % this.cost.leaves;
       this.flying.setColorAt(slot, t.leaf);
       const a = Math.random() * 6.28, out = Math.sqrt(Math.random()) * t.radius;
       b.at.set(t.x + Math.cos(a) * out, t.y + t.height * (t.obstacle ? 0.32 + Math.random() * 0.5 : 0.2 + Math.random() * 0.8), t.z + Math.sin(a) * out);
@@ -1138,7 +1135,7 @@ export class Trees {
 
   private blow(dt: number) {
     let alive = false;
-    for (let i = 0; i < FLYING; i++) {
+    for (let i = 0; i < this.cost.leaves; i++) {
       const b = this.bits[i];
       if (b.life <= 0) continue;
       b.life -= dt;
@@ -1199,7 +1196,7 @@ export class Trees {
     for (const t of this.shaking) t.shake = undefined;
     this.shaking.clear();
     for (const b of this.bits) b.life = 0;
-    for (let i = 0; i < FLYING; i++) this.flying.setMatrixAt(i, NOWHERE);
+    for (let i = 0; i < this.cost.leaves; i++) this.flying.setMatrixAt(i, NOWHERE);
     this.flying.instanceMatrix.needsUpdate = true;
     this.bitsAlive = this.flying.visible = this.stirring = false;
     this.focus.set(Infinity, Infinity);

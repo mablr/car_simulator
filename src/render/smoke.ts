@@ -2,7 +2,6 @@ import * as THREE from 'three';
 import type { Vehicle } from '../physics/vehicle';
 import { clamp, smoothstep } from '../physics/util';
 import { CAR_SHADE } from './photo';
-import { chosenQuality } from './quality';
 import { chainOnBeforeCompile } from './shaders';
 
 const SIZE = 128;
@@ -190,8 +189,8 @@ ${shader.fragmentShader}`
 	#endif`);
     });
     this.mesh = new THREE.Mesh(geo, material);
-    // Keep crisp PCF shadows on smoke on High; skip heavy transparent shadow-map PCF overdraw on Medium/Low
-    this.mesh.receiveShadow = shadows && chosenQuality() === 'high';
+    // Keep crisp PCF shadows on smoke on High; Low skips their overdraw
+    this.mesh.receiveShadow = shadows;
     this.mesh.frustumCulled = false;
     this.mesh.matrixAutoUpdate = false;
     this.mesh.renderOrder = 5;

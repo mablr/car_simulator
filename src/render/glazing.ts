@@ -2,14 +2,13 @@ import * as THREE from 'three';
 import type { Damage, GlassHit } from '../physics/damage';
 import { Tempered } from '../physics/tempered';
 import type { Flake } from './debris';
-import { chosenQuality } from './quality';
+import { chosenQuality, COST } from './quality';
 import { chainOnBeforeCompile } from './shaders';
 
 /** Dents in the windscreen that can be told apart */
 const DENTS = 7;
 /** The screens slope: their depth as seen from above, stretched to about their true length */
 const SLOPE = 1.25;
-const WIDTH = { low: 512, medium: 768, high: 1024 };
 const clamp = THREE.MathUtils.clamp;
 
 function dice(seed: number) {
@@ -429,7 +428,7 @@ export class Glazing {
       if (k < DENTS) p.uniforms.uDents.value[k].set(s.u, s.v, s.frame ? 0.42 : 0.15 + 0.15 * hard, (s.frame ? 0.05 : 0.085) * hard);
     });
     if (typeof document !== 'undefined') {
-      p.sheet ??= new CrackSheet(p.uniforms.uBox.value.toArray() as [number, number, number, number], WIDTH[chosenQuality()]);
+      p.sheet ??= new CrackSheet(p.uniforms.uBox.value.toArray() as [number, number, number, number], COST[chosenQuality()].cracks);
       p.sheet.draw(stars);
       p.uniforms.uGlass.value = p.sheet.texture;
     }

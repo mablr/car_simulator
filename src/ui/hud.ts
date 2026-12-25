@@ -4,7 +4,7 @@ import { type CameraRig, type View, VIEWS } from '../render/cameras';
 import { chosenQuality, QUALITIES, type Quality } from '../render/quality';
 import type { World } from '../world/kit';
 import { addMap, forget, localMaps, pickFile } from '../world/localMaps';
-import { localId, MAPS } from '../world/maps';
+import { localId, MAPS } from '../world/catalog';
 import { landing, type Pose } from '../world/landing';
 import { Minimap } from './minimap';
 import { HINTS, STEERING, type Steering, type Touch } from './touch';
@@ -30,8 +30,12 @@ function context(canvas: HTMLCanvasElement, w: number, h: number) {
   return ctx;
 }
 
+/** Settings that belong together in the menu */
+const GROUPS = { aids: 'Driving aids', extras: 'Sound and display' };
+
 /** A setting: a switch in the menu, and a key */
 export interface Option {
+  group: keyof typeof GROUPS;
   label: string;
   key?: string;
   get(): boolean;
@@ -272,14 +276,13 @@ export class Hud {
             <div class="choice">${Object.entries(STEERING).map(([s, label]) => `<button type="button" data-steering="${s}">${label}</button>`).join('')}</div>
             <p id="steering-hint"></p>
           </div>
+          <h2>Graphics</h2>
+          <div class="choice" id="graphics">${Object.entries(QUALITIES).map(([q, label]) => `<button type="button" data-quality="${q}" aria-pressed="${q === chosenQuality()}">${label}</button>`).join('')}</div>
           <h2>Car</h2>
           <div class="choice" id="cars">${CARS.map(({ id, name }) => `<button type="button" data-car="${id}" aria-pressed="${id === carId}">${name}</button>`).join('')}</div>
           <h2>Camera ${key('KeyC')}</h2>
           <div class="choice" id="views">${Object.entries(VIEWS).map(([v, label]) => `<button type="button" data-view="${v}">${label}</button>`).join('')}</div>
-          <h2>Graphics</h2>
-          <div class="choice" id="graphics">${Object.entries(QUALITIES).map(([q, label]) => `<button type="button" data-quality="${q}" aria-pressed="${q === chosenQuality()}">${label}</button>`).join('')}</div>
-          <h2>Options</h2>
-          ${options.map((o, i) => `<button type="button" role="switch" class="option" data-option="${i}"><span>${o.label}</span>${o.key ? key(o.key) : ''}<i></i></button>`).join('')}
+          ${Object.entries(GROUPS).map(([group, title]) => `<h2>${title}</h2>${options.map((o, i) => (o.group === group ? `<button type="button" role="switch" class="option" data-option="${i}"><span>${o.label}</span>${o.key ? key(o.key) : ''}<i></i></button>` : '')).join('')}`).join('')}
         </section>
         <section>
           <h2>Driving</h2>
@@ -317,6 +320,7 @@ export class Hud {
             </div>
           </div>
           <div class="actions">
+            <a class="soft" id="home-link" href="./">Main menu</a>
             <button type="button" id="restart" class="solid">Back to start ${key('KeyR')}</button>
             <button type="button" id="menu-repair" class="solid">Repair car ${key('KeyP')}</button>
           </div>

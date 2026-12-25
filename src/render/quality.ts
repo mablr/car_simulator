@@ -1,5 +1,5 @@
 /** How much the picture may cost. Read once at start; changing it opens the page again. */
-export const QUALITIES = { low: 'Low', medium: 'Medium', high: 'High' };
+export const QUALITIES = { low: 'Low', high: 'High' };
 export type Quality = keyof typeof QUALITIES;
 
 const STORE = 'car-simulator-graphics';
@@ -9,46 +9,61 @@ export function chosenQuality(): Quality {
   try {
     const saved = localStorage.getItem(STORE);
     if (saved && saved in QUALITIES) return saved as Quality;
+    // There used to be a step in between
+    if (saved === 'medium') return 'low';
   } catch { /* private window */ }
-  return handheld() ? 'medium' : 'high';
+  return handheld() ? 'low' : 'high';
 }
 
 export function saveQuality(quality: Quality) {
   try { localStorage.setItem(STORE, quality); } catch { /* private window */ }
 }
 
-/** What each step pays for. A piece of tyre mark takes 184 bytes. */
-export const COST = {
-  low: {
-    photos: 0, nearShadow: 0, farShadow: 1024, farShadowStep: 0,
-    reflections: 0, reflectionInterval: 0, photoUploadsPerFrame: 0,
-    rooms: false, smoke: 130, debris: 7, rubble: 12, dice: 120, marks: 5000,
-  },
-  medium: {
-    photos: 512, nearShadow: 512, farShadow: 1536, farShadowStep: 0.12,
-    reflections: 64, reflectionInterval: 3, photoUploadsPerFrame: 1,
-    rooms: true, smoke: 240, debris: 16, rubble: 24, dice: 350, marks: 10000,
-  },
-  high: {
-    photos: 1024, nearShadow: 1024, farShadow: 2048, farShadowStep: 0.08,
-    reflections: 128, reflectionInterval: 2, photoUploadsPerFrame: 1,
-    rooms: true, smoke: 420, debris: 30, rubble: 40, dice: 900, marks: 15000,
-  },
-} satisfies Record<Quality, {
-  photos: number;
+/** What each mode pays for. High is everything there is; Low has lighter textures, and crashes that leave less behind. */
+interface Cost {
+  /** Width of the photographed surfaces, px */
+  photos: 512 | 1024;
+  /** Rooms seen through the windows of buildings */
+  rooms: boolean;
+  /** Width of the drawn cracks in the car's glass, px */
+  cracks: number;
+  /** Shadow maps, px. 0: none of its own around the car */
   nearShadow: number;
   farShadow: number;
   farShadowStep: number;
+  /** The street mirrored in the car: px a side, and frames between two updates */
   reflections: number;
   reflectionInterval: number;
-  photoUploadsPerFrame: number;
-  rooms: boolean;
+  /** Puffs of smoke, pieces of the car, lumps of masonry, dice of glass and pieces of tyre mark (184 bytes each) */
   smoke: number;
   debris: number;
   rubble: number;
   dice: number;
   marks: number;
-}>;
+  /** Knocked down or broken at once, before the oldest is cleared away */
+  trees: number;
+  limbs: number;
+  poles: number;
+  posts: number;
+  railings: number;
+  /** Wounds in bark, and leaves in the air */
+  gashes: number;
+  leaves: number;
+}
+export const COST: Record<Quality, Cost> = {
+  low: {
+    photos: 512, rooms: false, cracks: 512,
+    nearShadow: 0, farShadow: 1024, farShadowStep: 0, reflections: 0, reflectionInterval: 2,
+    smoke: 130, debris: 7, rubble: 12, dice: 120, marks: 5000,
+    trees: 5, limbs: 8, poles: 4, posts: 5, railings: 16, gashes: 8, leaves: 50,
+  },
+  high: {
+    photos: 1024, rooms: true, cracks: 1024,
+    nearShadow: 1024, farShadow: 2048, farShadowStep: 0.08, reflections: 128, reflectionInterval: 2,
+    smoke: 420, debris: 30, rubble: 40, dice: 900, marks: 15000,
+    trees: 12, limbs: 40, poles: 10, posts: 10, railings: 40, gashes: 24, leaves: 170,
+  },
+};
 
 /**
  * Lightweight same-frame GPU pacing flags shared across lighting, reflections and progressive

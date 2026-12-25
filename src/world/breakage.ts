@@ -47,10 +47,6 @@ const FOLD0 = 0.08;
 const FOLD1 = 0.62;
 const FOLD_SPAN = FOLD1 - FOLD0;
 const INV_FOLD_SPAN = 1 / FOLD_SPAN;
-/** Posts lying about at once */
-const MOST_TORN = 10;
-/** Panels of railing bent or lying about at once */
-const MOST_BENT = 40;
 const WHITE = new THREE.Color(1, 1, 1);
 const LIMESTONE = new THREE.Color(1.12, 1.06, 0.95);
 const DARK = new THREE.Color(0x4a4640);
@@ -154,7 +150,7 @@ export class Breakage {
   private readonly masonry = new Masonry((on, at, normal, kJ) => this.spall(on, at, normal, kJ));
   private masonryTimer = 0;
   private feedCount = 0;
-  private readonly most = COST[chosenQuality()].rubble;
+  private readonly cost = COST[chosenQuality()];
   private readonly m = new THREE.Matrix4();
   private readonly v = new THREE.Vector3();
   private readonly w = new THREE.Vector3();
@@ -169,7 +165,7 @@ export class Breakage {
     late(this.crack);
     const loose = photo(new THREE.MeshStandardMaterial({ map, roughness: 0.97, flatShading: true }), 'concrete', { replace: true });
     this.lumps = [1, 2, 3].map((seed) => {
-      const mesh = new THREE.InstancedMesh(lump(seed), loose, this.most);
+      const mesh = new THREE.InstancedMesh(lump(seed), loose, this.cost.rubble);
       mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       mesh.setColorAt(0, WHITE);
       mesh.frustumCulled = false;
@@ -435,7 +431,7 @@ export class Breakage {
       mesh.matrixAutoUpdate = false;
       this.group.add(mesh);
       this.hats.push({ mesh, body, base: new THREE.Matrix4().makeTranslation(-middle.x, -middle.y, -middle.z), hops: 0 });
-      if (this.hats.length > MOST_TORN * 2) this.lose(this.hats.shift()!);
+      if (this.hats.length > this.cost.posts * 2) this.lose(this.hats.shift()!);
     }
   }
 
@@ -472,7 +468,7 @@ export class Breakage {
     this.obstacles.add(body);
     this.torn.push(b);
     this.events.push({ kind: 'metal', at: foot, v: hit, size: 0.8 });
-    if (this.torn.length > MOST_TORN) {
+    if (this.torn.length > this.cost.posts) {
       const old = this.torn.shift()!;
       this.obstacles.remove(old.body!);
       this.discard(old);
@@ -505,7 +501,7 @@ export class Breakage {
       this.group.add(f.mesh);
       this.bent.push(f);
       this.events.push({ kind: 'metal', at: rail.position, v: rail.velocity, size: Math.min(0.7, rail.jolt / 1.5e5) });
-      if (this.bent.length > MOST_BENT) {
+      if (this.bent.length > this.cost.railings) {
         const old = this.bent.shift()!;
         if (old.body) this.obstacles.remove(old.body);
         this.group.remove(old.mesh!);
@@ -600,7 +596,7 @@ export class Breakage {
   /** A loose lump that the car, the ground and other things feel. The oldest makes room. */
   private scatter(at: THREE.Vector3, size: THREE.Vector3, v: THREE.Vector3, heading: number, spin: number, tint = WHITE) {
     let c: Chunk;
-    if (this.chunks.length >= this.most) {
+    if (this.chunks.length >= this.cost.rubble) {
       c = this.chunks.shift()!;
       this.obstacles.remove(c.body);
       this.hide(c);

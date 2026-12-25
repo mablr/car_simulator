@@ -2,26 +2,38 @@
 
 # Car Simulator
 
-Drive an Alpine A110 or an Audi Sport Quattro S1 through Paris, Copacabana and a Portuguese rally stage, in your browser.
+**Two cars, real streets, nothing to install.**<br>
+Slide a rally legend over Portuguese gravel, thread an Alpine through Paris, or find out what a lamp post does to a bonnet.
 
-**[▶ Play](https://mablr.github.io/car_simulator/)** · [Test track](https://mablr.github.io/car_simulator/?map=test)
+### [▶&nbsp; Play in your browser](https://mablr.github.io/car_simulator/)
 
 [![Build and deploy](https://github.com/mablr/car_simulator/actions/workflows/ci.yml/badge.svg)](https://github.com/mablr/car_simulator/actions/workflows/ci.yml)
 
-![The A110 crossing a bridge onto the island, with live tyre and engine telemetry](docs/screenshot.jpg)
+![The Audi Sport Quattro S1 kicking up dust on the Fafe rally stage](docs/screenshot.jpg)
+
+| | |
+|:---:|:---:|
+| ![The A110 crumpled against the back of a parked car, glass in the air](docs/crash.jpg) | ![Behind the wheel of the A110 in Paris](docs/cockpit.jpg) |
+| **Crash** and watch the metal fold | **Drive** from the cockpit |
+| ![The A110 on the seafront of Copacabana](docs/copacabana.jpg) | ![The main menu, with four maps and two cars](docs/menu.jpg) |
+| **Explore** real places | **Pick** a map, a car, and go |
 
 </div>
 
-- **Physics:** suspension, tyre grip, turbo engine, gearbox and driving aids, 1000 steps per second
-- **Crashes:** bodywork that crumples, car glass that bursts or cracks, one-key repair. Trees, poles and their cables, lamps, walls and railings give way too
-- **Places:** real streets, buildings and hills from OpenStreetMap
-- **Light:** cars, buildings and sound are made in code. Photographed surfaces from [ambientCG](https://ambientcg.com) (CC0) follow after the start
+## What's in it
+
+- **Two cars:** the mid-engined Alpine A110 and the four-wheel-drive Audi Sport Quattro S1, each with its own engine, gearbox, cockpit and sound
+- **Four maps:** Île de la Cité in Paris, Copacabana in Rio, the Fafe stage of the Rally de Portugal, and a test track with room to crash. Or bring your own
+- **Real physics:** suspension, turbo, differentials and tyres that heat up and wear out, 1000 steps per second. ABS and stability control can be switched off
+- **Real damage:** bodywork crumples and glass shatters. Trees, lamp posts, walls, railings and parked cars give way too. One key repairs the car
+- **Light:** cars, buildings and sounds are made in code, so you are driving within seconds
 
 ## Controls
 
 | Key | Action |
 |---|---|
 | <kbd>↑</kbd> <kbd>↓</kbd> <kbd>←</kbd> <kbd>→</kbd> | Drive |
+| <kbd>Space</kbd> | Handbrake |
 | Mouse drag | Look around |
 | <kbd>C</kbd> | Change camera |
 | <kbd>P</kbd> | Repair the car |
@@ -34,9 +46,9 @@ On a phone or tablet, use the on-screen **buttons**, or steer by **sliding** a t
 
 ## Your own maps
 
-Open **Maps** in the bottom bar and press **Add a map**, or drop a `.carmap` file on the game. It stays in your browser and is never uploaded.
+Press **Add a map** in the main menu, or drop a `.carmap` file on the game. It stays in your browser and is never uploaded.
 
-To make one of any place, choose **Create a map with AI** there and give the copied [instructions](public/make-a-map.md) to an AI agent.
+To make one of any place, open **Maps** in the bottom bar, choose **Create a map with AI** and give the copied [instructions](public/make-a-map.md) to an AI agent.
 
 ## Development
 
@@ -45,14 +57,14 @@ npm install
 npm run dev     # play locally
 npm test        # check physics, map and sound
 npm run build
-npm run map     # rebuild the city from the OpenStreetMap data
+npm run map     # rebuild Île de la Cité from the OpenStreetMap data
 npm run check-map -- town.carmap   # check a map file and draw it
 ```
 
-The code is in `src/`: `physics`, `world` (maps), `render`, `audio` and `ui`. To tune the car, edit [`carSpec.ts`](src/physics/carSpec.ts). Pushes to `master` deploy automatically.
+The code is in `src/`: `physics`, `world` (maps), `render`, `audio` and `ui`. To tune the cars, edit [`carSpec.ts`](src/physics/carSpec.ts). Pushes to `master` deploy automatically.
 
 ## Credits
 
-Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), under the [ODbL](https://opendatacommons.org/licenses/odbl/). This also covers `data/cite.osm.json.gz` and `public/maps/cite.bin`.
+Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), under the [ODbL](https://opendatacommons.org/licenses/odbl/). This also covers `data/cite.osm.json.gz` and the files in `public/maps`. The Portuguese stage also uses Overture Maps, DGT Portugal COS2023 (CC BY 4.0) and FABDEM V1-2 elevation. Photographed surfaces are from [ambientCG](https://ambientcg.com) (CC0).
 
-Unofficial project, not affiliated with Alpine. Alpine and A110 are trademarks of their owner.
+Unofficial project, not affiliated with Alpine or Audi. Their names are trademarks of their owners.

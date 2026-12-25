@@ -1,0 +1,106 @@
+import { CARS, type CarId } from '../physics/carSpec';
+import { chosenQuality, QUALITIES, type Quality, saveQuality } from '../render/quality';
+import { defaultCarForMap, localId, MAPS } from '../world/catalog';
+
+const STORE = 'car-simulator-start';
+const picture = (id: string) => `${import.meta.env.BASE_URL}home/${id}.avif`;
+
+/** The main menu: where to drive, and in what. Then the game starts, without loading the page again. */
+export function showHome() {
+  let last: { map?: string; car?: CarId } = {};
+  try {
+    last = JSON.parse(localStorage.getItem(STORE) ?? '{}') ?? {};
+  } catch { /* nothing saved, or not allowed to */ }
+  let map = MAPS.some((m) => m.id === last.map) ? last.map! : MAPS[0].id;
+  let car = CARS.some((c) => c.id === last.car) ? last.car! : defaultCarForMap(map);
+  /** Until a car is picked, each map suggests its own */
+  let picked = !!last.car;
+
+  const card = (kind: 'map' | 'car', id: string, name: string, note = '') =>
+    `<button type="button" class="card" data-${kind}="${id}"><img src="${picture(id)}" alt="" width="560" height="315" /><b>${name}</b>${note && `<small>${note}</small>`}</button>`;
+  const home = document.createElement('main');
+  home.id = 'home';
+  home.innerHTML = `
+    <h1>Car Simulator</h1>
+    <section><h2>Map</h2><div class="cards" id="home-maps">${MAPS.map((m) => card('map', m.id, m.name.split(/,| — /)[0], m.place)).join('')}</div><div id="home-own"><button type="button" id="home-add">Add a map</button></div><p id="home-problem" role="alert" hidden></p></section>
+    <section class="last">
+      <div><h2>Car</h2><div class="cards">${CARS.map((c) => card('car', c.id, c.name)).join('')}</div></div>
+      <div>
+        <h2>Graphics</h2>
+        <div class="choice">${Object.entries(QUALITIES).map(([q, label]) => `<button type="button" data-quality="${q}">${label}</button>`).join('')}</div>
+        <button type="button" id="play" class="solid">Drive</button>
+      </div>
+    </section>`;
+
+  const addButton = home.querySelector<HTMLElement>('#home-add')!;
+  const problem = home.querySelector<HTMLElement>('#home-problem')!;
+
+  const mark = () => {
+    for (const b of home.querySelectorAll<HTMLElement>('[data-map], [data-car], [data-quality]')) {
+      const { map: m, car: c, quality: q } = b.dataset;
+      b.setAttribute('aria-pressed', String(m ? m === map : c ? c === car : q === chosenQuality()));
+    }
+  };
+  home.addEventListener('click', (e) => {
+    const b = (e.target as Element).closest<HTMLElement>('button');
+    if (!b) return;
+    if (b.id === 'play') return play();
+    if (b.id === 'home-add') return void add();
+    if (b.dataset.map) {
+      map = b.dataset.map;
+      if (!picked) car = defaultCarForMap(map);
+    }
+    if (b.dataset.car) {
+      car = b.dataset.car as CarId;
+      picked = true;
+    }
+    if (b.dataset.quality) saveQuality(b.dataset.quality as Quality);
+    mark();
+  });
+  // The other maps of this browser. Names come from files, so they are only ever set as text.
+  const listOwn = async (wanted = last.map) => {
+    const { localMaps } = await import('../world/localMaps');
+    const own = await localMaps();
+    home.querySelector('#home-own')!.replaceChildren(...own.map((m) => {
+      const b = Object.assign(document.createElement('button'), { type: 'button', textContent: m.name });
+      b.dataset.map = localId(m.key);
+      return b;
+    }), addButton);
+    if (own.some((m) => localId(m.key) === wanted)) map = wanted!;
+    mark();
+  };
+  async function add() {
+    const { addMap, pickFile } = await import('../world/localMaps');
+    const file = await pickFile();
+    if (!file) return;
+    problem.hidden = false;
+    problem.textContent = 'Checking the map…';
+    try {
+      await listOwn(localId(await addMap(file)));
+      problem.hidden = true;
+    } catch (e) {
+      problem.textContent = e instanceof Error ? e.message : 'This file could not be read.';
+    }
+  }
+
+  function play() {
+    try {
+      localStorage.setItem(STORE, JSON.stringify({ map, ...(picked && { car }) }));
+    } catch { /* private window */ }
+    history.pushState(null, '', `?map=${encodeURIComponent(map)}&car=${encodeURIComponent(car)}`);
+    // Going back leads here again, with a clean page
+    addEventListener('popstate', () => location.reload());
+    document.documentElement.classList.remove('at-home');
+    home.remove();
+    void import('../game').then(({ startGame }) => startGame());
+  }
+
+  mark();
+  document.body.append(home);
+  home.querySelector<HTMLElement>('#play')!.focus({ preventScroll: true });
+  // Everything else is fetched while the player makes up their mind
+  setTimeout(() => {
+    void listOwn().catch(() => { /* private windows may refuse */ });
+    void import('../game');
+  }, 300);
+}

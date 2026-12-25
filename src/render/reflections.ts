@@ -60,7 +60,7 @@ export class StreetMirror {
     this.camera = new THREE.CubeCamera(0.4, far, this.target);
     this.camera.coordinateSystem = renderer.coordinateSystem;
     this.camera.updateCoordinateSystem();
-    this.interval = Math.max(1, COST[chosenQuality()].reflectionInterval || 2);
+    this.interval = COST[chosenQuality()].reflectionInterval;
     STREET_UNIFORMS.uStreetMips.value = Math.log2(size);
   }
 

@@ -70,7 +70,7 @@ export interface PhotoOptions {
 /** `tile` in metres is what one repeat of the drawn texture covers */
 export function photo<T extends THREE.MeshStandardMaterial>(mat: T, name: Photo, options: PhotoOptions = {}): T {
   const cost = COST[chosenQuality()];
-  if (!cost.photos || !mat.map) return mat;
+  if (!mat.map) return mat;
   const { replace = false, loose = false, ground = false, bay } = options;
   const s = shot(name);
   const dark = options.shade && shot(options.shade);
@@ -407,9 +407,8 @@ async function average(renderer: THREE.WebGLRenderer, map: THREE.Texture, relief
 export async function loadPhotos(renderer: THREE.WebGLRenderer) {
   const cost = COST[chosenQuality()];
   const size = cost.photos;
-  if (!size) return;
   const sharp = Math.min(renderer.capabilities.getMaxAnisotropy(), size > 512 ? 8 : 4);
-  const maxPerFrame = Math.max(1, cost.photoUploadsPerFrame || 1);
+  const maxPerFrame = 1;
 
   const fetchOne = async (file: string, colour: boolean) => {
     const image = new Image();

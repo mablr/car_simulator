@@ -47,7 +47,7 @@ describe('photographed surfaces', () => {
   // A map only fetches the ones it shows
   it('are all there in both sizes, and light', () => {
     const names = readFileSync(file('src/render/photo.ts'), 'utf8').match(/type Photo =([^;]+)/)![1].match(/[\w-]+/g)!;
-    for (const size of new Set(Object.values(COST).map((c) => c.photos).filter(Boolean))) {
+    for (const size of new Set(Object.values(COST).map((c) => c.photos))) {
       let bytes = 0;
       for (const name of names) for (const ext of ['', '.nr']) {
         const at = file(`public/textures/${size}/${name}${ext}.avif`);
@@ -81,8 +81,9 @@ describe('shadows and reflections', () => {
     expect(near.light.intensity).toBe(0);
   });
 
-  it('cost nothing on Low', () => {
+  it('are left out on Low, which never costs more than High', () => {
     expect(Object.keys(COST)).toEqual(Object.keys(QUALITIES));
-    expect(COST.low).toMatchObject({ photos: 0, nearShadow: 0, reflections: 0 });
+    expect(COST.low).toMatchObject({ nearShadow: 0, reflections: 0 });
+    for (const [part, low] of Object.entries(COST.low)) expect(Number(low), part).toBeLessThanOrEqual(Number(COST.high[part as keyof typeof COST.high]));
   });
 });

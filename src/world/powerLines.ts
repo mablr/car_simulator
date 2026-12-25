@@ -3,6 +3,7 @@ import { Obstacle, type ObstacleSet } from '../physics/obstacles';
 import { Timber, type Wood } from '../physics/timber';
 import type { Blow } from '../physics/vehicle';
 import { late } from '../render/late';
+import { chosenQuality, COST } from '../render/quality';
 import { Marks, sleeve, stage } from '../render/wounds';
 import type { Break } from './breakage';
 
@@ -31,8 +32,6 @@ const LINKS = 10;
 const NODES = LINKS + 1;
 /** The pole snaps this far above the ground, m */
 const BREAK_AT = 0.28;
-const MOST_DOWN = 10;
-const GASHES = 8;
 const CHUNK = 400;
 const STEP = 1 / 120;
 const ROUNDS = 10;
@@ -136,6 +135,7 @@ export class PowerLines {
   private readonly live: Span[] = [];
   private readonly cables?: THREE.LineSegments;
   private readonly hurt = new Set<Standing>();
+  private readonly cost = COST[chosenQuality()];
   private readonly gashes: Marks;
   private nextGash = 0;
   private readonly topOf: THREE.BufferGeometry;
@@ -187,7 +187,7 @@ export class PowerLines {
     this.topOf = broken(geometry, radius, grain, true);
     this.stumpOf = broken(geometry, radius, grain, false);
     this.ends = [tornEnd(geometry, radius, true), tornEnd(geometry, radius, false)];
-    this.gashes = new Marks(sleeve(), true, GASHES);
+    this.gashes = new Marks(sleeve(), true, this.cost.gashes);
     this.group.add(this.gashes.mesh);
 
     if (this.spans.length) {
@@ -253,7 +253,7 @@ export class PowerLines {
     b.on.wear = Math.min(0.5, (0.5 * p.kJ) / (b.on.breakForce * 0.0002));
     const way = this.w.copy(b.normal).setY(0).normalize();
     if (p.slot < 0) {
-      p.slot = this.nextGash++ % GASHES;
+      p.slot = this.nextGash++ % this.cost.gashes;
       for (const o of this.poles) if (o !== p && o.slot === p.slot) { o.slot = -1; o.gash = undefined; }
     }
     const high = Math.min(1.6, Math.max(0.26, 0.24 * Math.cbrt(p.kJ)));
@@ -279,7 +279,7 @@ export class PowerLines {
 
   private fell(p: Standing, hit: THREE.Vector3) {
     const { radius, height, arms } = this.kind;
-    if (this.down.length >= MOST_DOWN) this.clear(this.down.shift()!);
+    if (this.down.length >= this.cost.poles) this.clear(this.down.shift()!);
     const home = this.home(p, new THREE.Matrix4());
     const at = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z).applyMatrix4(home);
     const marks = [BREAK_AT, height * 0.35, height * 0.7, height].map((y) => at(0, y, 0));
