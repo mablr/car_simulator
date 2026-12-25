@@ -159,7 +159,8 @@ ${shader.vertexShader}`.replace('#include <begin_vertex>', /* glsl */ `
 		+ vec3( viewMatrix[ 0 ][ 1 ], viewMatrix[ 1 ][ 1 ], viewMatrix[ 2 ][ 1 ] ) * turned.y;
 	vPuffAt = transformed;
 	vPuffUv = vec2( ( puffLook.w + 0.01 + 0.98 * ( position.x * 0.5 + 0.5 ) ) * 0.25, position.y * 0.5 + 0.5 );
-	vPuffLook = puffLook;
+	// Its turn goes along as cosine and sine
+	vPuffLook = vec4( turnCos, puffLook.yz, turnSin );
 	vPuffTint = puffTint;`);
       shader.fragmentShader = /* glsl */ `uniform sampler2D uPuffs;
 uniform vec4 uCarShade;
@@ -182,8 +183,7 @@ ${shader.fragmentShader}`
 	if ( diffuseColor.a < 0.004 ) discard;`)
         .replace('#include <normal_fragment_maps>', /* glsl */ `
 	vec2 bulge = puff.rg * 2.0 - 1.0;
-	float turnC = cos( vPuffLook.x ), turnS = sin( vPuffLook.x );
-	normal = normalize( vec3( mat2( turnC, turnS, -turnS, turnC ) * bulge * 1.5, 0.6 ) );
+	normal = normalize( vec3( mat2( vPuffLook.x, vPuffLook.w, -vPuffLook.w, vPuffLook.x ) * bulge * 1.5, 0.6 ) );
 	#if NUM_DIR_LIGHTS > 0
 		// Light scatters through, so the far side is never black
 		normal = normalize( normal + directionalLights[ 0 ].direction * 0.3 );

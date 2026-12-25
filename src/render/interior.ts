@@ -1,11 +1,15 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
+import { PANELS } from '../physics/parts';
 import type { Vehicle } from '../physics/vehicle';
+import { contain, cutOpenings, inset, type Openings, smooth } from './openings';
 import { type Point, Projector, range } from './surface';
 import { drawn, lettering } from './texture';
 
 type Spot = [x: number, y: number, z: number];
+
+const DOORS = ['left door', 'right door'].map((name) => PANELS.findIndex((p) => p.name === name));
 
 /** Where the driver's eyes are: left-hand drive, y = 0 on the road */
 export const EYE: Spot = [0.36, 1.075, -0.1];
@@ -13,13 +17,9 @@ export const EYE: Spot = [0.36, 1.075, -0.1];
 const STEERING_RATIO = 12;
 
 /** What the inside takes over from the body around it */
-export interface Shell {
+export interface Shell extends Openings {
   glasshouse: THREE.BufferGeometry;
   paint: THREE.Material;
-  /** Window outlines: the screens seen from above, the side windows from the side */
-  screen: Point[];
-  rear: Point[];
-  side: Point[];
 }
 
 const BLACK = 0x212226;
@@ -29,17 +29,6 @@ const SUEDE = 0x303136;
 const STITCH = 0x2568b4;
 const ALU = 0x9c958a;
 const CHROME = 0xc4c6c9;
-
-/** The same outline as a patch on the skin draws */
-const smooth = (outline: Point[]) => new THREE.CatmullRomCurve3(outline.map(([a, b]) => new THREE.Vector3(a, b, 0)), true, 'centripetal').getSpacedPoints(120).map((p): Point => [p.x, p.y]);
-function within(a: number, b: number, ring: Point[]) {
-  let inside = false;
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const [p, q] = [ring[i], ring[j]];
-    if (p[1] > b !== q[1] > b && a < ((q[0] - p[0]) * (b - p[1])) / (q[1] - p[1]) + p[0]) inside = !inside;
-  }
-  return inside;
-}
 
 /** A sheet through at(u, v), both from 0 to 1. Texture coordinates are in metres when `scale` is the size of the sheet. */
 function sheet(at: (u: number, v: number) => Spot, nu: number, nv: number, scale: Point = [1, 1]) {
@@ -72,13 +61,16 @@ const move = (g: THREE.BufferGeometry, x: number, y: number, z: number) => g.tra
 /** Put something modelled facing +z, x to its right, in front of the driver: `up` tilts it towards the sky, `turn` to the car's right */
 const facing = (g: THREE.BufferGeometry, x: number, y: number, z: number, up = 0, turn = 0) =>
   g.applyMatrix4(new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(-up, Math.PI + turn, 0, 'YXZ')).setPosition(x, y, z));
-function mirrored(g: THREE.BufferGeometry) {
-  const m = (g.index ? g.toNonIndexed() : g.clone()).scale(-1, 1, 1);
-  for (const { array, itemSize } of Object.values(m.attributes) as THREE.BufferAttribute[]) {
-    for (let i = 0; i < array.length; i += itemSize * 3) {
-      for (let c = 0; c < itemSize; c++) [array[i + itemSize + c], array[i + itemSize * 2 + c]] = [array[i + itemSize * 2 + c], array[i + itemSize + c]];
-    }
-  }
+/** A copy to work on, whose corners are shared between triangles */
+function indexed(g: THREE.BufferGeometry) {
+  const own = new THREE.BufferGeometry().copy(g);
+  return own.index ? own : mergeVertices(own, 1e-6);
+}
+export function mirrored(g: THREE.BufferGeometry) {
+  const m = indexed(g).scale(-1, 1, 1);
+  // Turned inside out by that: go round each triangle the other way
+  const { array } = m.index!;
+  for (let i = 0; i < array.length; i += 3) [array[i + 1], array[i + 2]] = [array[i + 2], array[i + 1]];
   return m;
 }
 /** A flat plate cut to an outline in (z, y), its face `depth` towards the middle of the car. For the left door. */
@@ -89,24 +81,29 @@ function plate(outline: Point[], x: number, depth: number, bevel = 0.004) {
 }
 
 /** One mesh for each kind of surface; colours go into the corners */
-class Kit {
+export class Kit {
   private readonly parts = new Map<THREE.Material, THREE.BufferGeometry[]>();
+  private readonly onDoors = new Set<THREE.BufferGeometry>();
+  /** Whether what is added now sits on the doors, and leaves with them */
+  door = false;
 
   add(material: THREE.Material, g: THREE.BufferGeometry, color = 0xffffff) {
-    const flat = g.index ? g.toNonIndexed() : g;
-    const n = flat.attributes.position.count;
+    const own = indexed(g);
+    const n = own.attributes.position.count;
     const c = new THREE.Color(color);
     const colors = new Float32Array(n * 3);
     for (let i = 0; i < n; i++) c.toArray(colors, i * 3);
-    flat.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-    if (!flat.attributes.uv) flat.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(n * 2), 2));
-    this.parts.set(material, [...(this.parts.get(material) ?? []), flat]);
+    own.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    if (!own.attributes.uv) own.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(n * 2), 2));
+    this.parts.set(material, [...(this.parts.get(material) ?? []), own]);
+    if (this.door) this.onDoors.add(own);
     return this;
   }
 
   build(into: THREE.Object3D) {
     for (const [material, list] of this.parts) {
       const mesh = new THREE.Mesh(mergeGeometries(list), material);
+      if (list.some((g) => this.onDoors.has(g))) mesh.userData.owners = Int8Array.from(list.flatMap((g) => Array<number>(g.index!.count / 3).fill(this.onDoors.has(g) ? DOORS[+(g.attributes.position.getX(0) < 0)] : -1)));
       mesh.receiveShadow = !(material instanceof THREE.MeshBasicMaterial);
       into.add(mesh);
     }
@@ -187,7 +184,7 @@ const inkSmall = '#8e98a6';
 /**
  * The inside of the Alpine A110, seen from the driver's seat: digital instruments under a carbon cowl,
  * free-standing screen, floating console with its round gear buttons, one-piece quilted seats, blue door tops.
- * Modelled in code after photographs. Built when first looked at, and not drawn from outside.
+ * Modelled in code after photographs.
  */
 export class Interior {
   readonly group = new THREE.Group();
@@ -196,7 +193,6 @@ export class Interior {
   private readonly wheel = new THREE.Group();
   private readonly dials: THREE.CanvasTexture;
   private readonly display: THREE.CanvasTexture;
-  private readonly cracks: THREE.LineSegments;
   private shownAt = -1;
   private shown = '';
   private minute = '';
@@ -224,7 +220,9 @@ export class Interior {
     kit.add(lit(this.dials), facing(new THREE.PlaneGeometry(0.262, 0.1023), 0.36, 0.87, 0.638, 0.25));
     kit.add(lit(this.display), facing(new THREE.PlaneGeometry(0.152, 0.089), 0, 0.881, 0.6225, 0.2));
     this.console(kit, matte, metal, gloss, carbon, print);
+    kit.door = true;
     this.doors(kit, matte, metal, gloss, quilt, shell.paint);
+    kit.door = false;
     this.seats(kit, matte, quilt);
     this.floor(kit, matte, metal);
     this.top(kit, matte, metal);
@@ -232,24 +230,14 @@ export class Interior {
     this.steering(matte, metal, gloss, print);
 
     // --- Roof lining and pillars: the body's own shape, open where the windows are
-    const above = [smooth(shell.screen), smooth(shell.rear)];
-    const beside = smooth(shell.side);
-    const { position } = shell.glasshouse.attributes;
-    const from = shell.glasshouse.index!;
-    const kept: number[] = [];
-    for (let i = 0; i < from.count; i += 3) {
-      const t = [from.getX(i), from.getX(i + 1), from.getX(i + 2)];
-      const [x, y, z] = [0, 1, 2].map((c) => t.reduce((sum, v) => sum + position.getComponent(v, c), 0) / 3);
-      if (above.some((ring) => within(x, z, ring)) || within(z, y, beside)) continue;
-      kept.push(...t);
-    }
-    shell.glasshouse.setIndex(kept);
-    this.frame = new THREE.Mesh(shell.glasshouse, new THREE.MeshStandardMaterial({ color: 0x3a3a3c, emissive: 0x070707, roughness: 0.95, side: THREE.BackSide, envMapIntensity: 0.9 }));
+    // A little inside the paint
+    const whole = inset(shell.glasshouse, 0.012);
+    contain(this.group.children, whole);
+    this.frame = new THREE.Mesh(cutOpenings(whole, shell), new THREE.MeshStandardMaterial({ color: 0x3a3a3c, emissive: 0x070707, roughness: 0.95, side: THREE.BackSide, envMapIntensity: 0.9 }));
     this.frame.castShadow = true;
     this.group.add(this.frame);
 
     // Black seals round the windows
-    const whole = shell.glasshouse.clone().setIndex(from);
     const top = new Projector([whole], 'top');
     const seal = new THREE.MeshStandardMaterial({ color: 0x08090a, roughness: 0.6, side: THREE.DoubleSide, envMapIntensity: 0.4 });
     const closed = (ring: Point[]) => [...ring, ring[0], ring[1]];
@@ -257,31 +245,9 @@ export class Interior {
       ...[shell.screen, shell.rear].map((ring) => top.ribbon(closed(ring), 0.05, -0.004, true)),
       ...(['left', 'right'] as const).map((view) => new Projector([whole], view).ribbon(closed(shell.side), 0.04, -0.004, true)),
     ];
-    this.group.add(new THREE.Mesh(mergeGeometries(seals), seal));
-
-    // --- A broken windscreen: cracks running out from where it gave way
-    const lines: number[] = [];
-    const rays = 17;
-    const hit: Point = [0.12, 0.72];
-    const random = (n: number) => Math.abs((Math.sin(n * 91.7) * 43758.5) % 1);
-    const ends: (THREE.Vector3 | undefined)[][] = range(0, rays - 1, rays - 1).map((r) => {
-      const points: (THREE.Vector3 | undefined)[] = [];
-      for (let k = 0; k < 14; k++) {
-        const angle = ((r + 0.5 * random(r)) / rays) * Math.PI * 2 + (random(r * 20 + k) - 0.5) * 0.16;
-        const [a, b] = [hit[0] + Math.cos(angle) * k * 0.055, hit[1] + Math.sin(angle) * k * 0.055];
-        points.push(within(a, b, above[0]) ? top.at(a, b)?.p : undefined);
-      }
-      return points;
-    });
-    const line = (a?: THREE.Vector3, b?: THREE.Vector3) => a && b && lines.push(...a.toArray(), ...b.toArray());
-    ends.forEach((points, r) => points.forEach((p, k) => {
-      if (k) line(points[k - 1], p);
-      if (k && random(r * 7 + k * 3) < 0.75 / Math.sqrt(k)) line(p, ends[(r + 1) % rays][k]);
-    }));
-    const web = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(lines, 3));
-    this.cracks = new THREE.LineSegments(web, new THREE.LineBasicMaterial({ color: 0xe8f0f4, transparent: true, opacity: 0.6 }));
-    this.cracks.visible = false;
-    this.group.add(this.cracks);
+    const rubber = new THREE.Mesh(mergeGeometries(seals), seal);
+    rubber.userData.shell = true;
+    this.group.add(rubber);
   }
 
   private dashboard(kit: Kit, matte: THREE.Material, metal: THREE.Material, gloss: THREE.Material, carbon: THREE.Material, print: THREE.Material) {
@@ -478,7 +444,7 @@ export class Interior {
     for (const s of [-1, 1]) kit.add(matte, sheet((u, v) => [s * (0.765 - 0.27 * u), 0.2 + 0.55 * v, 0.67 + 0.33 * u], 1, 1), CARPET);
     // Bulkhead behind the seats, and the cover over the engine
     kit.add(matte, move(new THREE.BoxGeometry(1.56, 0.72, 0.02), 0, 0.55, -0.6), CARPET);
-    kit.add(matte, sheet((u, v) => [0.78 - 1.56 * u, 0.905 + 0.02 * v, -0.6 - 0.72 * v], 1, 1), CARPET);
+    kit.add(matte, sheet((u, v) => [0.78 - 1.56 * u, 0.905 + 0.02 * v, -0.6 - 0.72 * v], 12, 12), CARPET);
     for (const [x, w] of [[0.41, 0.07], [0.29, 0.05]]) {
       kit.add(metal, facing(block(w, w > 0.06 ? 0.055 : 0.13, 0.008, 0.004), x, 0.37, 0.88, 0.5), ALU);
       kit.add(matte, tube([[x, 0.38, 0.89], [x, 0.5, 0.96]], 0.007, 4), BLACK);
@@ -496,11 +462,11 @@ export class Interior {
     kit.add(metal, facing(glass.translate(0, 0, 0.0125), 0, 1.143, 0.42, -0.05, -0.35), 0x6c757c);
   }
 
-  /** Everything that moves. `now` in seconds. */
-  update(now: number, broken: boolean) {
+  /** Everything that moves. `now` in seconds. @param close whether the driver is looking: nobody reads the instruments from outside */
+  update(now: number, close: boolean) {
     const { car } = this;
     this.wheel.rotation.z = ((car.wheels[0].steerAngle + car.wheels[1].steerAngle) / 2) * STEERING_RATIO;
-    this.cracks.visible = broken;
+    if (!close && this.shownAt >= 0) return;
     // Twenty pictures a second are plenty for the instruments
     if (now - this.shownAt < 0.05 && now >= this.shownAt) return;
     this.shownAt = now;

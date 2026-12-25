@@ -5,11 +5,15 @@ import type { TireSpec } from '../physics/carSpec';
 import type { Vehicle } from '../physics/vehicle';
 import { smoothstep } from '../physics/util';
 import { Deformer } from './deform';
+import type { Debris } from './debris';
+import { Glazing, type Shed } from './glazing';
 import { EYE, Interior } from './interior';
 import { QUATTRO_EYE, QuattroInterior } from './quattroInterior';
 import { buildQuattroExterior, quattroEncloses, quattroPanelAt } from './quattroModel';
+import { CAR_LAYER } from './nearShadow';
+import { clearCabin, cutOpenings } from './openings';
 import { mirrorStreet } from './reflections';
-import { breakable, enhanceCarGlass, enhanceCarPaint } from './shaders';
+import { enhanceCarPaint } from './shaders';
 import { curve, loft, type Point, Projector, range, type View } from './surface';
 import { drawn, lettering } from './texture';
 
@@ -33,13 +37,16 @@ function tattered(whole: THREE.BufferGeometry, rim: number) {
     const [x, y, z] = [p.getX(i), p.getY(i), p.getZ(i)];
     const r = Math.hypot(y, z);
     const piece = Math.floor(((Math.atan2(z, y) / Math.PI + 1) / 2) * chunks * 1.999);
-    const height = 0.4 + 0.45 * noise(piece) + 0.12 * noise(i);
+    const height = 0.4 + 0.45 * noise(piece) + 0.12 * noise(Math.round(x * 500) + Math.round(y * 500) * 1.7 + Math.round(z * 500) * 2.3);
     const k = r > rim ? (rim + (r - rim) * height) / r : 1;
     p.setXYZ(i, x * (1 + (r > rim ? 0.3 * noise(piece + 50) : 0)) + (r > rim * 1.1 ? 0.03 * (noise(piece + 9) - 0.5) : 0), y * k, z * k);
   }
   const from = g.index!.array.slice();
-  const size = from.length / chunks;
-  for (let c = 0; c < chunks; c++) g.index!.array.set(from.subarray(((c * 5) % chunks) * size, (((c * 5) % chunks) + 1) * size), c * size);
+  // Whole triangles only
+  const size = Math.floor(from.length / 3 / chunks) * 3;
+  const mixed = new Uint32Array(size * chunks);
+  for (let c = 0; c < chunks; c++) mixed.set(from.subarray(((c * 5) % chunks) * size, (((c * 5) % chunks) + 1) * size), c * size);
+  g.setIndex(new THREE.BufferAttribute(mixed, 1));
   g.computeVertexNormals();
   return g;
 }
@@ -106,23 +113,26 @@ function merged(
     const { position } = geometry.attributes;
     const owner = group.flatMap((m) => [...owners(m, panelAtFn)]);
     const inside = group.flatMap((m) => Array<boolean>(m.geometry.index!.count / 3).fill(!!m.userData.cabin));
-    const order = owner.map((_, t) => t);
-    const hidden = order.map((t) => {
+    const all = owner.map((_, t) => t);
+    const hidden = all.map((t) => {
       const [x, y, z] = [0, 1, 2].map((c) => [0, 1, 2].reduce((sum, k) => sum + position.getComponent(array[t * 3 + k], c), 0) / 3);
       return inside[t] || enclosesFn(x, y, z);
     });
-    order.sort((a, b) => +hidden[a] - +hidden[b]);
+    const order = all.sort((a, b) => +hidden[a] - +hidden[b]);
     geometry.setIndex(order.flatMap((t) => [array[t * 3], array[t * 3 + 1], array[t * 3 + 2]]));
     mesh.userData.owners = Int8Array.from(order, (t) => owner[t]);
-    mesh.userData.outside = hidden.filter((h) => !h).length * 3;
+    mesh.userData.outside = order.filter((t) => !hidden[t]).length * 3;
     return mesh;
   });
 }
 
+/** Whether what is in `object` belongs to the car, and leaves the wide shadow map alone */
+const aboard = (object: THREE.Object3D, yes: boolean) => object.traverse((o) => { if (o.castShadow) o.layers.set(yes ? CAR_LAYER : 0); });
+
 interface CockpitView {
   readonly group: THREE.Group;
   readonly frame: THREE.Mesh;
-  update(now: number, broken: boolean): void;
+  update(now: number, close: boolean): void;
 }
 
 export class CarModel {
@@ -139,11 +149,10 @@ export class CarModel {
   /** Right, left */
   private readonly brakeLights: THREE.MeshStandardMaterial[];
   private readonly headlights: THREE.MeshStandardMaterial[];
-  /** Windscreen, rear window, left and right side windows, as in `Damage.glass` */
-  private readonly windows: { material: THREE.MeshPhysicalMaterial; look: ReturnType<typeof breakable> }[];
+  private readonly glazing: Glazing;
+  private shed?: Shed;
   private readonly skins: THREE.Mesh[] = [];
-  private readonly makeInterior: () => CockpitView;
-  private interior?: CockpitView;
+  private readonly interior: CockpitView;
   private seated = false;
   private readonly reverseLights: THREE.MeshStandardMaterial;
   private readonly brakeBroken = [false, false];
@@ -172,10 +181,8 @@ export class CarModel {
     this.lampFrontZ = isQuattro ? 1.96 : 2;
     this.lampRearZ = isQuattro ? -1.95 : -1.85;
 
-    this.windows = [0, 1, 2, 3].map(() => {
-      const material = mirrorStreet(enhanceCarGlass(new THREE.MeshPhysicalMaterial({ color: 0x0b0e12, metalness: 0.2, roughness: 0.06, clearcoat: 1 })));
-      return { material, look: breakable(material) };
-    });
+    const windows = [0, 1, 2, 3].map(() => mirrorStreet(new THREE.MeshPhysicalMaterial({ color: 0x0b0e12, roughness: 0.03, clearcoat: 1, clearcoatRoughness: 0.02, opacity: 0.32 })));
+    this.glazing = new Glazing(windows);
     this.brakeLights = [0, 1].map(() => new THREE.MeshStandardMaterial({ color: 0x8a0a0a, emissive: 0xff1408, emissiveIntensity: 0.15, roughness: 0.25 }));
     this.reverseLights = new THREE.MeshStandardMaterial({ color: 0xb8b8b8, emissive: 0xffffff, emissiveIntensity: 0, roughness: 0.3 });
     this.headlights = [0, 1].map(
@@ -197,19 +204,13 @@ export class CarModel {
       const quattro = buildQuattroExterior({
         car,
         shell,
-        windows: this.windows.map((w) => w.material),
+        windows,
         brakeLights: this.brakeLights,
         headlights: this.headlights,
         reverseLights: this.reverseLights,
       });
-      this.makeInterior = () => {
-        const q = new QuattroInterior(quattro.makeInteriorShell());
-        return {
-          group: q.group,
-          frame: q.frame,
-          update: (now: number, broken: boolean) => q.update(car, now, broken),
-        };
-      };
+      const q = new QuattroInterior(quattro.interiorShell);
+      this.interior = { group: q.group, frame: q.frame, update: (now, close) => q.update(car, now, close) };
 
       this.deformer = new Deformer(car.bodywork, spec.cgHeight);
       for (const part of merged(shell.children as THREE.Mesh[], quattroPanelAt, quattroEncloses)) {
@@ -217,8 +218,9 @@ export class CarModel {
         part.updateMatrix();
         shell.add(part);
         this.deformer.bind(part, part.userData.owners);
-        this.skins.push(part);
+        if (!this.glazing.fit(part)) this.skins.push(part);
       }
+      this.furnish(shell);
       shell.matrixAutoUpdate = false;
       shell.updateMatrix();
       this.body.matrixAutoUpdate = false;
@@ -245,6 +247,7 @@ export class CarModel {
         const tyre = spin.children.find((c) => (c as THREE.Mesh).material === rubber) as THREE.Mesh;
         this.wheels.push({ hub, spin, tyre, whole: tyre.geometry });
       }
+      aboard(this.root, true);
       return;
     }
 
@@ -350,15 +353,18 @@ export class CarModel {
       return -0.3 * k * k * smoothstep(0.15, 1.12, z) + 0.26 * k * k * smoothstep(-0.4, -1.62, z);
     };
     const glasshouse = loft(range(-1.62, 1.12, 110), cabin, wrap);
-    for (const geo of [skin, glasshouse]) add(geo, paint).userData = { panel: 'skin', cabin: geo === glasshouse };
-    this.makeInterior = () => {
-      // A little inside the body, and with finer steps, as the eye is so close
+    add(clearCabin(skin, glasshouse), paint).userData = { panel: 'skin' };
+    /** The cabin's skin in finer steps, for close looks and clean edges round the windows */
+    const fine = (steps: number) => {
       const lining = (z: number) => cabin(z).flatMap(([x, y], i, all): Point[] => {
         const [a, b] = all[i + 1] ?? [x, y];
         return i === all.length - 1 ? [[x, y]] : [0, 1 / 3, 2 / 3].map((t): Point => [x + (a - x) * t, y + (b - y) * t]);
       });
-      return new Interior(car, { glasshouse: loft(range(-1.62, 1.12, 200), lining, wrap), paint, screen: SCREEN, rear: REAR, side: SIDE });
+      return loft(range(-1.62, 1.12, steps), lining, wrap);
     };
+    const openings = { screen: SCREEN, rear: REAR, side: SIDE };
+    add(cutOpenings(fine(110), openings), paint).userData = { panel: 'skin', cabin: true };
+    this.interior = new Interior(car, { glasshouse: fine(200), paint, ...openings });
 
     // --- Details laid onto the skins
     const views = new Map<View, Projector>();
@@ -384,7 +390,7 @@ export class CarModel {
       m.userData.panel = panelAt(x, y, z);
     };
 
-    const [screen, rearGlass, leftGlass, rightGlass] = this.windows.map((w) => w.material);
+    const [screen, rearGlass, leftGlass, rightGlass] = windows;
     flat(cabinSide.get('top')!.patch(SCREEN, 0.004, { rings: 9, steps: 80 }), screen);
     flat(cabinSide.get('top')!.patch(REAR, 0.004, { rings: 9, steps: 80 }), rearGlass);
     // Slats over the engine, at the foot of the rear window
@@ -464,8 +470,10 @@ export class CarModel {
 
     // --- Underbody
     for (const a of arches) add(new THREE.BoxGeometry(1.02, 0.46, 0.76, 6, 1, 6), black, 0, 0.47, a.z).userData.cabin = true;
-    add(new THREE.BoxGeometry(1.06, 0.4, 3.5, 6, 1, 24), black, 0, 0.38, 0.12).userData.cabin = true;
-    add(new THREE.BoxGeometry(1.6, 0.4, 1.56, 6, 1, 14), black, 0, 0.37, 0.15).userData.cabin = true;
+    // Below the cabin only a flat floor: the windows let you look in
+    for (const [from, to] of [[-1.63, -0.62], [1.02, 1.87]]) add(new THREE.BoxGeometry(1.06, 0.4, to - from, 6, 1, 8), black, 0, 0.38, (from + to) / 2).userData.cabin = true;
+    add(new THREE.BoxGeometry(1.06, 0.015, 1.7, 6, 1, 12), black, 0, 0.18, 0.2).userData.cabin = true;
+    add(new THREE.BoxGeometry(1.6, 0.015, 1.56, 6, 1, 14), black, 0, 0.178, 0.15).userData.cabin = true;
 
     // --- What shows once panels are gone: bumper beams, radiator, luggage tub, engine, door frames
     const metal = new THREE.MeshStandardMaterial({ color: 0x8b9096, metalness: 0.8, roughness: 0.45 });
@@ -486,8 +494,9 @@ export class CarModel {
       part.updateMatrix();
       shell.add(part);
       this.deformer.bind(part, part.userData.owners);
-      this.skins.push(part);
+      if (!this.glazing.fit(part)) this.skins.push(part);
     }
+    this.furnish(shell);
     shell.matrixAutoUpdate = false;
     shell.updateMatrix();
     this.body.matrixAutoUpdate = false;
@@ -519,6 +528,7 @@ export class CarModel {
       const tyre = spin.children.find((c) => (c as THREE.Mesh).material === rubber) as THREE.Mesh;
       this.wheels.push({ hub, spin, tyre, whole: tyre.geometry });
     }
+    aboard(this.root, true);
   }
 
   private buildWheel(spin: THREE.Group, hub: THREE.Group, { radius: r, rimRadius: rim, width }: TireSpec, side: number, discR: number) {
@@ -556,22 +566,46 @@ export class CarModel {
     return rubber;
   }
 
-  /** From the driver's seat: the interior instead of the roof and windows around it */
+  /** Put the interior in. The body pushes it along once the room between them is used up. */
+  private furnish(shell: THREE.Group) {
+    const { group, frame } = this.interior;
+    aboard(group, true);
+    this.deformer.bind(frame, new Int8Array(frame.geometry.index!.count / 3).fill(-1));
+    const room = (x: number, y: number, z: number) => Math.max(0, Math.min(0.74 - Math.abs(x), 1 - z, 1.2 - y, z + 1.3));
+    for (const part of group.children) if (part instanceof THREE.Mesh && part !== frame) this.deformer.follow(part, part.userData.shell ? () => 0 : room);
+    shell.add(group);
+  }
+
+  /** From the driver's seat the roof and windows are left out: the lining takes their place */
   sit(inside: boolean, now: number) {
-    if (inside) {
-      if (!this.interior) {
-        const { group, frame } = (this.interior = this.makeInterior());
-        this.body.children[0].add(group);
-        this.deformer.bind(frame, new Int8Array(frame.geometry.index!.count / 3).fill(-1));
-        // Take on the dents so far
-        this.deformer.touch();
-      }
-      this.interior.update(now, this.car.damage.glass[0] > 0);
-    }
-    if (!this.interior || this.seated === inside) return;
+    this.interior.update(now, inside);
+    if (this.seated === inside) return;
     this.seated = inside;
-    this.interior.group.visible = inside;
     for (const { geometry, userData } of this.skins) geometry.setDrawRange(0, inside ? userData.outside : Infinity);
+    this.glazing.sit(inside);
+  }
+
+  /** Break and shed the windows. @param share how many dice one of them may fall into. @returns what there is to hear */
+  glaze(dt: number, share: number, debris: Pick<Debris, 'crumb' | 'joinFlake'>) {
+    const { car } = this;
+    const { cgHeight } = car.spec;
+    const shake = Math.min(4, car.crash.frameG * 0.3) + 0.15 + car.speed / 40;
+    this.shed ??= {
+      crumb: (at, v) => {
+        at.y -= cgHeight;
+        debris.crumb(at.applyQuaternion(car.orientation).add(car.position), v.applyQuaternion(car.orientation).addScaledVector(car.velocity, 0.75 + 0.2 * Math.random()));
+      },
+      flake: (f) => {
+        f.p.y -= cgHeight;
+        if (f.inside) return; // goes along with the car
+        f.p.applyQuaternion(car.orientation).add(car.position);
+        f.v.applyQuaternion(car.orientation).add(car.velocity);
+        f.spin.applyQuaternion(car.orientation);
+        f.q.copy(car.orientation);
+      },
+      die: (f, off, size, sill) => debris.joinFlake(f, off, size, sill),
+    };
+    return this.glazing.update(car.damage, dt, shake, share, this.shed);
   }
 
   update(brake: number) {
@@ -596,15 +630,6 @@ export class CarModel {
       if (!dw.lost) spin.rotation.set(w.spinAngle, 0, 0);
     }
     if (this.deformer.update()) this.breakParts();
-    const { glass, chip } = car.damage;
-    for (let i = 0; i < 4; i++) {
-      const { look } = this.windows[i];
-      if (i) look.gone.value = glass[i];
-      else {
-        look.crack.value = glass[0];
-        look.chip.value.copy(chip);
-      }
-    }
     this.showLoose();
     const brakeIntensity = 0.15 + 2.6 * smoothstep(0, 0.1, brake);
     this.brakeLights[0].emissiveIntensity = this.brakeBroken[0] ? 0 : brakeIntensity;
@@ -626,6 +651,7 @@ export class CarModel {
         if (part.kind === 'wheel') {
           const { hub, spin } = this.wheels[part.index];
           hub.add(spin);
+          aboard(spin, true);
           spin.position.set(0, 0, 0);
         } else {
           for (const piece of object.children) (piece as THREE.Mesh).geometry.dispose();
@@ -642,6 +668,7 @@ export class CarModel {
       if (!object) {
         if (part.kind === 'wheel') {
           object = this.wheels[part.index].spin;
+          aboard(object, false);
         } else {
           const { cgHeight } = this.car.spec;
           const { at, thick, spring } = panels[part.index];

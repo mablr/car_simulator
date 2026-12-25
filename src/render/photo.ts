@@ -21,7 +21,7 @@ const SPAN: Record<Photo, number> = { asphalt: 2.4, concrete: 2.2, stone: 2.6, s
   tiles: 2.9, 'flat-tile': 2.9, bark: 0.9, metal: 2.4,
 };
 
-interface Shot { map: { value: THREE.Texture }; relief: { value: THREE.Texture }; on: { value: number } }
+interface Shot { map: { value: THREE.Texture }; relief: { value: THREE.Texture }; /** Average colour, and in w the average shine */ mean: { value: THREE.Vector4 }; on: { value: number } }
 
 const pixel = (r: number, g: number, b: number) => {
   const t = new THREE.DataTexture(new Uint8Array([r, g, b, 255]), 1, 1);
@@ -34,7 +34,7 @@ const waiting = new Map<Photo, (() => void)[]>();
 
 function shot(name: Photo): Shot {
   let s = shots.get(name);
-  if (!s) shots.set(name, (s = { map: { value: pixel(255, 255, 255) }, relief: { value: pixel(128, 128, 230) }, on: { value: 0 } }));
+  if (!s) shots.set(name, (s = { map: { value: pixel(255, 255, 255) }, relief: { value: pixel(128, 128, 230) }, mean: { value: new THREE.Vector4(1, 1, 1, 0.9) }, on: { value: 0 } }));
   return s;
 }
 
@@ -87,7 +87,7 @@ export function photo<T extends THREE.MeshStandardMaterial>(mat: T, name: Photo,
 
   const flags = [replace && 'PHOTO_REPLACE', loose && 'PHOTO_LOOSE', ground && 'PHOTO_GROUND', options.road && 'PHOTO_ROAD', options.wall && 'PHOTO_WALL', options.shade && 'PHOTO_SHADE', rooms && 'PHOTO_ROOMS'].filter(Boolean) as string[];
   return chainOnBeforeCompile<T>(mat, `photo-${flags.join('-')}`, (shader) => {
-    Object.assign(shader.uniforms, own, { uPhoto: s.map, uPhotoNr: s.relief, uPhotoOn: s.on, uCarShade: CAR_SHADE, uShattered: SHATTERED }, dark && { uShade: dark.map, uShadeNr: dark.relief, uShadeSpan: { value: SPAN[name] / SPAN[options.shade!] } }, rooms ? STREET_UNIFORMS : {});
+    Object.assign(shader.uniforms, own, { uPhoto: s.map, uPhotoNr: s.relief, uPhotoMean: s.mean, uPhotoOn: s.on, uCarShade: CAR_SHADE, uShattered: SHATTERED }, dark && { uShade: dark.map, uShadeNr: dark.relief, uShadeMean: dark.mean, uShadeSpan: { value: SPAN[name] / SPAN[options.shade!] } }, rooms ? STREET_UNIFORMS : {});
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', '#include <common>\nvarying vec3 vPhotoAt;')
       .replace('#include <project_vertex>', '#include <project_vertex>\nvPhotoAt = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;');
@@ -107,6 +107,7 @@ const PARS = /* glsl */ `
 varying vec3 vPhotoAt;
 uniform sampler2D uPhoto;
 uniform sampler2D uPhotoNr;
+uniform vec4 uPhotoMean;
 uniform float uPhotoOn;
 uniform vec2 uPhotoTile;
 uniform float uPhotoSpan;
@@ -116,6 +117,7 @@ uniform vec2 uPhotoBay;
 #ifdef PHOTO_SHADE
 	uniform sampler2D uShade;
 	uniform sampler2D uShadeNr;
+	uniform vec4 uShadeMean;
 	uniform float uShadeSpan;
 #endif
 uniform vec4 uCarShade;
@@ -136,18 +138,21 @@ float photoNoise( vec2 p ) {
 
 const COLOUR = /* glsl */ `
 #include <map_fragment>
+#ifdef USE_ROUGHNESSMAP
+	vec4 photoDrawnRough = texture2D( roughnessMap, vRoughnessMapUv );
+#endif
 vec2 photoAt = vMapUv * uPhotoTile;
 vec2 photoUv = photoAt * uPhotoSpan;
 float photoMask = uPhotoOn;
 float photoGlass = 0.0;
 #ifdef PHOTO_ROOMS
 	// The drawn roughness tells wall, frame and pane apart
-	float photoDrawn = texture2D( roughnessMap, vRoughnessMapUv ).g;
+	float photoDrawn = photoDrawnRough.g;
 	photoMask *= smoothstep( 0.68, 0.86, photoDrawn );
 	photoGlass = uPhotoOn * ( 1.0 - smoothstep( 0.14, 0.24, photoDrawn ) );
 #endif
 #ifdef PHOTO_WALL
-	photoMask *= texture2D( roughnessMap, vRoughnessMapUv ).r;
+	photoMask *= photoDrawnRough.r;
 #endif
 vec4 photoNr = texture2D( uPhotoNr, photoUv );
 {
@@ -162,10 +167,10 @@ vec4 photoNr = texture2D( uPhotoNr, photoUv );
 		photoNr = mix( photoNr, turnedNr, patchy );
 	#endif
 	// Only how the photo differs from its own average: the drawn tone stays
-	vec3 photoMean = max( textureLod( uPhoto, photoUv, 12.0 ).rgb, 0.004 );
+	vec3 photoMean = max( uPhotoMean.rgb, 0.004 );
 	#ifdef PHOTO_SHADE
 		float gloom = 1.0 - smoothstep( 0.012, 0.05, dot( vColor.rgb, vec3( 0.3, 0.6, 0.1 ) ) + 0.02 * photoNoise( vPhotoAt.xz * 0.6 ) );
-		shotColour = mix( shotColour / photoMean, texture2D( uShade, photoUv * uShadeSpan ).rgb / max( textureLod( uShade, photoUv, 12.0 ).rgb, 0.004 ), gloom );
+		shotColour = mix( shotColour / photoMean, texture2D( uShade, photoUv * uShadeSpan ).rgb / max( uShadeMean.rgb, 0.004 ), gloom );
 		photoNr = mix( photoNr, texture2D( uShadeNr, photoUv * uShadeSpan ), gloom );
 		photoMean = vec3( 1.0 );
 	#endif
@@ -217,13 +222,23 @@ vec4 photoNr = texture2D( uPhotoNr, photoUv );
 `;
 
 const ROUGHNESS = /* glsl */ `
-#include <roughnessmap_fragment>
+float roughnessFactor = roughness;
+#ifdef USE_ROUGHNESSMAP
+	roughnessFactor *= photoDrawnRough.g;
+#endif
 // Photos are scanned under studio light and come out too glossy: keep only their variation
-roughnessFactor = mix( roughnessFactor, clamp( roughnessFactor + ( photoNr.b - textureLod( uPhotoNr, photoUv, 12.0 ).b ) * 0.8, 0.05, 1.0 ), photoMask );
+roughnessFactor = mix( roughnessFactor, clamp( roughnessFactor + ( photoNr.b - uPhotoMean.w ) * 0.8, 0.05, 1.0 ), photoMask );
 `;
 
 const NORMAL = /* glsl */ `
-#include <normal_fragment_maps>
+#if defined( USE_BUMPMAP ) && ! defined( USE_NORMALMAP )
+	// Drawn relief is switched off once a photo has taken its place: spare its three looks at the texture
+	if ( bumpScale != 0.0 ) {
+		#include <normal_fragment_maps>
+	}
+#else
+	#include <normal_fragment_maps>
+#endif
 // Directions in which the photo runs right and up, from how it changes across the screen
 vec3 photoT, photoB;
 {
@@ -299,13 +314,16 @@ const SHADE = /* glsl */ `
 #ifdef PHOTO_GROUND
 {
 	vec2 off = vPhotoAt.xz - uCarShade.xz;
-	float s = sin( uCarShade.w ), c = cos( uCarShade.w );
-	vec2 q = abs( vec2( off.x * c - off.y * s, off.x * s + off.y * c ) ) - vec2( 0.62, 1.75 );
-	float away = length( max( q, 0.0 ) ) + min( max( q.x, q.y ), 0.0 );
-	float open = mix( 0.12, 1.0, smoothstep( -0.35, 0.75, away ) );
-	open = mix( open, 1.0, smoothstep( 0.25, 1.2, abs( vPhotoAt.y - uCarShade.y ) ) );
-	reflectedLight.indirectDiffuse *= open;
-	reflectedLight.indirectSpecular *= open;
+	// Further away it is out of the car's shade
+	if ( dot( off, off ) < 9.0 ) {
+		float s = sin( uCarShade.w ), c = cos( uCarShade.w );
+		vec2 q = abs( vec2( off.x * c - off.y * s, off.x * s + off.y * c ) ) - vec2( 0.62, 1.75 );
+		float away = length( max( q, 0.0 ) ) + min( max( q.x, q.y ), 0.0 );
+		float open = mix( 0.12, 1.0, smoothstep( -0.35, 0.75, away ) );
+		open = mix( open, 1.0, smoothstep( 0.25, 1.2, abs( vPhotoAt.y - uCarShade.y ) ) );
+		reflectedLight.indirectDiffuse *= open;
+		reflectedLight.indirectSpecular *= open;
+	}
 }
 #endif
 `;
@@ -355,6 +373,29 @@ function driveFades(): Promise<void> {
     fadeLoop = null;
   })();
   return fadeLoop;
+}
+
+/** What is left of a pair of pictures once it is shrunk to a single dot. Worked out once, it saves every pixel from looking it up. */
+async function average(renderer: THREE.WebGLRenderer, map: THREE.Texture, relief: THREE.Texture) {
+  const target = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false });
+  const material = new THREE.ShaderMaterial({
+    uniforms: { map: { value: map }, relief: { value: relief } },
+    vertexShader: 'void main() { gl_Position = vec4( position.xy * 2.0, 0.0, 1.0 ); }',
+    fragmentShader: 'uniform sampler2D map, relief; void main() { gl_FragColor = vec4( textureLod( map, vec2( 0.5 ), 12.0 ).rgb, textureLod( relief, vec2( 0.5 ), 12.0 ).b ); }',
+    depthTest: false,
+  });
+  const quad = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), material);
+  quad.frustumCulled = false;
+  const before = renderer.getRenderTarget();
+  renderer.setRenderTarget(target);
+  renderer.render(quad, new THREE.Camera());
+  renderer.setRenderTarget(before);
+  const out = new Uint16Array(4);
+  await renderer.readRenderTargetPixelsAsync(target, 0, 0, 1, 1, out);
+  target.dispose();
+  material.dispose();
+  quad.geometry.dispose();
+  return new THREE.Vector4(...Array.from(out, (v) => THREE.DataUtils.fromHalfFloat(v)));
 }
 
 /**
@@ -433,6 +474,7 @@ export async function loadPhotos(renderer: THREE.WebGLRenderer) {
 
     const [map, relief] = pair;
     await uploadBudgeted(pair);
+    s.mean.value.copy(await average(renderer, map, relief));
     s.map.value.dispose();
     s.relief.value.dispose();
     s.map.value = map;

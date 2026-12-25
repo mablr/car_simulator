@@ -181,5 +181,8 @@ export class Marks {
 }
 const NOWHERE = new THREE.Matrix4().makeScale(0, 0, 0);
 
+/** The side of a trunk that faces +z, radius 1 and height 1 */
+export const sleeve = () => new THREE.CylinderGeometry(1, 1, 1, 14, 1, true, -1.35, 2.7);
+
 /** Which picture suits a blow of so many kJ */
 export const stage = (kJ: number) => (kJ < 1.5 ? SCUFF : kJ < 7 ? CHIP : kJ < 35 ? SPALL : CRATER);

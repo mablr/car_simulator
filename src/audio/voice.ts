@@ -18,20 +18,22 @@ export interface SoundState {
   dirtIntensity?: number;
   /** Sharp gravel stone-spray intensity off driven/sliding wheels, 0..1 */
   gravelSpray?: number;
+  /** Bodywork dragged along stone, 0..1 */
+  scrape?: number;
   /** Engine acoustic profile: 0 = Alpine A110 inline-4 (default), 1 = Audi Sport Quattro S1 inline-5 turbo */
   engineProfile?: number;
 }
 
 export const SILENT: SoundState = {
-  rpm: 0, load: 0, boost: 0, shifts: 0, speed: 0, skid: 0, slide: 0, rough: 0, dirtIntensity: 0, gravelSpray: 0, engineProfile: 0,
+  rpm: 0, load: 0, boost: 0, shifts: 0, speed: 0, skid: 0, slide: 0, rough: 0, dirtIntensity: 0, gravelSpray: 0, scrape: 0, engineProfile: 0,
 };
 
-const noise = () => Math.random() * 2 - 1;
+export const noise = () => Math.random() * 2 - 1;
 const mix = (a: number, b: number, t: number) => a + (b - a) * t;
 const limit = (v: number) => Math.min(Math.max(v, 0), 1);
 
 /** Resonant filter that can be retuned at any moment without clicking */
-class Filter {
+export class Filter {
   private s1 = 0;
   private s2 = 0;
   private g = 0;
@@ -91,7 +93,7 @@ class Pipe {
 
 /** Firing strength of each cylinder and how long its pulse takes to reach the collector, s. No two are alike. */
 const CYLINDERS = [[1, 0.0006], [0.93, 0.0009], [1.05, 0.0007], [0.96, 0.0013]] as const;
-const TWO_PI = Math.PI * 2;
+export const TWO_PI = Math.PI * 2;
 
 /**
  * Turbocharged four, heard from behind. Every cylinder sends a pressure pulse down the exhaust once
@@ -842,185 +844,142 @@ class RoadVoice {
   }
 }
 
-const PING_VOICES = 4;
+const KNOCKS = 4;
 
 /**
- * Granular loose-gravel crunch bed plus sporadic metallic wheel-arch / underbody stone pings (zero GC).
- * Early-outs at zero CPU cost on asphalt whenever `dirtIntensity < 0.01`, `gravelSpray < 0.01`, and all tails have decayed.
+ * Loose stones under and around the car. Stone against stone in earth hardly rings: what is heard is grinding, a
+ * deep hoarse rasp that catches and lets go, and dull knocks where a stone meets the floor. Also the body dragging
+ * along a wall. Costs nothing on asphalt.
  */
 class GravelVoice {
   private dirt = 0;
   private spray = 0;
+  private drag = 0;
   private speed = 0;
   private slide = 0;
-  private grainEnv = 0;
-  private churnPhase = 0;
-  private pingCooldown = 0;
-  private pingCursor = 0;
-  private activePings = 0;
-
-  // Pre-allocated 4-voice stone-ping resonators (strike transient + 2 inharmonic sheet-metal modes)
-  private readonly pingAmp = new Float64Array(PING_VOICES);
-  private readonly pingDecay = new Float64Array(PING_VOICES);
-  private readonly pingClick = new Float64Array(PING_VOICES);
-  private readonly pingPhase1 = new Float64Array(PING_VOICES);
-  private readonly pingPhase2 = new Float64Array(PING_VOICES);
-  private readonly pingStep1 = new Float64Array(PING_VOICES);
-  private readonly pingStep2 = new Float64Array(PING_VOICES);
-
+  /** Stones giving way, one on top of the other */
+  private grain = 0;
+  /** Where the ground is in its catching and letting go, and how fast it does */
+  private catching = 0;
+  private catchStep = 0;
+  private hold = 1;
+  private cooldown = 0;
+  private cursor = 0;
+  private knocks = 0;
+  private readonly amp = new Float64Array(KNOCKS);
+  private readonly decay = new Float64Array(KNOCKS);
+  private readonly phase = new Float64Array(KNOCKS);
+  private readonly step = new Float64Array(KNOCKS);
   private readonly invRate: number;
-  private readonly envAlpha: number;
+  private readonly ease: number;
   private readonly grainDecay: number;
-  private readonly clickDecay: number;
-  private readonly crunchLow: Filter;
-  private readonly crunchHigh: Filter;
+  private readonly body: Filter;
+  private readonly rasp: Filter;
+  private readonly wall: Filter;
+  /** Takes off the top, where stones would turn to glass */
+  private readonly lid: Filter;
+  private readonly dull: Filter;
 
   constructor(rate: number) {
     this.invRate = 1 / rate;
-    this.envAlpha = 26 / rate;
-    this.grainDecay = Math.exp(-1 / (0.0065 * rate));
-    this.clickDecay = Math.exp(-1 / (0.0011 * rate));
-    this.crunchLow = new Filter(rate, 520, 1.15);
-    this.crunchHigh = new Filter(rate, 2150, 1.45);
+    this.ease = 26 / rate;
+    this.grainDecay = Math.exp(-1 / (0.012 * rate));
+    this.body = new Filter(rate, 190, 0.8);
+    this.rasp = new Filter(rate, 560, 0.9);
+    this.wall = new Filter(rate, 700, 1.1);
+    this.lid = new Filter(rate, 1900, 0.6);
+    this.dull = new Filter(rate, 480, 0.6);
+  }
+
+  private quiet(dirt: number, spray: number, drag: number) {
+    return dirt < 0.01 && spray < 0.01 && drag < 0.01 && this.dirt < 1e-4 && this.spray < 1e-4 && this.drag < 1e-4 && !this.knocks;
   }
 
   prepare(s: SoundState, dt: number) {
-    const rawDirt = limit(s.dirtIntensity ?? 0);
-    const rawSpray = limit(s.gravelSpray ?? 0);
-    if (rawDirt < 0.01 && rawSpray < 0.01 && this.dirt < 1e-4 && this.spray < 1e-4 && this.activePings === 0) {
-      this.dirt = 0;
-      this.spray = 0;
-      this.grainEnv = 0;
+    if (this.quiet(limit(s.dirtIntensity ?? 0), limit(s.gravelSpray ?? 0), limit(s.scrape ?? 0))) {
+      this.dirt = this.spray = this.drag = this.grain = 0;
       return;
     }
     const ease = 1 - Math.exp(-dt / 0.045);
     this.speed += (s.speed - this.speed) * ease;
     this.slide += (s.slide - this.slide) * ease;
-
-    const speedNorm = limit(this.speed / 45);
-    const slideNorm = limit(this.slide / 16);
-    this.crunchLow.tune(360 + 360 * speedNorm + 140 * slideNorm, 1.15);
-    this.crunchHigh.tune(1450 + 1350 * speedNorm + 650 * slideNorm + 380 * rawSpray, 1.45);
+    const [fast, sliding] = [limit(this.speed / 45), limit(this.slide / 16)];
+    this.body.tune(150 + 90 * fast + 40 * sliding);
+    this.rasp.tune(430 + 260 * fast + 200 * sliding);
+    this.wall.tune(520 + 420 * fast);
+    this.lid.tune(1500 + 900 * fast + 300 * sliding);
   }
 
   add(out: Float32Array, s: SoundState) {
-    const targetDirt = limit(s.dirtIntensity ?? 0);
-    const targetSpray = limit(s.gravelSpray ?? 0);
-    if (targetDirt < 0.01 && targetSpray < 0.01 && this.dirt < 1e-4 && this.spray < 1e-4 && this.activePings === 0) {
-      return;
-    }
-
-    const {
-      invRate, envAlpha, grainDecay, clickDecay, crunchLow, crunchHigh,
-      pingAmp, pingDecay, pingClick, pingPhase1, pingPhase2, pingStep1, pingStep2,
-    } = this;
-
-    const speedNorm = limit(this.speed / 40);
-    const slideNorm = limit(this.slide / 14);
-    const speedGate = limit(Math.max(this.speed / 8, targetSpray * 1.15, slideNorm * 0.85, 0.25));
-    const churnStep = (11 + 24 * speedNorm + 12 * slideNorm) * invRate;
-
-    let dirt = this.dirt;
-    let spray = this.spray;
-    let grainEnv = this.grainEnv;
-    let churnPhase = this.churnPhase;
-    let pingCooldown = this.pingCooldown;
-    let pingCursor = this.pingCursor;
-    let activePings = this.activePings;
+    const [toDirt, toSpray, toDrag] = [limit(s.dirtIntensity ?? 0), limit(s.gravelSpray ?? 0), limit(s.scrape ?? 0)];
+    if (this.quiet(toDirt, toSpray, toDrag)) return;
+    const { invRate, ease, grainDecay, body, rasp, wall, lid, dull, amp, decay, phase, step } = this;
+    const fast = limit(this.speed / 40);
+    const sliding = limit(this.slide / 12);
+    const gate = limit(Math.max(this.speed / 8, toSpray * 1.15, sliding * 0.85, 0.25));
+    let { dirt, spray, drag, grain, catching, catchStep, hold, cooldown } = this;
 
     for (let k = 0; k < out.length; k++) {
-      dirt += (targetDirt - dirt) * envAlpha;
-      spray += (targetSpray - spray) * envAlpha;
+      dirt += (toDirt - dirt) * ease;
+      spray += (toSpray - spray) * ease;
+      drag += (toDrag - drag) * ease;
 
-      let sample = 0;
+      // Catches and lets go again some tens of times a second, never twice alike: that is what makes it hoarse
+      catching += catchStep;
+      if (catching >= 1 || !catchStep) {
+        catching = 0;
+        catchStep = (24 + 34 * fast + 26 * sliding) * (0.45 + 1.1 * Math.random()) * invRate;
+        hold = 0.35 + 0.65 * Math.random();
+      }
+      const grip = hold * (1 - catching) * Math.min(1, catching * 12);
+      const white = noise();
+      grain *= grainDecay;
+      if (Math.random() < (35 + 90 * dirt + 60 * spray + 50 * sliding) * invRate) grain = Math.min(1.8, grain + 0.3 + 1.1 * Math.random() ** 3);
 
-      // Layer 1: Granular loose-gravel crunch (dual modulated bandpass noise + stochastic pebble crackle)
+      let sound = 0;
       if (dirt > 1e-4) {
-        const white = noise();
-        churnPhase += churnStep;
-        if (churnPhase >= 1) churnPhase -= Math.floor(churnPhase);
-        const churn = 0.5 + 0.5 * Math.sin(churnPhase * TWO_PI);
+        const deep = body.run(white) * (0.6 + 0.5 * grain);
+        const rough = rasp.run(white) * (0.25 + 0.75 * grain + (0.4 + 1.9 * sliding) * grip);
+        sound = (deep * 1.5 + rough * (1.1 + 0.8 * sliding)) * dirt * (0.22 + 0.3 * dirt + 0.2 * spray + 0.16 * sliding) * gate;
+      }
+      if (drag > 1e-4) sound += wall.run(noise()) * (0.35 + 1.9 * grip) * drag * 0.6;
+      // Driven hard into itself it turns thick
+      sound = 0.33 * Math.tanh(sound * 3.2);
+      lid.run(sound);
+      let sample = lid.low;
 
-        grainEnv *= grainDecay;
-        const grainProb = (48 + 190 * dirt + 130 * spray + 85 * slideNorm) * invRate;
-        if (Math.random() < grainProb) {
-          const impulse = 0.45 + 0.75 * Math.random();
-          grainEnv = grainEnv + impulse > 1.75 ? 1.75 : grainEnv + impulse;
+      if (cooldown > 0) cooldown -= invRate;
+      else if (spray > 0.15 && Math.random() < (5 + 24 * spray) * invRate) {
+        const heavy = Math.random() ** 2;
+        const slot = this.cursor;
+        this.cursor = (slot + 1) % KNOCKS;
+        if (amp[slot] <= 1e-4) this.knocks++;
+        amp[slot] = (0.1 + 0.3 * heavy) * (0.35 + 0.65 * spray);
+        // Gone within two or three waves, too short to be a note
+        const pitch = 320 - 190 * heavy + 60 * Math.random();
+        decay[slot] = Math.exp((-invRate * pitch) / 1.6);
+        phase[slot] = 0;
+        step[slot] = pitch * invRate;
+        cooldown = 0.015 + 0.03 * Math.random();
+      }
+      if (this.knocks) {
+        let [sum, level, alive] = [0, 0, 0];
+        for (let i = 0; i < KNOCKS; i++) {
+          if (amp[i] <= 1e-4) continue;
+          phase[i] += step[i];
+          sum += Math.sin(phase[i] * TWO_PI) * amp[i];
+          level += amp[i];
+          amp[i] *= decay[i];
+          if (amp[i] <= 1e-4) amp[i] = 0;
+          else alive++;
         }
-
-        const earth = crunchLow.run(white) * (0.45 + 0.55 * churn);
-        const crackle = crunchHigh.run(white) * (0.18 + 0.92 * grainEnv);
-        const bedLevel = dirt * (0.15 + 0.26 * dirt + 0.18 * spray + 0.10 * slideNorm) * speedGate;
-        sample += (earth * 0.62 + crackle * 0.78) * bedLevel;
+        this.knocks = alive;
+        dull.run(noise() * level);
+        sample += sum * 0.7 + dull.low * 1.8;
       }
-
-      // Layer 2: Crisp metallic wheel-arch / underbody stone pings during high-slip gravel spray
-      if (pingCooldown > 0) pingCooldown -= invRate;
-      if (spray > 0.15 && pingCooldown <= 0) {
-        const sprayExcess = (spray - 0.15) / 0.85;
-        const pingProb = (8 + 38 * sprayExcess) * invRate;
-        if (Math.random() < pingProb) {
-          const slot = pingCursor;
-          pingCursor = (pingCursor + 1) & (PING_VOICES - 1);
-          if (pingAmp[slot] <= 1e-4) activePings++;
-          const f1 = 1950 + Math.random() * 2450;
-          const f2 = f1 * (1.52 + Math.random() * 0.28);
-          const amp = (0.16 + 0.24 * Math.random()) * (0.35 + 0.65 * sprayExcess);
-          const tau = 0.007 + Math.random() * 0.012;
-          pingAmp[slot] = amp;
-          pingDecay[slot] = Math.exp(-invRate / tau);
-          pingClick[slot] = amp * 1.15;
-          pingPhase1[slot] = 0;
-          pingPhase2[slot] = 0;
-          pingStep1[slot] = f1 * invRate;
-          pingStep2[slot] = f2 * invRate;
-          pingCooldown = 0.011 + Math.random() * 0.014;
-        }
-      }
-
-      if (activePings > 0) {
-        let pingSum = 0;
-        let stillAlive = 0;
-        for (let i = 0; i < PING_VOICES; i++) {
-          let a = pingAmp[i];
-          if (a <= 1e-4) continue;
-          let p1 = pingPhase1[i] + pingStep1[i];
-          if (p1 >= 1) p1 -= Math.floor(p1);
-          pingPhase1[i] = p1;
-          let p2 = pingPhase2[i] + pingStep2[i];
-          if (p2 >= 1) p2 -= Math.floor(p2);
-          pingPhase2[i] = p2;
-
-          let clk = pingClick[i];
-          const ring = Math.sin(p1 * TWO_PI) * 0.68 + Math.sin(p2 * TWO_PI) * 0.38;
-          pingSum += ring * a + noise() * clk * 0.55;
-
-          a *= pingDecay[i];
-          clk *= clickDecay;
-          pingClick[i] = clk;
-          if (a <= 1e-4) {
-            pingAmp[i] = 0;
-          } else {
-            pingAmp[i] = a;
-            stillAlive++;
-          }
-        }
-        activePings = stillAlive;
-        sample += pingSum;
-      }
-
-      if (sample !== 0) {
-        out[k] = Math.tanh(out[k] + sample) * 0.98;
-      }
+      if (sample !== 0) out[k] = Math.tanh(out[k] + sample) * 0.98;
     }
-
-    this.dirt = dirt;
-    this.spray = spray;
-    this.grainEnv = grainEnv;
-    this.churnPhase = churnPhase;
-    this.pingCooldown = pingCooldown;
-    this.pingCursor = pingCursor;
-    this.activePings = activePings;
+    Object.assign(this, { dirt, spray, drag, grain, catching, catchStep, hold, cooldown });
   }
 }
 
@@ -1070,91 +1029,4 @@ export class CarVoice {
       }
     }
   }
-}
-
-/** One crash: a heavy thud, then sheet metal buckling and small parts rattling */
-export function crash(rate: number) {
-  const out = new Float32Array(Math.round(rate * 1.2));
-  const burst = (start: number, level: number, frequency: number, decay: number, dirt: number) => {
-    const from = Math.floor(start * rate);
-    const n = Math.min(Math.floor(decay * 6 * rate), out.length - from);
-    for (let i = 0; i < n; i++) {
-      const t = i / rate;
-      out[from + i] += level * Math.exp(-t / decay) * Math.min(1, t * 2500) * (Math.sin(TWO_PI * frequency * t) * (1 - dirt) + noise() * dirt);
-    }
-  };
-  burst(0, 0.9, 58, 0.09, 0.05);
-  burst(0, 0.5, 135, 0.05, 0.35);
-  burst(0, 0.4, 900, 0.035, 0.95);
-  for (let i = 0; i < 60; i++) {
-    const start = -Math.log(1 - Math.random() * 0.97) * 0.14;
-    const pitch = 260 * 2 ** (Math.random() * 4.3);
-    burst(start, (0.3 * Math.random() * Math.exp(-start / 0.3)) / (1 + pitch / 2500), pitch, 0.006 + 0.03 * Math.random(), 0.3 + 0.5 * Math.random());
-  }
-  let peak = 0;
-  for (let i = 0; i < out.length; i++) {
-    const a = Math.abs(out[i]);
-    if (a > peak) peak = a;
-  }
-  const inv = 1 / peak;
-  for (let i = 0; i < out.length; i++) out[i] *= inv;
-  return out;
-}
-
-/** Glass going to pieces: a hard crack, then hundreds of crumbs ringing as they land */
-export function shatter(rate: number) {
-  const out = new Float32Array(Math.round(rate * 1.1));
-  for (let i = 0; i < rate * 0.05; i++) out[i] += noise() * Math.exp(-i / rate / 0.008) * 0.9;
-  for (let n = 0; n < 150; n++) {
-    const start = n < 50 ? Math.random() * 0.05 : 0.12 + -Math.log(1 - Math.random() * 0.97) * 0.16;
-    const pitch = 2600 + 7000 * Math.random() ** 1.4;
-    const [from, ring, level] = [Math.floor(start * rate), 0.004 + 0.02 * Math.random(), (0.05 + 0.2 * Math.random()) * Math.exp(-start * 2)];
-    const len = Math.min(Math.floor(ring * 5 * rate), out.length - from);
-    for (let i = 0; i < len; i++) out[from + i] += level * Math.exp(-i / rate / ring) * (Math.sin((TWO_PI * pitch * i) / rate) + 0.5 * Math.sin((TWO_PI * pitch * 1.71 * i) / rate));
-  }
-  return loudest(out);
-}
-
-/** Masonry coming down: a dull blow and a rattle of lumps, no ring to it */
-export function rubble(rate: number) {
-  const out = new Float32Array(Math.round(rate * 1.5));
-  for (let n = 0; n < 60; n++) {
-    const start = n ? -Math.log(1 - Math.random() * 0.96) * 0.3 : 0;
-    const heavy = n ? 0.1 + 0.45 * Math.random() ** 2 : 1;
-    const [from, decay] = [Math.floor(start * rate), 0.012 + 0.05 * heavy];
-    const smooth = 0.05 + 0.3 * (1 - heavy) * Math.random();
-    let low = 0;
-    const len = Math.min(Math.floor(decay * 6 * rate), out.length - from);
-    for (let i = 0; i < len; i++) {
-      const t = i / rate;
-      low += (noise() - low) * smooth;
-      out[from + i] += heavy * Math.exp(-t / decay - start) * Math.min(1, t * 1500) * (low * 2.2 + 0.4 * Math.sin(TWO_PI * (55 + 90 * (1 - heavy)) * t));
-    }
-  }
-  return loudest(out);
-}
-
-function loudest(out: Float32Array<ArrayBuffer>) {
-  const peak = out.reduce((m, v) => Math.max(m, Math.abs(v)), 1e-6);
-  return out.map((v) => v / peak);
-}
-
-/** A tyre letting go: a sharp crack, a boom from the wheel arch and the rest of the air rushing out */
-export function burst(rate: number) {
-  let low = 0;
-  const len = Math.round(rate * 0.6);
-  const out = new Float32Array(len);
-  let peak = 0;
-  for (let i = 0; i < len; i++) {
-    const t = i / rate;
-    const hiss = noise();
-    low += (hiss - low) * 0.25;
-    const v = hiss * Math.exp(-t / 0.006) + 1.6 * low * Math.exp(-t / 0.045) + 0.7 * Math.sin(TWO_PI * 85 * t) * Math.exp(-t / 0.05) + 0.1 * hiss * Math.exp(-t / 0.18);
-    out[i] = v;
-    const a = Math.abs(v);
-    if (a > peak) peak = a;
-  }
-  const inv = 1 / peak;
-  for (let i = 0; i < len; i++) out[i] *= inv;
-  return out;
 }

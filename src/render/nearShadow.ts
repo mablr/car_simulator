@@ -7,6 +7,14 @@ import * as THREE from 'three';
  */
 const REACH = 15;
 
+/**
+ * The car throws its shadow into the fine map only. The wide one is renewed every few metres, so there the
+ * car's shadow would stay behind on the road, and the car would be drawn for nothing.
+ */
+export const CAR_LAYER = 1;
+/** Nothing is on this one: three.js only heeds the layers of a lamp that has more than the first */
+const SPARE_LAYER = 2;
+
 const CALL = 'directLight.color *= ( directLight.visible && receiveShadow ) ? getShadow( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowIntensity, directionalLightShadow.shadowBias, directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ i ] ) : 1.0;';
 
 export function installNearShadow() {
@@ -16,7 +24,8 @@ export function installNearShadow() {
   const patched = stock.replace(CALL, /* glsl */ `
 		#if NUM_DIR_LIGHT_SHADOWS > 1
 		#if UNROLLED_LOOP_INDEX == 0
-		if ( receiveShadow ) {
+		// What faces away from the sun is dark anyway
+		if ( receiveShadow && dot( geometryNormal, directLight.direction ) > 0.0 ) {
 			vec3 nearAt = vDirectionalShadowCoord[ 1 ].xyz;
 			vec2 nearOff = abs( nearAt.xy - 0.5 );
 			float nearEdge = 1.0 - smoothstep( 0.42, 0.5, max( nearOff.x, nearOff.y ) );
@@ -56,7 +65,9 @@ export class NearShadow {
     // Keep the near shadow camera close along the sun ray (<= 110 m sunward = 70 m+ vertical clearance)
     // so far drops from 480 m -> 150 m: 3x tighter frustum culling & 3x higher depth precision!
     this.reachDist = Math.min(distance, 110);
+    sun.shadow.camera.layers.enable(SPARE_LAYER);
     const { shadow } = this.light;
+    shadow.camera.layers.enable(CAR_LAYER);
     this.light.castShadow = true;
     shadow.mapSize.setScalar(size);
     shadow.intensity = sun.shadow.intensity;

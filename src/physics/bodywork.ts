@@ -2,6 +2,8 @@ import { Vector3 } from 'three';
 
 /** A point on the body surface that can be pushed in for good. Car axes, relative to the CG. */
 export interface CrushNode {
+  /** Place in `Bodywork.nodes` */
+  readonly index: number;
   readonly rest: Vector3;
   /** Permanent displacement from `rest` */
   readonly offset: Vector3;
@@ -14,6 +16,14 @@ export interface CrushNode {
   readonly underside: boolean;
   /** Hidden rigid structure (engine block, cabin floor): stops obstacles, does not shape the panels */
   readonly core: boolean;
+}
+
+/** Nodes around a place, and how much each counts */
+export interface Patch {
+  readonly nodes: readonly CrushNode[];
+  readonly weights: readonly number[];
+  /** 1 / sum of the weights */
+  readonly share: number;
 }
 
 export const CONTACT_STIFFNESS = 500_000;
@@ -33,9 +43,15 @@ export class Bodywork {
   readonly nodes: CrushNode[] = [];
   /** Pre-filtered subsets for hot paths (no per-step filtering or closures) */
   readonly shellNodes: CrushNode[] = [];
+  /** Where those are on a sound car, x, y and z in turn */
+  private readonly shellRests: Float64Array;
   readonly undersideNodes: CrushNode[] = [];
   readonly noseNodes: CrushNode[] = [];
   readonly tailNodes: CrushNode[] = [];
+  /** Where every node is now, x, y and z in turn: the car goes through all of them a thousand times a second */
+  readonly spots: Float64Array;
+  /** Set for each node that moves; whoever cares clears it first */
+  readonly moved: Uint8Array;
   /** Bumped on every permanent change, so listeners know when to refresh */
   version = 0;
 
@@ -51,7 +67,7 @@ export class Bodywork {
   constructor(cgHeight: number, profile: 'a110' | 'quattro' = 'a110') {
     this.profile = profile;
     const add = (x: number, y: number, z: number, strength: number, hardening: number, solidAt: number, underside = false, core = false) => {
-      const node: CrushNode = { rest: new Vector3(x, y - cgHeight, z), offset: new Vector3(), strength, hardening, solidAt, underside, core };
+      const node: CrushNode = { index: this.nodes.length, rest: new Vector3(x, y - cgHeight, z), offset: new Vector3(), strength, hardening, solidAt, underside, core };
       this.nodes.push(node);
       if (underside) this.undersideNodes.push(node);
       if (!core) {
@@ -119,7 +135,8 @@ export class Bodywork {
       for (const s of [1, -1]) {
         for (const z of [0.3, -0.18, -0.68]) add(s * 0.52, 1.18, z, 80000, 1350000, 0.14, false, true);
       }
-      this.ensureBounds();
+      [this.spots, this.moved, this.shellRests] = this.buffers();
+      this.settle();
       return;
     }
 
@@ -163,7 +180,26 @@ export class Bodywork {
       core(-0.5, z);
       core(0.5, z);
     }
+    [this.spots, this.moved, this.shellRests] = this.buffers();
+    this.settle();
+  }
+
+  private buffers(): [Float64Array, Uint8Array, Float64Array] {
+    const n = this.nodes.length;
+    return [new Float64Array(n * 3), new Uint8Array(n), Float64Array.from(this.shellNodes.flatMap(({ rest }) => rest.toArray()))];
+  }
+
+  private settle() {
+    for (let i = 0; i < this.nodes.length; i++) this.place(this.nodes[i]);
     this.ensureBounds();
+  }
+
+  private place(n: CrushNode) {
+    this.moved[n.index] = 1;
+    const at = n.index * 3;
+    this.spots[at] = n.rest.x + n.offset.x;
+    this.spots[at + 1] = n.rest.y + n.offset.y;
+    this.spots[at + 2] = n.rest.z + n.offset.z;
   }
 
   /** Recompute local AABB of all nodes if bodywork has deformed since last check. */
@@ -176,12 +212,11 @@ export class Bodywork {
     let maxY = -Infinity;
     let minZ = Infinity;
     let maxZ = -Infinity;
-    const nodes = this.nodes;
-    for (let i = 0; i < nodes.length; i++) {
-      const n = nodes[i];
-      const x = n.rest.x + n.offset.x;
-      const y = n.rest.y + n.offset.y;
-      const z = n.rest.z + n.offset.z;
+    const spots = this.spots;
+    for (let i = 0; i < spots.length; i += 3) {
+      const x = spots[i];
+      const y = spots[i + 1];
+      const z = spots[i + 2];
       if (x < minX) minX = x;
       if (x > maxX) maxX = x;
       if (y < minY) minY = y;
@@ -224,6 +259,7 @@ export class Bodywork {
     no.x += dirX * distance;
     no.y += dirY * distance;
     no.z += dirZ * distance;
+    this.place(node);
     this.version++;
     const depth = no.x * dirX + no.y * dirY + no.z * dirZ;
     if (depth < 0.01) return;
@@ -233,13 +269,15 @@ export class Bodywork {
     const rx = node.rest.x;
     const ry = node.rest.y;
     const rz = node.rest.z;
-    const shell = this.shellNodes;
+    const farSq = reach * reach * 1.000001;
+    const { shellNodes: shell, shellRests: rests } = this;
     for (let i = 0; i < shell.length; i++) {
+      const dx = rests[i * 3] - rx;
+      const dy = rests[i * 3 + 1] - ry;
+      const dz = rests[i * 3 + 2] - rz;
+      if (dx * dx + dy * dy + dz * dz > farSq) continue; // most of them
       const other = shell[i];
       if (other === node) continue;
-      const dx = other.rest.x - rx;
-      const dy = other.rest.y - ry;
-      const dz = other.rest.z - rz;
       const along = dx * dirX + dy * dirY + dz * dirZ;
       const absAlong = along < 0 ? -along : along;
       if (absAlong >= reach) continue;
@@ -253,21 +291,20 @@ export class Bodywork {
         oo.x += dirX * lacking;
         oo.y += dirY * lacking;
         oo.z += dirZ * lacking;
+        this.place(other);
       }
     }
   }
 
-  /** Mean displacement of the nodes within `range` of a point (car axes). */
-  offsetNear(point: Vector3, range: number, out?: Vector3) {
-    const res = out ? out.set(0, 0, 0) : new Vector3();
+  /** The nodes within `range` of a point (car axes). Worth keeping where the same place is looked at over and over. */
+  patch(point: Vector3, range: number): Patch {
     const px = point.x;
     const py = point.y;
     const pz = point.z;
     const rangeSq = range * range;
     const invRange = 1 / range;
-    let sx = 0;
-    let sy = 0;
-    let sz = 0;
+    const nodes: CrushNode[] = [];
+    const weights: number[] = [];
     let total = 0;
     const shell = this.shellNodes;
     for (let i = 0; i < shell.length; i++) {
@@ -278,16 +315,31 @@ export class Bodywork {
       const dSq = dx * dx + dy * dy + dz * dz;
       if (dSq >= rangeSq) continue;
       const w = 1 - Math.sqrt(dSq) * invRange;
-      sx += n.offset.x * w;
-      sy += n.offset.y * w;
-      sz += n.offset.z * w;
+      nodes.push(n);
+      weights.push(w);
       total += w;
     }
-    if (total > 0) {
-      const inv = 1 / total;
-      res.set(sx * inv, sy * inv, sz * inv);
+    return { nodes, weights, share: total > 0 ? 1 / total : 0 };
+  }
+
+  /** Mean displacement of the nodes of a patch, the nearest counting most */
+  offsetOf({ nodes, weights, share }: Patch, out: Vector3) {
+    let sx = 0;
+    let sy = 0;
+    let sz = 0;
+    for (let i = 0; i < nodes.length; i++) {
+      const o = nodes[i].offset;
+      const w = weights[i];
+      sx += o.x * w;
+      sy += o.y * w;
+      sz += o.z * w;
     }
-    return res;
+    return out.set(sx * share, sy * share, sz * share);
+  }
+
+  /** Mean displacement around a point (car axes) */
+  offsetNear(point: Vector3, range: number, out = new Vector3()) {
+    return this.offsetOf(this.patch(point, range), out);
   }
 
   maxCrush(filter?: (n: CrushNode) => boolean) {
@@ -337,5 +389,6 @@ export class Bodywork {
     const nodes = this.nodes;
     for (let i = 0; i < nodes.length; i++) nodes[i].offset.set(0, 0, 0);
     this.version++;
+    this.settle();
   }
 }

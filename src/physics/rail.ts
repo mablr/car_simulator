@@ -24,7 +24,7 @@ export class Rail extends Obstacle {
 
   /** @param strength force that starts to fold it, N. @param weight kg */
   constructor(foot: Vector3, readonly heading: number, long: number, tall: number, readonly strength: number, readonly weight: number) {
-    super({ kind: 'box', half: new Vector3(0.08, tall / 2, long / 2) }, new Vector3(foot.x, foot.y + tall / 2, foot.z), { heading });
+    super({ kind: 'box', half: new Vector3(0.08, tall / 2, long / 2) }, new Vector3(foot.x, foot.y + tall / 2, foot.z), { heading, matter: 'metal' });
     this.nx = Math.cos(heading);
     this.nz = -Math.sin(heading);
   }
@@ -32,8 +32,9 @@ export class Rail extends Obstacle {
   /** How far a point of it has moved: `u` along from its middle, `y` up from its foot */
   shift(u: number, y: number) {
     if (!this.dent) return 0;
-    const f = Math.min(1.5, Math.max(0, y / 0.5) ** 1.25);
-    return (this.dent * f) / (1 + ((u - this.at) / WIDE) ** 4);
+    const up = Math.max(0, y / 0.5);
+    const off = ((u - this.at) / WIDE) ** 2;
+    return (this.dent * Math.min(1.5, up * Math.sqrt(Math.sqrt(up)))) / (1 + off * off);
   }
 
   private sound(p: Vector3) {
@@ -71,6 +72,7 @@ export class Rail extends Obstacle {
       const more = Math.min(over / 1.2e6, 0.05 * (dt / 0.001));
       this.at += (Math.max(-this.hz, Math.min(this.hz, spot / force)) - this.at) * (more / (more + Math.abs(this.dent)));
       this.dent += Math.sign(across) * more;
+      this.slack = 1.5 * Math.abs(this.dent);
       this.version++;
     }
     // End on, it has little to hold it
@@ -81,6 +83,6 @@ export class Rail extends Obstacle {
 
   override reset() {
     super.reset();
-    this.dent = this.at = this.version = this.across = this.along = this.spot = 0;
+    this.dent = this.slack = this.at = this.version = this.across = this.along = this.spot = 0;
   }
 }

@@ -1,6 +1,5 @@
 import { Vector3 } from 'three';
-import type { Ground } from './ground';
-import { createGroundSample } from './ground';
+import { createGroundSample, type Ground, levelOf } from './ground';
 import { Obstacle } from './obstacles';
 import { clamp, G } from './util';
 
@@ -57,8 +56,6 @@ export class Timber extends Obstacle {
   private readonly invAcross: number;
   private readonly invTwist: number;
   private readonly invTwistMinusAcross: number;
-  /** Hardest landing since somebody last looked, m/s */
-  knock = 0;
   /** Just made, perhaps with the car already in its place: the car then sets it clear */
   fresh = true;
   /** The car has run into it, or it onto the car, since somebody last looked */
@@ -78,7 +75,7 @@ export class Timber extends Obstacle {
     origin.divideScalar(mass);
     let reach = 0.3;
     for (const w of wood) reach = Math.max(reach, w.a.distanceTo(origin), w.b.distanceTo(origin));
-    super({ kind: 'box', half: new Vector3().setScalar(reach / Math.sqrt(3)) }, origin, { mass });
+    super({ kind: 'box', half: new Vector3().setScalar(reach / Math.sqrt(3)) }, origin, { mass, matter: 'wood' });
     this.origin = origin;
     this.along = along.clone().normalize();
     // A mast is hard to turn end over end, easy to roll
@@ -215,8 +212,7 @@ export class Timber extends Obstacle {
       if (f.limb !== null && f.limb.torn) continue;
       const fx = f.at.x, fy = f.at.y, fz = f.at.z;
       _p.set(posX + ux * fx + vx * fy + wX * fz, posY + uy * fx + vy * fy + wY * fz, posZ + uz * fx + vz * fy + wZ * fz);
-      const g = ground.sample(_p.x, _p.z, _sample);
-      const depth = g.height + f.r - _p.y;
+      const depth = levelOf(ground, _p.x, _p.z, _p.y - f.r - 1e-6, _sample) + f.r - _p.y;
       if (depth > 0) {
         down = true;
         this.velocityAt(_p, _v);

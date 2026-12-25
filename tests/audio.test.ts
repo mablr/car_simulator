@@ -1,7 +1,8 @@
 import { Vector3 } from 'three';
 import { describe, expect, it, vi } from 'vitest';
 import { CarAudio } from '../src/audio/carAudio';
-import { CarVoice, crash, SILENT, type SoundState } from '../src/audio/voice';
+import { crash, dicePour, laminatedCrack, leaves, metalClang, rubble, shatter, temperedBurst, treeFall, wireSnap, woodCrack, woodKnock } from '../src/audio/shots';
+import { CarVoice, SILENT, type SoundState } from '../src/audio/voice';
 import { ALPINE_A110, AUDI_QUATTRO } from '../src/physics/carSpec';
 import { FLAT, type Ground, type GroundSample } from '../src/physics/ground';
 import { Vehicle, type Controls } from '../src/physics/vehicle';
@@ -36,6 +37,55 @@ function bandEnergy(x: Float32Array, freqs: readonly number[]) {
 describe('sound', () => {
   it('is silent when nothing moves', () => {
     expect(loudness(listen({}))).toBeLessThan(1e-4);
+  });
+
+  it('breaks a car window with a bang and a crunch, not with the ringing of a jar', () => {
+    seededRandom(5);
+    const [jar, side, screen, dice] = [shatter(RATE), temperedBurst(RATE), laminatedCrack(RATE), dicePour(RATE)];
+    vi.restoreAllMocks();
+    // A ring repeats itself from one wave to the next; a dry tick does not
+    const ringing = (x: Float32Array) => {
+      let best = 0;
+      const from = Math.floor(0.12 * RATE);
+      for (let n = 0; n < 60; n++) {
+        const w = x.subarray(from + n * 240, from + n * 240 + 240);
+        const own = w.reduce((s, v) => s + v * v, 0);
+        if (own < 1e-5) continue;
+        let most = 0;
+        for (let lag = 24; lag < 60; lag++) {
+          let s = 0;
+          for (let i = 0; i + lag < w.length; i++) s += w[i] * w[i + lag];
+          most = Math.max(most, s / own);
+        }
+        best += most / 60;
+      }
+      return best;
+    };
+    expect(ringing(dice)).toBeLessThan(ringing(jar) * 0.75);
+    const low = [150, 200, 250, 300, 350], high = [4000, 5000, 6500, 8000];
+    const start = (x: Float32Array) => x.subarray(0, RATE * 0.08);
+    const dull = (x: Float32Array) => bandEnergy(start(x), low) / bandEnergy(start(x), high);
+    expect(dull(side)).toBeGreaterThan(4 * dull(jar));
+    expect(dull(screen)).toBeGreaterThan(dull(side));
+    for (const x of [side, screen, dice]) expect(x.every((v) => Math.abs(v) <= 1)).toBe(true);
+  });
+
+  it('tells wood, leaves and metal apart', () => {
+    seededRandom(9);
+    const takes = { knock: woodKnock(RATE), crack: woodCrack(RATE), fall: treeFall(RATE), leaves: leaves(RATE), metal: metalClang(RATE), wire: wireSnap(RATE) };
+    vi.restoreAllMocks();
+    for (const [name, x] of Object.entries(takes)) {
+      expect(x.every((v) => Math.abs(v) <= 1), name).toBe(true);
+      expect(Math.max(...x.map(Math.abs)), name).toBeCloseTo(1, 3);
+      // Nothing is cut off at the end
+      expect(loudness(x.subarray(x.length - 200)), name).toBeLessThan(0.02);
+    }
+    const late = (x: Float32Array) => loudness(x.subarray(RATE * 0.2, RATE * 0.3)) / loudness(x.subarray(0, RATE * 0.05));
+    // Steel rings on where wood is already silent
+    expect(late(takes.metal)).toBeGreaterThan(8 * late(takes.knock));
+    const [low, high] = [[80, 150, 260, 420], [1500, 2200, 3200, 4500]];
+    expect(bandEnergy(takes.knock, low)).toBeGreaterThan(3 * bandEnergy(takes.knock, high));
+    expect(bandEnergy(takes.leaves, high)).toBeGreaterThan(3 * bandEnergy(takes.leaves, low));
   });
 
   it('sounds like an inline four: two firings per crank turn, uneven ones quieter', () => {
@@ -92,23 +142,17 @@ describe('sound', () => {
     }
   });
 
-  it('adds crisp wheel-arch metallic stone pings under high gravel spray and decays back to silence', () => {
+  it('grinds hoarse and deep on gravel, without the brightness or the ring of glass', () => {
     const rand = seededRandom(1337);
     try {
       const rolling = listen({ speed: 20, slide: 1, dirtIntensity: 0.6, gravelSpray: 0.05 });
       const spraying = listen({ speed: 20, slide: 9, dirtIntensity: 0.85, gravelSpray: 0.85 });
-
-      const pingFreqs = [2200, 2850, 3500, 4150];
-      expect(bandEnergy(spraying, pingFreqs)).toBeGreaterThan(bandEnergy(rolling, pingFreqs) * 1.4);
-
-      // Peak transient sharpness increases when pebbles strike the wheel arch
-      let rollPeak = 0;
-      let sprayPeak = 0;
-      for (let i = 0; i < rolling.length; i++) {
-        rollPeak = Math.max(rollPeak, Math.abs(rolling[i]));
-        sprayPeak = Math.max(sprayPeak, Math.abs(spraying[i]));
+      expect(loudness(spraying)).toBeGreaterThan(loudness(rolling) * 1.4);
+      const wall = listen({ speed: 15, scrape: 0.8 });
+      for (const x of [rolling, spraying, wall, rubble(RATE)]) {
+        expect(bandEnergy(x, [200, 330, 470, 700])).toBeGreaterThan(bandEnergy(x, [3500, 4500, 6000, 8000]) * 5);
       }
-      expect(sprayPeak).toBeGreaterThan(rollPeak * 1.4);
+      expect(loudness(wall)).toBeGreaterThan(loudness(listen({ speed: 15 })) * 2);
 
       // Decays cleanly to silence once stopped
       const voice = new CarVoice(RATE);

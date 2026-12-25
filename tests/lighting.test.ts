@@ -15,7 +15,6 @@ import {
   createFogUniforms,
   DEFAULT_SUN_DIRECTION,
   enhanceBackdropMaterial,
-  enhanceCarGlass,
   enhanceCarPaint,
   enhanceTerrainMaterial,
   enhanceWaterMaterial,
@@ -251,7 +250,7 @@ describe('zero-cost material shader enhancers', () => {
     }
   });
 
-  it('enhanceCarPaint & enhanceCarGlass patch physical & standard car materials cleanly', () => {
+  it('enhanceCarPaint patches physical & standard car materials cleanly', () => {
     installAerialPerspective();
     const paint = enhanceCarPaint(
       new THREE.MeshPhysicalMaterial({ color: 0x0667b2, metalness: 0.35, roughness: 0.34, clearcoat: 1, clearcoatRoughness: 0.05 }),
@@ -265,10 +264,6 @@ describe('zero-cost material shader enhancers', () => {
     assertValidGlsl(expandedFrag, STOCK_EXPANDED.physical.frag, 'car paint frag');
     expect(expandedFrag).toContain('cpFresnel');
     expect(expandedFrag).toContain('cpFlop');
-
-    const glass = enhanceCarGlass(new THREE.MeshPhysicalMaterial({ color: 0x0b0e12, metalness: 0.2, roughness: 0.06, clearcoat: 1 }));
-    expect(glass.envMapIntensity).toBeGreaterThanOrEqual(1.6);
-    expect(glass.clearcoatRoughness).toBeLessThanOrEqual(0.03);
   });
 
   it('composes material enhancers with applyAerialPerspective cleanly with unique cache keys', () => {

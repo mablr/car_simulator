@@ -5,13 +5,22 @@ import type { Rail } from '../physics/rail';
 import { Timber } from '../physics/timber';
 import type { Blow } from '../physics/vehicle';
 import type { Wall } from '../physics/wall';
+import { late } from '../render/late';
 import { photo } from '../render/photo';
 import { chosenQuality, COST } from '../render/quality';
 import { noiseTexture } from './kit';
 import { Masonry } from './masonry';
 
-/** Something for the eyes and ears: `size` 0 to 1 */
-export interface Break { kind: 'glass' | 'concrete' | 'wood' | 'metal'; at: THREE.Vector3; v: THREE.Vector3; size: number }
+/**
+ * Something for the eyes and ears: `size` 0 to 1. `window` is that of a car, `glass` any other. `wood` is chips and splinters,
+ * `timber` a limb or a whole trunk snapping, `fall` a crown and `thump` a bare log hitting the ground. A `wire` parts with a spark.
+ */
+export interface Break {
+  kind: 'glass' | 'window' | 'concrete' | 'metal' | 'wood' | 'timber' | 'fall' | 'thump' | 'leaves' | 'wire';
+  at: THREE.Vector3;
+  v: THREE.Vector3;
+  size: number;
+}
 
 /** One part of a post, modelled standing on y = 0. Glass goes at the first real shock, and a hat that rests on it comes off. */
 export interface PostPart { geometry: THREE.BufferGeometry; material: THREE.Material; glass?: boolean; hat?: boolean }
@@ -156,6 +165,8 @@ export class Breakage {
   constructor(private readonly obstacles: ObstacleSet) {
     const map = noiseTexture([158, 152, 143], 60, 2, 1);
     this.raw = photo(new THREE.MeshStandardMaterial({ map, roughness: 0.97, vertexColors: true, flatShading: true }), 'concrete', { replace: true, loose: true });
+    late(this.raw);
+    late(this.crack);
     const loose = photo(new THREE.MeshStandardMaterial({ map, roughness: 0.97, flatShading: true }), 'concrete', { replace: true });
     this.lumps = [1, 2, 3].map((seed) => {
       const mesh = new THREE.InstancedMesh(lump(seed), loose, this.most);
@@ -172,6 +183,7 @@ export class Breakage {
 
   /** @param show puts the sound one on the map, or takes it away */
   post(post: Post, parts: PostPart[], home: THREE.Matrix4, show: (on: boolean) => void) {
+    for (const p of parts) late(p.material);
     const entry: Bent = { post, parts, home, show, shape: 0, wobble: 0, age: 0, glassGone: false, active: false };
     this.posts.push(entry);
     this.postByObs.set(post, entry);
@@ -190,6 +202,7 @@ export class Breakage {
 
   /** A panel of railings, modelled like a post, its length along z */
   rail(rail: Rail, geometry: THREE.BufferGeometry, material: THREE.Material, home: THREE.Matrix4, show: (on: boolean) => void) {
+    late(material);
     const entry: Fence = { rail, geometry, material, home, show, seen: 0, queued: false };
     this.fences.push(entry);
     this.fenceByObs.set(rail, entry);
@@ -449,6 +462,7 @@ export class Breakage {
     const feet = marks.map((p) => ({ at: p.clone(), r, limb: null, grip: 0.45 }));
     const weights = wood.map((s, i) => ({ at: s.a.clone().lerp(s.b, 0.5), mass: post.weight * [0.4, 0.25, 0.18, 0.17][i] }));
     const body = new Timber(wood, feet, weights, marks[4].clone().sub(marks[0]));
+    body.matter = 'metal';
     // Off the bumper: its foot goes with the car, its head hangs back
     body.velocity.copy(hit).setY(0).multiplyScalar(0.75);
     body.velocity.y = Math.min(2.5, hit.length() * 0.06);
@@ -594,7 +608,7 @@ export class Breakage {
     const shape = Math.floor(Math.random() * this.lumps.length);
     const slot = this.free[shape].pop() ?? this.lumps[shape].count++;
     const half = size.clone().multiplyScalar(0.5);
-    const body = new Obstacle({ kind: 'box', half }, at, { heading, mass: Math.max(4, 2300 * size.x * size.y * size.z * 0.8) });
+    const body = new Obstacle({ kind: 'box', half }, at, { heading, mass: Math.max(4, 2300 * size.x * size.y * size.z * 0.8), matter: 'stone' });
     // A softer touch, so that a bumper shoves it along rather than shoots it off
     body.heft = body.mass * 0.4;
     body.velocity.copy(v);
@@ -629,9 +643,10 @@ export class Breakage {
   private spall(on: Obstacle, at: THREE.Vector3, normal: THREE.Vector3, kJ: number) {
     if (kJ < 0.4) return;
     const size = Math.min(1, Math.cbrt(kJ) / 8);
+    // Walls that give way throw out their own lumps, once the blow is hard enough
+    if (on.yields && kJ >= 18) return;
     this.events.push({ kind: 'concrete', at: at.clone().addScaledVector(normal, 0.05), v: normal.clone().multiplyScalar(1 + 3 * size), size });
-    // Walls that give way throw out their own lumps
-    if (on.yields || kJ < 18) return;
+    if (kJ < 18) return;
     const big = Math.min(0.5, 0.065 * Math.cbrt(kJ));
     const n = Math.min(6, Math.round(1 + kJ / 50));
     for (let i = 0; i < n; i++) {

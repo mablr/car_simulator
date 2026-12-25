@@ -1,5 +1,5 @@
 import { Vector3 } from 'three';
-import type { Bodywork } from './bodywork';
+import type { Bodywork, Patch } from './bodywork';
 import { clamp, smoothstep } from './util';
 
 export interface WheelDamage {
@@ -25,7 +25,29 @@ export const PANES = [[0, 1.03, 0.75], [0, 1.03, -1.05], [0.7, 1.0, 0.1], [-0.7,
  * Shock that breaks each, g. Side and rear windows are tempered: any crack runs through the whole pane at once.
  * The windscreen is laminated: it cracks from the hit outwards, and its film holds it in place.
  */
-const BRITTLE = [1.6, 1, 1, 1];
+const BRITTLE = [2.1, 2.4, 2.6, 2.6];
+/** How far the shock carries through the body before it has faded to a third, m. The screen is glued in and part of the shell. */
+const CARRY = [1, 0.6, 0.6, 0.6];
+/** How far the frame around each may bend, m */
+const YIELD = [0.02, 0.07, 0.07, 0.07];
+
+/** What each window has had to take, in order. Its film keeps a windscreen in place, so that one can be hit again. */
+export interface GlassHit {
+  pane: number;
+  /** Where, car axes from the road */
+  at: Vector3;
+  /** 1 only just breaks it */
+  force: number;
+  /** The frame gave way or passed on the shock, so the cracks start at the edge; otherwise the glass itself was struck */
+  frame: boolean;
+  /** Goes up when the same blow turns out to be harder */
+  version: number;
+  /** When it was last added to, s */
+  time: number;
+}
+const MOST_HITS = 7;
+/** Corners of the windscreen, left and right, foot and top */
+const CORNERS = [[0.6, 0.86, 1.0], [-0.6, 0.86, 1.0], [0.5, 1.12, 0.45], [-0.5, 1.12, 0.45]];
 
 /** Works out what the crushed bodywork has done to the parts behind it. */
 export class Damage {
@@ -38,13 +60,22 @@ export class Damage {
   temperature = 90;
   /** 0 = whole. A windscreen cracks further with every hit, up to 1; the others are gone at 1. */
   readonly glass = [0, 0, 0, 0];
-  /** Where the windscreen was hit first, car axes from the road */
-  readonly chip = new Vector3(0, 1.03, 0.75);
+  readonly hits: GlassHit[] = [];
+  private screenHits = 0;
+  private screenBent = 0;
+  private time = 0;
   private seen = 0;
   private readonly _moved = new Vector3();
-  private readonly _at = new Vector3();
+  /** The bodywork around each window, each corner of the windscreen and each wheel */
+  private readonly frames: Patch[];
+  private readonly corners: Patch[];
+  private readonly arches: Patch[];
 
   constructor(private readonly body: Bodywork, private readonly hubs: Vector3[], private readonly cgHeight = 0) {
+    const around = ([x, y, z]: number[], range: number) => body.patch(new Vector3(x, y - cgHeight, z), range);
+    this.frames = PANES.map((p) => around(p, 0.6));
+    this.corners = CORNERS.map((c) => around(c, 0.5));
+    this.arches = hubs.map((h) => body.patch(h, 0.5));
     this.wheels = hubs.map(() => ({ offset: new Vector3(), toe: 0, camber: 0, punctured: false, carcass: 1, sag: 0, rub: 0, lost: false }));
   }
 
@@ -57,20 +88,40 @@ export class Damage {
   /** A blow of so many g at a point in car axes: glass feels it less the further away it is */
   shock(g: number, x: number, y: number, z: number) {
     for (let i = 0; i < 4; i++) {
-      if (this.glass[i] >= 1) continue;
+      if (i && this.glass[i] >= 1) continue;
       const [px, py, pz] = PANES[i];
       const far = Math.hypot(x - px, (y + this.cgHeight - py) * 0.6, z - pz);
-      const felt = (g * Math.exp(-far / 1.5)) / BRITTLE[i];
-      if (felt < 1) continue;
-      if (i) this.glass[i] = 1;
-      else {
-        if (!this.glass[0]) this.chip.set(clamp(x * 0.7, -0.5, 0.5), 1.03, 0.72);
-        this.glass[0] = Math.max(this.glass[0], Math.min(1, 0.25 + 0.2 * felt));
-      }
+      let felt = (g * Math.exp(-far / CARRY[i])) / BRITTLE[i];
+      // On its way to the far side it has to go round through roof and floor
+      if (i > 1 && x * px < -0.15) felt *= 0.3;
+      if (!(felt >= 1)) continue;
+      this.glass[i] = i ? 1 : Math.max(this.glass[0], Math.min(1, 0.25 + 0.2 * felt));
+      this.strike(i, x, y + this.cgHeight, z, felt, y + this.cgHeight < 0.75 || far > 0.75);
     }
   }
 
+  private strike(pane: number, x: number, y: number, z: number, force: number, frame: boolean) {
+    const { hits, time } = this;
+    let same: GlassHit | undefined;
+    for (let k = hits.length - 1; k >= 0 && !same; k--) {
+      const h = hits[k];
+      if (h.pane === pane && (time - h.time < 0.25 || (this.screenHits >= MOST_HITS && h.frame === frame))) same = h;
+    }
+    if (same) {
+      same.time = time;
+      if (force < same.force * 1.15) return;
+      same.force = force;
+      // A blow to the frame that goes on to reach the glass itself
+      if (same.frame && !frame) { same.frame = false; same.at.set(x, y, z); }
+      same.version++;
+      return;
+    }
+    if (!pane && ++this.screenHits > MOST_HITS) return;
+    hits.push({ pane, at: new Vector3(x, y, z), force, frame, version: 1, time });
+  }
+
   update(load: number, dt: number) {
+    this.time += dt;
     if (this.seen !== this.body.version) {
       this.seen = this.body.version;
       this.inspect();
@@ -92,6 +143,7 @@ export class Damage {
     }
     const load = buf[0];
     const dt = buf[1];
+    this.time += dt;
     if (this.leak > 0) {
       const nextCoolant = this.coolant - this.leak * dt * 0.05;
       this.coolant = nextCoolant > 0 ? nextCoolant : 0;
@@ -113,10 +165,24 @@ export class Damage {
     if (this.engine < 0.05) this.engine = 0;
 
     for (let i = 0; i < 4; i++) {
-      if (this.glass[i] >= 1) continue;
+      if (i && this.glass[i] >= 1) continue;
       const [x, y, z] = PANES[i];
-      const bent = this.body.offsetNear(this._at.set(x, y - this.cgHeight, z), 0.6, this._moved).length();
-      if (bent > 0.02) this.glass[i] = i ? 1 : Math.max(this.glass[0], Math.min(1, 0.3 + 5 * bent));
+      const bent = this.body.offsetOf(this.frames[i], this._moved).length();
+      if (bent <= YIELD[i]) continue;
+      if (i) {
+        this.glass[i] = 1;
+        this.strike(i, x, y, z, 1 + bent * 30, true);
+      } else if (bent > this.screenBent + 0.015) {
+        this.screenBent = bent;
+        this.glass[0] = Math.max(this.glass[0], Math.min(1, 0.3 + 5 * bent));
+        // The cracks set out from the corner that has moved most
+        let [most, at] = [-1, CORNERS[0]];
+        for (let c = 0; c < CORNERS.length; c++) {
+          const d = this.body.offsetOf(this.corners[c], this._moved).lengthSq();
+          if (d > most) [most, at] = [d, CORNERS[c]];
+        }
+        this.strike(0, at[0], at[1], at[2], 1 + bent * 40, true);
+      }
     }
 
     const moved = this._moved;
@@ -126,7 +192,7 @@ export class Damage {
       const w = wheels[i];
       const hub = hubs[i];
       const side = hub.x > 0 ? 1 : hub.x < 0 ? -1 : 0;
-      this.body.offsetNear(hub, 0.5, moved);
+      this.body.offsetOf(this.arches[i], moved);
       w.offset.set(clamp(moved.x * 0.6, -0.16, 0.16), 0, clamp(moved.z * 0.6, -0.22, 0.22));
       const inward = -side * w.offset.x;
       w.toe = clamp(side * (w.offset.z * 0.7 + inward * 0.6), -0.3, 0.3);
@@ -142,6 +208,7 @@ export class Damage {
     this.leak = 0;
     this.temperature = 90;
     this.glass.fill(0);
+    this.hits.length = this.screenHits = this.screenBent = 0;
     for (let i = 0; i < this.wheels.length; i++) {
       const w = this.wheels[i];
       w.offset.set(0, 0, 0);

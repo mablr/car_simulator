@@ -842,7 +842,7 @@ export function cityMaterials() {
     gravel: () => photo(ground([172, 162, 142], 26, 2, 6), 'gravel', floor),
     earth: () => photo(ground([140, 118, 88], 26, 2.5, 7), 'earth', floor),
     dirt: () => photo(dirtRoad(), 'earth', { loose: true, ground: true, colour: 1.15, relief: 1.38 }),
-    graniteRock: () => photo(graniteRockBase(), 'granite', { loose: true, colour: 0.95, relief: 1.35 }),
+    graniteRock: () => photo(graniteRockBase(), 'worn', { loose: true, ground: true, colour: 0.95, relief: 1.35 }),
     pineFloor: () => photo(pineFloorBase(), 'litter', { loose: true, ground: true, colour: 0.92, relief: 1.18 }),
     mountainMeadow: () => photo(mountainMeadowBase(), 'meadow', { loose: true, ground: true, colour: 0.82, relief: 1.12 }),
     dirtVerge: () => dirtVerge(),

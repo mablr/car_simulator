@@ -1,22 +1,26 @@
 import * as THREE from 'three';
 import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
-import { Obstacle } from '../physics/obstacles';
+import { loosened, Obstacle, type ObstacleSet, type Shape } from '../physics/obstacles';
 import { photo } from '../render/photo';
 import { drawn, lettering } from '../render/texture';
 import { FAFE_SCENERY_DATA, type FafeSceneryData } from './fafeSceneryData';
 import { noiseTexture } from './kit';
+import { type Pole, PowerLines } from './powerLines';
+import { byDistance, type Place, scatter, squareOf } from './scatter';
 
 /**
  * Dedicated 3D daylight WRC Rally de Portugal (Fafe) scenery layer.
  *
- * Grounded directly onto `CityGround` / `Terrain`, rendered in ~12–18 draw calls
- * via `InstancedMesh` and merged static geometry, with strict road-clearance
- * verification so zero solid props can ever block a driveable carriageway.
+ * Grounded directly onto `CityGround` / `Terrain`, rendered via `InstancedMesh` and
+ * merged static geometry, cut into squares so that what is out of sight costs nothing,
+ * with strict road-clearance verification so zero solid props can ever block a
+ * driveable carriageway.
  */
 export interface RallySceneryHost {
   groundAt(x: number, z: number): number;
-  normalAt?(x: number, z: number): [number, number, number];
   addObstacle?(obstacle: Obstacle): void;
+  /** Where poles and signs go once they have been knocked down */
+  obstacles?: ObstacleSet;
   /** Optional road clearance guard so no prop can ever spawn inside a road */
   kindAt?(x: number, z: number): number;
 }
@@ -71,36 +75,21 @@ function safeNoiseTexture(
 
 const _tmpColor = new THREE.Color();
 
-/** Convert geometry to non-indexed with uniform attributes (position, normal, uv[, color]). */
-function prepGeo(src: THREE.BufferGeometry, colorHex?: number): THREE.BufferGeometry {
-  const g = src.index ? src.toNonIndexed() : src;
-  if (g !== src) src.dispose();
-  if (!g.attributes.normal) g.computeVertexNormals();
-  const pos = g.attributes.position;
-  if (!g.attributes.uv) {
-    g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(pos.count * 2), 2));
+/** Paint a geometry in one colour. None of these has a texture; without UVs its corners can be shared across the seams. */
+function prepGeo(src: THREE.BufferGeometry, colorHex: number): THREE.BufferGeometry {
+  for (const key of Object.keys(src.attributes)) if (key !== 'position' && key !== 'normal') src.deleteAttribute(key);
+  const g = mergeVertices(src);
+  src.dispose();
+  const { count } = g.attributes.position;
+  _tmpColor.setHex(colorHex);
+  const [r, gr, b] = [Math.round(_tmpColor.r * 255), Math.round(_tmpColor.g * 255), Math.round(_tmpColor.b * 255)];
+  const bytes = new Uint8Array(count * 3);
+  for (let i = 0; i < bytes.length; i += 3) {
+    bytes[i] = r;
+    bytes[i + 1] = gr;
+    bytes[i + 2] = b;
   }
-  for (const key of Object.keys(g.attributes)) {
-    if (key !== 'position' && key !== 'normal' && key !== 'uv' && key !== 'color') {
-      g.deleteAttribute(key);
-    }
-  }
-  if (colorHex !== undefined) {
-    _tmpColor.setHex(colorHex);
-    const r = Math.round(_tmpColor.r * 255);
-    const gr = Math.round(_tmpColor.g * 255);
-    const b = Math.round(_tmpColor.b * 255);
-    const bytes = new Uint8Array(pos.count * 3);
-    for (let i = 0; i < pos.count; i++) {
-      const o = i * 3;
-      bytes[o] = r;
-      bytes[o + 1] = gr;
-      bytes[o + 2] = b;
-    }
-    g.setAttribute('color', new THREE.BufferAttribute(bytes, 3, true));
-  } else if (g.attributes.color) {
-    g.deleteAttribute('color');
-  }
+  g.setAttribute('color', new THREE.BufferAttribute(bytes, 3, true));
   return g;
 }
 
@@ -114,23 +103,13 @@ function safeMerge(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
   return merged;
 }
 
-function finalizeInstanced(mesh: THREE.InstancedMesh, inflateRadius = 0): void {
-  mesh.instanceMatrix.needsUpdate = true;
-  if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-  mesh.computeBoundingBox();
-  mesh.computeBoundingSphere();
-  if (inflateRadius > 0 && mesh.boundingSphere) mesh.boundingSphere.radius += inflateRadius;
-  mesh.frustumCulled = true;
-  mesh.matrixAutoUpdate = false;
-  mesh.updateMatrix();
-}
-
 /** Fast flat-list triangle/quad builder for merged static meshes (gantries, banners, signs, tape, grandstands). */
 class MeshBuilder {
   private readonly pos: number[] = [];
   private readonly norm: number[] = [];
   private readonly uv: number[] = [];
   private readonly col: number[] = [];
+  private readonly idx: number[] = [];
 
   constructor(private readonly colored: boolean) {}
 
@@ -159,11 +138,10 @@ class MeshBuilder {
     ny *= inv;
     nz *= inv;
 
-    // tri 1: a, b, c; tri 2: a, c, d
+    const n = this.pos.length / 3;
+    this.idx.push(n, n + 1, n + 2, n, n + 2, n + 3);
     this.vert(ax, ay, az, nx, ny, nz, u0, v0, r, g, b);
     this.vert(bx, by, bz, nx, ny, nz, u1, v0, r, g, b);
-    this.vert(cx, cy, cz, nx, ny, nz, u1, v1, r, g, b);
-    this.vert(ax, ay, az, nx, ny, nz, u0, v0, r, g, b);
     this.vert(cx, cy, cz, nx, ny, nz, u1, v1, r, g, b);
     this.vert(dx, dy, dz, nx, ny, nz, u0, v1, r, g, b);
   }
@@ -186,6 +164,8 @@ class MeshBuilder {
     nx *= inv;
     ny *= inv;
     nz *= inv;
+    const n = this.pos.length / 3;
+    this.idx.push(n, n + 1, n + 2);
     this.vert(ax, ay, az, nx, ny, nz, 0, 0, r, g, b);
     this.vert(bx, by, bz, nx, ny, nz, 1, 0, r, g, b);
     this.vert(cx, cy, cz, nx, ny, nz, 0.5, 1, r, g, b);
@@ -295,7 +275,7 @@ class MeshBuilder {
   }
 
   build(): THREE.BufferGeometry {
-    const geo = new THREE.BufferGeometry();
+    const geo = new THREE.BufferGeometry().setIndex(this.idx);
     geo.setAttribute('position', new THREE.Float32BufferAttribute(this.pos, 3));
     geo.setAttribute('normal', new THREE.Float32BufferAttribute(this.norm, 3));
     geo.setAttribute('uv', new THREE.Float32BufferAttribute(this.uv, 2));
@@ -305,6 +285,24 @@ class MeshBuilder {
     geo.computeBoundingBox();
     geo.computeBoundingSphere();
     return geo;
+  }
+}
+
+/** One builder for each square of the map, so that what is out of sight is left out */
+class Patches {
+  private readonly squares = new Map<string, MeshBuilder>();
+
+  constructor(private readonly side: number, private readonly colored: boolean) {}
+
+  at(x: number, z: number): MeshBuilder {
+    const key = squareOf(x, z, this.side);
+    let square = this.squares.get(key);
+    if (!square) this.squares.set(key, (square = new MeshBuilder(this.colored)));
+    return square;
+  }
+
+  build(): THREE.BufferGeometry[] {
+    return [...this.squares.values()].filter((b) => !b.empty).map((b) => b.build());
   }
 }
 
@@ -417,10 +415,23 @@ function buildTurbineTowerGeometry(): THREE.BufferGeometry {
   return safeMerge(parts);
 }
 
+/** The same tower where its smaller parts are thinner than a pixel */
+function buildFarTowerGeometry(): THREE.BufferGeometry {
+  return safeMerge([
+    prepGeo(new THREE.CylinderGeometry(3.25, 3.65, 5.2, 8).translate(0, -2.0, 0), 0x8e8c84),
+    prepGeo(new THREE.BoxGeometry(0.95, 2.1, 0.38).translate(0, 1.85, 1.82), 0x4b5156),
+    prepGeo(new THREE.CylinderGeometry(1.12, 1.96, 56.9, 10, 1, true).translate(0, 29.15, 0), 0xeef0ec),
+    prepGeo(new THREE.BoxGeometry(2.85, 2.75, 6.7).translate(0, 58.35, -0.65), 0xf0f2ee),
+    prepGeo(new THREE.CylinderGeometry(1.36, 1.36, 6.4, 10).rotateX(Math.PI / 2).scale(1.04, 0.52, 1).translate(0, 59.65, -0.65), 0xf3f5f1),
+    prepGeo(new THREE.BoxGeometry(2.45, 2.35, 1.6).translate(0, 58.3, -4.65), 0xe3e6e2),
+    prepGeo(new THREE.CylinderGeometry(1.16, 1.28, 1.1, 8).rotateX(Math.PI / 2).translate(0, 58.2, 2.95), 0xd8dcd7),
+  ]);
+}
+
 /** Single lofted aerodynamic tapered wind turbine blade along +Y (0..26 m) with red Iberian warning tip band. */
-function buildSingleTurbineBlade(angleZ: number): THREE.BufferGeometry {
+function buildSingleTurbineBlade(angleZ: number, far: boolean): THREE.BufferGeometry {
   // Stations: [radiusM, chordM, thicknessM, pitchRad, leadOffsetM, redBand]
-  const stations: readonly [number, number, number, number, number, boolean][] = [
+  const allStations: readonly [number, number, number, number, number, boolean][] = [
     [0.9, 0.92, 0.88, 0.28, 0.0, false],
     [2.6, 1.28, 0.72, 0.26, -0.10, false],
     [5.2, 2.18, 0.56, 0.22, -0.22, false],
@@ -431,9 +442,10 @@ function buildSingleTurbineBlade(angleZ: number): THREE.BufferGeometry {
     [24.2, 0.52, 0.10, 0.04, -0.05, true],
     [TURBINE_REF_BLADE, 0.26, 0.055, 0.03, -0.02, true],
   ];
+  const stations = far ? [0, 2, 3, 5, 6, 8].map((i) => allStations[i]) : allStations;
 
   // 6-point streamlined cambered airfoil loop in local (x=chord, z=thickness)
-  const profile: readonly [number, number][] = [
+  const allProfile: readonly [number, number][] = [
     [0.32, 0.0],     // leading edge
     [0.08, 0.50],    // suction peak
     [-0.36, 0.30],   // upper mid
@@ -441,6 +453,7 @@ function buildSingleTurbineBlade(angleZ: number): THREE.BufferGeometry {
     [-0.32, -0.26],  // lower mid
     [0.08, -0.44],   // lower front
   ];
+  const profile = far ? [0, 1, 3, 5].map((i) => allProfile[i]) : allProfile;
   const P = profile.length;
   const mb = new MeshBuilder(true);
   const cosA = Math.cos(angleZ);
@@ -469,7 +482,7 @@ function buildSingleTurbineBlade(angleZ: number): THREE.BufferGeometry {
       const c = ringPoint(si + 1, pn);
       const d = ringPoint(si + 1, pi);
       // Slight subtle shading on trailing/lower faces for crisp daylight volume
-      const shade = pi >= 3 ? 0.94 : 1.0;
+      const shade = pi >= P / 2 ? 0.94 : 1.0;
       mb.quad(
         a[0], a[1], a[2],
         b[0], b[1], b[2],
@@ -494,7 +507,7 @@ function buildSingleTurbineBlade(angleZ: number): THREE.BufferGeometry {
 }
 
 /** 3-blade rotor assembly centered at hub origin `(0, 0, 0)` spinning around local `+Z`. */
-function buildTurbineRotorGeometry(): THREE.BufferGeometry {
+function buildTurbineRotorGeometry(far: boolean): THREE.BufferGeometry {
   const parts: THREE.BufferGeometry[] = [];
   // Ogive nosecone spinner facing +Z
   const conePts = [
@@ -506,11 +519,17 @@ function buildTurbineRotorGeometry(): THREE.BufferGeometry {
     new THREE.Vector2(0.32, 2.35),
     new THREE.Vector2(0.0, 2.65),
   ];
-  parts.push(prepGeo(new THREE.LatheGeometry(conePts, 12).rotateX(Math.PI / 2), 0xf2f4ef));
+  parts.push(prepGeo(new THREE.LatheGeometry(far ? conePts.filter((_, i) => i !== 2 && i !== 5) : conePts, far ? 8 : 12).rotateX(Math.PI / 2), 0xf2f4ef));
   for (let b = 0; b < 3; b++) {
-    parts.push(buildSingleTurbineBlade((b * Math.PI * 2) / 3));
+    const blade = buildSingleTurbineBlade((b * Math.PI * 2) / 3, far);
+    blade.deleteAttribute('uv');
+    parts.push(blade);
   }
-  return safeMerge(parts);
+  const g = safeMerge(parts);
+  // Around the hub, so that it holds however far the rotor has turned
+  g.boundingSphere!.radius += g.boundingSphere!.center.length();
+  g.boundingSphere!.center.set(0, 0, 0);
+  return g;
 }
 
 // ---------------------------------------------------------------------------
@@ -527,8 +546,11 @@ function graniteNoise(x: number, y: number, z: number, seed: number): number {
 /** Organically displaced Iberian granite boulder with flattened resting skirt, UVs, and normals. */
 function buildBoulderGeometry(variant: 0 | 1 | 2): THREE.BufferGeometry {
   const base = new THREE.IcosahedronGeometry(1.0, 2);
-  const g = variant === 0 ? mergeVertices(base) : base;
-  if (g !== base) base.dispose();
+  // Only places count: variants 1 and 2 get their flat faces from the material
+  base.deleteAttribute('normal');
+  base.deleteAttribute('uv');
+  const g = mergeVertices(base);
+  base.dispose();
 
   const aspects: readonly [number, number, number][] = [
     [1.26, 0.82, 1.10], // 0: rounded Minho granite dome
@@ -540,7 +562,6 @@ function buildBoulderGeometry(variant: 0 | 1 | 2): THREE.BufferGeometry {
   const seed = seeds[variant];
 
   const pos = g.attributes.position as THREE.BufferAttribute;
-  const uvArr = new Float32Array(pos.count * 2);
 
   for (let i = 0; i < pos.count; i++) {
     const ox = pos.getX(i);
@@ -570,18 +591,39 @@ function buildBoulderGeometry(variant: 0 | 1 | 2): THREE.BufferGeometry {
     }
 
     pos.setXYZ(i, vx, vy, vz);
-    // Natural arc-length spherical UV mapping in ~1 m units so photographed granite tiles crisply
-    const angle = Math.atan2(vz, vx);
-    uvArr[i * 2] = (angle / (Math.PI * 2) + 0.5) * 3.2;
-    uvArr[i * 2 + 1] = (vy * 0.75 + 0.5) * 2.2;
   }
-
-  g.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
   g.computeVertexNormals();
+  return facetUv(g);
+}
+
+/** The picture is laid on each facet from the side it faces, so that it is stretched nowhere */
+function facetUv(rounded: THREE.BufferGeometry) {
+  const g = rounded.toNonIndexed();
+  rounded.dispose();
+  const pos = g.attributes.position;
+  const uv = new Float32Array(pos.count * 2);
+  const [a, b, c, n] = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
+  for (let i = 0; i < pos.count; i += 3) {
+    a.fromBufferAttribute(pos, i);
+    b.fromBufferAttribute(pos, i + 1);
+    c.fromBufferAttribute(pos, i + 2);
+    n.copy(b).sub(a).cross(c.sub(a));
+    const [x, y, z] = [Math.abs(n.x), Math.abs(n.y), Math.abs(n.z)];
+    const [across, up] = y >= x && y >= z ? [0, 2] : x >= z ? [2, 1] : [0, 1];
+    for (let k = i; k < i + 3; k++) uv.set([pos.getComponent(k, across), pos.getComponent(k, up)], k * 2);
+  }
+  g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
   g.computeBoundingBox();
   g.computeBoundingSphere();
   return g;
 }
+
+/** What the car meets of each variant at the height of its bumper, as upright cylinders [x, z, radius], and how high it stands; all for a radius of 1 */
+const BOULDER_FIT: readonly { round: readonly (readonly [number, number, number])[]; top: number }[] = [
+  { round: [[0.06, -0.02, 1.05]], top: 0.8 },
+  { round: [[0.05, 0.11, 0.98]], top: 1.0 },
+  { round: [[-0.35, 0.03, 0.93], [0.6, 0.03, 0.93]], top: 0.64 },
+];
 
 // ---------------------------------------------------------------------------
 // 3. Crisp Vintage 1980s WRC Canvas Textures (Gantries, Signs, Tape, Straw)
@@ -928,6 +970,20 @@ function makeStrawTexture(): THREE.Texture {
   return tex;
 }
 
+/** A box that stands in the ground, without the face at its foot */
+function withoutUnderside(box: THREE.BoxGeometry): THREE.BufferGeometry {
+  const g = new THREE.BufferGeometry();
+  // Four corners to a face, the underside fourth
+  const faces = [0, 1, 2, 4, 5];
+  for (const key of ['position', 'normal', 'uv']) {
+    const { array, itemSize } = box.attributes[key];
+    g.setAttribute(key, new THREE.Float32BufferAttribute(faces.flatMap((f) => [...array.slice(f * 4 * itemSize, (f + 1) * 4 * itemSize)]), itemSize));
+  }
+  g.setIndex(faces.flatMap((_, i) => [0, 2, 1, 2, 3, 1].map((k) => i * 4 + k)));
+  box.dispose();
+  return g;
+}
+
 // ---------------------------------------------------------------------------
 // 4. Prop Instanced Geometries (Hay Bales, Tyres, Utility Poles, Gorse Scrub)
 // ---------------------------------------------------------------------------
@@ -1009,16 +1065,20 @@ function buildGorseScrubGeometry(): THREE.BufferGeometry {
   for (let li = 0; li < lobes.length; li++) {
     const [lx, ly, lz, sx, sy, sz, col] = lobes[li];
     const g = new THREE.IcosahedronGeometry(1.0, 0);
+    // Only places count: the flat faces come from the material
+    g.deleteAttribute('normal');
+    g.deleteAttribute('uv');
     const pos = g.attributes.position as THREE.BufferAttribute;
     for (let i = 0; i < pos.count; i++) {
       const vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
       const bump = 1.0 + 0.18 * Math.sin(vx * 5.2 + li * 2.1) * Math.cos(vz * 4.9 - vy * 3.8);
       pos.setXYZ(i, vx * sx * bump + lx, vy * sy * bump + ly, vz * sz * bump + lz);
     }
-    g.computeVertexNormals();
     parts.push(prepGeo(g, col));
   }
-  return safeMerge(parts);
+  const g = safeMerge(parts);
+  g.computeVertexNormals();
+  return g;
 }
 
 // ---------------------------------------------------------------------------
@@ -1026,11 +1086,23 @@ function buildGorseScrubGeometry(): THREE.BufferGeometry {
 // ---------------------------------------------------------------------------
 
 interface MovableProp {
-  mesh: THREE.InstancedMesh;
-  index: number;
+  place: Place;
   obstacle: Obstacle;
   halfH: number;
-  displaced: boolean;
+  /** Where it was last drawn */
+  at: THREE.Vector3;
+  turn: THREE.Quaternion;
+}
+
+interface Sign {
+  obstacle: Obstacle;
+  yaw: number;
+  /** Half its size with the board, once it flies */
+  half: THREE.Vector3;
+  posts: { home: THREE.Matrix4; place: Place }[];
+  /** First of the 8 corners of its board */
+  first: number;
+  body?: Obstacle;
 }
 
 // ---------------------------------------------------------------------------
@@ -1039,14 +1111,14 @@ interface MovableProp {
 
 export class RallyScenery {
   readonly group = new THREE.Group();
+  readonly lines?: PowerLines;
 
   private readonly geometries: THREE.BufferGeometry[] = [];
   private readonly materials: THREE.Material[] = [];
   private readonly textures: THREE.Texture[] = [];
 
   // Wind turbine animation state (flat zero-GC typed arrays)
-  private rotorMesh: THREE.InstancedMesh | null = null;
-  private turbineCount = 0;
+  private rotors: Place[] = [];
   private rotorHubX = new Float32Array(0);
   private rotorHubY = new Float32Array(0);
   private rotorHubZ = new Float32Array(0);
@@ -1057,19 +1129,24 @@ export class RallyScenery {
 
   // Movable soft barriers (hay bales & stacked tyres)
   private readonly movables: MovableProp[] = [];
-  private readonly movableMeshes = new Set<THREE.InstancedMesh>();
+  private readonly movedMeshes = new Set<THREE.InstancedMesh>();
+
+  private readonly signs: Sign[] = [];
+  private boards?: THREE.BufferGeometry;
+  private boardsHome?: { position: Float32Array; normal: Float32Array };
 
   // Zero-GC per-frame scratch math objects
   private readonly _mat = new THREE.Matrix4();
+  private readonly _home = new THREE.Matrix4();
+  private readonly _post = new THREE.Matrix4();
   private readonly _pos = new THREE.Vector3();
   private readonly _scale = new THREE.Vector3();
   private readonly _qYaw = new THREE.Quaternion();
   private readonly _qSpin = new THREE.Quaternion();
-  private readonly _qComb = new THREE.Quaternion();
   private readonly _axisY = new THREE.Vector3(0, 1, 0);
   private readonly _axisZ = new THREE.Vector3(0, 0, 1);
 
-  constructor(host: RallySceneryHost, data: FafeSceneryData = FAFE_SCENERY_DATA) {
+  constructor(private readonly host: RallySceneryHost, data: FafeSceneryData = FAFE_SCENERY_DATA) {
     this.group.name = 'RallyScenery';
     this.buildTurbines(host, data);
     this.buildBoulders(host, data);
@@ -1078,7 +1155,7 @@ export class RallyScenery {
     this.buildTapeRuns(host, data);
     this.buildBarriers(host, data);
     this.buildStructures(host, data);
-    this.buildUtilityPoles(host, data);
+    this.lines = this.buildUtilityPoles(host, data);
     this.buildScrub(host, data);
   }
 
@@ -1097,7 +1174,7 @@ export class RallyScenery {
     return t;
   }
 
-  // ---- 1. Animated Parque Eólico de Fafe Wind Turbines (2 draw calls) ----
+  // ---- 1. Animated Parque Eólico de Fafe Wind Turbines ----
 
   private buildTurbines(host: RallySceneryHost, data: FafeSceneryData): void {
     const placed: {
@@ -1116,19 +1193,24 @@ export class RallyScenery {
       const bladeScale = Math.max(0.75, Math.min(1.35, bladeRadius / TURBINE_REF_BLADE));
       placed.push({ x, y, z, scale, bladeScale, yaw, omega, phase });
 
-      // Solid immovable cylinder base collision
+      // The tower, and the concrete it stands on: wider, but no higher than a bumper
       host.addObstacle?.(
         new Obstacle(
-          { kind: 'cylinder', radius: 2.35 * scale, half: 12 },
+          { kind: 'cylinder', radius: 1.92 * scale, half: 12 },
           new THREE.Vector3(x, y + 12, z),
+          { matter: 'metal' },
+        ),
+      );
+      host.addObstacle?.(
+        new Obstacle(
+          { kind: 'cylinder', radius: 3.2 * scale, half: 1.5 * scale },
+          new THREE.Vector3(x, y - 0.8 * scale, z),
         ),
       );
     }
 
     if (!placed.length) return;
 
-    const towerGeo = this.trackGeo(buildTurbineTowerGeometry());
-    const rotorGeo = this.trackGeo(buildTurbineRotorGeometry());
     const turbineMat = this.trackMat(
       new THREE.MeshStandardMaterial({
         vertexColors: true,
@@ -1138,16 +1220,6 @@ export class RallyScenery {
     );
 
     const n = placed.length;
-    const towerMesh = new THREE.InstancedMesh(towerGeo, turbineMat, n);
-    const rotorMesh = new THREE.InstancedMesh(rotorGeo, turbineMat, n);
-    towerMesh.name = 'fafe-turbine-towers';
-    rotorMesh.name = 'fafe-turbine-rotors';
-    towerMesh.castShadow = true;
-    towerMesh.receiveShadow = true;
-    rotorMesh.castShadow = true;
-    rotorMesh.receiveShadow = false;
-
-    this.turbineCount = n;
     this.rotorHubX = new Float32Array(n);
     this.rotorHubY = new Float32Array(n);
     this.rotorHubZ = new Float32Array(n);
@@ -1156,13 +1228,10 @@ export class RallyScenery {
     this.rotorOmega = new Float32Array(n);
     this.rotorPhase = new Float32Array(n);
 
+    const towers: THREE.Matrix4[] = [];
     for (let i = 0; i < n; i++) {
       const t = placed[i];
-      this._qYaw.setFromAxisAngle(this._axisY, t.yaw);
-      this._pos.set(t.x, t.y, t.z);
-      this._scale.setScalar(t.scale);
-      this._mat.compose(this._pos, this._qYaw, this._scale);
-      towerMesh.setMatrixAt(i, this._mat);
+      towers.push(this.pose(t.x, t.y, t.z, t.yaw, t.scale));
 
       const fwd = TURBINE_HUB_FORWARD * t.scale;
       this.rotorHubX[i] = t.x + Math.sin(t.yaw) * fwd;
@@ -1174,29 +1243,35 @@ export class RallyScenery {
       this.rotorPhase[i] = t.phase;
     }
 
-    finalizeInstanced(towerMesh, 4);
-    this.rotorMesh = rotorMesh;
-    this.syncRotorMatrices();
-    finalizeInstanced(rotorMesh, 34);
-    this.group.add(towerMesh, rotorMesh);
+    const common = { material: turbineMat, side: 500, casts: true };
+    scatter(this.group, {
+      ...common,
+      name: 'fafe-turbine-towers',
+      looks: [{ geometry: this.trackGeo(buildTurbineTowerGeometry()), upTo: 600 }, { geometry: this.trackGeo(buildFarTowerGeometry()), upTo: Infinity }],
+    }, towers);
+    this.rotors = scatter(this.group, {
+      ...common,
+      name: 'fafe-turbine-rotors',
+      looks: [{ geometry: this.trackGeo(buildTurbineRotorGeometry(false)), upTo: 600 }, { geometry: this.trackGeo(buildTurbineRotorGeometry(true)), upTo: Infinity }],
+      receives: false,
+    }, placed.map((_, i) => this.rotorPose(i, new THREE.Matrix4())));
   }
 
-  private syncRotorMatrices(): void {
-    const mesh = this.rotorMesh;
-    if (!mesh) return;
-    for (let i = 0; i < this.turbineCount; i++) {
-      this._qYaw.setFromAxisAngle(this._axisY, this.rotorYaw[i]);
-      this._qSpin.setFromAxisAngle(this._axisZ, this.rotorPhase[i]);
-      this._qComb.copy(this._qYaw).multiply(this._qSpin);
-      this._pos.set(this.rotorHubX[i], this.rotorHubY[i], this.rotorHubZ[i]);
-      this._scale.setScalar(this.rotorScale[i]);
-      this._mat.compose(this._pos, this._qComb, this._scale);
-      mesh.setMatrixAt(i, this._mat);
-    }
-    mesh.instanceMatrix.needsUpdate = true;
+  /** Upright, turned by `yaw` */
+  private pose(x: number, y: number, z: number, yaw: number, sx = 1, sy = sx, sz = sx): THREE.Matrix4 {
+    return new THREE.Matrix4().compose(this._pos.set(x, y, z), this._qYaw.setFromAxisAngle(this._axisY, yaw), this._scale.set(sx, sy, sz));
   }
 
-  // ---- 2. Iberian Granite Boulders & Pedra Sentada Outcrops (3 draw calls) ----
+  private rotorPose(i: number, out: THREE.Matrix4): THREE.Matrix4 {
+    this._qYaw.setFromAxisAngle(this._axisY, this.rotorYaw[i]);
+    this._qSpin.setFromAxisAngle(this._axisZ, this.rotorPhase[i]);
+    this._qYaw.multiply(this._qSpin);
+    this._pos.set(this.rotorHubX[i], this.rotorHubY[i], this.rotorHubZ[i]);
+    this._scale.setScalar(this.rotorScale[i]);
+    return out.compose(this._pos, this._qYaw, this._scale);
+  }
+
+  // ---- 2. Iberian Granite Boulders & Pedra Sentada Outcrops ----
 
   private buildBoulders(host: RallySceneryHost, data: FafeSceneryData): void {
     if (!data.boulders.length) return;
@@ -1208,10 +1283,7 @@ export class RallyScenery {
       0xb4b59c, // mossy olive-grey granite
     ];
 
-    const buckets: {
-      x: number; y: number; z: number;
-      sx: number; sy: number; sz: number; yaw: number; tint: number;
-    }[][] = [[], [], []];
+    const buckets: { at: THREE.Matrix4[]; tints: number[] }[] = [0, 1, 2].map(() => ({ at: [], tints: [] }));
 
     for (let i = 0; i < data.boulders.length; i++) {
       const [rawX, rawZ, radius, height, yaw, variant, tintIdx] = data.boulders[i];
@@ -1227,71 +1299,62 @@ export class RallyScenery {
       const v = (variant === 0 || variant === 1 || variant === 2 ? variant : 0) as 0 | 1 | 2;
       // Embed bottom smoothly into mountain slope so boulders never float
       const sink = Math.min(0.45, h * 0.22);
-      buckets[v].push({
-        x,
-        y: y + h * 0.34 - sink,
-        z,
-        sx: r,
-        sy: h * 0.72,
-        sz: r * (0.88 + ((i * 37) % 25) * 0.01),
-        yaw,
-        tint: granitePalette[tintIdx % granitePalette.length],
-      });
+      const lift = y + h * 0.34 - sink;
+      const [sy, sz] = [h * 0.72, r * (0.88 + ((i * 37) % 25) * 0.01)];
+      buckets[v].at.push(this.pose(x, lift, z, yaw, r, sy, sz));
+      buckets[v].tints.push(granitePalette[tintIdx % granitePalette.length]);
 
-      // Big boulders (radius >= 1.2 m) register solid immovable collision obstacles cleanly off-road
-      if (r >= 1.2) {
+      const { round, top } = BOULDER_FIT[v];
+      const high = lift + sy * top - y;
+      if (high < 0.35) continue;
+      const [cosY, sinY] = [Math.cos(yaw), Math.sin(yaw)];
+      for (const [ox, oz, wide] of round) {
+        const [lx, lz] = [ox * r, oz * sz];
         host.addObstacle?.(
           new Obstacle(
-            { kind: 'cylinder', radius: r * 0.80, half: h * 0.62 },
-            new THREE.Vector3(x, y + h * 0.45, z),
+            { kind: 'cylinder', radius: (wide * (r + sz)) / 2, half: (high + 1) / 2 },
+            new THREE.Vector3(x + lx * cosY + lz * sinY, y + (high - 1) / 2, z - lx * sinY + lz * cosY),
           ),
         );
       }
     }
 
-    if (!buckets.some((b) => b.length > 0)) return;
+    if (!buckets.some((b) => b.at.length > 0)) return;
 
     const baseMap = this.trackTex(safeNoiseTexture([172, 166, 154], 32, 2.2, 1 / 2.2, 2.2));
-    const graniteMat = this.trackMat(
+    const granite = (flatShading: boolean) => this.trackMat(
       photo(
         new THREE.MeshStandardMaterial({
           map: baseMap,
           roughness: 0.92,
           metalness: 0.02,
+          flatShading,
         }),
-        'granite',
+        'worn',
         { replace: true, loose: true, relief: 1.35 },
       ),
     );
+    const [smooth, fractured] = [granite(false), granite(true)];
 
-    const col = new THREE.Color();
-    for (let v = 0 as 0 | 1 | 2; v < 3; v = (v + 1) as 0 | 1 | 2) {
-      const list = buckets[v];
-      if (!list.length) continue;
-      const geo = this.trackGeo(buildBoulderGeometry(v));
-      const mesh = new THREE.InstancedMesh(geo, graniteMat, list.length);
-      mesh.name = `fafe-boulders-${v}`;
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      for (let i = 0; i < list.length; i++) {
-        const b = list[i];
-        this._qYaw.setFromAxisAngle(this._axisY, b.yaw);
-        this._pos.set(b.x, b.y, b.z);
-        this._scale.set(b.sx, b.sy, b.sz);
-        this._mat.compose(this._pos, this._qYaw, this._scale);
-        mesh.setMatrixAt(i, this._mat);
-        mesh.setColorAt(i, col.setHex(b.tint));
-      }
-      finalizeInstanced(mesh, 2);
-      this.group.add(mesh);
+    for (const v of [0, 1, 2] as const) {
+      const { at, tints } = buckets[v];
+      if (!at.length) continue;
+      scatter(this.group, {
+        name: `fafe-boulders-${v}`,
+        material: v ? fractured : smooth,
+        looks: [{ geometry: this.trackGeo(buildBoulderGeometry(v)), upTo: Infinity }],
+        side: 800,
+        casts: true,
+      }, at, tints);
     }
   }
 
-  // ---- 3. Classic 1980s WRC Rally Stage Gantry Arches (2 draw calls) ----
+  // ---- 3. Classic 1980s WRC Rally Stage Gantry Arches ----
 
   private buildGantries(host: RallySceneryHost, data: FafeSceneryData): void {
     if (!data.gantries.length) return;
-    const trussBuilder = new MeshBuilder(true);
+    const trusses: MeshBuilder[] = [];
+    const lattices: MeshBuilder[] = [];
     const bannerBuilder = new MeshBuilder(false);
     const legHalf = 0.24; // 0.48 m square steel truss column
     const minClearSpan = 9.6; // strictly >= 9.5 m clear span
@@ -1328,6 +1391,12 @@ export class RallyScenery {
       const gyR = host.groundAt(rx, rz);
       if (!Number.isFinite(gyC) || !Number.isFinite(gyL) || !Number.isFinite(gyR)) continue;
 
+      const trussBuilder = new MeshBuilder(true);
+      // Rungs and braces, too thin to be seen from afar
+      const lattice = new MeshBuilder(true);
+      trusses.push(trussBuilder);
+      lattices.push(lattice);
+
       const deckMaxY = Math.max(gyC, gyL, gyR);
       const beamBotY = deckMaxY + minVerticalClear;
       const beamH = 1.38;
@@ -1360,14 +1429,14 @@ export class RallyScenery {
         for (let b = 0; b < bays; b++) {
           const y0 = colBase + b * bayH;
           const y1 = y0 + bayH;
-          trussBuilder.box(cx, 0, cz, cosY, sinY, sx, y1, legHalf, legHalf * 2, 0.045, 0.045, darkSteelHex);
-          trussBuilder.box(cx, 0, cz, cosY, sinY, sx, y1, -legHalf, legHalf * 2, 0.045, 0.045, darkSteelHex);
-          trussBuilder.box(cx, 0, cz, cosY, sinY, sx - legHalf, y1, 0, 0.045, 0.045, legHalf * 2, darkSteelHex);
-          trussBuilder.box(cx, 0, cz, cosY, sinY, sx + legHalf, y1, 0, 0.045, 0.045, legHalf * 2, darkSteelHex);
+          lattice.box(cx, 0, cz, cosY, sinY, sx, y1, legHalf, legHalf * 2, 0.045, 0.045, darkSteelHex);
+          lattice.box(cx, 0, cz, cosY, sinY, sx, y1, -legHalf, legHalf * 2, 0.045, 0.045, darkSteelHex);
+          lattice.box(cx, 0, cz, cosY, sinY, sx - legHalf, y1, 0, 0.045, 0.045, legHalf * 2, darkSteelHex);
+          lattice.box(cx, 0, cz, cosY, sinY, sx + legHalf, y1, 0, 0.045, 0.045, legHalf * 2, darkSteelHex);
           const flip = b % 2 === 0 ? 1 : -1;
-          trussBuilder.strut(cx, 0, cz, cosY, sinY, sx - flip * legHalf, y0, -legHalf, sx + flip * legHalf, y1, -legHalf, 0.04, steelHex);
-          trussBuilder.strut(cx, 0, cz, cosY, sinY, sx + flip * legHalf, y0, legHalf, sx - flip * legHalf, y1, legHalf, 0.04, steelHex);
-          trussBuilder.strut(cx, 0, cz, cosY, sinY, sx + side * legHalf, y0, -flip * legHalf, sx + side * legHalf, y1, flip * legHalf, 0.04, steelHex);
+          lattice.strut(cx, 0, cz, cosY, sinY, sx - flip * legHalf, y0, -legHalf, sx + flip * legHalf, y1, -legHalf, 0.04, steelHex);
+          lattice.strut(cx, 0, cz, cosY, sinY, sx + flip * legHalf, y0, legHalf, sx - flip * legHalf, y1, legHalf, 0.04, steelHex);
+          lattice.strut(cx, 0, cz, cosY, sinY, sx + side * legHalf, y0, -flip * legHalf, sx + side * legHalf, y1, flip * legHalf, 0.04, steelHex);
         }
 
         // Classic 1980s painted vertical leg sponsor boards (facing traffic)
@@ -1380,8 +1449,17 @@ export class RallyScenery {
         const legWorldZ = side > 0 ? lz : rz;
         host.addObstacle?.(
           new Obstacle(
-            { kind: 'cylinder', radius: 0.42, half: 3.0 },
-            new THREE.Vector3(legWorldX, groundSide + 3.0, legWorldZ),
+            { kind: 'box', half: new THREE.Vector3(legHalf + 0.04, colH / 2, legHalf + 0.04) },
+            new THREE.Vector3(legWorldX, colBase + colH / 2, legWorldZ),
+            { heading, matter: 'metal' },
+          ),
+        );
+        // The plinth is wider than the column, but low
+        host.addObstacle?.(
+          new Obstacle(
+            { kind: 'box', half: new THREE.Vector3(0.48, 0.6, 0.48) },
+            new THREE.Vector3(legWorldX, colBase - 0.15, legWorldZ),
+            { heading },
           ),
         );
       }
@@ -1399,9 +1477,9 @@ export class RallyScenery {
         const x0 = -legOffset + b * bayW;
         const x1 = x0 + bayW;
         const up = b % 2 === 0;
-        trussBuilder.strut(cx, 0, cz, cosY, sinY, x0, up ? beamBotY : beamTopY, -legHalf, x1, up ? beamTopY : beamBotY, -legHalf, 0.045, darkSteelHex);
-        trussBuilder.strut(cx, 0, cz, cosY, sinY, x0, up ? beamBotY : beamTopY, legHalf, x1, up ? beamTopY : beamBotY, legHalf, 0.045, darkSteelHex);
-        trussBuilder.box(cx, 0, cz, cosY, sinY, x0, beamTopY, 0, 0.045, 0.045, legHalf * 2, darkSteelHex);
+        lattice.strut(cx, 0, cz, cosY, sinY, x0, up ? beamBotY : beamTopY, -legHalf, x1, up ? beamTopY : beamBotY, -legHalf, 0.045, darkSteelHex);
+        lattice.strut(cx, 0, cz, cosY, sinY, x0, up ? beamBotY : beamTopY, legHalf, x1, up ? beamTopY : beamBotY, legHalf, 0.045, darkSteelHex);
+        lattice.box(cx, 0, cz, cosY, sinY, x0, beamTopY, 0, 0.045, 0.045, legHalf * 2, darkSteelHex);
       }
 
       // Vintage 1980s daylight pennant bunting row atop the gantry
@@ -1444,8 +1522,7 @@ export class RallyScenery {
       );
     }
 
-    if (!trussBuilder.empty) {
-      const trussGeo = this.trackGeo(trussBuilder.build());
+    if (trusses.length) {
       const trussMat = this.trackMat(
         new THREE.MeshStandardMaterial({
           vertexColors: true,
@@ -1453,18 +1530,13 @@ export class RallyScenery {
           metalness: 0.42,
         }),
       );
-      const trussMesh = new THREE.Mesh(trussGeo, trussMat);
-      trussMesh.name = 'fafe-gantry-trusses';
-      trussMesh.castShadow = true;
-      trussMesh.receiveShadow = true;
-      trussMesh.matrixAutoUpdate = false;
-      trussMesh.updateMatrix();
-      this.group.add(trussMesh);
+      this.addStatic('fafe-gantry-trusses', trusses.map((b) => b.build()), trussMat);
+      this.addStatic('fafe-gantry-lattice', lattices.map((b) => b.build()), trussMat, { upTo: 450 });
     }
 
     if (!bannerBuilder.empty) {
       const bannerTex = this.trackTex(makeGantryBannerTexture());
-      const bannerGeo = this.trackGeo(bannerBuilder.build());
+      const bannerGeo = bannerBuilder.build();
       const bannerMat = this.trackMat(
         new THREE.MeshStandardMaterial({
           map: bannerTex,
@@ -1472,22 +1544,29 @@ export class RallyScenery {
           metalness: 0.02,
         }),
       );
-      const bannerMesh = new THREE.Mesh(bannerGeo, bannerMat);
-      bannerMesh.name = 'fafe-gantry-banners';
-      bannerMesh.castShadow = true;
-      bannerMesh.receiveShadow = true;
-      bannerMesh.matrixAutoUpdate = false;
-      bannerMesh.updateMatrix();
-      this.group.add(bannerMesh);
+      this.addStatic('fafe-gantry-banners', [bannerGeo], bannerMat);
     }
   }
 
-  // ---- 4. FIA Corner Warning Chevrons & Classic Rally Signs (2 draw calls) ----
+  /** Meshes that stay where they are, in world coordinates */
+  private addStatic(name: string, geometries: THREE.BufferGeometry[], material: THREE.Material, { upTo = Infinity, casts = true } = {}): THREE.Mesh[] {
+    return geometries.map((g) => {
+      const mesh = new THREE.Mesh(this.trackGeo(g), material);
+      mesh.name = name;
+      mesh.castShadow = casts;
+      mesh.receiveShadow = true;
+      this.group.add(byDistance([{ mesh, upTo }]));
+      return mesh;
+    });
+  }
+
+  // ---- 4. FIA Corner Warning Chevrons & Classic Rally Signs ----
 
   private buildSigns(host: RallySceneryHost, data: FafeSceneryData): void {
     if (!data.signs.length) return;
     const boardBuilder = new MeshBuilder(false);
-    const postPositions: [number, number, number, number, number][] = [];
+    const posts: THREE.Matrix4[] = [];
+    const setPost = (x: number, y: number, z: number, yaw: number, high: number) => posts.push(this.pose(x, y, z, yaw, 1, high + 0.5, 1));
 
     for (let i = 0; i < data.signs.length; i++) {
       const [rawX, rawZ, yaw, kind, rawScale] = data.signs[i];
@@ -1508,13 +1587,14 @@ export class RallyScenery {
       const cosY = Math.cos(yaw);
       const sinY = Math.sin(yaw);
 
+      const firstPost = posts.length;
       // Post(s): wide chevrons get twin timber stakes, square signs get single central stake
       if (isChevron) {
         for (const px of [-w * 0.34, w * 0.34]) {
-          postPositions.push([x + px * cosY, y, z - px * sinY, yaw, postH + 0.15]);
+          setPost(x + px * cosY, y, z - px * sinY, yaw, postH + 0.15);
         }
       } else {
-        postPositions.push([x, y, z, yaw, postH + 0.2]);
+        setPost(x, y, z, yaw, postH + 0.2);
       }
 
       // Atlas UV cell (4 cols × 2 rows)
@@ -1551,33 +1631,33 @@ export class RallyScenery {
         wx(hw, zBack), by1, wz(hw, zBack),
         0.001, 0.001, 0.003, 0.003,
       );
+
+      // Light, and only stuck in the ground: a car snaps it off and it goes flying
+      const high = (postH + h * 0.5) / 2;
+      const obstacle = new Obstacle(
+        { kind: 'box', half: new THREE.Vector3(isChevron ? w * 0.34 + 0.05 : 0.06, high, 0.06) },
+        new THREE.Vector3(x, y + high, z),
+        { heading: yaw, breakForce: 9000, matter: 'wood' },
+      );
+      host.addObstacle?.(obstacle);
+      this.signs.push({ obstacle, yaw, half: new THREE.Vector3(hw, high, 0.06), posts: posts.slice(firstPost).map((home) => ({ home, place: undefined! })), first: this.signs.length * 8 });
     }
 
-    if (postPositions.length) {
-      const postGeo = this.trackGeo(new THREE.BoxGeometry(0.085, 1.0, 0.085).translate(0, 0.22, 0));
+    if (posts.length) {
+      // Nobody sees the end in the ground
+      const postGeo = this.trackGeo(withoutUnderside(new THREE.BoxGeometry(0.085, 1.0, 0.085)).translate(0, 0.22, 0));
       const woodTex = this.trackTex(safeNoiseTexture([126, 108, 86], 24, 1.5, 1, 1));
       const postMat = this.trackMat(
         photo(new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.92 }), 'planks', { replace: true }),
       );
-      const postMesh = new THREE.InstancedMesh(postGeo, postMat, postPositions.length);
-      postMesh.name = 'fafe-sign-posts';
-      postMesh.castShadow = false;
-      postMesh.receiveShadow = true;
-      for (let i = 0; i < postPositions.length; i++) {
-        const [px, py, pz, pyaw, ph] = postPositions[i];
-        this._qYaw.setFromAxisAngle(this._axisY, pyaw);
-        this._pos.set(px, py, pz);
-        this._scale.set(1, ph + 0.5, 1);
-        this._mat.compose(this._pos, this._qYaw, this._scale);
-        postMesh.setMatrixAt(i, this._mat);
-      }
-      finalizeInstanced(postMesh, 1);
-      this.group.add(postMesh);
+      const places = scatter(this.group, { name: 'fafe-sign-posts', material: postMat, looks: [{ geometry: postGeo, upTo: 500 }], side: 450, casts: false }, posts);
+      let next = 0;
+      for (const sign of this.signs) for (const post of sign.posts) post.place = places[next++];
     }
 
     if (!boardBuilder.empty) {
       const atlas = this.trackTex(makeSignAtlasTexture());
-      const geo = this.trackGeo(boardBuilder.build());
+      const geo = boardBuilder.build();
       const mat = this.trackMat(
         new THREE.MeshStandardMaterial({
           map: atlas,
@@ -1585,22 +1665,19 @@ export class RallyScenery {
           metalness: 0.14,
         }),
       );
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.name = 'fafe-rally-signs';
-      mesh.castShadow = false;
-      mesh.receiveShadow = true;
-      mesh.matrixAutoUpdate = false;
-      mesh.updateMatrix();
-      this.group.add(mesh);
+      const [mesh] = this.addStatic('fafe-rally-signs', [geo], mat, { casts: false });
+      this.boards = mesh.geometry;
+      const { position, normal } = geo.attributes;
+      this.boardsHome = { position: position.array.slice() as Float32Array, normal: normal.array.slice() as Float32Array };
     }
   }
 
-  // ---- 5. Spectator Safety Tape & Timber Stakes (2 draw calls) ----
+  // ---- 5. Spectator Safety Tape & Timber Stakes ----
 
   private buildTapeRuns(host: RallySceneryHost, data: FafeSceneryData): void {
     if (!data.tapeRuns.length) return;
     const stakes: [number, number, number][] = [];
-    const ribbonBuilder = new MeshBuilder(false);
+    const ribbons = new Patches(300, false);
     const tapeHeight = 0.085;
     const postTop = 0.88;
     const maxSpan = 3.6;
@@ -1657,6 +1734,7 @@ export class RallyScenery {
 
         const sag = Math.min(0.09, dist * 0.018);
         const sub = 3;
+        const ribbonBuilder = ribbons.at(prev[0], prev[2]);
         for (let k = 0; k < sub; k++) {
           const t0 = k / sub;
           const t1 = (k + 1) / sub;
@@ -1681,29 +1759,17 @@ export class RallyScenery {
     }
 
     if (stakes.length) {
-      const stakeGeo = this.trackGeo(new THREE.BoxGeometry(0.068, 1.35, 0.068).translate(0, 0.36, 0));
+      const stakeGeo = this.trackGeo(withoutUnderside(new THREE.BoxGeometry(0.068, 1.35, 0.068)).translate(0, 0.36, 0));
       const stakeMat = this.trackMat(
         new THREE.MeshStandardMaterial({ color: 0x7b654a, roughness: 0.94, metalness: 0.02 }),
       );
-      const stakeMesh = new THREE.InstancedMesh(stakeGeo, stakeMat, stakes.length);
-      stakeMesh.name = 'fafe-tape-stakes';
-      stakeMesh.castShadow = false;
-      stakeMesh.receiveShadow = true;
-      for (let i = 0; i < stakes.length; i++) {
-        const [sx, sy, sz] = stakes[i];
-        this._qYaw.setFromAxisAngle(this._axisY, (i * 1.9) % (Math.PI * 2));
-        this._pos.set(sx, sy, sz);
-        this._scale.set(1, 1, 1);
-        this._mat.compose(this._pos, this._qYaw, this._scale);
-        stakeMesh.setMatrixAt(i, this._mat);
-      }
-      finalizeInstanced(stakeMesh, 1);
-      this.group.add(stakeMesh);
+      scatter(this.group, { name: 'fafe-tape-stakes', material: stakeMat, looks: [{ geometry: stakeGeo, upTo: 350 }], side: 250, casts: false },
+        stakes.map(([x, y, z], i) => this.pose(x, y, z, (i * 1.9) % (Math.PI * 2))));
     }
 
-    if (!ribbonBuilder.empty) {
+    const tapes = ribbons.build();
+    if (tapes.length) {
       const tapeTex = this.trackTex(makeSafetyTapeTexture());
-      const tapeGeo = this.trackGeo(ribbonBuilder.build());
       const tapeMat = this.trackMat(
         new THREE.MeshStandardMaterial({
           map: tapeTex,
@@ -1712,17 +1778,11 @@ export class RallyScenery {
           side: THREE.DoubleSide,
         }),
       );
-      const tapeMesh = new THREE.Mesh(tapeGeo, tapeMat);
-      tapeMesh.name = 'fafe-safety-tape';
-      tapeMesh.castShadow = false;
-      tapeMesh.receiveShadow = true;
-      tapeMesh.matrixAutoUpdate = false;
-      tapeMesh.updateMatrix();
-      this.group.add(tapeMesh);
+      this.addStatic('fafe-safety-tape', tapes, tapeMat, { upTo: 500, casts: false });
     }
   }
 
-  // ---- 6. Protective Hay Bales & Stacked Rally Tyre Barriers (2 draw calls) ----
+  // ---- 6. Protective Hay Bales & Stacked Rally Tyre Barriers ----
 
   private buildBarriers(host: RallySceneryHost, data: FafeSceneryData): void {
     if (!data.barriers.length) return;
@@ -1741,8 +1801,6 @@ export class RallyScenery {
       else tyres.push([x, y, z, yaw, kind === 2]);
     }
 
-    const col = new THREE.Color();
-
     if (hays.length) {
       const hayGeo = this.trackGeo(buildHayBaleGeometry());
       const strawTex = this.trackTex(makeStrawTexture());
@@ -1753,34 +1811,10 @@ export class RallyScenery {
           metalness: 0.0,
         }),
       );
-      const hayMesh = new THREE.InstancedMesh(hayGeo, hayMat, hays.length);
-      hayMesh.name = 'fafe-hay-bales';
-      hayMesh.castShadow = true;
-      hayMesh.receiveShadow = true;
       const hayTints = [0xffffff, 0xf2e6c8, 0xe8d9b2, 0xf7edd5];
-
-      for (let i = 0; i < hays.length; i++) {
-        const [x, y, z, yaw] = hays[i];
-        this._qYaw.setFromAxisAngle(this._axisY, yaw);
-        this._pos.set(x, y, z);
-        this._scale.set(1, 1, 1);
-        this._mat.compose(this._pos, this._qYaw, this._scale);
-        hayMesh.setMatrixAt(i, this._mat);
-        hayMesh.setColorAt(i, col.setHex(hayTints[i % hayTints.length]));
-
-        if (host.addObstacle) {
-          const obs = new Obstacle(
-            { kind: 'box', half: new THREE.Vector3(0.68, 0.36, 0.43) },
-            new THREE.Vector3(x, y + 0.36, z),
-            { heading: yaw, mass: 34 },
-          );
-          obs.heft = 24;
-          host.addObstacle(obs);
-          this.movables.push({ mesh: hayMesh, index: i, obstacle: obs, halfH: 0.36, displaced: false });
-        }
-      }
-      finalizeInstanced(hayMesh, 2);
-      this.group.add(hayMesh);
+      const places = scatter(this.group, { name: 'fafe-hay-bales', material: hayMat, looks: [{ geometry: hayGeo, upTo: 900 }], side: 450, casts: true },
+        hays.map(([x, y, z, yaw]) => this.pose(x, y, z, yaw)), hays.map((_, i) => hayTints[i % hayTints.length]));
+      this.movable(host, hays, places, { kind: 'box', half: new THREE.Vector3(0.68, 0.36, 0.43) }, 0.36, 100, 70);
     }
 
     if (tyres.length) {
@@ -1792,42 +1826,29 @@ export class RallyScenery {
           metalness: 0.04,
         }),
       );
-      const tyreMesh = new THREE.InstancedMesh(tyreGeo, tyreMat, tyres.length);
-      tyreMesh.name = 'fafe-tyre-barriers';
-      tyreMesh.castShadow = true;
-      tyreMesh.receiveShadow = true;
-
-      for (let i = 0; i < tyres.length; i++) {
-        const [x, y, z, yaw, whiteCap] = tyres[i];
-        this._qYaw.setFromAxisAngle(this._axisY, yaw);
-        this._pos.set(x, y, z);
-        this._scale.set(1, 1, 1);
-        this._mat.compose(this._pos, this._qYaw, this._scale);
-        tyreMesh.setMatrixAt(i, this._mat);
-        tyreMesh.setColorAt(i, col.setHex(whiteCap ? 0xdcdad2 : 0xffffff));
-
-        if (host.addObstacle) {
-          const obs = new Obstacle(
-            { kind: 'cylinder', radius: 0.36, half: 0.42 },
-            new THREE.Vector3(x, y + 0.42, z),
-            { heading: yaw, mass: 46 },
-          );
-          obs.heft = 34;
-          host.addObstacle(obs);
-          this.movables.push({ mesh: tyreMesh, index: i, obstacle: obs, halfH: 0.42, displaced: false });
-        }
-      }
-      finalizeInstanced(tyreMesh, 2);
-      this.group.add(tyreMesh);
+      const places = scatter(this.group, { name: 'fafe-tyre-barriers', material: tyreMat, looks: [{ geometry: tyreGeo, upTo: 900 }], side: 450, casts: true },
+        tyres.map(([x, y, z, yaw]) => this.pose(x, y, z, yaw)), tyres.map(([, , , , whiteCap]) => (whiteCap ? 0xdcdad2 : 0xffffff)));
+      this.movable(host, tyres, places, { kind: 'cylinder', radius: 0.36, half: 0.42 }, 0.42, 46, 34);
     }
   }
 
-  // ---- 7. Spectator Terraces (Bancada do Confurco & Salto), Marshal Huts & Tents (2 draw calls) ----
+  /** Things that stand loose on the ground: the car pushes them about */
+  private movable(host: RallySceneryHost, at: readonly (readonly [number, number, number, number, ...unknown[]])[], places: Place[], shape: Shape, halfH: number, mass: number, heft: number): void {
+    if (!host.addObstacle) return;
+    at.forEach(([x, y, z, heading], i) => {
+      const obstacle = new Obstacle(shape, new THREE.Vector3(x, y + halfH, z), { heading, mass, matter: 'soft' });
+      obstacle.heft = heft;
+      host.addObstacle!(obstacle);
+      this.movables.push({ place: places[i], obstacle, halfH, at: obstacle.position.clone(), turn: obstacle.rotation.clone() });
+    });
+  }
+
+  // ---- 7. Spectator Terraces (Bancada do Confurco & Salto), Marshal Huts & Tents ----
 
   private buildStructures(host: RallySceneryHost, data: FafeSceneryData): void {
     if (!data.structures.length) return;
-    const timber = new MeshBuilder(true);
-    const canopy = new MeshBuilder(true);
+    const timbers = new Patches(400, true);
+    const canopies = new Patches(400, true);
 
     for (let i = 0; i < data.structures.length; i++) {
       const [rawX, rawZ, yaw, kind, rawScale] = data.structures[i];
@@ -1841,6 +1862,8 @@ export class RallyScenery {
 
       const cosY = Math.cos(yaw);
       const sinY = Math.sin(yaw);
+      const timber = timbers.at(x, z);
+      const canopy = canopies.at(x, z);
 
       if (kind === 0) {
         // Tiered rustic 4-row timber spectator grandstand (Bancada do Confurco / Salto)
@@ -1894,7 +1917,7 @@ export class RallyScenery {
           new Obstacle(
             { kind: 'box', half: new THREE.Vector3(width * 0.5, 1.4 * sc, tiers * tierD * 0.5) },
             new THREE.Vector3(x, y + 1.4 * sc, z),
-            { heading: yaw },
+            { heading: yaw, matter: 'wood' },
           ),
         );
       } else if (kind === 1) {
@@ -1926,7 +1949,7 @@ export class RallyScenery {
           new Obstacle(
             { kind: 'box', half: new THREE.Vector3(w * 0.5, h * 0.5, d * 0.5) },
             new THREE.Vector3(x, y + h * 0.5, z),
-            { heading: yaw },
+            { heading: yaw, matter: 'wood' },
           ),
         );
       } else {
@@ -1943,6 +1966,13 @@ export class RallyScenery {
         for (const px of [-hs + 0.08, hs - 0.08]) {
           for (const pz of [-hs + 0.08, hs - 0.08]) {
             canopy.box(x, y, z, cosY, sinY, px, (eaveY - 1.2) * 0.5, pz, 0.06, eaveY + 1.2, 0.06, poleCol);
+            host.addObstacle?.(
+              new Obstacle(
+                { kind: 'cylinder', radius: 0.04, half: (eaveY + 1.2) / 2 },
+                new THREE.Vector3(x + px * cosY + pz * sinY, y + (eaveY - 1.2) / 2, z - px * sinY + pz * cosY),
+                { matter: 'metal' },
+              ),
+            );
           }
         }
         // Striped perimeter valance around canopy eaves
@@ -1975,11 +2005,18 @@ export class RallyScenery {
         timber.box(x, y, z, cosY, sinY, 0, 0.78, -0.35 * sc, 1.5 * sc, 0.07, 0.72 * sc, 0x9b7e5c);
         timber.box(x, y, z, cosY, sinY, -0.62 * sc, 0.38, -0.35 * sc, 0.08, 0.76, 0.62 * sc, 0x6f583e);
         timber.box(x, y, z, cosY, sinY, 0.62 * sc, 0.38, -0.35 * sc, 0.08, 0.76, 0.62 * sc, 0x6f583e);
+        host.addObstacle?.(
+          new Obstacle(
+            { kind: 'box', half: new THREE.Vector3(0.75 * sc, 0.41, 0.36 * sc) },
+            new THREE.Vector3(x - 0.35 * sc * sinY, y + 0.41, z - 0.35 * sc * cosY),
+            { heading: yaw, matter: 'wood' },
+          ),
+        );
       }
     }
 
-    if (!timber.empty) {
-      const geo = this.trackGeo(timber.build());
+    const wood = timbers.build();
+    if (wood.length) {
       const tex = this.trackTex(safeNoiseTexture([154, 132, 102], 24, 1.6, 1 / 1.4, 1.4));
       const mat = this.trackMat(
         photo(
@@ -1993,17 +2030,11 @@ export class RallyScenery {
           { replace: true, loose: true, relief: 1.0 },
         ),
       );
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.name = 'fafe-spectator-timber';
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      mesh.matrixAutoUpdate = false;
-      mesh.updateMatrix();
-      this.group.add(mesh);
+      this.addStatic('fafe-spectator-timber', wood, mat);
     }
 
-    if (!canopy.empty) {
-      const geo = this.trackGeo(canopy.build());
+    const cloth = canopies.build();
+    if (cloth.length) {
       const mat = this.trackMat(
         new THREE.MeshStandardMaterial({
           vertexColors: true,
@@ -2012,142 +2043,61 @@ export class RallyScenery {
           side: THREE.DoubleSide,
         }),
       );
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.name = 'fafe-rally-canopies';
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      mesh.matrixAutoUpdate = false;
-      mesh.updateMatrix();
-      this.group.add(mesh);
+      this.addStatic('fafe-rally-canopies', cloth, mat);
     }
   }
 
-  // ---- 8. Northern Portugal Rural Timber Utility Poles & Catenary Wires (2 draw calls) ----
+  // ---- 8. Northern Portugal Rural Timber Utility Poles & Cables ----
 
-  private buildUtilityPoles(host: RallySceneryHost, data: FafeSceneryData): void {
-    if (!data.poleLines.length) return;
-    const poles: [number, number, number, number][] = [];
-    const wireVerts: number[] = [];
-
-    for (let li = 0; li < data.poleLines.length; li++) {
-      const line = data.poleLines[li];
-      const placedLine: ([number, number, number, number] | null)[] = [];
+  private buildUtilityPoles(host: RallySceneryHost, data: FafeSceneryData): PowerLines | undefined {
+    const { obstacles, addObstacle } = host;
+    if (!data.poleLines.length || !obstacles || !addObstacle) return undefined;
+    const lines: Pole[][] = [];
+    for (const line of data.poleLines) {
+      let run: Pole[] = [];
       const count = line.length >> 1;
-
-      for (let pi = 0; pi < count; pi++) {
-        const rawX = line[pi * 2];
-        const rawZ = line[pi * 2 + 1];
-        const spot = findSafeSpot(host, rawX, rawZ, 0.75, 2.5);
-        if (!spot) {
-          placedLine.push(null);
+      for (let i = 0; i < count; i++) {
+        const [x0, z0] = [line[i * 2], line[i * 2 + 1]];
+        const spot = findSafeSpot(host, x0, z0, 0.75, 2.5);
+        const y = spot ? host.groundAt(spot[0], spot[1]) : NaN;
+        if (!spot || !Number.isFinite(y)) {
+          // A gap in the line: the cables start over behind it
+          if (run.length) lines.push(run);
+          run = [];
           continue;
         }
-        const [x, z] = spot;
-        const y = host.groundAt(x, z);
-        if (!Number.isFinite(y)) {
-          placedLine.push(null);
-          continue;
-        }
-        // Align pole crossarm perpendicular to the line direction
-        let dx = 0, dz = 1;
-        if (pi + 1 < count) {
-          dx = line[(pi + 1) * 2] - rawX;
-          dz = line[(pi + 1) * 2 + 1] - rawZ;
-        } else if (pi > 0) {
-          dx = rawX - line[(pi - 1) * 2];
-          dz = rawZ - line[(pi - 1) * 2 + 1];
-        }
-        const yaw = Math.atan2(dx, dz);
-        const node: [number, number, number, number] = [x, y, z, yaw];
-        placedLine.push(node);
-        poles.push(node);
-
-        host.addObstacle?.(
-          new Obstacle(
-            { kind: 'cylinder', radius: 0.16, half: 2.2 },
-            new THREE.Vector3(x, y + 2.2, z),
-            { breakForce: 42000 },
-          ),
-        );
-      }
-
-      // Connect consecutive poles with 3 sagging catenary wires
-      const insulatorOffsets = [-0.66, 0.0, 0.66];
-      const wireY = 7.95;
-      for (let pi = 1; pi < placedLine.length; pi++) {
-        const a = placedLine[pi - 1];
-        const b = placedLine[pi];
-        if (!a || !b) continue;
-        const span = Math.hypot(b[0] - a[0], b[2] - a[2]);
-        if (span < 2 || span > 75) continue;
-        const cosA = Math.cos(a[3]), sinA = Math.sin(a[3]);
-        const cosB = Math.cos(b[3]), sinB = Math.sin(b[3]);
-        const sag = Math.min(1.15, (span * span) / 1350);
-        const segs = 6;
-
-        for (let oi = 0; oi < insulatorOffsets.length; oi++) {
-          const off = insulatorOffsets[oi];
-          const ax = a[0] + off * cosA, ay = a[1] + wireY, az = a[2] - off * sinA;
-          const bx = b[0] + off * cosB, by = b[1] + wireY, bz = b[2] - off * sinB;
-          for (let s = 0; s < segs; s++) {
-            const t0 = s / segs;
-            const t1 = (s + 1) / segs;
-            wireVerts.push(
-              ax + (bx - ax) * t0,
-              ay + (by - ay) * t0 - sag * 4 * t0 * (1 - t0),
-              az + (bz - az) * t0,
-              ax + (bx - ax) * t1,
-              ay + (by - ay) * t1 - sag * 4 * t1 * (1 - t1),
-              az + (bz - az) * t1,
-            );
+        const before = run[run.length - 1];
+        if (before) {
+          const span = Math.hypot(spot[0] - before.x, spot[1] - before.z);
+          if (span < 2 || span > 75) {
+            lines.push(run);
+            run = [];
           }
         }
+        // The crossarm stands across the line
+        const [a, b] = i + 1 < count ? [i, i + 1] : [Math.max(0, i - 1), i];
+        run.push({ x: spot[0], y, z: spot[1], yaw: Math.atan2(line[b * 2] - line[a * 2], line[b * 2 + 1] - line[a * 2 + 1]) });
       }
+      if (run.length) lines.push(run);
     }
-
-    if (poles.length) {
-      const poleGeo = this.trackGeo(buildUtilityPoleGeometry());
-      const poleMat = this.trackMat(
-        new THREE.MeshStandardMaterial({
-          vertexColors: true,
-          roughness: 0.88,
-          metalness: 0.08,
-        }),
-      );
-      const poleMesh = new THREE.InstancedMesh(poleGeo, poleMat, poles.length);
-      poleMesh.name = 'fafe-utility-poles';
-      poleMesh.castShadow = false;
-      poleMesh.receiveShadow = true;
-      for (let i = 0; i < poles.length; i++) {
-        const [x, y, z, yaw] = poles[i];
-        this._qYaw.setFromAxisAngle(this._axisY, yaw);
-        this._pos.set(x, y, z);
-        this._scale.set(1, 1, 1);
-        this._mat.compose(this._pos, this._qYaw, this._scale);
-        poleMesh.setMatrixAt(i, this._mat);
-      }
-      finalizeInstanced(poleMesh, 2);
-      this.group.add(poleMesh);
-    }
-
-    if (wireVerts.length) {
-      const wireGeo = this.trackGeo(new THREE.BufferGeometry());
-      wireGeo.setAttribute('position', new THREE.Float32BufferAttribute(wireVerts, 3));
-      wireGeo.computeBoundingBox();
-      wireGeo.computeBoundingSphere();
-      const wireMat = this.trackMat(
-        new THREE.LineBasicMaterial({ color: 0x323538, transparent: true, opacity: 0.34, depthWrite: false }),
-      );
-      const wires = new THREE.LineSegments(wireGeo, wireMat);
-      wires.name = 'fafe-utility-wires';
-      wires.castShadow = false;
-      wires.matrixAutoUpdate = false;
-      wires.updateMatrix();
-      this.group.add(wires);
-    }
+    if (!lines.length) return undefined;
+    const power = new PowerLines(lines, {
+      geometry: this.trackGeo(buildUtilityPoleGeometry()),
+      material: this.trackMat(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.88, metalness: 0.08 })),
+      radius: 0.145,
+      height: 8.2,
+      arms: [[-0.66, 7.95, 0.09], [0, 7.95, 0.09], [0.66, 7.95, 0.09]],
+      sag: (span) => Math.min(1.15, (span * span) / 1350),
+      cable: { color: 0x323538, opacity: 0.34 },
+      names: ['fafe-utility-poles', 'fafe-utility-wires'],
+      casts: false,
+      seen: 900,
+    }, obstacles, host.groundAt, addObstacle);
+    this.group.add(power.group);
+    return power;
   }
 
-  // ---- 9. Iberian Gorse & Mountain Heather Scrub Cushions (1 draw call) ----
+  // ---- 9. Iberian Gorse & Mountain Heather Scrub Cushions ----
 
   private buildScrub(host: RallySceneryHost, data: FafeSceneryData): void {
     if (!data.scrub.length) return;
@@ -2157,16 +2107,19 @@ export class RallyScenery {
       0x6f753a, // sunlit Serra de Fafe scrub
       0x83703f, // dry heather bronze-olive
     ];
-    const valid: [number, number, number, number, number, number, number][] = [];
+    const at: THREE.Matrix4[] = [];
+    const tints: number[] = [];
 
     for (let i = 0; i < data.scrub.length; i++) {
       const [rawX, rawZ, radius, height, yaw, tintIdx] = data.scrub[i];
       if (!isClearOfRoad(host, rawX, rawZ, Math.max(0.8, radius * 0.7))) continue;
       const y = host.groundAt(rawX, rawZ);
       if (!Number.isFinite(y)) continue;
-      valid.push([rawX, y - 0.14, rawZ, Math.max(0.45, radius), Math.max(0.35, height), yaw, scrubPalette[tintIdx % scrubPalette.length]]);
+      const wide = Math.max(0.45, radius);
+      at.push(this.pose(rawX, y - 0.14, rawZ, yaw, wide, Math.max(0.35, height), wide));
+      tints.push(scrubPalette[tintIdx % scrubPalette.length]);
     }
-    if (!valid.length) return;
+    if (!at.length) return;
 
     const geo = this.trackGeo(buildGorseScrubGeometry());
     const mat = this.trackMat(
@@ -2174,24 +2127,10 @@ export class RallyScenery {
         vertexColors: true,
         roughness: 0.94,
         metalness: 0.0,
+        flatShading: true,
       }),
     );
-    const mesh = new THREE.InstancedMesh(geo, mat, valid.length);
-    mesh.name = 'fafe-gorse-scrub';
-    mesh.castShadow = false;
-    mesh.receiveShadow = true;
-    const col = new THREE.Color();
-    for (let i = 0; i < valid.length; i++) {
-      const [x, y, z, r, h, yaw, tint] = valid[i];
-      this._qYaw.setFromAxisAngle(this._axisY, yaw);
-      this._pos.set(x, y, z);
-      this._scale.set(r, h, r);
-      this._mat.compose(this._pos, this._qYaw, this._scale);
-      mesh.setMatrixAt(i, this._mat);
-      mesh.setColorAt(i, col.setHex(tint));
-    }
-    finalizeInstanced(mesh, 1);
-    this.group.add(mesh);
+    scatter(this.group, { name: 'fafe-gorse-scrub', material: mat, looks: [{ geometry: geo, upTo: Infinity }], side: 800, casts: false }, at, tints);
   }
 
   // ---- Per-frame Zero-GC Animation & Movable Barrier Sync ----
@@ -2201,36 +2140,90 @@ export class RallyScenery {
     const stepDt = dt > 0.25 ? 0.25 : dt;
 
     // Smoothly rotate all Parque Eólico wind turbine rotors
-    if (this.rotorMesh && this.turbineCount > 0) {
-      const twoPi = Math.PI * 2;
-      for (let i = 0; i < this.turbineCount; i++) {
-        this.rotorPhase[i] = (this.rotorPhase[i] + this.rotorOmega[i] * stepDt) % twoPi;
-      }
-      this.syncRotorMatrices();
+    const twoPi = Math.PI * 2;
+    for (let i = 0; i < this.rotors.length; i++) {
+      this.rotorPhase[i] = (this.rotorPhase[i] + this.rotorOmega[i] * stepDt) % twoPi;
+      const { mesh, index } = this.rotors[i];
+      mesh.setMatrixAt(index, this.rotorPose(i, this._mat));
+      // Uploaded only when it is drawn
+      mesh.instanceMatrix.needsUpdate = true;
     }
 
-    // Sync any knocked/displaced hay bales or tyre stacks (zero work when untouched)
-    const movables = this.movables;
-    if (movables.length > 0) {
-      this.movableMeshes.clear();
-      for (let i = 0; i < movables.length; i++) {
-        const m = movables[i];
-        const o = m.obstacle;
-        if (!o.awake && !m.displaced) continue;
-        this._pos.set(0, -m.halfH, 0).applyQuaternion(o.rotation).add(o.position);
-        this._scale.set(1, 1, 1);
-        this._mat.compose(this._pos, o.rotation, this._scale);
-        m.mesh.setMatrixAt(m.index, this._mat);
-        this.movableMeshes.add(m.mesh);
-        if (o.awake) {
-          m.displaced = true;
-          if (m.mesh.frustumCulled) m.mesh.frustumCulled = false;
-        } else if (o.position.distanceToSquared(o._homePos) < 1e-6) {
-          m.displaced = false;
-        }
-      }
-      for (const mesh of this.movableMeshes) mesh.instanceMatrix.needsUpdate = true;
+    for (const sign of this.signs) {
+      if (sign.obstacle.broken && !sign.body) this.knockOff(sign);
+      if (sign.body?.awake) this.carry(sign, this._mat.compose(sign.body.position, sign.body.rotation, this._scale.set(1, 1, 1)));
     }
+    this.syncMovables();
+  }
+
+  /** Put everything that was knocked about back, once the obstacles themselves are */
+  reset(): void {
+    for (const sign of this.signs) {
+      if (!sign.body) continue;
+      sign.body = undefined;
+      this.carry(sign);
+    }
+    this.syncMovables();
+  }
+
+  /** Draw hay bales and tyre stacks where they are now (zero work when untouched) */
+  private syncMovables(): void {
+    for (let i = 0; i < this.movables.length; i++) {
+      const { place, obstacle: o, halfH, at, turn } = this.movables[i];
+      if (at.equals(o.position) && turn.equals(o.rotation)) continue;
+      at.copy(o.position);
+      turn.copy(o.rotation);
+      this._pos.set(0, -halfH, 0).applyQuaternion(turn).add(at);
+      place.mesh.setMatrixAt(place.index, this._mat.compose(this._pos, turn, this._scale.set(1, 1, 1)));
+      this.movedMeshes.add(place.mesh);
+    }
+    this.redraw();
+  }
+
+  /** What has moved must also be found in its new place */
+  private redraw(): void {
+    if (!this.movedMeshes.size) return;
+    for (const mesh of this.movedMeshes) {
+      mesh.instanceMatrix.needsUpdate = true;
+      mesh.computeBoundingSphere();
+    }
+    this.movedMeshes.clear();
+  }
+
+  /** From now on it tumbles about, and the car and other things feel it */
+  private knockOff(sign: Sign): void {
+    const { obstacles } = this.host;
+    if (!obstacles) return;
+    const { obstacle: o, yaw, half } = sign;
+    sign.body = loosened(o.position, yaw, half, 16, o.broken!, o.matter);
+    obstacles.add(sign.body);
+  }
+
+  /** Draw a sign with its middle at `to`, or back in the ground */
+  private carry(sign: Sign, to?: THREE.Matrix4): void {
+    const { obstacle: o, yaw, posts, first } = sign;
+    const out = this._home.compose(o.position, this._qYaw.setFromAxisAngle(this._axisY, yaw), this._scale.set(1, 1, 1)).invert();
+    if (to) out.premultiply(to);
+    else out.identity();
+    for (const { home, place } of posts) {
+      this._post.copy(home);
+      if (to) {
+        // Snapped at the ground: what was below it stays there
+        this._post.scale(this._scale.set(1, 0.72, 1));
+        this._post.elements[13] += 0.28 * this._post.elements[5];
+      }
+      place.mesh.setMatrixAt(place.index, this._post.premultiply(out));
+      this.movedMeshes.add(place.mesh);
+    }
+    this.redraw();
+    if (!this.boards || !this.boardsHome) return;
+    const { position, normal } = this.boards.attributes;
+    for (let i = first; i < first + 8; i++) {
+      this._pos.fromArray(this.boardsHome.position, i * 3).applyMatrix4(out).toArray(position.array, i * 3);
+      this._pos.fromArray(this.boardsHome.normal, i * 3).transformDirection(out).toArray(normal.array, i * 3);
+    }
+    position.needsUpdate = normal.needsUpdate = true;
+    this.boards.computeBoundingSphere();
   }
 
   /** Cleanly release all GPU geometries, materials, and textures owned by this scenery layer. */
@@ -2242,9 +2235,11 @@ export class RallyScenery {
     this.materials.length = 0;
     this.textures.length = 0;
     this.movables.length = 0;
-    this.movableMeshes.clear();
-    this.rotorMesh = null;
-    this.turbineCount = 0;
+    this.signs.length = 0;
+    this.rotors.length = 0;
+    this.boards = undefined;
+    // Where the instances stand is theirs, not their geometry's
+    this.group.traverse((o) => { if ((o as THREE.InstancedMesh).isInstancedMesh) (o as THREE.InstancedMesh).dispose(); });
     this.group.clear();
   }
 }

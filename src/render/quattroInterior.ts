@@ -2,8 +2,9 @@ import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Vehicle } from '../physics/vehicle';
-import type { Shell } from './interior';
-import { type Point, Projector, range } from './surface';
+import { Kit, mirrored, type Shell } from './interior';
+import { contain, cutOpenings, inset } from './openings';
+import { type Point, Projector } from './surface';
 import { drawn, lettering } from './texture';
 
 type Spot = [x: number, y: number, z: number];
@@ -28,21 +29,6 @@ const RALLY_YELLOW = 0xebb914;
 const RALLY_RED = 0xc92218;
 const NOMEX = 0x23252a;
 const FLOOR_STEEL = 0x323438;
-
-/** Smooth closed 2D outline matching CarModel / Interior window patches. */
-const smooth = (outline: Point[]) =>
-  new THREE.CatmullRomCurve3(outline.map(([a, b]) => new THREE.Vector3(a, b, 0)), true, 'centripetal')
-    .getSpacedPoints(120)
-    .map((p): Point => [p.x, p.y]);
-
-function within(a: number, b: number, ring: Point[]) {
-  let inside = false;
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const [p, q] = [ring[i], ring[j]];
-    if (p[1] > b !== q[1] > b && a < ((q[0] - p[0]) * (b - p[1])) / (q[1] - p[1]) + p[0]) inside = !inside;
-  }
-  return inside;
-}
 
 /** Parametric quad-strip surface through at(u, v) for u, v in [0, 1]. */
 function sheet(at: (u: number, v: number) => Spot, nu: number, nv: number, scale: Point = [1, 1]) {
@@ -96,43 +82,6 @@ const move = (g: THREE.BufferGeometry, x: number, y: number, z: number) => g.tra
 /** Place local +z facing geometry toward the driver (`up` tilts skyward, `turn` rotates right). */
 const facing = (g: THREE.BufferGeometry, x: number, y: number, z: number, up = 0, turn = 0) =>
   g.applyMatrix4(new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(-up, Math.PI + turn, 0, 'YXZ')).setPosition(x, y, z));
-
-function mirrored(g: THREE.BufferGeometry) {
-  const m = (g.index ? g.toNonIndexed() : g.clone()).scale(-1, 1, 1);
-  for (const { array, itemSize } of Object.values(m.attributes) as THREE.BufferAttribute[]) {
-    for (let i = 0; i < array.length; i += itemSize * 3) {
-      for (let c = 0; c < itemSize; c++) {
-        [array[i + itemSize + c], array[i + itemSize * 2 + c]] = [array[i + itemSize * 2 + c], array[i + itemSize + c]];
-      }
-    }
-  }
-  return m;
-}
-
-/** Merge geometries sharing the same material into a single draw call with per-vertex colors. */
-class Kit {
-  private readonly parts = new Map<THREE.Material, THREE.BufferGeometry[]>();
-
-  add(material: THREE.Material, g: THREE.BufferGeometry, color = 0xffffff) {
-    const flat = g.index ? g.toNonIndexed() : g;
-    const n = flat.attributes.position.count;
-    const c = new THREE.Color(color);
-    const colors = new Float32Array(n * 3);
-    for (let i = 0; i < n; i++) c.toArray(colors, i * 3);
-    flat.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-    if (!flat.attributes.uv) flat.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(n * 2), 2));
-    this.parts.set(material, [...(this.parts.get(material) ?? []), flat]);
-    return this;
-  }
-
-  build(into: THREE.Object3D) {
-    for (const [material, list] of this.parts) {
-      const mesh = new THREE.Mesh(mergeGeometries(list), material);
-      mesh.receiveShadow = !(material instanceof THREE.MeshBasicMaterial);
-      into.add(mesh);
-    }
-  }
-}
 
 const tiled = (t: THREE.Texture, repeat: number) => {
   t.wrapS = t.wrapT = THREE.RepeatWrapping;
@@ -680,7 +629,6 @@ export class QuattroInterior {
   private readonly haldaTex: THREE.CanvasTexture;
   private readonly handbrakePivot = new THREE.Group();
   private readonly shifterPivot = new THREE.Group();
-  private readonly cracks: THREE.LineSegments;
 
   // Smoothed analog animation states (zero per-frame allocations)
   private lastTime = -1;
@@ -786,7 +734,9 @@ export class QuattroInterior {
     this.buildHalda(kit, matte, metal);
     this.buildConsoleAndTunnel(kit, matte, metal, panelMat);
     this.buildRollCage(kit, cageMat, matte, metal);
+    kit.door = true;
     this.buildDoors(kit, matte, metal, panelMat, shell.paint);
+    kit.door = false;
     this.buildSeats(kit, matte, kevlar);
     this.buildFloorAndPedals(kit, matte, metal, panelMat);
     this.buildRoofDetails(kit, matte, metal);
@@ -799,20 +749,11 @@ export class QuattroInterior {
     this.buildDogLegShifter(matte, metal);
 
     // --- Interior headliner & pillars from shell.glasshouse (carved open at windows)
-    const above = [smooth(shell.screen), smooth(shell.rear)];
-    const beside = smooth(shell.side);
-    const { position } = shell.glasshouse.attributes;
-    const from = shell.glasshouse.index!;
-    const kept: number[] = [];
-    for (let i = 0; i < from.count; i += 3) {
-      const t = [from.getX(i), from.getX(i + 1), from.getX(i + 2)];
-      const [x, y, z] = [0, 1, 2].map((c) => t.reduce((sum, v) => sum + position.getComponent(v, c), 0) / 3);
-      if (above.some((ring) => within(x, z, ring)) || within(z, y, beside)) continue;
-      kept.push(...t);
-    }
-    shell.glasshouse.setIndex(kept);
+    // A little inside the paint
+    const whole = inset(shell.glasshouse, 0.012);
+    contain(this.group.children, whole);
     this.frame = new THREE.Mesh(
-      shell.glasshouse,
+      cutOpenings(whole, shell),
       new THREE.MeshStandardMaterial({
         color: 0x2d2f33,
         emissive: 0x060607,
@@ -825,7 +766,6 @@ export class QuattroInterior {
     this.group.add(this.frame);
 
     // --- Rubber window seals projected onto the uncut glasshouse
-    const whole = shell.glasshouse.clone().setIndex(from);
     const top = new Projector([whole], 'top');
     const sealMat = new THREE.MeshStandardMaterial({
       color: 0x090a0c,
@@ -845,35 +785,9 @@ export class QuattroInterior {
         ];
       }),
     ].filter((g) => g.attributes.position.count > 0);
-    if (seals.length > 0) this.group.add(new THREE.Mesh(mergeGeometries(seals), sealMat));
-
-    // --- Cracked windscreen spiderweb projected cleanly onto shell.screen
-    const screenCx = shell.screen.reduce((s, p) => s + p[0], 0) / Math.max(1, shell.screen.length);
-    const screenCz = shell.screen.reduce((s, p) => s + p[1], 0) / Math.max(1, shell.screen.length);
-    const hit: Point = [screenCx + 0.14, screenCz + 0.03];
-    const lines: number[] = [];
-    const rays = 17;
-    const random = (n: number) => Math.abs((Math.sin(n * 91.7) * 43758.5) % 1);
-    const ends: (THREE.Vector3 | undefined)[][] = range(0, rays - 1, rays - 1).map((r) => {
-      const points: (THREE.Vector3 | undefined)[] = [];
-      for (let k = 0; k < 14; k++) {
-        const angle = ((r + 0.5 * random(r)) / rays) * Math.PI * 2 + (random(r * 20 + k) - 0.5) * 0.16;
-        const [a, b] = [hit[0] + Math.cos(angle) * k * 0.052, hit[1] + Math.sin(angle) * k * 0.052];
-        points.push(within(a, b, above[0]) ? top.at(a, b)?.p : undefined);
-      }
-      return points;
-    });
-    const pushSeg = (a?: THREE.Vector3, b?: THREE.Vector3) => a && b && lines.push(...a.toArray(), ...b.toArray());
-    ends.forEach((points, r) =>
-      points.forEach((p, k) => {
-        if (k) pushSeg(points[k - 1], p);
-        if (k && random(r * 7 + k * 3) < 0.72 / Math.sqrt(k)) pushSeg(p, ends[(r + 1) % rays][k]);
-      }),
-    );
-    const web = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(lines, 3));
-    this.cracks = new THREE.LineSegments(web, new THREE.LineBasicMaterial({ color: 0xeaf0f4, transparent: true, opacity: 0.62 }));
-    this.cracks.visible = false;
-    this.group.add(this.cracks);
+    const rubber = new THREE.Mesh(mergeGeometries(seals), sealMat);
+    rubber.userData.shell = true;
+    this.group.add(rubber);
   }
 
   /** Boxy 1980s matte-black flocked Audi Ur-Quattro / Sport Quattro S1 dashboard & angular binnacle. */
@@ -1666,7 +1580,7 @@ export class QuattroInterior {
     }
     // Stripped rear parcel shelf / fuel cell bulkhead behind rear seats
     kit.add(matte, move(new THREE.BoxGeometry(1.44, 0.42, 0.02), 0, 0.48, -1.14), FLOOR_STEEL);
-    kit.add(matte, sheet((u, v) => [0.7 - 1.4 * u, 0.68 + 0.23 * v, -1.14 - 0.28 * v], 1, 1), SATIN_BLACK);
+    kit.add(matte, sheet((u, v) => [0.7 - 1.4 * u, 0.68 + 0.23 * v, -1.14 - 0.28 * v], 12, 12), SATIN_BLACK);
 
     // 3 perforated aluminum rally pedals (Clutch, Brake, Throttle) + driver dead-pedal footrest
     const pedals: [number, number, number][] = [
@@ -1703,18 +1617,17 @@ export class QuattroInterior {
   }
 
   /** Animate steering wheel, 5 live VDO analog needles, shift/warning lamps, dog-leg shifter, hydraulic handbrake & Halda. */
-  update(car: Vehicle, time: number, broken = car.damage.glass[0] > 0) {
+  /** @param close whether the driver is looking */
+  update(car: Vehicle, time: number, close: boolean) {
     const dt = this.lastTime < 0 ? 0.016 : THREE.MathUtils.clamp(time - this.lastTime, 0, 0.1);
     this.lastTime = time;
 
     // 1. Deep-dish rally steering wheel rotation
     const steerAngle = (car.wheels[0].steerAngle + car.wheels[1].steerAngle) * 0.5;
     this.wheel.rotation.z = steerAngle * STEERING_RATIO;
+    if (!close) return;
 
-    // 2. Windscreen crack visibility
-    this.cracks.visible = broken;
-
-    // 3. Live 5-dial VDO analog needle physics (smooth damped response, zero GC)
+    // 2. Live 5-dial VDO analog needle physics (smooth damped response, zero GC)
     const { engine, gear } = car.drivetrain;
     const redline = car.spec.engine.redlineRpm;
     const targetRpm = THREE.MathUtils.clamp(engine.rpm, 0, 9000);

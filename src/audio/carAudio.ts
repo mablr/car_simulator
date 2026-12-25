@@ -1,9 +1,38 @@
 import type { Vehicle } from '../physics/vehicle';
 import { clamp } from '../physics/util';
-import { burst, crash, rubble, shatter, type SoundState } from './voice';
+import type { Matter } from '../physics/obstacles';
+import * as shots from './shots';
+import type { SoundState } from './voice';
 import workletUrl from './worklet?worker&url';
 
 const VOLUME = 0.8;
+
+/** Everything that sounds once: how it is made, how loud it may get, and how long before it may be heard again, s */
+const SHOTS = {
+  /** Shop windows and lanterns; the two after it are the windows of cars, `dice` what they leave on the road */
+  glass: [shots.shatter, 0.6, 0.12],
+  tempered: [shots.temperedBurst, 0.95, 0.12],
+  laminated: [shots.laminatedCrack, 0.7, 0.12],
+  dice: [shots.dicePour, 0.45, 0.35],
+  concrete: [shots.rubble, 0.6, 0.12],
+  knock: [shots.woodKnock, 0.85, 0.14],
+  timber: [shots.woodCrack, 0.95, 0.25],
+  fall: [shots.treeFall, 0.9, 0.3],
+  leaves: [shots.leaves, 0.5, 0.35],
+  metal: [shots.metalClang, 0.7, 0.12],
+  wire: [shots.wireSnap, 0.6, 0.08],
+  burst: [shots.burst, 0.85, 0.05],
+} satisfies Record<string, [make: (rate: number) => Float32Array<ArrayBuffer>, loud: number, gap: number]>;
+export type Shot = keyof typeof SHOTS;
+
+/** What a blow against each stuff sounds like, over the sheet metal of the car itself, and how much of that it swallows */
+const STRUCK: Record<Matter, { shot?: Shot; dull: [least: number, most: number] }> = {
+  stone: { dull: [500, 3500] },
+  wood: { shot: 'knock', dull: [500, 4500] },
+  metal: { shot: 'metal', dull: [900, 13900] },
+  soft: { dull: [250, 900] },
+  leaf: { shot: 'leaves', dull: [250, 1600] },
+};
 
 /** Plays the car. Browsers allow sound only after a key press or click, so nothing exists until `start`. */
 export class CarAudio {
@@ -11,15 +40,15 @@ export class CarAudio {
   private master!: GainNode;
   private car?: AudioWorkletNode;
   private crashes: AudioBuffer[] = [];
-  private pop?: AudioBuffer;
-  private breaks: Partial<Record<'glass' | 'concrete', AudioBuffer>> = {};
-  private lastBreak = 0;
-  private lastImpact = 0;
+  private readonly takes: Partial<Record<Shot, AudioBuffer>> = {};
+  /** When each was last heard, and how loud */
+  private readonly last: Partial<Record<Shot | 'impact', [at: number, strength: number]>> = {};
+  private rubbing = 0;
   private shifts = 0;
   private shifting = false;
   private prevGear = 0;
   private readonly msg: SoundState = {
-    rpm: 0, load: 0, boost: 0, shifts: 0, speed: 0, skid: 0, slide: 0, rough: 0, dirtIntensity: 0, gravelSpray: 0, engineProfile: 0,
+    rpm: 0, load: 0, boost: 0, shifts: 0, speed: 0, skid: 0, slide: 0, rough: 0, dirtIntensity: 0, gravelSpray: 0, scrape: 0, engineProfile: 0,
   };
   muted = false;
 
@@ -33,7 +62,9 @@ export class CarAudio {
     this.master.gain.value = this.muted ? 0 : VOLUME;
     const limiter = ctx.createDynamicsCompressor();
     Object.assign(limiter.threshold, { value: -8 });
-    Object.assign(limiter.ratio, { value: 12 });
+    Object.assign(limiter.ratio, { value: 20 });
+    Object.assign(limiter.knee, { value: 2 });
+    Object.assign(limiter.attack, { value: 0.001 });
     this.master.connect(limiter).connect(ctx.destination);
     // A trace of echo from the walls around, different in each ear
     const echo = ctx.createConvolver();
@@ -54,9 +85,16 @@ export class CarAudio {
       buffer.copyToChannel(sound, 0);
       return buffer;
     };
-    this.crashes = [0, 1, 2].map(() => record(crash(ctx.sampleRate)));
-    this.pop = record(burst(ctx.sampleRate));
-    this.breaks = { glass: record(shatter(ctx.sampleRate)), concrete: record(rubble(ctx.sampleRate)) };
+    // Drawn up one at a time, so that no frame has to wait for all of them
+    const jobs = [
+      ...[0, 1, 2].map((i) => () => { this.crashes[i] = record(shots.crash(ctx.sampleRate)); }),
+      ...(Object.keys(SHOTS) as Shot[]).map((name) => () => { this.takes[name] = record(SHOTS[name][0](ctx.sampleRate)); }),
+    ];
+    const next = () => {
+      jobs.shift()?.();
+      if (jobs.length) setTimeout(next, 30);
+    };
+    next();
     document.addEventListener('visibilitychange', () => (document.hidden ? ctx.suspend() : ctx.resume()));
     void this.load(ctx);
   }
@@ -71,44 +109,63 @@ export class CarAudio {
     }
   }
 
-  /** @param strength 0..1 */
-  impact(strength: number) {
+  /** The body of the car takes a blow. @param strength 0..1 @param on what it ran into */
+  impact(strength: number, on: Matter = 'metal') {
     const { ctx } = this;
-    if (!ctx || ctx.currentTime - this.lastImpact < 0.09) return;
-    this.lastImpact = ctx.currentTime;
+    const buffer = this.crashes[Math.floor(Math.random() * this.crashes.length)];
+    if (!ctx || !buffer || !this.due('impact', strength, 0.09)) return;
     const source = ctx.createBufferSource();
-    source.buffer = this.crashes[Math.floor(Math.random() * this.crashes.length)];
+    source.buffer = buffer;
     source.playbackRate.value = 1.25 - 0.35 * strength + Math.random() * 0.12; // heavier hits sound deeper
     const dull = ctx.createBiquadFilter();
-    dull.frequency.value = 900 + 13000 * strength;
+    const [least, most] = STRUCK[on].dull;
+    dull.frequency.value = least + (most - least) * strength;
     const level = ctx.createGain();
     level.gain.value = 0.12 + 0.9 * strength;
     source.connect(dull).connect(level).connect(this.master);
     source.start();
   }
 
-  /** Glass or masonry giving way. @param strength 0..1 */
-  shatter(kind: 'glass' | 'concrete', strength: number) {
-    const { ctx } = this;
-    const buffer = this.breaks[kind];
-    if (!ctx || !buffer || ctx.currentTime - this.lastBreak < 0.12) return;
-    this.lastBreak = ctx.currentTime;
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
-    source.playbackRate.value = 0.88 + Math.random() * 0.24;
-    const level = ctx.createGain();
-    level.gain.value = 0.15 + 0.6 * strength;
-    source.connect(level).connect(this.master);
-    source.start();
+  /** The same sound is not heard twice at once, unless the second is clearly the louder: a blow often starts softly */
+  private due(name: Shot | 'impact', strength: number, gap: number) {
+    const now = this.ctx!.currentTime;
+    const [at, before] = this.last[name] ?? [-1, 0];
+    if (now - at < gap && strength < before * 1.5 + 0.1) return false;
+    this.last[name] = [now, strength];
+    return true;
   }
 
-  tyreBurst() {
-    if (!this.ctx || !this.pop) return;
-    const source = this.ctx.createBufferSource();
-    source.buffer = this.pop;
-    source.playbackRate.value = 0.92 + Math.random() * 0.16;
-    source.connect(this.master);
-    source.start();
+  /** What was struck answers in its own voice. @param strength 0..1 @param tall m; a short post sounds higher than a mast */
+  strike(on: Matter, strength: number, tall = 4) {
+    const { shot } = STRUCK[on];
+    if (shot) this.play(shot, strength, { pitch: clamp((4 / Math.max(tall, 0.5)) ** 0.3, 0.8, 1.7) });
+  }
+
+  /** The body rubs along stone. @param power of the rubbing, W */
+  rub(power: number) {
+    this.rubbing = Math.max(this.rubbing, clamp(Math.sqrt(power / 60000), 0, 1));
+  }
+
+  /** Dice have left a car window. They are heard once they reach the road. @param share of the pane, 0..1 */
+  pour(share: number) {
+    if (share > 0.004) this.play('dice', Math.min(1, 0.35 + share * 3), { delay: 0.3 });
+  }
+
+  /** @param strength 0..1 @param away m from the car */
+  play(name: Shot, strength: number, { pitch = 1, delay = 0, away = 0 } = {}) {
+    const { ctx } = this;
+    const buffer = this.takes[name];
+    const [, loud, gap] = SHOTS[name];
+    if (!ctx || !buffer) return;
+    strength = clamp(strength, 0, 1);
+    if (!this.due(name, strength, gap)) return;
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.playbackRate.value = pitch * (0.9 + Math.random() * 0.2);
+    const level = ctx.createGain();
+    level.gain.value = (loud * (0.18 + 0.82 * strength)) / (1 + Math.max(0, away - 4) / 14);
+    source.connect(level).connect(this.master);
+    source.start(ctx.currentTime + delay);
   }
 
   toggle() {
@@ -152,6 +209,8 @@ export class CarAudio {
     m.rough = rough;
     m.dirtIntensity = clamp(car.dirtIntensity, 0, 1);
     m.gravelSpray = clamp(car.gravelSpray, 0, 1);
+    m.scrape = this.rubbing > 0.03 ? this.rubbing : 0;
+    this.rubbing *= 0.8;
     m.engineProfile = car.spec.engineSound === 'i5-turbo' ? 1 : 0;
     this.car.port.postMessage(m);
   }

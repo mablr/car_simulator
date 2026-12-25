@@ -245,36 +245,39 @@ function buildAerialChunks(
 		#endif
 
 		float apDist = length( vAerialOffset );
-		vec3 apViewDir = vAerialOffset / max( apDist, 1e-4 );
+		// No veil at all before apNear, which is most of the picture
+		if ( apDist > apNear ) {
+			vec3 apViewDir = vAerialOffset / max( apDist, 1e-4 );
 
-		// Smooth radial distance falloff: crystal-clear foreground/midground, gradual aerial veil far out,
-		// reaching seamless horizon blend past apFar so compact maps also hide far edges cleanly.
-		float apSpan = max( apFar - apNear, 1.0 );
-		float apNorm = clamp( ( apDist - apNear ) / apSpan, 0.0, 1.35 );
-		float apDistFactor = 1.0 - exp( -2.6 * apNorm * apNorm );
+			// Smooth radial distance falloff: crystal-clear foreground/midground, gradual aerial veil far out,
+			// reaching seamless horizon blend past apFar so compact maps also hide far edges cleanly.
+			float apSpan = max( apFar - apNear, 1.0 );
+			float apNorm = clamp( ( apDist - apNear ) / apSpan, 0.0, 1.35 );
+			float apDistFactor = 1.0 - exp( -2.6 * apNorm * apNorm );
 
-		// Altitude attenuation: peaks (Sugarloaf 396m, Corcovado 701m) emerge clearer through thinner upper air,
-		// while sea-level valley & ocean horizon carry realistic light coastal mist.
-		float apFragY = cameraPosition.y + vAerialOffset.y;
-		float apAvgY = max( 0.0, 0.5 * ( max( 0.0, cameraPosition.y ) + max( 0.0, apFragY ) ) );
-		float apHeightFactor = mix( 0.34, 1.0, exp( -apAvgY * apHeightScale ) );
-		float apFactor = clamp( apDistFactor * apHeightFactor, 0.0, 0.99 );
+			// Altitude attenuation: peaks (Sugarloaf 396m, Corcovado 701m) emerge clearer through thinner upper air,
+			// while sea-level valley & ocean horizon carry realistic light coastal mist.
+			float apFragY = cameraPosition.y + vAerialOffset.y;
+			float apAvgY = max( 0.0, 0.5 * ( max( 0.0, cameraPosition.y ) + max( 0.0, apFragY ) ) );
+			float apHeightFactor = mix( 0.34, 1.0, exp( -apAvgY * apHeightScale ) );
+			float apFactor = clamp( apDistFactor * apHeightFactor, 0.0, 0.99 );
 
-		// Directional atmosphere color:
-		// - Away from sun: crisp coastal azure-blue
-		// - Near horizon: gentle airy bright-coastal blend matching the Preetham sky horizon
-		// - Toward sun: warm golden-peach Mie forward in-scattering
-		float apSunCos = max( 0.0, dot( apViewDir, apSunDir ) );
-		float apSunCos2 = apSunCos * apSunCos;
-		float apSunScatter = apSunCos2 * apSunCos2 * apSunCos2 * 0.50 + apSunCos2 * 0.16;
-		float apHorizonMask = 1.0 - smoothstep( 0.0, 0.08, max( 0.0, apViewDir.y ) );
-		float apElevMask = clamp( apViewDir.y * 3.0, 0.0, 1.0 );
+			// Directional atmosphere color:
+			// - Away from sun: crisp coastal azure-blue
+			// - Near horizon: gentle airy bright-coastal blend matching the Preetham sky horizon
+			// - Toward sun: warm golden-peach Mie forward in-scattering
+			float apSunCos = max( 0.0, dot( apViewDir, apSunDir ) );
+			float apSunCos2 = apSunCos * apSunCos;
+			float apSunScatter = apSunCos2 * apSunCos2 * apSunCos2 * 0.50 + apSunCos2 * 0.16;
+			float apHorizonMask = 1.0 - smoothstep( 0.0, 0.08, max( 0.0, apViewDir.y ) );
+			float apElevMask = clamp( apViewDir.y * 3.0, 0.0, 1.0 );
 
-		vec3 apColor = mix( apHazeBase, vec3( 0.85, 0.91, 0.95 ), apHorizonMask * 0.42 );
-		apColor = mix( apColor, apHazeBase * vec3( 0.85, 0.94, 1.08 ), apElevMask * 0.45 );
-		apColor = mix( apColor, apSunTint, clamp( apSunScatter, 0.0, 0.65 ) );
+			vec3 apColor = mix( apHazeBase, vec3( 0.85, 0.91, 0.95 ), apHorizonMask * 0.42 );
+			apColor = mix( apColor, apHazeBase * vec3( 0.85, 0.94, 1.08 ), apElevMask * 0.45 );
+			apColor = mix( apColor, apSunTint, clamp( apSunScatter, 0.0, 0.65 ) );
 
-		gl_FragColor.rgb = mix( gl_FragColor.rgb, apColor, apFactor );
+			gl_FragColor.rgb = mix( gl_FragColor.rgb, apColor, apFactor );
+		}
 	#endif
 #endif
 `;
@@ -754,78 +757,6 @@ export function enhanceCarPaint<T extends THREE.MeshPhysicalMaterial | THREE.Mes
 `,
     );
   });
-}
-
-/**
- * Polishes automotive window glass (`MeshPhysicalMaterial` or `MeshStandardMaterial`)
- * for crisp coastal sky reflections.
- */
-export function enhanceCarGlass<T extends THREE.MeshPhysicalMaterial | THREE.MeshStandardMaterial>(mat: T): T {
-  mat.envMapIntensity = Math.max(mat.envMapIntensity ?? 1, 1.65);
-  if ('clearcoat' in mat) {
-    mat.clearcoatRoughness = Math.min(mat.clearcoatRoughness ?? 0.05, 0.025);
-    mat.ior = 1.52;
-    mat.reflectivity = 0.95;
-  }
-  return mat;
-}
-
-/**
- * How a car's window breaks. `gone`: tempered glass has dropped out in crumbs, leaving a few teeth in the frame
- * around the dark cabin. `crack`: laminated glass, 0 to 1, a web of cracks around `chip` (car axes from the road).
- * Needs the texture coordinates of `Projector.patch`.
- */
-export function breakable<T extends THREE.MeshPhysicalMaterial>(mat: T) {
-  const glass = { gone: { value: 0 }, crack: { value: 0 }, chip: { value: new THREE.Vector3() } };
-  mat.defines = { ...mat.defines, USE_UV: '' };
-  chainOnBeforeCompile<T>(mat, 'breakable', (shader) => {
-    Object.assign(shader.uniforms, { uGone: glass.gone, uCrack: glass.crack, uChip: glass.chip });
-    shader.vertexShader = `varying vec3 vPane;\n${shader.vertexShader}`.replace('#include <begin_vertex>', '#include <begin_vertex>\nvPane = position;');
-    shader.fragmentShader = /* glsl */ `
-varying vec3 vPane;
-uniform float uGone, uCrack;
-uniform vec3 uChip;
-float paneHash( vec2 p ) { return fract( sin( dot( p, vec2( 127.1, 311.7 ) ) ) * 43758.5453 ); }
-${shader.fragmentShader}`
-      .replace('#include <roughnessmap_fragment>', /* glsl */ `
-#include <roughnessmap_fragment>
-float paneHole = 0.0;
-if ( uGone > 0.5 ) {
-	float at = vUv.y * 43.0;
-	float tooth = ( 0.03 + 0.2 * paneHash( vec2( floor( at ), 3.0 ) ) ) * ( 1.0 - abs( fract( at ) - 0.5 ) * 2.0 );
-	paneHole = step( vUv.x, 1.0 - tooth );
-	diffuseColor.rgb = mix( vec3( 0.16, 0.21, 0.21 ), vec3( 0.003, 0.0033, 0.0036 ), paneHole );
-	roughnessFactor = mix( 0.25, 1.0, paneHole );
-}
-if ( uCrack > 0.0 ) {
-	vec2 p = ( vPane.xz - uChip.xz ) * vec2( 1.0, 1.25 );
-	float r = length( p ), px = length( fwidth( p ) ) * 0.7 + 0.0004;
-	float around = ( atan( p.y, p.x ) / 6.28318 + 0.5 ) * 21.0 + 0.16 * sin( r * 31.0 ) + 0.1 * sin( r * 77.0 );
-	float web = 0.0, reach = 0.2 + 1.1 * uCrack;
-	for ( float k = 0.0; k < 2.0; k ++ ) {
-		float ray = floor( around ) + k, name = mod( ray, 21.0 );
-		float off = abs( around - ray - 0.5 * ( paneHash( vec2( name, 1.0 ) ) - 0.5 ) ) * 6.28318 * r / 21.0;
-		web = max( web, ( 1.0 - smoothstep( 0.0009, 0.0009 + px, off ) ) * step( r, reach * ( 0.45 + 0.75 * paneHash( vec2( name, 2.0 ) ) ) ) );
-	}
-	float sector = mod( floor( around ), 21.0 );
-	float ring = pow( r, 0.8 ) * 17.0 + 0.9 * paneHash( vec2( sector, 5.0 ) ) + 0.35 * fract( around );
-	float gap = abs( fract( ring + 0.5 ) - 0.5 ) / 17.0 * 1.2;
-	web = max( web, ( 1.0 - smoothstep( 0.0008, 0.0008 + px, gap ) ) * step( paneHash( vec2( sector, floor( ring + 0.5 ) ) ), 0.95 * exp( - r * 3.0 / uCrack ) ) );
-	float frost = uCrack * ( 1.0 - smoothstep( 0.0, 0.1 + 0.08 * uCrack, r + 0.05 * paneHash( floor( p * 90.0 ) ) ) );
-	web = clamp( web * 0.75 * min( 1.0, 0.004 / px + 0.25 ) + frost * 0.6, 0.0, 1.0 );
-	diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.62, 0.68, 0.7 ), web );
-	roughnessFactor = mix( roughnessFactor, 0.7, web );
-}`)
-      .replace('#include <lights_physical_fragment>', /* glsl */ `
-#include <lights_physical_fragment>
-#ifdef USE_CLEARCOAT
-	material.clearcoat *= 1.0 - max( paneHole, step( 0.5, uGone ) * 0.7 );
-	material.specularColor *= 1.0 - paneHole;
-	material.specularColorBlended *= 1.0 - paneHole;
-	material.specularF90 *= 1.0 - paneHole;
-#endif`);
-  });
-  return glass;
 }
 
 /** Leaves glow yellow-green when the sun is behind them */

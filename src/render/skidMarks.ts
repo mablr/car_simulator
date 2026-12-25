@@ -54,6 +54,15 @@ const LOOK = /* glsl */ `
 const PATCH = 0.075;
 const STEP = 0.12;
 const FLOATS = 3 + 3 + 4;
+/** Marks are drawn in runs of this many, about 30 m of a slide on four wheels: only those in view */
+const RUN = 1000;
+
+interface Run {
+  mesh: THREE.Mesh;
+  /** Around all marks in it, and around those laid since it was last begun: the rest are about to be replaced */
+  all: THREE.Box3;
+  fresh: THREE.Box3;
+}
 
 /**
  * Rubber laid on the road, scratches from bare rims and furrows in the grass.
@@ -61,7 +70,10 @@ const FLOATS = 3 + 3 + 4;
  * Once it is full the oldest marks make room for new ones, fading out over the last stretch.
  */
 export class SkidMarks {
+  /** Holds all marks, but its runs do the drawing */
   readonly mesh: THREE.Mesh;
+  private readonly runs: Run[] = [];
+  private readonly spot = new THREE.Vector3();
   private readonly data: Float32Array;
   private readonly buffer: THREE.InterleavedBuffer;
   private next = 0;
@@ -123,6 +135,20 @@ ${shader.fragmentShader}`
     this.mesh.frustumCulled = false;
     this.mesh.matrixAutoUpdate = false;
     this.mesh.visible = false;
+    this.mesh.layers.disableAll();
+    for (let from = 0; from < max; from += RUN) {
+      const part = new THREE.BufferGeometry();
+      part.attributes = geo.attributes;
+      part.setIndex(geo.index);
+      part.setDrawRange(from * 6, 0);
+      part.boundingSphere = new THREE.Sphere();
+      const mesh = new THREE.Mesh(part, material);
+      mesh.receiveShadow = true;
+      mesh.matrixAutoUpdate = false;
+      mesh.visible = false;
+      this.mesh.add(mesh);
+      this.runs.push({ mesh, all: new THREE.Box3(), fresh: new THREE.Box3() });
+    }
   }
 
   clear() {
@@ -130,6 +156,12 @@ ${shader.fragmentShader}`
     this.mesh.visible = false;
     this.mesh.geometry.setDrawRange(0, 0);
     this.buffer.clearUpdateRanges();
+    for (const r of this.runs) {
+      r.mesh.visible = false;
+      r.mesh.geometry.drawRange.count = 0;
+      r.all.makeEmpty();
+      r.fresh.makeEmpty();
+    }
     for (const l of this.last) {
       l.active = false;
       l.spun = l.blots = 0;
@@ -173,6 +205,18 @@ ${shader.fragmentShader}`
   }
 
   private advanceQuad() {
+    const n = Math.floor(this.next / RUN);
+    const { mesh, all, fresh } = this.runs[n];
+    const { geometry } = mesh;
+    for (let k = 0; k < 4; k++) fresh.expandByPoint(this.spot.fromArray(this.data, (this.next * 4 + k) * FLOATS));
+    const last = Math.min((n + 1) * RUN, this.max) - 1;
+    if (this.next === last) {
+      all.copy(fresh);
+      fresh.makeEmpty();
+    } else all.union(fresh);
+    all.getBoundingSphere(geometry.boundingSphere!);
+    geometry.drawRange.count = Math.max(geometry.drawRange.count, (this.next - n * RUN + 1) * 6);
+    mesh.visible = true;
     this.next = (this.next + 1) % this.max;
     this.ring.value.x = this.next;
     this.used = Math.min(this.used + 1, this.max);

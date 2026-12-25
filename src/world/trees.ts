@@ -1,8 +1,8 @@
 import * as THREE from 'three';
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Obstacle, ObstacleSet } from '../physics/obstacles';
 import type { Blow } from '../physics/vehicle';
-import { CRATER, Marks, stage } from '../render/wounds';
+import { CRATER, Marks, sleeve, stage } from '../render/wounds';
 import type { Break } from './breakage';
 import { type Limb, Timber, type Wood } from '../physics/timber';
 import { barkMaterial, leafMaterial, piecesDepth, TREE_FOCUS, WIND_TIME } from '../render/foliage';
@@ -36,12 +36,8 @@ interface Tree extends Planted {
   matrix: THREE.Matrix4;
   leaf: THREE.Color;
   bark: THREE.Color;
-  square: Square;
   farCell: FarCell;
-  index: number;
   farIndex: number;
-  /** Place among those drawn in full, or -1 */
-  slot: number;
   shake?: Shake;
   down: boolean;
 }
@@ -53,18 +49,19 @@ interface Shake { x: number; z: number; vx: number; vz: number; rattle: number; 
 interface Gash { t: Tree; m: THREE.Matrix4; at: THREE.Vector3; way: THREE.Vector3; kJ: number; fresh: number; quiet: number; age: number; slot: number }
 const GASHES = 24;
 
-interface Square {
-  x0: number; x1: number; z0: number; z1: number;
-  trees: Tree[];
-  light: ({ trunk: THREE.InstancedMesh; leaves: THREE.InstancedMesh } | undefined)[];
-  casts: boolean;
-}
+/** Trees that stand close together, to find those around the car quickly */
+interface Square { x0: number; x1: number; z0: number; z1: number; trees: Tree[] }
+
+/** Trees of one shape as one way of drawing shows them. Trunks and crowns stand in the same places, in the same order. */
+interface Drawn { bark: THREE.InstancedMesh; leaves: THREE.InstancedMesh; kind?: THREE.InstancedBufferAttribute; push?: THREE.InstancedBufferAttribute }
 
 /** Coarse spatial cell for distant horizon silhouettes (`trees:far`), never shadow-casting */
 interface FarCell {
   x0: number; x1: number; z0: number; z1: number;
   /** Outlines on the horizon: broadleaf/shrubs, palms, high-crown pines/eucalyptus (only non-empty groups allocated) */
   far: (THREE.InstancedMesh | undefined)[];
+  /** The same with fewer, larger clumps, for when a whole tree is but a few dots high */
+  forms: [near: THREE.BufferGeometry, away: THREE.BufferGeometry][];
 }
 
 /** Something that has come down: a tree, or a limb off one */
@@ -85,7 +82,7 @@ interface Piece {
 
 const SQUARE = 240;
 const FAR_CELL = 480;
-const SHADE_SQ = 135 * 135;
+const AWAY = 420;
 const LOOK_MOVE_SQ = 16;
 const EDGE_MARGIN = 4.5;
 /** How many trees are drawn in full and how far away at most, where the mere outlines take over, m, and how many torn limbs may lie about */
@@ -121,7 +118,7 @@ function pickShape(p: Planted, luck: (k: number) => number, biome: TreeBiome) {
   if (p.species === 'eucalyptus') return EUCALYPTUS;
   if (p.species === 'gorse') return GORSE;
   if (p.species === 'broadleaf' || biome !== 'portugal') {
-    return height < 3.5 ? SHRUB : height > 11.5 + luck(0) * 2 ? TALL : SMALL;
+    return height < 3.4 ? SHRUB : height > 11.5 + luck(0) * 2 ? TALL : SMALL;
   }
   // Northern Portugal / Serra de Fafe mountain flora
   if (height < 3.4) return GORSE;
@@ -153,6 +150,25 @@ function uploadRange(attr: THREE.BufferAttribute, count: number) {
   attr.clearUpdateRanges();
   attr.addUpdateRange(0, count);
   attr.needsUpdate = true;
+}
+
+/** One clump in three, each that much larger */
+function fewer(g: THREE.BufferGeometry) {
+  const index = g.index!, p = g.attributes.position;
+  const out = new THREE.BufferGeometry();
+  const kept: number[] = [], at = Float32Array.from(p.array);
+  for (let i = 0; i + 3 < p.count; i += 12) {
+    const mean = (c: (k: number) => number) => (c(i) + c(i + 1) + c(i + 2) + c(i + 3)) / 4;
+    const middle = [mean((k) => p.getX(k)), mean((k) => p.getY(k)), mean((k) => p.getZ(k))];
+    for (let k = i * 3; k < i * 3 + 12; k++) at[k] = middle[k % 3] + (at[k] - middle[k % 3]) * 1.5;
+  }
+  // Six corners of two triangles for each clump of four points
+  for (let i = 0; i < index.count; i += 18) for (let k = i; k < Math.min(i + 6, index.count); k++) kept.push(index.getX(k));
+  for (const [name, a] of Object.entries(g.attributes)) out.setAttribute(name, a);
+  out.setAttribute('position', new THREE.BufferAttribute(at, 3));
+  out.setIndex(kept);
+  // Only what is drawn is worth sending
+  return mergeVertices(out.toNonIndexed(), 1e-6);
 }
 
 function swapNear(trees: Tree[], d2: Float64Array, i: number, j: number) {
@@ -231,10 +247,8 @@ export class Trees {
   readonly group = new THREE.Group();
   /** Something large is moving, so shadows must follow */
   stirring = false;
-  /** How hard a tree has just cracked or hit the ground, 0 to 1. Whoever makes the noise sets it back. */
-  thud = 0;
-  /** Bits of wood that have come off since somebody last emptied the list */
-  readonly chips: Break[] = [];
+  /** What has cracked, fallen or rustled since somebody last emptied the list */
+  readonly events: Break[] = [];
   private readonly gashes = new Marks(sleeve(), true, GASHES);
   private hurt: Gash[] = [];
   private nextGash = 0;
@@ -246,7 +260,22 @@ export class Trees {
   private readonly nearTrees: Tree[] = [];
   private nearD2 = new Float64Array(256);
   private readonly budget = FULL[chosenQuality()];
-  private readonly full: ({ bark: THREE.InstancedMesh; leaves: THREE.InstancedMesh; push: THREE.InstancedBufferAttribute; kind: THREE.InstancedBufferAttribute; shown: Tree[] } | undefined)[] = [];
+  private readonly full: (Required<Drawn> & { shown: Tree[] } | undefined)[] = [];
+  /** Lighter ones for the middle distance */
+  private readonly light: (Drawn | undefined)[] = [];
+  /** What throws the shadows, for each lamp */
+  private readonly shade: (Drawn | undefined)[][] = [[], []];
+  private readonly shadeCounts: Int32Array[] = [];
+  /** By tree: middle and radius of the ball around it, matrix, colours of bark and leaves */
+  private readonly balls: Float32Array;
+  private readonly poses: Float32Array;
+  private readonly tints: [bark: Float32Array, leaves: Float32Array];
+  /** Trees within sight of the car: first those that still show their crown, then mere trunks */
+  private around = new Int32Array(1024);
+  private crowns = 0;
+  private near = 0;
+  private readonly planes = new Float64Array(24);
+  private readonly frustum = new THREE.Frustum();
   private readonly fallen: ({ bark: THREE.InstancedMesh; leaves: THREE.InstancedMesh; push: THREE.InstancedBufferAttribute; kind: THREE.InstancedBufferAttribute; cut: THREE.InstancedBufferAttribute; parts: THREE.InstancedBufferAttribute; taken: boolean[] } | undefined)[] = [];
   private readonly roots: THREE.InstancedMesh;
   private readonly holes: THREE.InstancedMesh;
@@ -350,7 +379,7 @@ export class Trees {
         barkColor = [new THREE.Color(1.12, 1.08, 0.95), new THREE.Color(0.86, 0.82, 0.76), new THREE.Color(0.95, 0.93, 0.9), new THREE.Color(1.02, 1.04, 1.03), new THREE.Color(1.22, 1.16, 1.04)][kind].multiplyScalar(0.85 + luck(7) * 0.25);
       }
       const tree: Tree = {
-        ...p, id, shape, kind, matrix, radius: spread, index: 0, farIndex: 0, slot: -1, down: false, square: undefined!, farCell: undefined!,
+        ...p, id, shape, kind, matrix, radius: spread, farIndex: 0, down: false, farCell: undefined!,
         leaf: leafColor,
         bark: barkColor,
       };
@@ -364,13 +393,13 @@ export class Trees {
       (farGroups.get(farKey) ?? farGroups.set(farKey, []).get(farKey)!).push(tree);
     });
 
-    const addInstanced = (g: THREE.BufferGeometry, mat: THREE.Material, trees: Tree[], leaves: boolean, useFarPose = false) => {
+    const outlines = (g: THREE.BufferGeometry, trees: Tree[]) => {
       const kinds = new THREE.InstancedBufferAttribute(Float32Array.from(trees, (t) => t.kind), 1);
-      const mesh = new THREE.InstancedMesh(leaves ? keep(withRoom(g, { aKind: kinds })) : g, mat, trees.length);
+      const mesh = new THREE.InstancedMesh(keep(withRoom(g, { aKind: kinds })), leaf.far, trees.length);
       for (let i = 0; i < trees.length; i++) {
         const t = trees[i];
-        mesh.setMatrixAt(i, useFarPose ? this.farPose(t) : t.matrix);
-        mesh.setColorAt(i, leaves ? t.leaf : t.bark);
+        mesh.setMatrixAt(i, this.farPose(t));
+        mesh.setColorAt(i, t.leaf);
       }
       mesh.computeBoundingBox();
       mesh.computeBoundingSphere();
@@ -391,33 +420,33 @@ export class Trees {
       return { x0: x0 - 6, x1: x1 + 6, z0: z0 - 6, z1: z1 + 6 };
     };
 
-    for (const list of squares.values()) {
-      const light: Square['light'] = [];
-      const b = boundsOf(list);
-      const square: Square = { x0: b.x0, x1: b.x1, z0: b.z0, z1: b.z1, trees: list, light, casts: false };
-      this.shapes.forEach((s, shape) => {
-        const own = list.filter((t) => t.shape === shape);
-        for (let i = 0; i < own.length; i++) own[i].index = i;
-        if (!own.length) { light.push(undefined); return; }
-        const meshes = { trunk: addInstanced(s.barkLight, bark.light, own, false), leaves: addInstanced(s.leavesLight, leaf.light, own, true) };
-        meshes.trunk.receiveShadow = meshes.leaves.receiveShadow = true;
-        light.push(meshes);
-      });
-      for (let i = 0; i < list.length; i++) list[i].square = square;
-      this.squares.push(square);
+    for (const list of squares.values()) this.squares.push({ ...boundsOf(list), trees: list });
+
+    const n = this.trees.length;
+    this.balls = new Float32Array(n * 4);
+    this.poses = new Float32Array(n * 16);
+    this.tints = [new Float32Array(n * 3), new Float32Array(n * 3)];
+    for (const t of this.trees) {
+      this.balls.set([t.x, t.y + t.height * 0.5, t.z, Math.hypot(t.height * 0.5, t.radius) * 1.1 + 0.4], t.id * 4);
+      t.matrix.toArray(this.poses, t.id * 16);
+      t.bark.toArray(this.tints[0], t.id * 3);
+      t.leaf.toArray(this.tints[1], t.id * 3);
     }
 
+    const sparse = FAR_SHAPES.map((shape) => keep(fewer(this.shapes[shape].leavesFar)));
     // Super-batch distant horizon silhouettes into 480 m cells (never shadow-casting, clean frustum culling)
     for (const list of farGroups.values()) {
       const b = boundsOf(list);
-      const cell: FarCell = { x0: b.x0, x1: b.x1, z0: b.z0, z1: b.z1, far: [] };
+      const cell: FarCell = { x0: b.x0, x1: b.x1, z0: b.z0, z1: b.z1, far: [], forms: [] };
       for (let i = 0; i < list.length; i++) list[i].farCell = cell;
       FAR_SHAPES.forEach((farShape, groupIndex) => {
         const own = list.filter((t) => farGroupOf(t.shape) === groupIndex);
-        if (!own.length) { cell.far.push(undefined); return; }
+        if (!own.length) { cell.far.push(undefined); cell.forms.push(undefined!); return; }
         for (let i = 0; i < own.length; i++) own[i].farIndex = i;
-        const far = addInstanced(this.shapes[farShape].leavesFar, leaf.far, own, true, true);
+        const far = outlines(this.shapes[farShape].leavesFar, own);
         cell.far.push(far);
+        const kinds = far.geometry.attributes.aKind as THREE.InstancedBufferAttribute;
+        cell.forms.push([far.geometry, farShape === PALM ? far.geometry : keep(withRoom(sparse[groupIndex], { aKind: kinds }))]);
       });
       this.farCells.push(cell);
     }
@@ -433,11 +462,20 @@ export class Trees {
       return mesh;
     };
     const room = (most: number, size: number) => new THREE.InstancedBufferAttribute(new Float32Array(most * size), size).setUsage(THREE.DynamicDrawUsage);
+    /** One list of places for both the trunks and the crowns */
+    const share = <T extends Drawn>(d: T, most: number) => {
+      d.bark.instanceMatrix = d.leaves.instanceMatrix = room(most, 16);
+      return d;
+    };
     this.shapes.forEach((s, i) => {
-      if (!countByShape[i]) { this.full.push(undefined); this.fallen.push(undefined); return; }
-      const cap = Math.min(this.budget.most, countByShape[i]);
-      const push = room(cap, 3), kind = room(cap, 1);
-      this.full.push({ push, kind, shown: [], bark: pool(s.bark, bark.full, cap, { aPush: push }), leaves: pool(s.leaves, leaf.full, cap, { aPush: push, aKind: kind }) });
+      const count = countByShape[i];
+      if (!count) { for (const list of [this.full, this.light, this.fallen, ...this.shade]) list.push(undefined); return; }
+      const cap = Math.min(this.budget.most, count);
+      const push = room(cap, 3), kind = room(cap, 1), lightKind = room(count, 1);
+      this.full.push(share({ push, kind, shown: [], bark: pool(s.bark, bark.full, cap, { aPush: push }), leaves: pool(s.leaves, leaf.full, cap, { aPush: push, aKind: kind }) }, cap));
+      this.light.push(share({ kind: lightKind, bark: pool(s.barkLight, bark.light, count, {}), leaves: pool(s.leavesLight, leaf.light, count, { aKind: lightKind }) }, count));
+      // Low scrub throws none worth the work
+      this.shade.forEach((list, lamp) => list.push(i === SHRUB || i === GORSE ? undefined : this.caster(share({ bark: pool(s.barkLight, bark.light, count, {}), leaves: pool(s.leavesLight, leaf.light, count, {}) }, count), i, lamp)));
       if (!breakable[i]) { this.fallen.push(undefined); return; }
       const size = MOST_DOWN * 2 + this.budget.limbs;
       const [p2, k2, cut, parts] = [room(size, 3), room(size, 1), room(size, 1), room(size, 1)];
@@ -447,6 +485,8 @@ export class Trees {
       down.leaves.customDepthMaterial = depth.leaves;
       this.fallen.push(down);
     });
+
+    for (const _ of this.shade) this.shadeCounts.push(new Int32Array(this.shapes.length));
 
     const soil = new THREE.MeshStandardMaterial({ color: 0x43382b, roughness: 1, vertexColors: true, envMapIntensity: 0.4 });
     const pit = new THREE.MeshStandardMaterial({ color: 0x33281c, roughness: 1, vertexColors: true, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4 });
@@ -482,7 +522,17 @@ export class Trees {
     return this.m.copy(t.matrix).scale(this.v.set(this.shapes[t.shape].spread / ref.spread, this.shapes[t.shape].height / ref.height, this.shapes[t.shape].spread / ref.spread));
   }
 
-  /** Decide which trees are drawn in full, and which squares in what detail */
+  /** Seen by one lamp only, and by no camera */
+  private caster(d: Drawn, shape: number, lamp: number) {
+    for (const mesh of [d.bark, d.leaves]) {
+      mesh.castShadow = true;
+      mesh.onBeforeShadow = (_r, _o, _c, eye) => { mesh.count = eye.userData.lamp === lamp ? this.shadeCounts[lamp][shape] : 0; };
+      mesh.onAfterShadow = () => { mesh.count = 0; };
+    }
+    return d;
+  }
+
+  /** Decide which trees are drawn in full, and which are near enough to be drawn as trees at all */
   look(px: number, pz: number) {
     this.focus.set(px, pz);
     const { most, reach, horizon } = this.budget;
@@ -494,39 +544,29 @@ export class Trees {
       const fz = Math.max(pz - c.z0, c.z1 - pz);
       const vis = fx * fx + fz * fz > farMinSq;
       const far = c.far;
+      const nx = Math.max(c.x0 - px, px - c.x1, 0), nz = Math.max(c.z0 - pz, pz - c.z1, 0);
+      const away = nx * nx + nz * nz > AWAY * AWAY ? 1 : 0;
       for (let g = 0; g < far.length; g++) {
         const m = far[g];
-        if (m) m.visible = vis;
+        if (!m) continue;
+        m.visible = vis;
+        m.geometry = c.forms[g][away];
       }
     }
 
-    const leafVisSq = (horizon + 5) * (horizon + 5);
-    const trunkVisSq = (horizon + 95) * (horizon + 95);
+    const crownSq = (horizon + 5) * (horizon + 5);
+    const trunkSq = (horizon + 95) * (horizon + 95);
     const reachSq = reach * reach;
     let nearCount = 0;
+    this.crowns = this.near = 0;
+    if (this.around.length < this.trees.length) this.around = new Int32Array(this.trees.length);
+    const { around } = this;
+    let trunks = around.length;
     for (let i = 0; i < this.squares.length; i++) {
       const s = this.squares[i];
       const dx = Math.max(s.x0 - px, px - s.x1, 0);
       const dz = Math.max(s.z0 - pz, pz - s.z1, 0);
-      const d2 = dx * dx + dz * dz;
-      // Each tree fades between its ways of being drawn; a square only has to offer all that may show
-      const close = d2 < leafVisSq;
-      const trunkVis = d2 < trunkVisSq;
-      const casts = d2 < SHADE_SQ;
-      s.casts = casts;
-      const light = s.light;
-      for (let shape = 0; shape < light.length; shape++) {
-        const l = light[shape];
-        if (!l) continue;
-        const lowScrub = shape === SHRUB || shape === GORSE;
-        l.leaves.visible = close;
-        l.trunk.visible = lowScrub ? close : trunkVis;
-        // Skip shadows on low shrubs / gorse (< 3.4 m) to cut shadow-pass triangle count
-        if (!lowScrub) {
-          l.trunk.castShadow = l.leaves.castShadow = casts;
-        }
-      }
-      if (d2 > reachSq) continue;
+      if (dx * dx + dz * dz > trunkSq) continue;
       const sTrees = s.trees;
       for (let j = 0; j < sTrees.length; j++) {
         const t = sTrees[j];
@@ -534,6 +574,8 @@ export class Trees {
         const tdx = t.x - px;
         const tdz = t.z - pz;
         const td2 = tdx * tdx + tdz * tdz;
+        if (td2 < crownSq) around[this.crowns++] = t.id;
+        else if (td2 < trunkSq && t.shape !== SHRUB && t.shape !== GORSE) around[--trunks] = t.id;
         if (td2 < reachSq) {
           if (nearCount === this.nearD2.length) {
             const next = new Float64Array(this.nearD2.length * 2);
@@ -546,6 +588,9 @@ export class Trees {
         }
       }
     }
+    // The trunks were collected from the other end
+    around.copyWithin(this.crowns, trunks);
+    this.near = this.crowns + around.length - trunks;
 
     // In a dense wood the circle shrinks, so none goes missing between the two ways of drawing
     let edgeSq = reachSq;
@@ -558,62 +603,120 @@ export class Trees {
     if (limit > 1) sortNear(this.nearTrees, this.nearD2, 0, limit - 1);
     this.edge = nearCount > most ? Math.sqrt(edgeSq) : reach;
 
-    for (let i = 0; i < this.full.length; i++) {
-      const f = this.full[i];
-      if (!f) continue;
-      const shown = f.shown;
-      for (let j = 0; j < shown.length; j++) shown[j].slot = -1;
-      shown.length = 0;
-    }
+    for (const f of this.full) if (f) f.shown.length = 0;
     for (let i = 0; i < limit; i++) {
       if (this.nearD2[i] >= edgeSq) break;
       const t = this.nearTrees[i];
-      const f = this.full[t.shape]!;
-      const slot = f.shown.push(t) - 1;
-      t.slot = slot;
-      f.bark.setMatrixAt(slot, t.matrix);
-      f.leaves.setMatrixAt(slot, t.matrix);
-      f.bark.setColorAt(slot, t.bark);
-      f.leaves.setColorAt(slot, t.leaf);
-      f.kind.setX(slot, t.kind);
-      this.writeBend(t, f.push);
+      this.full[t.shape]!.shown.push(t);
     }
-    for (let i = 0; i < this.full.length; i++) {
-      const f = this.full[i];
+  }
+
+  private setPlanes(f: THREE.Frustum) {
+    f.planes.forEach(({ normal: n, constant }, i) => { this.planes[i * 4] = n.x; this.planes[i * 4 + 1] = n.y; this.planes[i * 4 + 2] = n.z; this.planes[i * 4 + 3] = constant; });
+  }
+
+  private sees(id: number) {
+    const { planes, balls } = this;
+    const i = id * 4;
+    const x = balls[i], y = balls[i + 1], z = balls[i + 2], r = -balls[i + 3];
+    for (let p = 0; p < 24; p += 4) if (planes[p] * x + planes[p + 1] * y + planes[p + 2] * z + planes[p + 3] < r) return false;
+    return true;
+  }
+
+  private put(d: Drawn, slot: number, id: number) {
+    const { poses, tints } = this;
+    const to = d.bark.instanceMatrix.array as Float32Array;
+    for (let i = slot * 16, from = id * 16, end = i + 16; i < end; i++, from++) to[i] = poses[from];
+    if (!d.kind) return;
+    d.kind.array[slot] = this.trees[id].kind;
+    const wood = d.bark.instanceColor!.array, green = d.leaves.instanceColor!.array;
+    for (let c = 0; c < 3; c++) {
+      wood[slot * 3 + c] = tints[0][id * 3 + c];
+      green[slot * 3 + c] = tints[1][id * 3 + c];
+    }
+  }
+
+  private send(d: Drawn, trunks: number, crowns: number) {
+    d.bark.count = trunks;
+    d.leaves.count = crowns;
+    d.bark.visible = trunks > 0;
+    d.leaves.visible = crowns > 0;
+    if (!trunks) return;
+    uploadRange(d.bark.instanceMatrix, trunks * 16);
+    if (d.kind) {
+      uploadRange(d.bark.instanceColor!, trunks * 3);
+      if (crowns) {
+        uploadRange(d.kind, crowns);
+        uploadRange(d.leaves.instanceColor!, crowns * 3);
+      }
+    }
+    if (d.push) uploadRange(d.push, trunks * 3);
+  }
+
+  private readonly counts = new Int32Array(8);
+  private readonly crownCounts = new Int32Array(8);
+
+  /**
+   * Call before each picture is drawn: only trees that this camera sees are sent to be drawn, and only those whose
+   * shadow falls into a map that is about to be renewed. `lamps` are the wide light and the fine one around the car.
+   */
+  view(camera: THREE.Camera, lamps: readonly (THREE.DirectionalLight | undefined)[]) {
+    const { frustum, around, balls, counts, crownCounts, trees } = this;
+    this.setPlanes(frustum.setFromProjectionMatrix(this.m.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse), camera.coordinateSystem, camera.reversedDepth));
+    const { x: fx, y: fz, z: edge } = TREE_FOCUS.value;
+    for (const f of this.full) {
       if (!f) continue;
-      const prevCount = f.bark.count;
-      const count = f.shown.length;
-      if (count === 0 && prevCount === 0) continue;
-      f.bark.count = f.leaves.count = count;
-      f.bark.visible = f.leaves.visible = count > 0;
-      if (count === 0) continue;
-      const matLen = count * 16;
-      const colLen = count * 3;
-      uploadRange(f.bark.instanceMatrix, matLen);
-      uploadRange(f.leaves.instanceMatrix, matLen);
-      uploadRange(f.bark.instanceColor!, colLen);
-      uploadRange(f.leaves.instanceColor!, colLen);
-      uploadRange(f.push, colLen);
-      uploadRange(f.kind, count);
+      let n = 0;
+      const { shown } = f;
+      for (let i = 0; i < shown.length; i++) {
+        const t = shown[i];
+        if ((t.x - fx) ** 2 + (t.z - fz) ** 2 >= edge * edge || !this.sees(t.id)) continue;
+        this.put(f, n, t.id);
+        // A blow bends the whole tree
+        const { shake } = t;
+        const k = 1 / (t.height * t.height);
+        if (shake) f.push.setXYZ(n, shake.x * k, shake.z * k, shake.rattle);
+        else f.push.setXYZ(n, 0, 0, 0);
+        n++;
+      }
+      if (n || f.bark.count) this.send(f, n, n);
     }
-  }
-
-  private writeBend(t: Tree, push: THREE.InstancedBufferAttribute) {
-    const s = t.shake;
-    if (s) {
-      const k = 1 / (t.height * t.height);
-      push.setXYZ(t.slot, s.x * k, s.z * k, s.rattle);
-    } else {
-      push.setXYZ(t.slot, 0, 0, 0);
+    // Those closest are drawn in full and nothing else
+    const inner = (edge * 0.62) ** 2;
+    counts.fill(0);
+    for (let i = 0; i < this.near; i++) {
+      if (i === this.crowns) crownCounts.set(counts);
+      const id = around[i];
+      const dx = balls[id * 4] - fx, dz = balls[id * 4 + 2] - fz;
+      if (dx * dx + dz * dz <= inner || !this.sees(id)) continue;
+      const { shape } = trees[id];
+      this.put(this.light[shape]!, counts[shape]++, id);
     }
-  }
+    if (this.near === this.crowns) crownCounts.set(counts);
+    this.light.forEach((d, shape) => { if (d && (counts[shape] || d.bark.count)) this.send(d, counts[shape], crownCounts[shape]); });
 
-  private bend(t: Tree) {
-    if (t.slot < 0) return;
-    const f = this.full[t.shape];
-    if (!f) return;
-    this.writeBend(t, f.push);
-    uploadRange(f.push, f.shown.length * 3);
+    this.shade.forEach((list, lamp) => {
+      const light = lamps[lamp];
+      const due = !!light?.castShadow && light.shadow.needsUpdate;
+      counts.fill(0);
+      if (due) {
+        light.shadow.camera.userData.lamp = lamp;
+        light.shadow.updateMatrices(light);
+        this.setPlanes(light.shadow.getFrustum());
+        for (let i = 0; i < this.near; i++) {
+          const id = around[i];
+          const { shape } = trees[id];
+          const d = list[shape];
+          if (d && this.sees(id)) this.put(d, counts[shape]++, id);
+        }
+      }
+      this.shadeCounts[lamp].set(counts.subarray(0, list.length));
+      list.forEach((d, shape) => {
+        if (!d) return;
+        this.send(d, counts[shape], counts[shape]);
+        d.bark.count = d.leaves.count = 0;
+      });
+    });
   }
 
   private shake(t: Tree) {
@@ -659,6 +762,7 @@ export class Trees {
             s.rattle = Math.min(0.16, s.rattle + more * 0.2);
             s.last = hit;
             this.shed(t, Math.round(more * 45));
+            this.tell('leaves', t, more * 1.6);
           }
         }
       }
@@ -687,7 +791,6 @@ export class Trees {
           t.shake = undefined;
           this.shaking.delete(t);
         }
-        this.bend(t);
       }
     }
 
@@ -753,7 +856,7 @@ export class Trees {
       g.age += dt;
       if (g.quiet < 0.05 && g.age < 0.15) continue;
       const size = Math.min(1, Math.cbrt(g.fresh) / 8);
-      if (g.fresh > 0.8) this.chips.push({ kind: 'wood', at: g.at.clone().addScaledVector(g.way, 0.1), v: g.way.clone().multiplyScalar(1 + 3 * size), size: size * 0.8 });
+      if (g.fresh > 0.8) this.events.push({ kind: 'wood', at: g.at.clone().addScaledVector(g.way, 0.1), v: g.way.clone().multiplyScalar(1 + 3 * size), size: size * 0.8 });
       g.fresh = g.age = 0;
       // The wood that is gone no longer holds: the next blow finds a weaker tree
       const o = g.t.obstacle!;
@@ -776,25 +879,21 @@ export class Trees {
     const most = t.height * 3;
     s.vx = Math.max(-most, Math.min(most, s.vx));
     s.vz = Math.max(-most, Math.min(most, s.vz));
-    if (s.rattle < 0.03 && speed > 3) this.shed(t, 10);
+    if (s.rattle < 0.03 && speed > 3) {
+      this.shed(t, 10);
+      this.tell('leaves', t, 0.2 + speed / 25);
+    }
     s.rattle = Math.min(0.07, s.rattle + dt * speed * 0.05);
   }
 
   private readonly falls: { t: Tree; v: THREE.Vector3 }[] = [];
 
+  /** Take the outline of a tree off the horizon, or put it back. Closer ways of drawing choose their trees anew. */
   private show(t: Tree) {
-    const { light } = t.square;
-    const { trunk, leaves } = light[t.shape]!;
-    const pose = t.down ? NOWHERE : t.matrix;
-    trunk.setMatrixAt(t.index, pose);
-    leaves.setMatrixAt(t.index, pose);
     const outline = t.farCell.far[farGroupOf(t.shape)]!;
     outline.setMatrixAt(t.farIndex, t.down ? NOWHERE : this.farPose(t));
-    const matOff = t.index * 16;
-    trunk.instanceMatrix.addUpdateRange(matOff, 16);
-    leaves.instanceMatrix.addUpdateRange(matOff, 16);
     outline.instanceMatrix.addUpdateRange(t.farIndex * 16, 16);
-    trunk.instanceMatrix.needsUpdate = leaves.instanceMatrix.needsUpdate = outline.instanceMatrix.needsUpdate = true;
+    outline.instanceMatrix.needsUpdate = true;
   }
 
   /** Take a place among the fallen of a shape, and show `parts` of the tree there */
@@ -909,7 +1008,7 @@ export class Trees {
     this.down.push(piece);
     this.place(piece);
     this.shed(t, 60);
-    this.thud = Math.max(this.thud, 0.85);
+    this.tell('timber', t, 0.5 + t.height / 24);
   }
 
   private slope(x: number, z: number) {
@@ -949,12 +1048,19 @@ export class Trees {
     for (const limb of body.limbs) if (limb.torn && f.parts & (1 << limb.part)) this.tear(f, limb, car);
     if (body.knock > 1.6 && f.hushed <= 0) {
       // The crown lands: it cracks, bounces and loses leaves
-      this.thud = Math.max(this.thud, Math.min(1, 0.3 + body.knock * 0.06 + f.tree.height * 0.02));
+      this.events.push({ kind: 'fall', at: body.position, v: body.velocity, size: Math.min(1, 0.3 + body.knock * 0.06 + f.tree.height * 0.02) });
       this.shed(f.tree, 45, body);
       this.rustle(f, 0.1);
       f.hushed = 0.35;
     }
     body.knock = 0;
+    // The car pushes through what is left of the crown
+    if (body.touched && f.parts !== 1 << TRUNK && car.lengthSq() > 4) this.events.push({ kind: 'leaves', at: body.position, v: car, size: Math.min(1, car.length() / 20) });
+    body.touched = false;
+  }
+
+  private tell(kind: Break['kind'], t: Tree, size: number) {
+    this.events.push({ kind, at: new THREE.Vector3(t.x, t.y + 0.5, t.z), v: new THREE.Vector3(), size: Math.min(1, size) });
   }
 
   /** A limb breaks off and goes its own way */
@@ -980,7 +1086,7 @@ export class Trees {
     this.place(piece);
     this.rustle(piece, 0.08);
     this.shed(t, 8, part);
-    this.thud = Math.max(this.thud, 0.35);
+    this.events.push({ kind: 'timber', at: part.position, v: part.velocity, size: 0.3 });
   }
 
   private rustle(f: Piece, much: number) {
@@ -1084,7 +1190,7 @@ export class Trees {
     for (const f of [...this.down, ...this.torn]) this.clear(f);
     this.down.length = this.torn.length = 0;
     this.hurt = [];
-    this.chips.length = this.nextGash = 0;
+    this.events.length = this.nextGash = 0;
     this.gashes.clear();
     for (const t of this.trees) {
       if (t.obstacle) t.obstacle.jolt = 0;
@@ -1107,11 +1213,6 @@ export class Trees {
     this.gashes.dispose();
     this.group.traverse((o) => { if (o instanceof THREE.InstancedMesh) o.dispose(); });
   }
-}
-
-/** The side of a trunk that faces +z, radius 1 and height 1 */
-function sleeve() {
-  return new THREE.CylinderGeometry(1, 1, 1, 14, 1, true, -1.35, 2.7);
 }
 
 const paintWith = (g: THREE.BufferGeometry, shade: (x: number, y: number, z: number) => number[], size: number) => {

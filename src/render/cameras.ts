@@ -3,6 +3,7 @@ import { createGroundSample, type Ground } from '../physics/ground';
 import type { Obstacle } from '../physics/obstacles';
 import type { Vehicle } from '../physics/vehicle';
 import { EYE } from './interior';
+import { CAR_LAYER } from './nearShadow';
 
 export const VIEWS = { chase: 'Behind', cockpit: 'Cockpit', hood: 'Bonnet', wheel: 'Front wheel' } as const;
 export type View = keyof typeof VIEWS;
@@ -57,6 +58,7 @@ export class CameraRig {
     eye: readonly [number, number, number] = EYE,
   ) {
     this.eye = eye;
+    this.camera.layers.enable(CAR_LAYER);
     canvas.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
       canvas.setPointerCapture(e.pointerId);

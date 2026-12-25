@@ -79,3 +79,47 @@ export function consumeGpuBusyForReflection(): boolean {
   photoUploadPending = false;
   return busy;
 }
+
+/** Slower than this for a while and the picture gets coarser, ms per frame */
+const TOO_SLOW = 19;
+/** Seconds after a change before the next one */
+const PAUSE = 2;
+/** Seconds without trouble before a sharper picture gets another try, at first and at most */
+const [RETRY, RETRY_MOST] = [10, 240];
+
+/**
+ * Trades sharpness for speed. Whether there is time to spare cannot be seen on a screen that waits for its next
+ * refresh, so a sharper picture is simply tried now and then, and more rarely each time it proves too much.
+ */
+export class Sharpness {
+  private average = 1000 / 60;
+  private since = 0;
+  private retry = RETRY;
+  private tried = false;
+
+  constructor(public ratio: number, private readonly least: number, private readonly most: number) {}
+
+  /** @param ms since the frame before. @returns whether `ratio` has changed */
+  frame(ms: number) {
+    if (this.most <= this.least || ms <= 0 || ms >= 250) return false;
+    this.average += (ms - this.average) * 0.1;
+    this.since += ms / 1000;
+    if (this.since < PAUSE) return false;
+    if (this.average > TOO_SLOW) {
+      if (this.ratio <= this.least) return false;
+      // The last try was too much
+      if (this.tried && this.since < RETRY) this.retry = Math.min(RETRY_MOST, this.retry * 2);
+      return this.change(-0.25);
+    }
+    // Clearly fast, or fast enough for long
+    if (this.ratio < this.most && (this.average < 12 || (this.average < 18 && this.since > this.retry))) return this.change(0.25);
+    return false;
+  }
+
+  private change(by: number) {
+    this.ratio = Math.min(this.most, Math.max(this.least, Math.round((this.ratio + by) * 20) / 20));
+    this.since = 0;
+    this.tried = by > 0;
+    return true;
+  }
+}

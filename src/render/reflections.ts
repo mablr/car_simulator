@@ -49,6 +49,7 @@ export class StreetMirror {
   private fadeFrames = 0;
   private cadence = 0;
   private deferred = false;
+  private lastDrawn = 0;
 
   // STREET_RADIANCE fades out completely by 70 m, and Sky renders at z = w regardless of `far`.
   // Culling beyond 160 m skips far terrain chunks & distant `trees:far` (> 168 m) from every reflection pass!
@@ -87,6 +88,8 @@ export class StreetMirror {
         this.cadence--;
         return;
       }
+      // A fast screen gains nothing from more sides a second
+      if (performance.now() - this.lastDrawn < this.interval * 15) return;
 
       // Avoid stacking a cubemap render on the same frame as a wide shadow rebuild or texture upload
       if (gpuBusy && !this.deferred) {
@@ -125,7 +128,12 @@ export class StreetMirror {
     target.texture.mipmapsAutoUpdate = isFinalFace;
     renderer.setRenderTarget(target, this.side);
     renderer.clear();
+    // Everything stands where the picture itself has just drawn it
+    const prevMatrixAuto = scene.matrixWorldAutoUpdate;
+    scene.matrixWorldAutoUpdate = false;
     renderer.render(scene, camera.children[this.side] as THREE.PerspectiveCamera);
+    scene.matrixWorldAutoUpdate = prevMatrixAuto;
+    this.lastDrawn = performance.now();
     renderer.setRenderTarget(null);
     target.texture.mipmapsAutoUpdate = false;
 

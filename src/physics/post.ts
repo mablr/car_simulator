@@ -21,7 +21,7 @@ export class Post extends Obstacle {
 
   /** @param strength force at bumper height that buckles it, N. @param weight kg */
   constructor(radius: number, readonly height: number, foot: Vector3, readonly strength: number, readonly weight: number) {
-    super({ kind: 'cylinder', radius, half: height / 2 }, new Vector3(foot.x, foot.y + height / 2, foot.z));
+    super({ kind: 'cylinder', radius, half: height / 2 }, new Vector3(foot.x, foot.y + height / 2, foot.z), { matter: 'metal' });
     this.home = this.position.clone();
   }
 

@@ -1,7 +1,6 @@
 import * as THREE from 'three';
 import { createGroundSample, type Ground } from '../physics/ground';
 import { Obstacle, type ObstacleSet } from '../physics/obstacles';
-import { PANES } from '../physics/damage';
 import { clamp } from '../physics/util';
 import type { Vehicle } from '../physics/vehicle';
 import { lump } from '../world/breakage';
@@ -148,6 +147,8 @@ class Pieces {
   }
 
   launch(at: THREE.Vector3, v: THREE.Vector3, spin: number, scale: number, color: THREE.Color) {
+    // A piece without a place would count every obstacle of the map as its neighbour, and never lie still
+    if (!Number.isFinite(at.x + at.y + at.z + v.x + v.y + v.z)) return;
     const i = this.next;
     this.next = (i + 1) % this.bits.length;
     const body = new Obstacle({ kind: 'box', half: this.size.clone().multiplyScalar(scale) }, at, { mass: 0.2 });
@@ -182,6 +183,11 @@ class Pieces {
       if (i > maxDirty) maxDirty = i;
       if (search) obstacles.nearInto(body.position.x, body.position.z, body.reach + 1.5, others);
       for (let s = 0; s < steps; s++) body.step(ground, others, STEP);
+      if (!Number.isFinite(body.position.x + body.position.y + body.position.z)) {
+        this.bits[i] = undefined;
+        this.mesh.setMatrixAt(i, this.matrix.makeScale(0, 0, 0));
+        continue;
+      }
       // So light that they would tremble on their corners for long
       bit.still = body.velocity.lengthSq() < 0.09 && body.spin.lengthSq() < 16 ? bit.still + steps : 0;
       if (bit.still > 70) {
@@ -227,10 +233,31 @@ function sweep(body: Obstacle, car: Vehicle) {
   }
 }
 
-const [BLUE, BLACK, CLEAR, RED] = [0x0053a6, 0x1b1d20, 0xc9d3da, 0x9a1010].map((c) => new THREE.Color(c));
-const [NOSE, TAIL, FLANK] = [[BLUE, BLACK, BLUE, BLACK, CLEAR], [BLUE, BLACK, BLUE, RED], [BLUE, BLACK, BLUE]];
+const [BLUE, WHITE, BLACK, CLEAR, RED] = [0x0053a6, 0xf2f1ec, 0x1b1d20, 0xc9d3da, 0x9a1010].map((c) => new THREE.Color(c));
+/** What breaks off at the nose, the tail and the flanks of a car of this colour */
+const breaks = (paint: THREE.Color) => ({ nose: [paint, BLACK, paint, BLACK, CLEAR], tail: [paint, BLACK, paint, RED], flank: [paint, BLACK, paint] });
+const BREAKS = { a110: breaks(BLUE), quattro: breaks(WHITE) };
 /** Portuguese golden-ochre gravel clods and Minho granite stones */
 const GRAVEL_COLORS = [0xc9a068, 0xb68b54, 0x8c683d, 0xa29c90, 0x706a60].map((c) => new THREE.Color(c));
+
+/** Dice still hanging together as they leave a car window */
+export interface Flake {
+  /** Middle, how it moves and turns: world axes, or those of the car (from its centre of gravity) for one that slides down inside */
+  p: THREE.Vector3;
+  v: THREE.Vector3;
+  q: THREE.Quaternion;
+  spin: THREE.Vector3;
+  /** How a die lies in it, and how much longer than wide it is */
+  lie: THREE.Quaternion;
+  stretch: number;
+  inside: boolean;
+  /** Inside: which way it slides, and how far until the door has swallowed it */
+  down: THREE.Vector3;
+  /** Seconds until it comes apart in the air */
+  life: number;
+  /** Lowest point below the middle, m */
+  reach: number;
+}
 
 /** Crumbs of tempered glass: too many and too small to be bodies, they fall, hop and lie. One draw call. */
 class Dice {
@@ -240,6 +267,10 @@ class Dice {
   /** Seconds left to move */
   private readonly live: Float32Array;
   private readonly sizes: Float32Array;
+  /** The flake each is still part of, and for one that slides, how far it has to go */
+  private readonly part: (Flake | undefined)[];
+  private readonly sill: Float32Array;
+  private readonly flakes = new Set<Flake>();
   private next = 0;
   private busy = 0;
   private readonly m = new THREE.Matrix4();
@@ -247,19 +278,24 @@ class Dice {
   private readonly e = new THREE.Euler();
   private readonly at = new THREE.Vector3();
   private readonly s = new THREE.Vector3();
+  private readonly shade = new THREE.Color(1, 1, 1);
+  /** A slight lean of its own for each die, so that a flake glitters and has no rows */
+  private readonly lean: THREE.Quaternion[] = Array.from({ length: 61 }, (_, i) => new THREE.Quaternion().setFromEuler(new THREE.Euler(0.4 * (noise(i + 3) - 0.5), 1.5 * (noise(i + 71) - 0.5), 0.4 * (noise(i + 139) - 0.5))));
 
   constructor(private readonly max: number, private readonly heightAt: (x: number, z: number) => number) {
     this.p = new Float32Array(max * 3);
     this.v = new Float32Array(max * 3);
     this.live = new Float32Array(max);
     this.sizes = new Float32Array(max);
-    for (let i = 0; i < max; i++) this.sizes[i] = 0.009 + 0.009 * noise(i + 1);
-    const g = new THREE.BoxGeometry(1, 0.55, 0.9).toNonIndexed();
+    this.sill = new Float32Array(max);
+    this.part = Array.from({ length: max });
+    const g = new THREE.BoxGeometry(1, 0.55, 0.9);
     const c = g.attributes.position;
     for (let i = 0; i < c.count; i++) c.setX(i, c.getX(i) + 0.35 * c.getZ(i));
     g.computeVertexNormals();
     this.mesh = new THREE.InstancedMesh(g, new THREE.MeshStandardMaterial({ color: 0xb9d6d2, roughness: 0.08, metalness: 0.35, envMapIntensity: 1.8 }), max);
     this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.mesh.setColorAt(0, this.shade);
     this.mesh.frustumCulled = false;
     this.mesh.matrixAutoUpdate = false;
     this.clear();
@@ -267,32 +303,77 @@ class Dice {
 
   clear() {
     this.live.fill(0);
+    this.part.fill(undefined);
+    this.flakes.clear();
     this.next = this.busy = 0;
     this.mesh.count = 0;
     this.mesh.instanceMatrix.clearUpdateRanges();
     this.mesh.visible = false;
   }
 
-  launch(at: THREE.Vector3, v: THREE.Vector3) {
+  private take(at: THREE.Vector3, shade: number) {
     const i = this.next;
+    this.mesh.setColorAt(i, this.shade.setScalar(shade));
+    markDirtyRange(this.mesh.instanceColor!, i * 3, 3);
     this.next = (i + 1) % this.max;
-    const k = i * 3;
-    this.p[k] = at.x;
-    this.p[k + 1] = at.y;
-    this.p[k + 2] = at.z;
-    this.v[k] = v.x;
-    this.v[k + 1] = v.y;
-    this.v[k + 2] = v.z;
+    at.toArray(this.p, i * 3);
+    this.part[i] = undefined;
     this.live[i] = 6;
     this.busy = 6;
     this.mesh.count = Math.max(this.mesh.count, i + 1);
     this.mesh.visible = true;
+    this.mesh.frustumCulled = false;
+    return i;
   }
 
-  update(dt: number) {
-    if (this.busy <= 0) return;
+  launch(at: THREE.Vector3, v: THREE.Vector3) {
+    const i = this.take(at, 1);
+    v.toArray(this.v, i * 3);
+    this.sizes[i] = 0.009 + 0.009 * noise(i + 1);
+  }
+
+  /** One die of a flake. @param off from its middle. @param size of the die, m. @param sill how far it can slide */
+  join(flake: Flake, off: THREE.Vector3, size: number, sill: number) {
+    const i = this.take(off, 0.3 + 0.8 * Math.random());
+    this.part[i] = flake;
+    this.sizes[i] = size;
+    this.sill[i] = sill;
+    this.flakes.add(flake);
+  }
+
+  private fall(dt: number) {
+    for (const f of this.flakes) {
+      f.life -= dt;
+      if (f.inside) {
+        // Rubs along the rest and the frame
+        f.v.addScaledVector(f.down, 7.5 * dt);
+      } else {
+        f.v.y -= 9.81 * dt;
+        f.v.multiplyScalar(1 - 0.25 * dt);
+        this.q.set(f.spin.x * dt * 0.5, f.spin.y * dt * 0.5, f.spin.z * dt * 0.5, 0).multiply(f.q);
+        f.q.set(f.q.x + this.q.x, f.q.y + this.q.y, f.q.z + this.q.z, f.q.w + this.q.w).normalize();
+        if (f.p.y - f.reach < this.heightAt(f.p.x, f.p.z)) f.life = 0;
+      }
+      f.p.addScaledVector(f.v, dt);
+    }
+  }
+
+  update(dt: number, car: Vehicle) {
+    if (this.busy <= 0) {
+      if (!this.mesh.count) return;
+      const { mesh } = this;
+      if (!mesh.frustumCulled) {
+        // All at rest: from now on they are only drawn when in view
+        mesh.computeBoundingSphere();
+        mesh.frustumCulled = true;
+      }
+      // From further away a die is far smaller than a dot
+      mesh.visible = car.position.distanceTo(mesh.boundingSphere!.center) < mesh.boundingSphere!.radius + 120;
+      return;
+    }
     this.busy -= dt;
-    const { p, v, live, sizes } = this;
+    const { p, v, live, sizes, part } = this;
+    if (this.flakes.size) this.fall(dt);
     const count = this.mesh.count;
     let minDirty = count;
     let maxDirty = -1;
@@ -300,8 +381,41 @@ class Dice {
       if (live[i] <= 0) continue;
       if (i < minDirty) minDirty = i;
       if (i > maxDirty) maxDirty = i;
-      live[i] -= dt;
       const k = i * 3;
+      const f = part[i];
+      if (f) {
+        this.at.set(p[k], p[k + 1], p[k + 2]).applyQuaternion(f.q);
+        const size = sizes[i];
+        if (f.inside) {
+          this.at.add(f.p);
+          if (f.v.lengthSq() / 15 > this.sill[i] || f.life <= 0) {
+            live[i] = 0;
+            part[i] = undefined;
+            this.mesh.setMatrixAt(i, this.m.makeScale(0, 0, 0).setPosition(car.position));
+            continue;
+          }
+          this.at.applyQuaternion(car.orientation).add(car.position);
+          this.q.multiplyQuaternions(car.orientation, f.lie);
+        } else if (f.life <= 0) {
+          // Falls to pieces: each on its own from here
+          const [x, y, z] = [this.at.x, this.at.y, this.at.z];
+          const low = f.p.y - f.reach < this.heightAt(f.p.x, f.p.z) + 0.02;
+          v[k] = f.v.x * (low ? 0.6 : 1) + f.spin.y * z - f.spin.z * y + about(low ? 1.6 : 0.5);
+          v[k + 1] = low ? Math.random() * 1.1 : f.v.y + f.spin.z * x - f.spin.x * z + about(0.4);
+          v[k + 2] = f.v.z * (low ? 0.6 : 1) + f.spin.x * y - f.spin.y * x + about(low ? 1.6 : 0.5);
+          this.at.add(f.p).toArray(p, k);
+          part[i] = undefined;
+          sizes[i] = Math.min(sizes[i], 0.009 + 0.008 * Math.random());
+          this.q.multiplyQuaternions(f.q, f.lie);
+        } else {
+          this.at.add(f.p);
+          this.q.multiplyQuaternions(f.q, f.lie);
+        }
+        // A pane is only 4 mm thick
+        this.mesh.setMatrixAt(i, this.m.compose(this.at, this.q.multiply(this.lean[i % 61]), this.s.set(size * 1.12, 0.0075, size * 1.24 * f.stretch)));
+        continue;
+      }
+      live[i] -= dt;
       v[k + 1] -= 9.81 * dt;
       p[k] += v[k] * dt;
       p[k + 1] += v[k + 1] * dt;
@@ -319,6 +433,7 @@ class Dice {
       this.q.setFromEuler(this.e.set(flying * 17, i * 2.4, flying * 11 + (i % 3 ? 0 : 1.57)));
       this.mesh.setMatrixAt(i, this.m.compose(this.at.set(p[k], p[k + 1], p[k + 2]), this.q, this.s.setScalar(size)));
     }
+    for (const f of this.flakes) if (f.life <= 0) this.flakes.delete(f);
     if (maxDirty >= minDirty) {
       markDirtyRange(this.mesh.instanceMatrix, minDirty * 16, (maxDirty - minDirty + 1) * 16);
     } else {
@@ -327,9 +442,6 @@ class Dice {
     }
   }
 }
-
-/** Middle and half size of each window, car axes from the road, as in `PANES` */
-const SPREAD = [[0.6, 0.12, 0.3], [0.5, 0.1, 0.25], [0.02, 0.09, 0.55], [0.02, 0.09, 0.55]];
 
 /** Broken bits of bodywork from hard impacts, crumbs of glass and stone, and strips of tread from burst tyres. */
 export class Debris {
@@ -341,7 +453,6 @@ export class Debris {
   private readonly chips: Pieces;
   private readonly splinters: Pieces;
   private readonly dice: Dice;
-  private readonly whole = [true, true, true, true];
   private readonly rubber = new THREE.Color(0x141516);
   private readonly crumbs: number;
   private readonly grit = new THREE.Color();
@@ -418,7 +529,7 @@ export class Debris {
     // Start chips with castShadow=false until actual concrete wall crumble chunks exist (2–5 cm gravel pebbles are sub-texel!)
     this.chips = new Pieces(lump(7), new THREE.MeshStandardMaterial({ roughness: 1, flatShading: true }), most * 3, false, this.gravelMax);
     this.splinters = new Pieces(splinter(), new THREE.MeshStandardMaterial({ roughness: 0.9, flatShading: true }), most * 2, shadows);
-    this.dice = new Dice(dice, this.fastHeight);
+    this.dice = new Dice(dice * 4, this.fastHeight);
     this.crumbs = dice;
     this.group.add(...this.shards.map((s) => s.mesh), this.strips.mesh, this.chips.mesh, this.splinters.mesh, this.dice.mesh);
   }
@@ -435,7 +546,6 @@ export class Debris {
     this.chips.mesh.castShadow = false;
     this.splinters.clear();
     this.dice.clear();
-    this.whole.fill(true);
     this.left.fill(1);
     this.flat.fill(false);
     this.gravelLife.fill(0);
@@ -454,7 +564,8 @@ export class Debris {
     const worth = Math.round(this.most * Math.max(0, strength - 0.18) / 0.82);
     const { pos, vel, out } = this;
     out.copy(at).sub(car.position).applyQuaternion(this.back.copy(car.orientation).conjugate());
-    const colors = out.z > 1 ? NOSE : out.z < -1 ? TAIL : FLANK;
+    const { nose, tail, flank } = BREAKS[car.spec.bodyProfile ?? 'a110'];
+    const colors = out.z > 1 ? nose : out.z < -1 ? tail : flank;
     for (; this.given < worth; this.given++) {
       const n = this.given;
       const wide = Math.abs(out.z) > 1 ? 1.3 : 0.4;
@@ -494,25 +605,14 @@ export class Debris {
     }
   }
 
-  /** The car's own side and rear windows. @returns how many went since the last call */
-  windows(car: Vehicle) {
-    let n = 0;
-    for (let i = 0; i < 4; i++) {
-      const whole = car.damage.glass[i] === 0;
-      if (whole === this.whole[i]) continue;
-      this.whole[i] = whole;
-      if (whole) continue;
-      n++;
-      if (!i) continue; // the film holds it
-      for (let k = Math.round(this.crumbs * 0.3); k > 0; k--) {
-        const [at, wide] = [PANES[i], SPREAD[i]];
-        const out = i > 1 ? Math.sign(at[0]) * (0.4 + Math.random() * 1.6) : about(1.4);
-        this.pos.set(at[0] + Math.sign(at[0]) * 0.04 + about(wide[0] * 2), at[1] - car.spec.cgHeight + about(wide[1] * 2), at[2] + about(wide[2] * 2)).applyQuaternion(car.orientation).add(car.position);
-        this.vel.set(out, about(1.2) + 0.3, i === 1 ? -0.5 - Math.random() * 1.5 : about(1.2)).applyQuaternion(car.orientation).addScaledVector(car.velocity, 0.6 + 0.3 * Math.random());
-        this.dice.launch(this.pos, this.vel);
-      }
-    }
-    return n;
+  /** One crumb of a car window */
+  crumb(at: THREE.Vector3, v: THREE.Vector3) {
+    this.dice.launch(at, v);
+  }
+
+  /** One die of a flake from a car window */
+  joinFlake(flake: Flake, off: THREE.Vector3, size: number, sill: number) {
+    this.dice.join(flake, off, size, sill);
   }
 
   private tear(car: Vehicle, i: number, size: number, violence: number) {
@@ -682,7 +782,7 @@ export class Debris {
     if (search) this.sinceSearch = 0;
     this.moving = false;
     for (const p of this.shards) if (p.update(steps, search, this.ground, this.obstacles, car)) this.moving = true;
-    this.dice.update(dt);
+    this.dice.update(dt, car);
     if (this.chips.update(steps, search, this.ground, this.obstacles, car)) this.moving = true;
     this.updateGravel(dt);
     if (this.splinters.update(steps, search, this.ground, this.obstacles, car)) this.moving = true;

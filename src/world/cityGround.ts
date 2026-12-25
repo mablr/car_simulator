@@ -1,7 +1,7 @@
 import { Vector3 } from 'three';
 import type { Ground, GroundSample } from '../physics/ground';
 import { Wall } from '../physics/wall';
-import { Obstacle } from '../physics/obstacles';
+import { type Matter, Obstacle } from '../physics/obstacles';
 import { clamp, lerp } from '../physics/util';
 import { wallThickness } from './cityFile';
 import { type Deck, Decks, outline } from './decks';
@@ -259,6 +259,8 @@ export class CityGround implements Ground {
   readonly horizon?: Terrain;
   readonly decks?: Decks;
   private readonly spans: { x: number; z: number; dx: number; dz: number; length: number; half: number; rise: number; minX: number; maxX: number; minZ: number; maxZ: number }[];
+  /** Highest that kerbs, roughness and bridges can stand above the hills, m */
+  private readonly mostOnTop: number;
   private readonly bridgeMinX: number;
   private readonly bridgeMaxX: number;
   private readonly bridgeMinZ: number;
@@ -318,6 +320,7 @@ export class CityGround implements Ground {
         minX, maxX, minZ, maxZ,
       };
     });
+    this.mostOnTop = KERB + 0.02 + Math.max(0, ...map.bridges.map((b) => b.rise));
     this.bridgeMinX = bMinX;
     this.bridgeMaxX = bMaxX;
     this.bridgeMinZ = bMinZ;
@@ -382,14 +385,18 @@ export class CityGround implements Ground {
     if (this.decks !== undefined && this.decks.under(x, z)) {
       return this.terrain ? this.terrain.at(x, z) : 0;
     }
+    if (this.kindAt(x, z) === 0) return this.map.level.water;
+    const own = this.kerbAndArch(x, z);
+    return this.terrain ? own + this.terrain.at(x, z) : own;
+  }
+
+  /** Height above the hills, but for the roughness of the surface */
+  private kerbAndArch(x: number, z: number) {
     const gx = (x - this.x0) * 4;
     const gz = (z - this.z0) * 4;
     const kc = Math.floor(gx);
     const kr = Math.floor(gz);
     const w = this.columns;
-    const inGrid = kc >= 0 && kr >= 0 && kc < w && kr < this.lines;
-    const kind = inGrid ? this.kinds[kr * w + kc] : (this.terrain ? FIELD : 0);
-    if (kind === 0) return this.map.level.water;
     const c = gx - kc < 0.5 ? kc - 1 : kc;
     const r = gz - kr < 0.5 ? kr - 1 : kr;
     let state = 7;
@@ -403,7 +410,7 @@ export class CityGround implements Ground {
     if ((state & 4) !== 0 && this.spans.length > 0 && this.nearBridge(x, z)) {
       own += this.arch(x, z);
     }
-    return this.terrain ? own + this.terrain.at(x, z) : own;
+    return own;
   }
 
   private nearBridge(x: number, z: number) {
@@ -488,9 +495,10 @@ export class CityGround implements Ground {
     return (this.blockState[bi] = state);
   }
 
+  /** `raised` looks at the cells around, so keep one clear of the edge: beyond the map its last kerb goes on */
   private kerbHeight(x: number, z: number) {
-    const u = clamp((x - this.x0) * 4 - 0.5, 0, this.columns - 2);
-    const v = clamp((z - this.z0) * 4 - 0.5, 0, this.lines - 2);
+    const u = clamp((x - this.x0) * 4 - 0.5, 1, this.columns - 3);
+    const v = clamp((z - this.z0) * 4 - 0.5, 1, this.lines - 3);
     const c = u | 0;
     const r = v | 0;
     const fu = u - c;
@@ -638,6 +646,27 @@ export class CityGround implements Ground {
     out[2] = rInv2e * rDz;
   }
 
+  /** Stops as soon as the hills, and then kerbs and bridges, turn out to be too low to matter */
+  level(x: number, z: number, above: number): number {
+    const terrain = this.terrain;
+    if (this.decks !== undefined && this.decks.under(x, z)) return terrain ? terrain.at(x, z) : 0;
+    const kind = this.kindAt(x, z);
+    if (kind === 0) return this.map.level.water;
+    const hills = terrain ? terrain.at(x, z) : 0;
+    if (hills + this.mostOnTop < above) return hills;
+    let own = this.kerbAndArch(x, z);
+    const rough = FEEL[kind][3];
+    if (rough !== 0 && own + hills + rough + 1e-6 > above) {
+      if (kind === 5) {
+        const macro = Math.sin(x * 1.3 + Math.cos(z * 0.9)) * Math.cos(z * 1.15 - Math.sin(x * 0.7));
+        const wash = Math.sin(x * 3.5 + z * 2.1 + Math.sin(z * 1.4) * 0.8);
+        const fine = 0.5 * (Math.sin(x * 13.6 + z * 0.6) + Math.sin(x * 3.2 - z * 14.0));
+        own += rough * (0.55 * macro + 0.3 * wash + 0.15 * fine);
+      } else own += rough * Math.sin(x * 21 + Math.sin(z * 7)) * Math.sin(z * 19 + Math.sin(x * 5));
+    }
+    return own + hills;
+  }
+
   sample(x: number, z: number, out?: GroundSample): GroundSample {
     const below = this.decks !== undefined && this.decks.under(x, z);
     const gx = (x - this.x0) * 4;
@@ -751,14 +780,14 @@ export class CityGround implements Ground {
 /** The thinnest wall there is, 0.3 m: stays inside any outline */
 const THIN = 7;
 
-/** Too low to have a trunk that stops a car */
-export const isShrub = (height: number) => height > 0 && height < 3.5;
+/** Too low to have a trunk that stops a car. Trees are drawn as shrubs up to the same height. */
+export const isShrub = (height: number) => height > 0 && height < 3.4;
 
 export const PARAPET = { height: 0.95, thickness: 0.38 };
 
 /** Immovable box from below ground up to `height` above it */
-export function solidBox(x: number, z: number, heading: number, halfX: number, halfZ: number, height: number, ground = 0) {
-  return new Obstacle({ kind: 'box', half: new Vector3(halfX, (height + 2) / 2, halfZ) }, new Vector3(x, ground + (height - 2) / 2, z), { heading });
+export function solidBox(x: number, z: number, heading: number, halfX: number, halfZ: number, height: number, ground = 0, matter: Matter = 'stone') {
+  return new Obstacle({ kind: 'box', half: new Vector3(halfX, (height + 2) / 2, halfZ) }, new Vector3(x, ground + (height - 2) / 2, z), { heading, matter });
 }
 
 export function pairs(ring: number[]) {
@@ -770,7 +799,7 @@ export function pairs(ring: number[]) {
 /** What of a tree stops a car; nothing for shrubs and those out of reach */
 export function treeTrunk([x, y, z, h]: CityMap['trees'][number], ground: CityGround, palm = false) {
   if (y || (!palm && isShrub(h))) return undefined;
-  return new Obstacle({ kind: 'cylinder', radius: trunkRadius(h, palm), half: 2 }, new Vector3(x, ground.hump(x, z) + 2, z), { breakForce: treeStrength(h, palm) });
+  return new Obstacle({ kind: 'cylinder', radius: trunkRadius(h, palm), half: 2 }, new Vector3(x, ground.hump(x, z) + 2, z), { breakForce: treeStrength(h, palm), matter: 'wood' });
 }
 
 /** A free-standing wall gives way to a hard enough hit; a longer or thicker one than usual counts as a house */
@@ -840,12 +869,16 @@ export function cityWalls(map: CityMap, ground: CityGround, garden = new Map<Bui
   }
   for (const laid of ground.decks?.all ?? []) {
     const { terrain } = ground;
+    // Beams, and arches with a painted rail, carry a steel railing in place of a parapet
+    const steel = !laid.deck.arches || !!laid.deck.rail;
     for (const s of laid.spans) {
       const n = Math.ceil(s.length / 5);
       for (let k = 0; k < n; k++) for (const o of [-1, 1]) {
         const t = ((k + 0.5) * s.length) / n;
         const off = o * (laid.half - 0.1);
-        items.push(solidBox(s.x + s.dx * t - s.dz * off, s.z + s.dz * t + s.dx * off, Math.atan2(s.dx, s.dz), 0.2, s.length / n / 2 + 0.05, 1.1, s.h0 + ((s.h1 - s.h0) * t) / s.length));
+        const side = solidBox(s.x + s.dx * t - s.dz * off, s.z + s.dz * t + s.dx * off, Math.atan2(s.dx, s.dz), 0.2, s.length / n / 2 + 0.05, 1.1, s.h0 + ((s.h1 - s.h0) * t) / s.length, steel ? 'metal' : 'stone');
+        if (!steel) side.stone = s.h0 + ((s.h1 - s.h0) * (s.h1 > s.h0 ? k : k + 1)) / n + PARAPET.height;
+        items.push(side);
       }
     }
     // Masonry too low to drive under
@@ -860,7 +893,9 @@ export function cityWalls(map: CityMap, ground: CityGround, garden = new Map<Bui
       from = i;
     }
   }
-  for (const [x, z, heading] of map.hoardings) items.push(solidBox(x, z, heading, 0.2, 1.25, 2.1, ground.hump(x, z)));
+  for (const [x, z, heading] of map.hoardings) {
+    items.push(solidBox(x, z, heading, 0.2, 1.25, 2.1, ground.hump(x, z), 'metal'));
+  }
   for (const t of map.trees) {
     const o = treeTrunk(t, ground);
     if (o) items.push(o);

@@ -41,7 +41,16 @@ export function createGroundSample(): GroundSample {
 /** The only thing the car knows about the world. Any future map just implements this. */
 export interface Ground {
   sample(x: number, z: number, out?: GroundSample): GroundSample;
+  /**
+   * For those who only ask whether something at height `above` touches the ground: exactly the height `sample` gives
+   * if that is higher, otherwise anything that is not.
+   */
+  level?(x: number, z: number, above: number): number;
 }
+
+/** `Ground.level` for any ground. @param scratch overwritten by grounds that only know `sample` */
+export const levelOf = (ground: Ground, x: number, z: number, above: number, scratch: GroundSample) =>
+  ground.level !== undefined ? ground.level(x, z, above) : ground.sample(x, z, scratch).height;
 
 export const FLAT: Ground = {
   sample(_x: number, _z: number, out?: GroundSample): GroundSample {
@@ -56,4 +65,5 @@ export const FLAT: Ground = {
     }
     return { height: 0, normal: new Vector3(0, 1, 0), grip: 1, drag: 1, kind: 'asphalt' };
   },
+  level: () => 0,
 };

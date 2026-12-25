@@ -49,7 +49,8 @@ function hit(height: number, kmh: number, { soil = false, palm = false, x = 0, s
     if (woodInside(car, trees)) inside++;
     const tree = (trees as any).down[0];
     if (tree) highest = Math.max(highest, tree.body.sticks[0].A.y);
-    if (trees.thud) { thuds++; trees.thud = 0; }
+    thuds += trees.events.filter((e) => e.kind === 'timber' || e.kind === 'fall').length;
+    trees.events.length = 0;
   }
   return { trees, set, car, obstacle, sway, thuds, inside, highest, felled: (trees as any).down[0] };
 }
@@ -145,7 +146,7 @@ describe('trees', () => {
     expect(r.set.near(r.felled.body.position, 1)).not.toContain(r.felled.body);
     expect((r.trees as any).trees.some((t: any) => t.down)).toBe(false);
     r.trees.update(new THREE.Vector3(0, 0, 0), new THREE.Vector3(), 1 / 60);
-    expect((r.trees as any).trees[0].slot).toBe(0);
+    expect((r.trees as any).full.some((f: any) => f?.shown.includes((r.trees as any).trees[0]))).toBe(true);
   });
 
   it('provide all 7 species shapes with authentic proportions and valid limb bitmask indices', () => {
@@ -318,7 +319,7 @@ describe('trees', () => {
     gorseTrees.dispose();
   });
 
-  it('super-batch far silhouettes into 480 m cells, coarsen light to 240 m, and hide/restore far instances on fell & reset', () => {
+  it('batch silhouettes on the horizon into 480 m cells, and take a felled tree out of every way of drawing until reset', () => {
     const planted: Planted[] = [];
     const obstacles: Obstacle[] = [];
     // Spread trees across a 900 m x 900 m area (4 x 4 = 16 squares at 240 m, 2 x 2 = 4 farCells at 480 m)
@@ -345,21 +346,19 @@ describe('trees', () => {
       }
     }
 
-    // Fell a tree via hit() and verify both its light and 480 m farCell matrices hide to zero scale and restore on reset()
     const r = hit(7, 90, { species: 'pine', biome: 'portugal' });
     const tree = (r.trees as any).trees[0];
-    const light = tree.square.light[tree.shape];
     const far = tree.farCell.far[2]; // PINE uses farGroup 2
     const m = new THREE.Matrix4();
-    light.leaves.getMatrixAt(tree.index, m);
-    expect(m.elements[0]).toBe(0);
+    const known = () => (r.trees as any).around.slice(0, (r.trees as any).near).includes(tree.id);
+    expect(known()).toBe(false);
     far.getMatrixAt(tree.farIndex, m);
     expect(m.elements[0]).toBe(0);
 
     r.set.reset();
     r.trees.reset();
-    light.leaves.getMatrixAt(tree.index, m);
-    expect(Math.hypot(m.elements[0], m.elements[2])).toBeGreaterThan(0.1);
+    r.trees.look(0, 0);
+    expect(known()).toBe(true);
     far.getMatrixAt(tree.farIndex, m);
     expect(Math.hypot(m.elements[0], m.elements[2])).toBeGreaterThan(0.1);
 
@@ -367,72 +366,63 @@ describe('trees', () => {
     trees.dispose();
   });
 
-  it('skip castShadow on SHRUB and GORSE and tighten SHADE_SQ to 135 m', () => {
-    const set = new ObstacleSet([]);
-    // Near square around (10, 10) has tall pine, broadleaf shrub (explicit), and gorse; far square at (400, 10) is > 135 m away
+  it('send only what the camera and the lamps see', () => {
     const trees = new Trees([
-      { x: 10, z: 10, y: 0, height: 14, soil: true, species: 'pine' },
-      { x: 14, z: 10, y: 0, height: 1.8, soil: true, species: 'gorse' },
-      { x: 18, z: 10, y: 0, height: 2.0, soil: true, species: 'broadleaf' },
-      { x: 400, z: 10, y: 0, height: 14, soil: true, species: 'pine' },
-    ], set, () => 0, 5.2, 'portugal');
-
-    trees.look(10, 10);
-    const nearSq = (trees as any).squares.find((s: any) => s.x0 < 20);
-    const farSq = (trees as any).squares.find((s: any) => s.x0 > 300);
-
-    expect(nearSq.light[PINE].leaves.castShadow).toBe(true);
-    expect(nearSq.light[PINE].trunk.castShadow).toBe(true);
-    expect(nearSq.light[GORSE].leaves.castShadow).toBe(false);
-    expect(nearSq.light[GORSE].trunk.castShadow).toBe(false);
-    expect(nearSq.light[SHRUB].leaves.castShadow).toBe(false);
-    expect(nearSq.light[SHRUB].trunk.castShadow).toBe(false);
-    // Square 384 m away (> 135 m) must not cast shadows
-    expect(farSq.light[PINE].leaves.castShadow).toBe(false);
-    expect(farSq.light[PINE].trunk.castShadow).toBe(false);
-
-    // Move to 150 m from the near square (between old 175 m and new 135 m threshold): shadows off!
-    trees.look(175, 10);
-    expect(nearSq.light[PINE].leaves.castShadow).toBe(false);
-    expect(nearSq.light[PINE].trunk.castShadow).toBe(false);
-
+      { x: 0, z: -120, y: 0, height: 14, soil: true, species: 'pine' },
+      { x: 4, z: -110, y: 0, height: 1.8, soil: true, species: 'gorse' },
+      { x: 0, z: 120, y: 0, height: 14, soil: true, species: 'pine' },
+      // Too far for a crown, near enough for a trunk
+      { x: 0, z: -300, y: 0, height: 14, soil: true, species: 'pine' },
+      { x: 0, z: -900, y: 0, height: 14, soil: true, species: 'pine' },
+    ], new ObstacleSet([]), () => 0, 5.2, 'portugal');
+    trees.update(new THREE.Vector3(), new THREE.Vector3(), 1 / 60);
+    const eye = new THREE.PerspectiveCamera(60, 1.6, 0.1, 2000);
+    eye.position.y = 2;
+    eye.updateMatrixWorld();
+    const lamp = new THREE.DirectionalLight();
+    lamp.castShadow = true;
+    lamp.position.set(0, 100, 130);
+    lamp.target.position.set(0, 0, 130);
+    Object.assign(lamp.shadow.camera, { left: -30, right: 30, top: 30, bottom: -30 });
+    lamp.shadow.camera.updateProjectionMatrix();
+    lamp.updateMatrixWorld();
+    lamp.target.updateMatrixWorld();
+    lamp.shadow.needsUpdate = true;
+    trees.view(eye, [lamp]);
+    const { light, shadeCounts } = trees as any;
+    const heights = (mesh: THREE.InstancedMesh) => Array.from({ length: mesh.count }, (_, i) => mesh.instanceMatrix.array[i * 16 + 14]);
+    // Looking towards -z: the one behind is not drawn, but it does cast its shadow
+    expect(heights(light[PINE].leaves)).toEqual([-120]);
+    expect(heights(light[PINE].bark)).toEqual([-120, -300]);
+    expect(light[GORSE].bark.count).toBe(1);
+    expect(shadeCounts[0][PINE]).toBe(1);
+    expect((trees as any).shade[0][PINE].bark.instanceMatrix.array[14]).toBe(120);
+    expect((trees as any).shade[0][GORSE]).toBeUndefined();
+    // Turned round
+    eye.rotation.y = Math.PI;
+    eye.updateMatrixWorld();
+    lamp.shadow.needsUpdate = false;
+    trees.view(eye, [lamp]);
+    expect(heights(light[PINE].leaves)).toEqual([120]);
+    expect(light[GORSE].bark.count).toBe(0);
+    expect((trees as any).shade[0][PINE].bark.visible).toBe(false);
     trees.dispose();
   });
 
-  it('skip uploads on empty full pools, use tight updateRanges, select closest N in dense woods, and debounce look() to 4 m', () => {
+  it('draw the closest in full where they stand close together, and choose anew every 4 m', () => {
     const set = new ObstacleSet([]);
-    // Dense grove of 180 pines within 60 m of origin, plus 1 palm far away at (600, 0)
+    // Dense grove of 180 pines within 60 m of origin
     const planted: Planted[] = Array.from({ length: 180 }, (_, i) => {
       const a = i * 2.39996;
       const r = 4 + (i / 180) * 55;
       return { x: Math.cos(a) * r, z: Math.sin(a) * r, y: 0, height: 14, soil: true, species: 'pine' };
     });
-    planted.push({ x: 600, z: 0, y: 0, height: 11, soil: true, palm: true });
     const trees = new Trees(planted, set, () => 0, 5.2, 'portugal');
-
     trees.look(0, 0);
-    const pinePool = (trees as any).full[PINE];
-    const palmPool = (trees as any).full[PALM];
-
-    // Dense grove caps full instances at budget.most (120) sorted closest-first
-    expect(pinePool.shown.length).toBe(120);
-    for (let i = 1; i < pinePool.shown.length; i++) {
-      const prev = pinePool.shown[i - 1], cur = pinePool.shown[i];
-      expect(prev.x * prev.x + prev.z * prev.z).toBeLessThanOrEqual(cur.x * cur.x + cur.z * cur.z + 1e-9);
-    }
-    // Tight updateRanges on active pool
-    expect(pinePool.bark.instanceMatrix.updateRanges).toEqual([{ start: 0, count: 120 * 16 }]);
-    expect(pinePool.bark.instanceColor.updateRanges).toEqual([{ start: 0, count: 120 * 3 }]);
-    expect(pinePool.push.updateRanges).toEqual([{ start: 0, count: 120 * 3 }]);
-    expect(pinePool.kind.updateRanges).toEqual([{ start: 0, count: 120 }]);
-
-    // Empty palm pool (0 -> 0) must not mark buffers dirty
-    const palmMatVer = palmPool.bark.instanceMatrix.version;
-    const palmPushVer = palmPool.push.version;
+    const { shown } = (trees as any).full[PINE];
+    expect(shown.length).toBe(120);
+    for (let i = 1; i < shown.length; i++) expect(Math.hypot(shown[i - 1].x, shown[i - 1].z)).toBeLessThanOrEqual(Math.hypot(shown[i].x, shown[i].z) + 1e-9);
     trees.look(1, 0);
-    expect(palmPool.bark.count).toBe(0);
-    expect(palmPool.bark.instanceMatrix.version).toBe(palmMatVer);
-    expect(palmPool.push.version).toBe(palmPushVer);
 
     // 4 m movement threshold in update(): moving 3.5 m does NOT trigger look(), moving 4.5 m DOES
     const lookSpy = vi.spyOn(trees, 'look');

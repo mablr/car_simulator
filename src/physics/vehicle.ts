@@ -4,7 +4,7 @@ import { Bodywork, CONTACT_STIFFNESS, CORE_STIFFNESS, type CrushNode } from './b
 import type { AxleSpec, CarSpec } from './carSpec';
 import { Damage } from './damage';
 import { Drivetrain } from './drivetrain';
-import { createGroundSample, SURFACE_ASPHALT, surfaceCode, type Ground, type GroundKind, type GroundSample } from './ground';
+import { createGroundSample, levelOf, SURFACE_ASPHALT, surfaceCode, type Ground, type GroundKind, type GroundSample } from './ground';
 import { ObstacleSet, type Obstacle } from './obstacles';
 import { Parts } from './parts';
 import { Timber } from './timber';
@@ -120,11 +120,12 @@ export class Vehicle {
   readonly bodywork: Bodywork;
   readonly damage: Damage;
   readonly parts: Parts;
+  /** What the car has run into since somebody last emptied the list */
+  readonly blows: Blow[] = [];
   /**
    * The latest impact: speed when it began (m/s) and peak deceleration (g).
    * `frameG` is the peak since a listener last set it to 0; `point` is where, in the world.
    */
-  readonly blows: Blow[] = [];
   readonly crash = { speed: 0, peakG: 0, frameG: 0, point: new Vector3(), on: null as Obstacle | null };
   private pulse = 0;
   private eventPeak = 0;
@@ -132,6 +133,8 @@ export class Vehicle {
   private sinceContact = 1;
   private contacts = 0;
   private readonly nearby: Obstacle[] = [];
+  /** Those of them that are round and never give way */
+  private readonly poles: Obstacle[] = [];
   private sinceSearch = 0;
 
   private readonly wheelSpeeds = [0, 0, 0, 0];
@@ -159,6 +162,11 @@ export class Vehicle {
   private readonly _touching: Obstacle[] = [];
   private readonly _touchingCentres: Vector3[] = [];
   private _touchingLoads = new Float64Array(16);
+  /** Which of them come near the bodywork itself, and their boxes as `Obstacle.seenFrom` writes them */
+  private readonly _close: number[] = [];
+  private _boxes = new Float64Array(15 * 16);
+  private readonly _pose = new Float64Array(12);
+  private readonly _inside: Int32Array;
   private readonly _colNormal = new Vector3();
   private readonly _colNormalBody = new Vector3();
   private readonly _colPoint = new Vector3();
@@ -195,6 +203,7 @@ export class Vehicle {
     );
     this.tires = this.wheels.map((w) => w.tire);
     this.bodywork = new Bodywork(spec.cgHeight, spec.bodyProfile);
+    this._inside = new Int32Array(this.bodywork.nodes.length);
     this.damage = new Damage(
       this.bodywork,
       this.wheels.map((w) => new Vector3(w.side * w.axle.halfTrack, w.hubY, w.axle.z)), spec.cgHeight);
@@ -294,7 +303,7 @@ export class Vehicle {
     this.accumulator = 0;
     this._owed.set(0, 0, 0);
     this.sinceSearch = 0;
-    this.nearby.length = 0;
+    this.nearby.length = this.poles.length = 0;
     this.drivetrain.reset();
     this.abs.reset();
     this.tc.reset();
@@ -1012,7 +1021,7 @@ export class Vehicle {
    */
   private collideTimber(tree: Timber, dt: number) {
     const { bodywork, position, _la: la, _lb: lb, _ln: n, _colNormal: normal, _colPoint: point } = this;
-    const { nodes } = bodywork;
+    const { nodes, spots } = bodywork;
     const [ux, uy, uz, vx, vy, vz, wx, wy, wz] = [this._ux, this._uy, this._uz, this._vx, this._vy, this._vz, this._wx, this._wy, this._wz];
     const spineY = 0.5 * (bodywork.minY + bodywork.maxY) - 0.08;
     const back = bodywork.minZ + 0.85, front = bodywork.maxZ - 0.85;
@@ -1047,8 +1056,7 @@ export class Vehicle {
       this._touchingLoads[slot] = 0;
       let sunk = 0;
       for (let ni = 0; ni < nodes.length; ni++) {
-        const node = nodes[ni];
-        const px = node.rest.x + node.offset.x, py = node.rest.y + node.offset.y, pz = node.rest.z + node.offset.z;
+        const px = spots[ni * 3], py = spots[ni * 3 + 1], pz = spots[ni * 3 + 2];
         const qx = px - la.x, qy = py - la.y, qz = pz - la.z;
         const f = (qx * ex + qy * ey + qz * ez) / long2;
         const c = f < 0 ? 0 : f > 1 ? 1 : f;
@@ -1067,7 +1075,7 @@ export class Vehicle {
         this._tnAtZ = pz;
         this._tnDepth = depth < 0.4 ? depth : 0.4;
         this._tnFriction = 0.35;
-        this.touchNode(node, tree, slot);
+        this.touchNode(nodes[ni], tree, slot);
       }
       // Metal only gives so much: past that, car and trunk go on together
       if (!limb && sunk > 0.14) {
@@ -1116,8 +1124,9 @@ export class Vehicle {
       at.set(this._ux * dx + this._uy * dy + this._uz * dz, this._vx * dx + this._vy * dy + this._vz * dz, this._wx * dx + this._wy * dy + this._wz * dz);
       let depth = this.sunk(at, n, 0, low + 0.33, (b.minZ + b.maxZ) / 2, isQuattro ? 0.88 : 0.84, 0.33, (b.maxZ - b.minZ) / 2 - 0.1);
       if (!depth) depth = this.sunk(at, n, 0, (isQuattro ? 1.12 : 1) - spec.cgHeight, isQuattro ? -0.25 : -0.15, isQuattro ? 0.62 : 0.58, isQuattro ? 0.24 : 0.2, 0.85);
-      for (let i = 0; !depth && i < 4; i++) {
-        if (this.damage.wheels[i].lost) continue;
+      // Only the wheel of its own corner of the car can reach it
+      const i = (at.z > 0 ? 0 : 2) + (at.x > 0 ? 0 : 1);
+      if (!depth && !this.damage.wheels[i].lost) {
         const w = this.wheels[i];
         const hub = this.hubPosition(w, this._hub);
         if ((at.y - hub.y) ** 2 + (at.z - hub.z) ** 2 < w.tire.radius ** 2) depth = this.sunk(at, n, hub.x, hub.y, hub.z, w.axle.tire.width / 2 + 0.02, w.tire.radius, w.tire.radius);
@@ -1157,6 +1166,8 @@ export class Vehicle {
     if (this.sinceSearch-- <= 0) {
       this.sinceSearch = 20;
       this.obstacles.nearInto(this.position.x, this.position.z, 4, this.nearby);
+      this.poles.length = 0;
+      for (const o of this.nearby) if (!o.isBox && !o.movable && !o.yields) this.poles.push(o);
     }
 
     const { bodywork, position } = this;
@@ -1186,6 +1197,8 @@ export class Vehicle {
     const touching = this._touching;
     const touchingCentres = this._touchingCentres;
     let touchingCount = 0;
+    const close = this._close;
+    let closeCount = 0;
     const timber = this._timber;
     let timbers = 0;
 
@@ -1232,8 +1245,30 @@ export class Vehicle {
       }
       if (touchingCount >= this._touchingLoads.length) {
         this._touchingLoads = new Float64Array(touchingCount * 2);
+        this._boxes = new Float64Array(15 * touchingCount * 2);
       }
-      for (let i = 0; i < touchingCount; i++) this._touchingLoads[i] = 0;
+      const pose = this._pose;
+      pose[0] = ux; pose[1] = uy; pose[2] = uz;
+      pose[3] = vx; pose[4] = vy; pose[5] = vz;
+      pose[6] = wx; pose[7] = wy; pose[8] = wz;
+      pose[9] = px; pose[10] = py; pose[11] = pz;
+      for (let i = 0; i < touchingCount; i++) {
+        this._touchingLoads[i] = 0;
+        const b = this._boxes;
+        const at = i * 15;
+        touching[i].seenFrom(pose, b, at);
+        // Upright boxes round slanting things overlap long before the things do: compare along the axes of both
+        let apart = false;
+        let ox = 0, oy = 0, oz = 0, ex = lhx, ey = lhy, ez = lhz;
+        for (let r = at; r < at + 15; r += 5) {
+          const x = b[r], y = b[r + 1], z = b[r + 2], off = b[r + 3], half = b[r + 4];
+          if (Math.abs(x * lcx + y * lcy + z * lcz + off) > half + Math.abs(x) * lhx + Math.abs(y) * lhy + Math.abs(z) * lhz) apart = true;
+          ox -= x * off; oy -= y * off; oz -= z * off;
+          ex += Math.abs(x) * half; ey += Math.abs(y) * half; ez += Math.abs(z) * half;
+        }
+        if (apart || Math.abs(ox - lcx) > ex || Math.abs(oy - lcy) > ey || Math.abs(oz - lcz) > ez) continue;
+        close[closeCount++] = i;
+      }
     }
 
     this._colContacts = 0;
@@ -1249,8 +1284,8 @@ export class Vehicle {
     const normal = this._colNormal;
     const point = this._colPoint;
 
-    if (upright && touchingCount === 0) {
-      // Fast path: upright driving with no obstacle touching the car's AABB — check only the 4 underside nodes!
+    if (upright && closeCount === 0) {
+      // Fast path: upright driving with nothing close enough to touch — check only the 4 underside nodes!
       const underside = bodywork.undersideNodes;
       for (let ni = 0; ni < underside.length; ni++) {
         const node = underside[ni];
@@ -1260,6 +1295,7 @@ export class Vehicle {
         const wpx = px + ux * atX + vx * atY + wx * atZ;
         const wpy = py + uy * atX + vy * atY + wy * atZ;
         const wpz = pz + uz * atX + vz * atY + wz * atZ;
+        if (levelOf(this.ground, wpx, wpz, wpy, this._groundSample) <= wpy) continue;
         const g = this.ground.sample(wpx, wpz, this._groundSample);
         const depth = (g.height - wpy) * g.normal.y;
         if (depth > 0) {
@@ -1278,22 +1314,50 @@ export class Vehicle {
         }
       }
     } else {
-      const nodes = bodywork.nodes;
+      const { nodes, spots, moved } = bodywork;
+      const boxes = this._boxes;
+      // One bit for each close thing whose box a node is in, so the loop below only looks at a handful of pairs
+      const inside = this._inside.fill(0);
+      for (let k = 0; k < closeCount; k++) {
+        const r = close[k] * 15;
+        const ax = boxes[r], ay = boxes[r + 1], az = boxes[r + 2], ao = boxes[r + 3], ah = boxes[r + 4];
+        const bx = boxes[r + 5], by = boxes[r + 6], bz = boxes[r + 7], bo = boxes[r + 8], bh = boxes[r + 9];
+        const cx = boxes[r + 10], cy = boxes[r + 11], cz = boxes[r + 12], co = boxes[r + 13], ch = boxes[r + 14];
+        const bit = 1 << (k & 31); // past 32 things they share bits, and `probeCar` sorts it out
+        for (let ni = 0, n = 0; ni < inside.length; ni++, n += 3) {
+          const x = spots[n], y = spots[n + 1], z = spots[n + 2];
+          const a = ax * x + ay * y + az * z + ao;
+          if (a >= ah || -a >= ah) continue;
+          const b = bx * x + by * y + bz * z + bo;
+          if (b >= bh || -b >= bh) continue;
+          const c = cx * x + cy * y + cz * z + co;
+          if (c < ch && -c < ch) inside[ni] |= bit;
+        }
+      }
+      // The underside has to look at the ground in any case
+      for (const n of bodywork.undersideNodes) inside[n.index] |= 1;
+      // A dent drags other nodes along, perhaps into what was out of reach a moment ago
+      moved.fill(0);
       for (let ni = 0; ni < nodes.length; ni++) {
+        const mask = inside[ni];
+        const all = moved[ni] !== 0;
+        if (mask === 0 && upright && !all) continue;
         const node = nodes[ni];
         const checkGround = !upright || node.underside;
-        const atX = node.rest.x + node.offset.x;
-        const atY = node.rest.y + node.offset.y;
-        const atZ = node.rest.z + node.offset.z;
+        const atX = spots[ni * 3];
+        const atY = spots[ni * 3 + 1];
+        const atZ = spots[ni * 3 + 2];
         const wpx = px + ux * atX + vx * atY + wx * atZ;
         const wpy = py + uy * atX + vy * atY + wy * atZ;
         const wpz = pz + uz * atX + vz * atY + wz * atZ;
         point.x = wpx;
         point.y = wpy;
         point.z = wpz;
-        for (let i = 0; i < touchingCount; i++) {
+        const count = all ? touchingCount : closeCount;
+        for (let k = 0; k < count; k++) {
+          if (!all && (mask & (1 << (k & 31))) === 0) continue;
+          const i = all ? k : close[k];
           const o = touching[i];
-          if (o.broken) continue;
           const depth = o.probeCar(point, touchingCentres[i], normal);
           if (depth > 0) {
             this._tnAtX = atX;
@@ -1305,6 +1369,7 @@ export class Vehicle {
           }
         }
         if (checkGround) {
+          if (levelOf(this.ground, wpx, wpz, wpy, this._groundSample) <= wpy) continue;
           const g = this.ground.sample(wpx, wpz, this._groundSample);
           const depth = (g.height - wpy) * g.normal.y;
           if (depth > 0) {
@@ -1326,9 +1391,9 @@ export class Vehicle {
     for (let i = 0; i < touchingCount; i++) if (touching[i].movable && touching[i].mass < 300 && !touching[i].broken) this.shoveLoose(touching[i], dt);
 
     // Last resort for extreme speeds: a fixed pole never crosses the middle of the car.
-    for (let i = 0; i < nearbyLen; i++) {
-      const o = nearby[i];
-      if (o.isBox || o.movable || o.yields || o.broken) continue;
+    for (let i = 0; i < this.poles.length; i++) {
+      const o = this.poles[i];
+      if (o.broken) continue;
       const odx = o.position.x - px;
       const ody = o.position.y - py;
       const odz = o.position.z - pz;

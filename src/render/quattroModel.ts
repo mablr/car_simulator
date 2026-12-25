@@ -4,6 +4,7 @@ import type { TireSpec } from '../physics/carSpec';
 import type { Vehicle } from '../physics/vehicle';
 import { smoothstep } from '../physics/util';
 import type { Shell } from './interior';
+import { clearCabin, cutOpenings } from './openings';
 import { mirrorStreet } from './reflections';
 import { enhanceCarPaint } from './shaders';
 import { curve, loft, type Point, Projector, range, type View } from './surface';
@@ -499,7 +500,7 @@ export interface QuattroWheelMaterials {
 }
 
 export interface QuattroBuildResult {
-  makeInteriorShell: () => Shell;
+  interiorShell: Shell;
   wheelMaterials: QuattroWheelMaterials;
   buildWheel: (
     spin: THREE.Group,
@@ -748,26 +749,19 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
   };
 
   const rawGlasshouse = loft(range(-1.52, 0.86, 108), cabin, wrap);
-  const glasshouse = projectAtlasUVs(rawGlasshouse);
-
-  add(skin, paint).userData = { panel: 'skin', cabin: false };
-  add(glasshouse, paint).userData = { panel: 'skin', cabin: true };
-
-  // Build interior shell on demand with finer subdivisions for close cockpit view
-  const makeInteriorShell = (): Shell => {
+  add(clearCabin(skin, rawGlasshouse), paint).userData = { panel: 'skin', cabin: false };
+  // The cabin's skin in finer steps, for close looks and clean edges round the windows
+  const fine = (steps: number) => {
     const lining = (z: number) =>
       cabin(z).flatMap(([x, y], i, all): Point[] => {
         const [a, b] = all[i + 1] ?? [x, y];
         return i === all.length - 1 ? [[x, y]] : [0, 1 / 3, 2 / 3].map((t): Point => [x + (a - x) * t, y + (b - y) * t]);
       });
-    return {
-      glasshouse: loft(range(-1.52, 0.86, 180), lining, wrap),
-      paint,
-      screen: QUATTRO_SCREEN,
-      rear: QUATTRO_REAR,
-      side: QUATTRO_SIDE,
-    };
+    return loft(range(-1.52, 0.86, steps), lining, wrap);
   };
+  const openings = { screen: QUATTRO_SCREEN, rear: QUATTRO_REAR, side: QUATTRO_SIDE };
+  add(cutOpenings(projectAtlasUVs(fine(108)), openings), paint).userData = { panel: 'skin', cabin: true };
+  const interiorShell: Shell = { glasshouse: fine(180), paint, ...openings };
 
   // =========================================================================
   // 3. WINDOWS, BLACK RUBBER SEALS, B-PILLARS & WHITE RALLY ROOF SCOOP
@@ -1195,8 +1189,10 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
   // 10. UNDERBODY, GRAVEL SUMP GUARD & CRASH-EXPOSED GROUP B MECHANICALS
   // =========================================================================
   for (const a of arches) add(new THREE.BoxGeometry(1.06, 0.44, 0.78, 6, 1, 6), black, 0, 0.48, a.z).userData.cabin = true;
-  add(new THREE.BoxGeometry(1.12, 0.36, 3.55, 6, 1, 20), black, 0, 0.42, 0.02).userData.cabin = true;
-  add(new THREE.BoxGeometry(1.52, 0.34, 1.40, 6, 1, 10), black, 0, 0.41, -0.02).userData.cabin = true;
+  // Below the cabin only a flat floor: the windows let you look in
+  for (const [from, to] of [[-1.755, -1.15], [0.73, 1.795]]) add(new THREE.BoxGeometry(1.12, 0.36, to - from, 6, 1, 6), black, 0, 0.42, (from + to) / 2).userData.cabin = true;
+  add(new THREE.BoxGeometry(1.12, 0.02, 1.9, 6, 1, 10), black, 0, 0.248, -0.2).userData.cabin = true;
+  add(new THREE.BoxGeometry(1.52, 0.02, 1.4, 6, 1, 10), black, 0, 0.246, -0.02).userData.cabin = true;
   // Brushed aluminum gravel skid plate / sump guard visible underneath on Salto de Fafe jumps!
   const sumpGuard = add(new THREE.BoxGeometry(0.92, 0.025, 1.08), metal, 0, 0.245, 1.38);
   sumpGuard.rotation.x = -0.06;
@@ -1302,5 +1298,5 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
     return rubber;
   };
 
-  return { makeInteriorShell, wheelMaterials, buildWheel };
+  return { interiorShell, wheelMaterials, buildWheel };
 }

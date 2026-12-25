@@ -14,9 +14,6 @@ export interface Deck {
 }
 
 type Spot = [x: number, z: number];
-/** How far a deck reaches onto firm ground at either end, m */
-export const BEARING = 2.5;
-
 /**
  * Pull a string tight over the ground from bank to bank: that is where the road runs. `s` are the
  * distances along the road, `ground` the heights there. Nothing if there is no real gap to cross.

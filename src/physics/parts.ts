@@ -2,6 +2,7 @@ import { Quaternion, Vector3 } from 'three';
 import type { Ground } from './ground';
 import { Obstacle, type ObstacleSet } from './obstacles';
 import { clamp } from './util';
+import type { Patch } from './bodywork';
 import type { Vehicle } from './vehicle';
 
 export interface PartSpec {
@@ -68,7 +69,6 @@ const WHEEL_G = 500;
 const _lwAxle = new Vector3();
 const _lwDown = new Vector3();
 const _lwAhead = new Vector3();
-const _strainAt = new Vector3();
 const _strainOffset = new Vector3();
 const _keepP = new Vector3();
 const _keepOut = new Vector3();
@@ -144,10 +144,16 @@ export class Parts {
   private tick = 0;
   private sinceSearch = 0;
   private panelLooseMask = 0;
+  /** The bodywork around each wheel and each panel, which holds them */
+  private readonly arches: Patch[];
+  private readonly mounts: Patch[];
 
   constructor(private readonly car: Vehicle, profile: BodyProfile = 'a110') {
     this.profile = profile;
     this.panels = panelsFor(profile);
+    const { bodywork, spec, wheels } = car;
+    this.arches = wheels.map((w) => bodywork.patch(new Vector3(w.side * w.axle.halfTrack, w.hubY, w.axle.z), 0.5));
+    this.mounts = this.panels.map((p) => bodywork.patch(new Vector3(p.at.x, p.at.y - spec.cgHeight, p.at.z), 0.55));
   }
 
   isLoose(kind: LoosePart['kind'], index: number) {
@@ -186,8 +192,7 @@ export class Parts {
       const harm = damage.wheels[i];
       if (harm.lost) continue;
       const wheel = wheels[i];
-      _strainAt.set(wheel.side * wheel.axle.halfTrack, wheel.hubY, wheel.axle.z);
-      bodywork.offsetNear(_strainAt, 0.5, _strainOffset);
+      bodywork.offsetOf(this.arches[i], _strainOffset);
       if (_strainOffset.length() / WHEEL_CRUSH + pulse / WHEEL_G < 1) continue;
       const { radius, width } = wheel.axle.tire;
       const turn = new Quaternion().setFromAxisAngle(_axisY, wheel.steerAngle);
@@ -200,8 +205,7 @@ export class Parts {
     for (let index = 0; index < panels.length; index++) {
       if ((this.panelLooseMask & (1 << index)) !== 0) continue;
       const p = panels[index];
-      _strainAt.set(p.at.x, p.at.y - spec.cgHeight, p.at.z);
-      bodywork.offsetNear(_strainAt, 0.55, _strainOffset);
+      bodywork.offsetOf(this.mounts[index], _strainOffset);
       if (_strainOffset.length() / p.crush + pulse / p.g < 1) continue;
       const body = new Obstacle({ kind: 'box', half: p.half }, new Vector3(), { mass: p.mass });
       // Tumbling, it shows the wind about half of its largest face
@@ -211,7 +215,7 @@ export class Parts {
       const minH = hx < hy ? (hx < hz ? hx : hz) : (hy < hz ? hy : hz);
       const area = minH === hx ? hy * hz : minH === hy ? hx * hz : hx * hy;
       body.airDrag = (0.5 * 1.2 * 2 * area) / p.mass;
-      const centre = new Vector3(_strainAt.x + _strainOffset.x, _strainAt.y + _strainOffset.y, _strainAt.z + _strainOffset.z);
+      const centre = new Vector3(p.at.x + _strainOffset.x, p.at.y - spec.cgHeight + _strainOffset.y, p.at.z + _strainOffset.z);
       this.panelLooseMask |= 1 << index;
       this.release({ kind: 'panel', index, centre, body, others: [] }, pulse, _idQuat, 0);
     }

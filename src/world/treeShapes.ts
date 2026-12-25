@@ -77,7 +77,7 @@ class Sheet {
 interface Limb { path: THREE.Vector3[]; r0: number; r1: number; phase: number; flex: [number, number]; level: number; part: number }
 
 /** A tapering tube along a path. The bark runs along it, in metres. */
-function tube(sheet: Sheet, { path, r0, r1, phase, flex, part }: Limb, sides: number, flare = 0, shade?: (t: number, a: number, run: number) => number) {
+function tube(sheet: Sheet, { path, r0, r1, phase, flex, part }: Limb, sides: number, flare = 0, shade?: (t: number, a: number, run: number) => number, pointed = false) {
   const dir = new THREE.Vector3(), side = new THREE.Vector3(), up = new THREE.Vector3(), n = new THREE.Vector3(), p = new THREE.Vector3();
   const round = Math.max(1, Math.round(r0 * 7)); // whole repeats, so the bark closes
   let run = 0, before = -1;
@@ -90,6 +90,12 @@ function tube(sheet: Sheet, { path, r0, r1, phase, flex, part }: Limb, sides: nu
     if (i) run += at.distanceTo(path[i - 1]);
     const t = i / (path.length - 1);
     const first = sheet.position.length / 3;
+    if (pointed && t === 1) {
+      // Its tip is lost among the leaves: one corner will do
+      sheet.add(at, dir, round / 2, run, [phase, flex[1], shade ? shade(1, 0, run) : 1 - 0.35 * Math.min(1, flex[0] * 3), part]);
+      for (let k = 0; k < sides; k++) sheet.index.push(before + k, before + k + 1, first);
+      return;
+    }
     for (let k = 0; k <= sides; k++) {
       const a = (k / sides) * Math.PI * 2;
       // Buttresses where the trunk meets the ground
@@ -104,19 +110,21 @@ function tube(sheet: Sheet, { path, r0, r1, phase, flex, part }: Limb, sides: nu
 }
 
 /** A leafy card: `out` points from its stalk to its tip, `face` is where it looks */
-function card(sheet: Sheet, at: THREE.Vector3, out: THREE.Vector3, face: THREE.Vector3, size: number, rows: number[], light: (p: THREE.Vector3) => THREE.Vector3, sway: number[], flip: boolean, col = 0, aspect = 1, droop = 0.16) {
+function card(sheet: Sheet, at: THREE.Vector3, out: THREE.Vector3, face: THREE.Vector3, size: number, rows: number[], light: (p: THREE.Vector3) => THREE.Vector3, sway: number[], flip: boolean, flat = false, col = 0, aspect = 1, droop = 0.16) {
   const across = new THREE.Vector3().crossVectors(out, face);
   if (across.lengthSq() < 1e-6) across.set(-out.z, 0, out.x);
   if (across.lengthSq() < 1e-6) across.set(1, 0, 0);
   across.normalize();
   const p = new THREE.Vector3();
   const o = sheet.position.length / 3;
-  // A twig folds along its middle and hangs at the tip; a clump stays a plain card
-  const folded = rows === TWIG;
+  // A twig folds along its middle and hangs at the tip; a clump, or a twig further off, stays a plain card
+  const hangs = rows === TWIG;
+  const folded = hangs && !flat;
   const halfW = (size * aspect) / 2;
   for (const [u, v] of folded ? [[-1, 0], [0, 0], [1, 0], [-1, 1], [0, 1], [1, 1]] : [[-1, 0], [1, 0], [1, 1], [-1, 1]]) {
     p.copy(at).addScaledVector(across, u * halfW).addScaledVector(out, v * size);
-    if (folded) p.addScaledVector(face, (0.2 * (1 - Math.abs(u)) - 0.12) * size).setY(p.y - v * size * droop);
+    if (folded) p.addScaledVector(face, (0.2 * (1 - Math.abs(u)) - 0.12) * size);
+    if (hangs) p.y -= v * size * droop;
     const x = (flip ? -u : u) * 0.5 + 0.5;
     sheet.add(p, light(p), col * COLUMN + 0.002 + x * (COLUMN - 0.004), rows[0] + 0.002 + v * (rows[1] - rows[0] - 0.004), [sway[0], sway[1] * (0.7 + 0.5 * v), sway[2], sway[3]]);
   }
@@ -164,7 +172,7 @@ function grow(plan: Plan): TreeShape {
   const bark = new Sheet(), barkLight = new Sheet();
   for (const limb of wood) {
     tube(bark, limb, limb.level === 0 ? 10 : limb.level === 1 ? 6 : 3, limb.level === 0 && !shrub ? 0.5 : 0);
-    if (limb.level < 2) tube(barkLight, { ...limb, path: limb.path.filter((_, i, all) => limb.level ? i % 3 === 0 : i % 2 === 0 || i === all.length - 1) }, limb.level ? 3 : 6, limb.level || shrub ? 0 : 0.5);
+    if (limb.level < 2) tube(barkLight, { ...limb, path: limb.path.filter((_, i, all) => limb.level ? i % 3 === 0 : i % 2 === 0 || i === all.length - 1) }, limb.level ? 3 : 6, limb.level || shrub ? 0 : 0.5, undefined, limb.level > 0);
   }
 
   const foliage = (sheet: Sheet, count: number, size: number, rows: number[], from: number, to: number, dim: number) => {
@@ -202,7 +210,7 @@ function grow(plan: Plan): TreeShape {
         out.addScaledVector(face, -out.dot(face)).normalize();
         at.addScaledVector(out, -one * 0.5);
       }
-      card(sheet, at, out, face, one, rows, light, [lobe.phase, 0.6 + 0.5 * f, open, i % lobes.length], random() < 0.5);
+      card(sheet, at, out, face, one, rows, light, [lobe.phase, 0.6 + 0.5 * f, open, i % lobes.length], random() < 0.5, sheet !== leaves);
     }
   };
   const leaves = new Sheet(), leavesLight = new Sheet(), leavesFar = new Sheet();
@@ -344,7 +352,7 @@ function pine(): TreeShape {
     const shade = limb.level === 0 ? trunkShade : limbShade;
     tube(bark, limb, limb.level === 0 ? 10 : limb.level === 1 ? 6 : 3, limb.level === 0 ? 0.52 : 0, shade);
     if (limb.level < 2) {
-      tube(barkLight, { ...limb, path: limb.path.filter((_, i, all) => (limb.level ? i % 3 === 0 : i % 2 === 0 || i === all.length - 1)) }, limb.level ? 3 : 6, limb.level ? 0 : 0.48, shade);
+      tube(barkLight, { ...limb, path: limb.path.filter((_, i, all) => (limb.level ? i % 3 === 0 : i % 2 === 0 || i === all.length - 1)) }, limb.level ? 3 : 6, limb.level ? 0 : 0.48, shade, limb.level > 0);
     }
   }
 
@@ -387,7 +395,7 @@ function pine(): TreeShape {
         out.normalize();
         at.addScaledVector(out, -one * 0.5);
       }
-      card(sheet, at, out, face, one, rows, light, [lobe.phase, 0.45 + 0.45 * f, open, i % lobes.length], random() < 0.5, col, rows === TWIG ? 0.88 : 1.05, -0.06);
+      card(sheet, at, out, face, one, rows, light, [lobe.phase, 0.45 + 0.45 * f, open, i % lobes.length], random() < 0.5, sheet !== leaves, col, rows === TWIG ? 0.88 : 1.05, -0.06);
     }
   };
 
@@ -474,7 +482,7 @@ function eucalyptus(): TreeShape {
     const shade = limb.level === 0 ? eucTrunkShade : eucLimbShade;
     tube(bark, limb, limb.level === 0 ? 9 : limb.level === 1 ? 5 : 3, limb.level === 0 ? 0.34 : 0, shade);
     if (limb.level < 2) {
-      tube(barkLight, { ...limb, path: limb.path.filter((_, i, all) => (limb.level ? i % 3 === 0 : i % 2 === 0 || i === all.length - 1)) }, limb.level ? 3 : 5, limb.level ? 0 : 0.3, shade);
+      tube(barkLight, { ...limb, path: limb.path.filter((_, i, all) => (limb.level ? i % 3 === 0 : i % 2 === 0 || i === all.length - 1)) }, limb.level ? 3 : 5, limb.level ? 0 : 0.3, shade, limb.level > 0);
     }
   }
 
@@ -512,7 +520,7 @@ function eucalyptus(): TreeShape {
         out.normalize();
         at.addScaledVector(out, -one * 0.5);
       }
-      card(sheet, at, out, face, one, rows, light, [lobe.phase, 0.75 + 0.6 * f, open, i % lobes.length], random() < 0.5, col, rows === TWIG ? 0.62 : 0.78, 0.24);
+      card(sheet, at, out, face, one, rows, light, [lobe.phase, 0.75 + 0.6 * f, open, i % lobes.length], random() < 0.5, sheet !== leaves, col, rows === TWIG ? 0.62 : 0.78, 0.24);
     }
   };
 
@@ -582,7 +590,7 @@ function gorse(): TreeShape {
   const woodyShade = (t: number) => 0.6 + 0.24 * t;
   for (const limb of wood) {
     tube(bark, limb, limb.level === 0 ? 6 : limb.level === 1 ? 4 : 3, 0, woodyShade);
-    if (limb.level < 2) tube(barkLight, { ...limb, path: limb.path.filter((_, i, all) => i === 0 || i === all.length - 1) }, limb.level ? 3 : 4, 0, woodyShade);
+    if (limb.level < 2) tube(barkLight, { ...limb, path: limb.path.filter((_, i, all) => i === 0 || i === all.length - 1) }, limb.level ? 3 : 4, 0, woodyShade, limb.level > 0);
   }
 
   const foliage = (sheet: Sheet, count: number, size: number, rows: number[], from: number, to: number, dim: number) => {
@@ -622,7 +630,7 @@ function gorse(): TreeShape {
       }
       // Mix spiky needle-like gorse shoots (col 1) and fine heath twigs (col 0)
       const col = rows === TWIG && (i % 3 !== 0) ? 1 : 0;
-      card(sheet, at, out, face, one, rows, light, [lobe.phase, 0.38 + 0.35 * f, open, i % lobes.length], random() < 0.5, col, rows === TWIG ? 0.84 : 1.05, 0.08);
+      card(sheet, at, out, face, one, rows, light, [lobe.phase, 0.38 + 0.35 * f, open, i % lobes.length], random() < 0.5, sheet !== leaves, col, rows === TWIG ? 0.84 : 1.05, 0.08);
     }
   };
 

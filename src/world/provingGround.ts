@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Ground, GroundSample } from '../physics/ground';
-import { loosened, Obstacle, ObstacleSet } from '../physics/obstacles';
+import { loosened, type Matter, Obstacle, ObstacleSet } from '../physics/obstacles';
 import { clamp, smoothstep } from '../physics/util';
 import { photo } from '../render/photo';
 import { drawn, lettering } from '../render/texture';
@@ -10,6 +10,7 @@ import { Rail } from '../physics/rail';
 import { railing } from './railing';
 import { Wall } from '../physics/wall';
 import { Breakage } from './breakage';
+import { PowerLines } from './powerLines';
 import { type Planted, Trees } from './trees';
 import { treeStrength, trunkRadius } from './treeShapes';
 import { CHART, type Chart, type Loose, noiseTexture, tumble, type World, worldUv } from './kit';
@@ -61,6 +62,7 @@ function groundHeight(x: number, z: number) {
 }
 
 export const provingGround: Ground & { sample(x: number, z: number, out?: GroundSample): GroundSample } = {
+  level: (x, z) => groundHeight(x, z),
   sample(x, z, out): GroundSample {
     const e = 0.05;
     const h = groundHeight(x, z);
@@ -135,6 +137,7 @@ export class ProvingGround implements World {
   readonly start = { x: 0, z: 0, heading: 0 };
   readonly shadowReach = 14;
   readonly trees: Trees;
+  readonly lines: PowerLines[] = [];
   readonly chart: Chart = {
     bounds: [-140, -260, 320, 1440],
     background: CHART.green,
@@ -285,7 +288,7 @@ export class ProvingGround implements World {
     group.position.set(x, 0, z);
     this.group.add(group);
     // Thin sheet-metal post: wider than it looks so it cannot slip between crush nodes.
-    const obstacle = new Obstacle({ kind: 'cylinder', radius: 0.12, half: 1 }, new THREE.Vector3(x, 1, z), { breakForce: 9000 });
+    const obstacle = new Obstacle({ kind: 'cylinder', radius: 0.12, half: 1 }, new THREE.Vector3(x, 1, z), { breakForce: 9000, matter: 'metal' });
     this.obstacles.items.push(obstacle);
     this.signs.push({ obstacle, group, half: new THREE.Vector3(w / 2, (1.6 + h / 2) / 2, 0.06), body: null });
   }
@@ -319,23 +322,24 @@ export class ProvingGround implements World {
     block(31, 75, 1.6, 1.5, 1.2); // narrow block for offset hits
     block(50, 70, 0.6, 1.0, 26, 0.35); // angled barrier for glancing blows
     const steel = new THREE.MeshStandardMaterial({ color: 0xc8ccd0, metalness: 0.6, roughness: 0.4 });
-    solid(new Obstacle({ kind: 'cylinder', radius: 0.18, half: 3 }, new THREE.Vector3(39, 3, 75)), new THREE.CylinderGeometry(0.18, 0.18, 6, 24), steel);
+    solid(new Obstacle({ kind: 'cylinder', radius: 0.18, half: 3 }, new THREE.Vector3(39, 3, 75), { matter: 'metal' }), new THREE.CylinderGeometry(0.18, 0.18, 6, 24), steel);
 
     this.columns();
     this.fence();
+    this.poles();
 
-    const light = (x: number, z: number, w: number, h: number, d: number, mass: number, geo: THREE.BufferGeometry, mat: THREE.Material) =>
-      solid(new Obstacle({ kind: 'box', half: new THREE.Vector3(w / 2, h / 2, d / 2) }, new THREE.Vector3(x, h / 2, z), { mass }), geo, mat);
+    const light = (x: number, z: number, w: number, h: number, d: number, mass: number, geo: THREE.BufferGeometry, mat: THREE.Material, matter: Matter) =>
+      solid(new Obstacle({ kind: 'box', half: new THREE.Vector3(w / 2, h / 2, d / 2) }, new THREE.Vector3(x, h / 2, z), { mass, matter }), geo, mat);
     const barrel = new THREE.MeshStandardMaterial({ color: 0x2f6f9f, roughness: 0.5, metalness: 0.3 });
     const wood = new THREE.MeshStandardMaterial({ color: 0xb08850, roughness: 0.9 });
     const plastic = new THREE.MeshStandardMaterial({ color: 0xd8402a, roughness: 0.55 });
     const white = new THREE.MeshStandardMaterial({ color: 0xe6e6e2, roughness: 0.55 });
     for (let i = 0; i < 6; i++) {
-      light(-26 + (i % 3) * 0.85, 55 + Math.floor(i / 3) * 1.1, 0.58, 0.88, 0.58, 28, new THREE.CylinderGeometry(0.29, 0.29, 0.88, 24), barrel);
-      light(-34 + (i % 3) * 1.15, 55 + Math.floor(i / 3) * 1.3, 0.9, 0.9, 0.9, 70, new THREE.BoxGeometry(0.9, 0.9, 0.9), wood);
+      light(-26 + (i % 3) * 0.85, 55 + Math.floor(i / 3) * 1.1, 0.58, 0.88, 0.58, 28, new THREE.CylinderGeometry(0.29, 0.29, 0.88, 24), barrel, 'metal');
+      light(-34 + (i % 3) * 1.15, 55 + Math.floor(i / 3) * 1.3, 0.9, 0.9, 0.9, 70, new THREE.BoxGeometry(0.9, 0.9, 0.9), wood, 'wood');
     }
     for (let i = 0; i < 4; i++) {
-      light(-45 + i * 1.65, 56, 1.55, 0.85, 0.5, 260, new THREE.BoxGeometry(1.55, 0.85, 0.5), i % 2 ? white : plastic);
+      light(-45 + i * 1.65, 56, 1.55, 0.85, 0.5, 260, new THREE.BoxGeometry(1.55, 0.85, 0.5), i % 2 ? white : plastic, 'soft');
     }
     this.sign('CRASH TEST', 13, 50, 3.4, 0.8, '#9c2b20', post);
     this.sign('MOVABLE', -21, 40, 2.8, 0.8, '#9c2b20', post);
@@ -365,6 +369,21 @@ export class ProvingGround implements World {
     }
   }
 
+  /** A wooden power line to run into */
+  private poles() {
+    const lines = new PowerLines([[125, 160, 195, 230].map((z) => ({ x: 44, y: 0, z, yaw: 0 }))], {
+      geometry: new THREE.CylinderGeometry(0.09, 0.14, 8.5, 12).translate(0, 3.95, 0),
+      material: photo(new THREE.MeshStandardMaterial({ map: noiseTexture([128, 112, 92], 26, 1.5, 1), roughness: 0.95 }), 'planks', { replace: true }),
+      radius: 0.14, height: 8.2, grain: 1 / 8.5,
+      arms: [[0.28, 7.8, 0], [0, 7.95, 0], [-0.28, 7.8, 0]],
+      sag: (span) => (span * span) / 1300,
+      cable: { color: 0x14161a, opacity: 0.55 },
+      seen: 700,
+    }, this.obstacles, groundHeight, (o) => this.obstacles.items.push(o));
+    this.lines.push(lines);
+    this.group.add(lines.group);
+  }
+
   /** Iron railings to run into */
   private fence() {
     const iron = new THREE.MeshStandardMaterial({ color: 0x20302a, roughness: 0.5, metalness: 0.4 });
@@ -389,7 +408,7 @@ export class ProvingGround implements World {
       const z = -480 + Math.random() * 2200;
       if (offRoad(x, z) < 35) continue;
       const height = 5 + Math.random() ** 1.6 * 13;
-      const obstacle = new Obstacle({ kind: 'cylinder', radius: trunkRadius(height), half: 2 }, new THREE.Vector3(x, 2, z), { breakForce: treeStrength(height) });
+      const obstacle = new Obstacle({ kind: 'cylinder', radius: trunkRadius(height), half: 2 }, new THREE.Vector3(x, 2, z), { breakForce: treeStrength(height), matter: 'wood' });
       this.obstacles.items.push(obstacle);
       planted.push({ x, z, y: 0, height, obstacle, soil: true });
     }
@@ -399,13 +418,7 @@ export class ProvingGround implements World {
   }
 
   get stirring() {
-    return this.trees.stirring || this.breakage.moving;
-  }
-
-  thud() {
-    const hard = this.trees.thud;
-    this.trees.thud = 0;
-    return hard;
+    return this.trees.stirring || this.breakage.moving || this.lines[0].stirring;
   }
 
   lost(at: THREE.Vector3) {
@@ -416,6 +429,7 @@ export class ProvingGround implements World {
     this.obstacles.reset();
     this.trees.reset();
     this.breakage.reset();
+    this.lines[0].reset();
     for (const s of this.signs) {
       s.body = null;
       s.group.position.set(s.obstacle.position.x, 0, s.obstacle.position.z);
@@ -435,6 +449,7 @@ export class ProvingGround implements World {
   update(carPos: THREE.Vector3, carRot: THREE.Quaternion, carVel: THREE.Vector3, dt: number) {
     this.trees.update(carPos, carVel, dt);
     this.breakage.update(dt);
+    this.lines[0].update(carPos, carRot, carVel, dt);
     for (let i = 0; i < this.movable.length; i++) {
       const { obstacle, mesh } = this.movable[i];
       if (!obstacle.awake && dt > 0) continue;
@@ -469,6 +484,7 @@ export class ProvingGround implements World {
         if (dx * dx + dz * dz < 16) {
           local.copy(c.position).sub(carPos).applyQuaternion(inverse);
           if (Math.abs(local.x) < 1 && Math.abs(local.z) < 2.3 && Math.abs(local.y) < 0.8) {
+            if (carSpeed > 2 && Math.abs(c.velocity.x) + Math.abs(c.velocity.z) < 1) this.breakage.events.push({ kind: 'thump', at: c.position.clone(), v: carVel.clone(), size: Math.min(0.4, 0.1 + carSpeed / 60) });
             c.hit = true;
             side.set(Math.sign(local.x) * 2, 0, 0).applyQuaternion(carRot);
             c.velocity.copy(carVel).multiplyScalar(1.1).add(side);
@@ -495,6 +511,7 @@ export class ProvingGround implements World {
   dispose() {
     this.trees.dispose();
     this.breakage.dispose();
+    this.lines[0].dispose();
     const geos = new Set<THREE.BufferGeometry>();
     const mats = new Set<THREE.Material>();
     const texs = new Set<THREE.Texture>();

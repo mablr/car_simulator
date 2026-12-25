@@ -16,10 +16,13 @@ const portugalGround = new CityGround(portugalMap);
 function inspectGroup(group: THREE.Group): { drawCalls: number; triangles: number } {
   let drawCalls = 0;
   let triangles = 0;
+  const layers = new Set<string>();
   group.traverse((obj) => {
     const m = obj as THREE.Mesh & THREE.InstancedMesh & THREE.LineSegments;
-    if (!m.isMesh && !m.isLineSegments) return;
-    drawCalls++;
+    if ((!m.isMesh && !m.isLineSegments) || m.count === 0) return;
+    // Layers count, not the squares they are cut into so that those out of sight are never drawn
+    if (!layers.has(m.name) || !m.name) drawCalls++;
+    layers.add(m.name);
     if (m.isMesh) {
       const geo = m.geometry;
       const verts = geo.index ? geo.index.count : geo.attributes.position.count;
@@ -28,6 +31,16 @@ function inspectGroup(group: THREE.Group): { drawCalls: number; triangles: numbe
   });
   return { drawCalls, triangles };
 }
+
+/** All squares a layer is cut into */
+function layer(group: THREE.Group, name: string): THREE.InstancedMesh[] {
+  const found: THREE.InstancedMesh[] = [];
+  group.traverse((o) => { if (o.name === name) found.push(o as THREE.InstancedMesh); });
+  return found;
+}
+
+const countOf = (meshes: THREE.InstancedMesh[]) => meshes.reduce((n, m) => n + m.count, 0);
+const EMPTY: FafeSceneryData = { turbines: [], boulders: [], gantries: [], signs: [], tapeRuns: [], barriers: [], structures: [], poleLines: [], scrub: [] };
 
 describe('RallyScenery (Rally de Portugal — Fafe)', () => {
   it('identifies Portugal / Fafe map names cleanly', () => {
@@ -60,6 +73,7 @@ describe('RallyScenery (Rally de Portugal — Fafe)', () => {
       groundAt: (x, z) => portugalGround.hump(x, z),
       kindAt: (x, z) => portugalGround.kindAt(x, z),
       addObstacle: (o) => obstacles.push(o),
+      obstacles: new ObstacleSet(obstacles),
     };
 
     const scenery = new RallyScenery(host, FAFE_SCENERY_DATA);
@@ -94,17 +108,17 @@ describe('RallyScenery (Rally de Portugal — Fafe)', () => {
 
     // All 5 curated stage gantries and all 30 turbines survive grounding & clearance checks
     const banners = scenery.group.getObjectByName('fafe-gantry-banners') as THREE.Mesh;
-    expect(banners.geometry.attributes.position.count / 12).toBe(FAFE_SCENERY_DATA.gantries.length);
-    const towers = scenery.group.getObjectByName('fafe-turbine-towers') as THREE.InstancedMesh;
-    expect(towers.count).toBe(FAFE_SCENERY_DATA.turbines.length);
+    expect(banners.geometry.index!.count / 12).toBe(FAFE_SCENERY_DATA.gantries.length);
+    expect(countOf(layer(scenery.group, 'fafe-turbine-towers'))).toBe(FAFE_SCENERY_DATA.turbines.length);
 
     // Every geometry attribute, bounding sphere, and instance matrix must be strictly finite
-    let checkedMeshes = 0;
+    const checked = new Set<string>();
     const mat4 = new THREE.Matrix4();
     scenery.group.traverse((obj) => {
       const m = obj as THREE.Mesh & THREE.InstancedMesh & THREE.LineSegments;
-      if (!m.isMesh && !m.isLineSegments) return;
-      checkedMeshes++;
+      // Marks left by blows are empty until something is hit
+      if ((!m.isMesh && !m.isLineSegments) || m.count === 0) return;
+      checked.add(m.name || m.uuid);
       const geo = m.geometry;
       expect(geo.boundingBox).toBeTruthy();
       expect(geo.boundingSphere).toBeTruthy();
@@ -127,7 +141,7 @@ describe('RallyScenery (Rally de Portugal — Fafe)', () => {
         }
       }
     });
-    expect(checkedMeshes).toBe(drawCalls);
+    expect(checked.size).toBe(drawCalls);
 
     scenery.dispose();
     expect(scenery.group.children.length).toBe(0);
@@ -139,9 +153,15 @@ describe('RallyScenery (Rally de Portugal — Fafe)', () => {
       kindAt: (x, z) => portugalGround.kindAt(x, z),
     };
     const scenery = new RallyScenery(host, FAFE_SCENERY_DATA);
-    const rotors = scenery.group.getObjectByName('fafe-turbine-rotors') as THREE.InstancedMesh | undefined;
-    expect(rotors).toBeDefined();
-    expect(rotors!.count).toBeGreaterThanOrEqual(14);
+    const rotors = layer(scenery.group, 'fafe-turbine-rotors');
+    expect(countOf(rotors)).toBeGreaterThanOrEqual(14);
+    const matrixOf = (n: number, out: THREE.Matrix4) => {
+      for (const mesh of rotors) {
+        if (n < mesh.count) return mesh.getMatrixAt(n, out);
+        n -= mesh.count;
+      }
+      throw new Error('no such rotor');
+    };
 
     const before0 = new THREE.Matrix4();
     const after0 = new THREE.Matrix4();
@@ -155,8 +175,8 @@ describe('RallyScenery (Rally de Portugal — Fafe)', () => {
     const q1After = new THREE.Quaternion();
     const scaleTmp = new THREE.Vector3();
 
-    rotors!.getMatrixAt(0, before0);
-    rotors!.getMatrixAt(1, before1);
+    matrixOf(0, before0);
+    matrixOf(1, before1);
     before0.decompose(posBefore, q0Before, scaleTmp);
     before1.decompose(posAfter, q1Before, scaleTmp);
 
@@ -164,13 +184,13 @@ describe('RallyScenery (Rally de Portugal — Fafe)', () => {
     scenery.update(0);
     scenery.update(-1);
     scenery.update(Number.NaN);
-    rotors!.getMatrixAt(0, after0);
+    matrixOf(0, after0);
     expect(after0.elements).toEqual(before0.elements);
 
     // Real frame steps advance rotor spin while keeping hub world coordinates pinned
     for (let step = 0; step < 30; step++) scenery.update(1 / 60);
-    rotors!.getMatrixAt(0, after0);
-    rotors!.getMatrixAt(1, after1);
+    matrixOf(0, after0);
+    matrixOf(1, after1);
     after0.decompose(posAfter, q0After, scaleTmp);
     after1.decompose(scaleTmp, q1After, scaleTmp);
 
@@ -232,6 +252,41 @@ describe('RallyScenery (Rally de Portugal — Fafe)', () => {
     scenery.dispose();
   });
 
+  it('lets a car knock a sign off its foot, and puts it back', () => {
+    const items: Obstacle[] = [];
+    const obstacles = new ObstacleSet(items);
+    const scenery = new RallyScenery({ groundAt: () => 0, kindAt: () => 7, addObstacle: (o) => items.push(o), obstacles }, { ...EMPTY, signs: [[10, 10, 0.4, 0, 1], [40, 10, 0.4, 3, 1]] });
+    const [posts] = layer(scenery.group, 'fafe-sign-posts');
+    const boards = scenery.group.getObjectByName('fafe-rally-signs') as THREE.Mesh;
+    const state = () => [[...posts.instanceMatrix.array], [...boards.geometry.attributes.position.array], [...boards.geometry.attributes.normal.array]];
+    const home = state();
+    items[0].broken = new THREE.Vector3(0, 0, 15);
+    scenery.update(1 / 60);
+    const [body] = obstacles.moving;
+    expect(body.mass).toBe(16);
+    body.position.z += 3;
+    scenery.update(1 / 60);
+    const now = state();
+    expect(now[0][14] - home[0][14]).toBeCloseTo(3, 4);
+    expect(now[1][2] - home[1][2]).toBeCloseTo(3, 4);
+    // The other one stands as before
+    expect(now[1].slice(24)).toEqual(home[1].slice(24));
+    obstacles.reset();
+    scenery.reset();
+    state().forEach((list, i) => list.forEach((v, k) => expect(v).toBeCloseTo(home[i][k], 4)));
+    scenery.dispose();
+  });
+
+  it('gives every rock a collider, and none that reaches into a road', () => {
+    const items: Obstacle[] = [];
+    const scenery = new RallyScenery({ groundAt: (x, z) => portugalGround.hump(x, z), kindAt: (x, z) => portugalGround.kindAt(x, z), addObstacle: (o) => items.push(o) }, { ...EMPTY, boulders: FAFE_SCENERY_DATA.boulders });
+    const rocks = [0, 1, 2].reduce((n, v) => n + countOf(layer(scenery.group, `fafe-boulders-${v}`)), 0);
+    expect(items.length).toBeGreaterThanOrEqual(rocks);
+    const inRoad = items.filter((o) => Array.from({ length: 16 }, (_, a) => portugalGround.kindAt(o.position.x + Math.cos((a * Math.PI) / 8) * o.hx, o.position.z + Math.sin((a * Math.PI) / 8) * o.hx)).some((k) => k >= 1 && k <= 5));
+    expect(inRoad.map((o) => [o.position.x, o.position.z, o.hx])).toEqual([]);
+    scenery.dispose();
+  });
+
   it('enforces road-clearance guard: skips solid props on carriageways 1..5 and widens gantry legs cleanly', () => {
     const blockedData: FafeSceneryData = {
       turbines: [[0, 0, 60, 26, 0, 0.6, 0]],
@@ -287,8 +342,8 @@ describe('RallyScenery (Rally de Portugal — Fafe)', () => {
       expect(Math.abs(o.position.x)).toBeGreaterThan(4.5);
     }
 
-    // Gantry legs specifically: two cylinders at z = 20 with inner clear span >= 9.5 m
-    const gantryLegs = roadObs.filter((o) => Math.abs(o.position.z - 20) < 0.1);
+    // Gantry legs specifically: two steel columns at z = 20 with inner clear span >= 9.5 m
+    const gantryLegs = roadObs.filter((o) => Math.abs(o.position.z - 20) < 0.1 && o.matter === 'metal');
     expect(gantryLegs.length).toBe(2);
     const legSeparation = Math.abs(gantryLegs[0].position.x - gantryLegs[1].position.x);
     expect(legSeparation - gantryLegs[0].hx * 2).toBeGreaterThanOrEqual(9.5);

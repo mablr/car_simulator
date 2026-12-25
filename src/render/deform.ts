@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { Bodywork } from '../physics/bodywork';
+import { late } from './late';
 
 const NEIGHBOURS = 8;
 
@@ -13,10 +14,26 @@ interface Skin {
   normals: Float32Array;
   nodes: Uint16Array;
   weights: Float32Array;
+  /** How far each vertex goes in or out where the sheet buckles, -1..1 */
+  folds: Float32Array;
+}
+
+/** Something inside the shell that follows it, without folds of its own */
+interface Trim {
+  geometry: THREE.BufferGeometry;
+  rest: Float32Array;
+  /** Where in `rest` each vertex that moves begins */
+  own: Uint32Array;
+  slack: Float32Array;
+  nodes: Uint16Array;
+  weights: Float32Array;
+  owners?: Int8Array;
+  index: ArrayLike<number>;
 }
 
 /** Bare plastic and trim behind the paint */
 const LINING = new THREE.MeshStandardMaterial({ color: 0x1c1e21, roughness: 0.75, side: THREE.DoubleSide, flatShading: true });
+late(LINING, false);
 
 /**
  * The bodywork is a skin without thickness. Once a panel is off its back shows, so give it one: a second
@@ -86,10 +103,38 @@ export function lining(skin: THREE.BufferGeometry, depth: number) {
   return g;
 }
 
+/** `computeVertexNormals` of three.js, without its detour through objects: this runs in every picture of a crash */
+function smooth(at: Float32Array, normal: Float32Array, index: ArrayLike<number>) {
+  normal.fill(0);
+  for (let t = 0; t < index.length; t += 3) {
+    const a = index[t] * 3, b = index[t + 1] * 3, c = index[t + 2] * 3;
+    if (a === b) continue; // cut out
+    const bx = at[b], by = at[b + 1], bz = at[b + 2];
+    const ux = at[c] - bx, uy = at[c + 1] - by, uz = at[c + 2] - bz;
+    const vx = at[a] - bx, vy = at[a + 1] - by, vz = at[a + 2] - bz;
+    const x = uy * vz - uz * vy, y = uz * vx - ux * vz, z = ux * vy - uy * vx;
+    normal[a] += x; normal[a + 1] += y; normal[a + 2] += z;
+    normal[b] += x; normal[b + 1] += y; normal[b + 2] += z;
+    normal[c] += x; normal[c + 1] += y; normal[c + 2] += z;
+  }
+  for (let i = 0; i < normal.length; i += 3) {
+    const l = Math.sqrt(normal[i] ** 2 + normal[i + 1] ** 2 + normal[i + 2] ** 2) || 1;
+    normal[i] /= l;
+    normal[i + 1] /= l;
+    normal[i + 2] /= l;
+  }
+}
+
 /** Makes visible meshes follow the crush nodes of the physics model. */
 export class Deformer {
   private readonly skins: Skin[] = [];
+  private readonly trims: Trim[] = [];
+  /** The nearest nodes of the place at hand, closest first, and one more */
+  private readonly near = new Uint16Array(NEIGHBOURS + 1);
+  private readonly far = new Float64Array(NEIGHBOURS + 1);
   private readonly nodeOffsets: Float32Array;
+  /** Which nodes have moved since the last update */
+  private readonly stirred: Uint8Array;
   private readonly shellX: Float32Array;
   private readonly shellY: Float32Array;
   private readonly shellZ: Float32Array;
@@ -100,6 +145,7 @@ export class Deformer {
   constructor(private readonly body: Bodywork, cgHeight: number) {
     const all = body.nodes;
     this.nodeOffsets = new Float32Array(all.length * 3);
+    this.stirred = new Uint8Array(all.length);
     let shellCount = 0;
     for (let i = 0; i < all.length; i++) if (!all[i].core) shellCount++;
     this.shellX = new Float32Array(shellCount);
@@ -126,51 +172,64 @@ export class Deformer {
     const count = rest.length / 3;
     const nodes = new Uint16Array(count * NEIGHBOURS);
     const weights = new Float32Array(count * NEIGHBOURS);
-    const { shellX, shellY, shellZ, shellK } = this;
-    const shellLen = shellK.length;
-    // The nearest nodes of the vertex at hand, closest first, and one more
-    const near = new Uint16Array(NEIGHBOURS + 1);
-    const far = new Float64Array(NEIGHBOURS + 1);
+    for (let i = 0; i < count; i++) this.tie(rest[i * 3], rest[i * 3 + 1], rest[i * 3 + 2], nodes, weights, i * NEIGHBOURS);
+    const folds = new Float32Array(count);
     for (let i = 0; i < count; i++) {
-      const x = rest[i * 3];
-      const y = rest[i * 3 + 1];
-      const z = rest[i * 3 + 2];
-      far.fill(Infinity);
-      for (let s = 0; s < shellLen; s++) {
-        const dx = shellX[s] - x;
-        const dy = shellY[s] - y;
-        const dz = shellZ[s] - z;
-        const d = dx * dx + dy * dy + dz * dz;
-        if (d >= far[NEIGHBOURS]) continue;
-        let k = NEIGHBOURS;
-        for (; k > 0 && far[k - 1] > d; k--) {
-          far[k] = far[k - 1];
-          near[k] = near[k - 1];
-        }
-        far[k] = d;
-        near[k] = shellK[s];
-      }
-      // Weights reach zero at the first node left out, so the surface stays continuous.
-      const edge = Math.sqrt(far[NEIGHBOURS]);
-      let sum = 0;
-      const base = i * NEIGHBOURS;
-      for (let k = 0; k < NEIGHBOURS; k++) {
-        const w = (1 - Math.sqrt(far[k]) / edge) ** 2 + 1e-6;
-        weights[base + k] = w;
-        sum += w;
-      }
-      const invSum = 1 / sum;
-      for (let k = 0; k < NEIGHBOURS; k++) {
-        weights[base + k] *= invSum;
-        nodes[base + k] = near[k];
-      }
+      const x = rest[i * 3], y = rest[i * 3 + 1], z = rest[i * 3 + 2];
+      folds[i] = Math.sin(z * 31 + x * 9 + 2 * Math.sin(x * 13 + y * 7)) * 0.65 + Math.sin(x * 37 - y * 29 + z * 17) * 0.35;
     }
-    this.skins.push({ geometry, rest, normals: (geometry.attributes.normal.array as Float32Array).slice(), nodes, weights, owners, index: geometry.index!.array.slice(), material: mesh.material as THREE.Material });
+    this.skins.push({ folds, geometry, rest, normals: (geometry.attributes.normal.array as Float32Array).slice(), nodes, weights, owners, index: geometry.index!.array.slice(), material: mesh.material as THREE.Material });
   }
 
-  /** Have the next update shape everything again */
-  touch() {
-    this.seen = -1;
+  /**
+   * Have a part inside the shell pushed along by it.
+   * @param room how much air there is between a place and the shell, m. `userData.owners`: the panel each triangle leaves with
+   */
+  follow({ geometry, userData }: THREE.Mesh, room: (x: number, y: number, z: number) => number) {
+    const rest = (geometry.attributes.position.array as Float32Array).slice();
+    const own: number[] = [];
+    const slack: number[] = [];
+    for (let i = 0; i < rest.length; i += 3) {
+      const gap = room(rest[i], rest[i + 1], rest[i + 2]);
+      if (gap > 0.4) continue;
+      own.push(i);
+      // Never quite flat, so that what lies in front of something stays there
+      slack.push(gap * 0.85);
+    }
+    const nodes = new Uint16Array(own.length * NEIGHBOURS);
+    const weights = new Float32Array(own.length * NEIGHBOURS);
+    own.forEach((i, n) => {
+      this.tie(rest[i], rest[i + 1], rest[i + 2], nodes, weights, n * NEIGHBOURS);
+    });
+    this.trims.push({ geometry, rest, own: Uint32Array.from(own), slack: Float32Array.from(slack), nodes, weights, owners: userData.owners, index: geometry.index!.array.slice() });
+  }
+
+  /** The nodes nearest to a place, and how much each of them has to say there */
+  private tie(x: number, y: number, z: number, nodes: Uint16Array, weights: Float32Array, base: number) {
+    const { shellX, shellY, shellZ, shellK, near, far } = this;
+    far.fill(Infinity);
+    for (let s = 0; s < shellK.length; s++) {
+      const dx = shellX[s] - x;
+      const dy = shellY[s] - y;
+      const dz = shellZ[s] - z;
+      const d = dx * dx + dy * dy + dz * dz;
+      if (d >= far[NEIGHBOURS]) continue;
+      let k = NEIGHBOURS;
+      for (; k > 0 && far[k - 1] > d; k--) {
+        far[k] = far[k - 1];
+        near[k] = near[k - 1];
+      }
+      far[k] = d;
+      near[k] = shellK[s];
+    }
+    // Weights reach zero at the first node left out, so the surface stays continuous.
+    const edge = Math.sqrt(far[NEIGHBOURS]);
+    let sum = 0;
+    for (let k = 0; k < NEIGHBOURS; k++) sum += weights[base + k] = (1 - Math.sqrt(far[k]) / edge) ** 2 + 1e-6;
+    for (let k = 0; k < NEIGHBOURS; k++) {
+      weights[base + k] /= sum;
+      nodes[base + k] = near[k];
+    }
   }
 
   /** Returns true when the shape changed. */
@@ -178,75 +237,87 @@ export class Deformer {
     if (this.seen === this.body.version) return false;
     this.seen = this.body.version;
     const bodyNodes = this.body.nodes;
-    const offsets = this.nodeOffsets;
+    const { nodeOffsets: offsets, stirred } = this;
     let intact = true;
     for (let i = 0; i < bodyNodes.length; i++) {
-      const o = bodyNodes[i].offset;
-      const ox = o.x;
-      const oy = o.y;
-      const oz = o.z;
-      offsets[i * 3] = ox;
-      offsets[i * 3 + 1] = oy;
-      offsets[i * 3 + 2] = oz;
-      if (intact && (ox !== 0 || oy !== 0 || oz !== 0)) intact = false;
+      const { x, y, z } = bodyNodes[i].offset;
+      const at = i * 3;
+      stirred[i] = +(Math.fround(x) !== offsets[at] || Math.fround(y) !== offsets[at + 1] || Math.fround(z) !== offsets[at + 2]);
+      offsets[at] = x;
+      offsets[at + 1] = y;
+      offsets[at + 2] = z;
+      if (x !== 0 || y !== 0 || z !== 0) intact = false;
     }
     if (intact && this.wasIntact) return true;
     this.wasIntact = intact;
-    for (let si = 0; si < this.skins.length; si++) {
-      const s = this.skins[si];
-      const position = s.geometry.attributes.position as THREE.BufferAttribute;
-      const out = position.array as Float32Array;
+    for (const s of this.skins) {
+      const { position, normal } = s.geometry.attributes as Record<string, THREE.BufferAttribute>;
       if (intact) {
-        out.set(s.rest);
-        (s.geometry.attributes.normal.array as Float32Array).set(s.normals);
-        s.geometry.attributes.normal.needsUpdate = true;
-        position.needsUpdate = true;
-      } else {
-        const { rest, normals, nodes, weights } = s;
-        const vCount = out.length / 3;
-        let skinDirty = false;
-        for (let i = 0; i < vCount; i++) {
-          let dx = 0;
-          let dy = 0;
-          let dz = 0;
-          const kEnd = (i + 1) * NEIGHBOURS;
-          for (let k = i * NEIGHBOURS; k < kEnd; k++) {
-            const n3 = nodes[k] * 3;
-            const w = weights[k];
-            dx += offsets[n3] * w;
-            dy += offsets[n3 + 1] * w;
-            dz += offsets[n3 + 2] * w;
-          }
-          const i3 = i * 3;
-          const x = rest[i3];
-          const y = rest[i3 + 1];
-          const z = rest[i3 + 2];
-          const dSq = dx * dx + dy * dy + dz * dz;
-          if (dSq === 0) {
-            if (out[i3] !== x || out[i3 + 1] !== y || out[i3 + 2] !== z) {
-              out[i3] = x;
-              out[i3 + 1] = y;
-              out[i3 + 2] = z;
-              skinDirty = true;
-            }
-            continue;
-          }
-          // Buckling: folds across the panel, growing with the crush
-          const fold = Math.min(Math.sqrt(dSq) * 0.13, 0.04);
-          const wave =
-            fold * (Math.sin(z * 31 + x * 9 + 2 * Math.sin(x * 13 + y * 7)) * 0.65 + Math.sin(x * 37 - y * 29 + z * 17) * 0.35);
-          out[i3] = x + dx + normals[i3] * wave;
-          out[i3 + 1] = y + dy + normals[i3 + 1] * wave;
-          out[i3 + 2] = z + dz + normals[i3 + 2] * wave;
-          skinDirty = true;
-        }
-        if (skinDirty) {
-          s.geometry.computeVertexNormals();
-          position.needsUpdate = true;
-        }
-      }
+        position.array.set(s.rest);
+        normal.array.set(s.normals);
+      } else if (this.press(s, position.array as Float32Array)) smooth(position.array as Float32Array, normal.array as Float32Array, s.geometry.index!.array);
+      else continue;
+      position.needsUpdate = normal.needsUpdate = true;
+    }
+    for (const t of this.trims) {
+      const { position } = t.geometry.attributes as Record<string, THREE.BufferAttribute>;
+      if (intact) position.array.set(t.rest);
+      else if (!this.shove(t, position.array as Float32Array)) continue;
+      position.needsUpdate = true;
     }
     return true;
+  }
+
+  /** Move what follows the shell. Returns whether there was any of it. */
+  private shove({ rest, own, slack, nodes, weights }: Trim, out: Float32Array) {
+    const { nodeOffsets: offsets, stirred } = this;
+    let any = false;
+    for (let i = 0, k = 0; i < own.length; i++, k += NEIGHBOURS) {
+      let moved = 0;
+      for (let j = k; j < k + NEIGHBOURS; j++) moved |= stirred[nodes[j]];
+      if (!moved) continue;
+      any = true;
+      const at = own[i];
+      let x = 0, y = 0, z = 0;
+      for (let j = k; j < k + NEIGHBOURS; j++) {
+        const n = nodes[j] * 3, w = weights[j];
+        x += offsets[n] * w;
+        y += offsets[n + 1] * w;
+        z += offsets[n + 2] * w;
+      }
+      const pushed = Math.sqrt(x * x + y * y + z * z);
+      const share = pushed > slack[i] ? 1 - slack[i] / pushed : 0;
+      out[at] = rest[at] + x * share;
+      out[at + 1] = rest[at + 1] + y * share;
+      out[at + 2] = rest[at + 2] + z * share;
+    }
+    return any;
+  }
+
+  /** Move the vertices whose nodes have moved. Returns whether there were any. */
+  private press({ rest, normals, nodes, weights, folds }: Skin, out: Float32Array) {
+    const { nodeOffsets: offsets, stirred } = this;
+    let any = false;
+    for (let i = 0, k = 0; i < folds.length; i++, k += NEIGHBOURS) {
+      let moved = 0;
+      for (let j = k; j < k + NEIGHBOURS; j++) moved |= stirred[nodes[j]];
+      if (!moved) continue;
+      any = true;
+      let dx = 0, dy = 0, dz = 0;
+      for (let j = k; j < k + NEIGHBOURS; j++) {
+        const n = nodes[j] * 3, w = weights[j];
+        dx += offsets[n] * w;
+        dy += offsets[n + 1] * w;
+        dz += offsets[n + 2] * w;
+      }
+      // Buckling: folds across the panel, growing with the crush
+      const wave = Math.min(Math.sqrt(dx * dx + dy * dy + dz * dz) * 0.13, 0.04) * folds[i];
+      const at = i * 3;
+      out[at] = rest[at] + dx + normals[at] * wave;
+      out[at + 1] = rest[at + 1] + dy + normals[at + 1] * wave;
+      out[at + 2] = rest[at + 2] + dz + normals[at + 2] * wave;
+    }
+    return any;
   }
 
   /**
@@ -257,6 +328,14 @@ export class Deformer {
   cut(panel: number, centre: THREE.Vector3, shift: THREE.Vector3, depth: number, spring: number) {
     const pieces: THREE.Mesh[] = [];
     let largest: THREE.BufferGeometry | undefined;
+    for (const { geometry, owners } of this.trims) {
+      if (!owners?.includes(panel)) continue;
+      const index = geometry.index!;
+      owners.forEach((owner, t) => {
+        if (owner === panel) for (let k = t * 3; k < t * 3 + 3; k++) index.setX(k, 0);
+      });
+      index.needsUpdate = true;
+    }
     for (const { geometry, owners, material, rest } of this.skins) {
       if (!owners.includes(panel)) continue;
       const index = geometry.index!;
@@ -298,7 +377,7 @@ export class Deformer {
 
   /** Put every panel back. */
   mend() {
-    for (const { geometry, index } of this.skins) {
+    for (const { geometry, index } of [...this.skins, ...this.trims]) {
       (geometry.index!.array as Uint32Array).set(index);
       geometry.index!.needsUpdate = true;
     }

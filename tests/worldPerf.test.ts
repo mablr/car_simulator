@@ -214,4 +214,14 @@ describe('world optimizations & backdrop/horizon support', () => {
     expect(maxRatioU).toBeLessThanOrEqual(1.01);
     expect(maxRatioV).toBeLessThanOrEqual(1.01);
   });
+
+  it('has solid ground at the edge of the map and beyond it', () => {
+    const ground = new CityGround(build({ ...example(), relief: { area: [-900, -900, 900, 900], columns: 2, rows: 2, heights: [3, 3, 3, 3] } }));
+    for (let x = -800; x <= 800; x += 3.3) {
+      for (let z = -800; z <= 800; z += 13.1) {
+        const { height, normal } = ground.sample(x, z);
+        if (!Number.isFinite(height + normal.x + normal.y + normal.z)) throw new Error(`no ground at ${x}, ${z}`);
+      }
+    }
+  });
 });

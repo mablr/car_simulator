@@ -56,17 +56,16 @@ export class Engine {
     return t[n - 1];
   }
 
-  frictionTorque(rpm: number) {
-    return this.spec.frictionBase + this.spec.frictionPerRpm * (rpm > 0 ? rpm : 0);
-  }
-
-  update(throttle: number, dt: number) {
+  /** Reads [0] = throttle and [1] = dt, packed as passing plain numbers would box them; writes `this.torque`. */
+  updatePacked(buf: Float64Array) {
+    const throttle = buf[0];
+    const dt = buf[1];
     const s = this.spec;
     const rpm = this.omega * RPM;
 
     // The butterfly valve chokes less at low rpm, so small openings give more torque there.
     const load = 1 - Math.pow(1 - clamp(throttle, 0, 1), 1 + 0.8 * clamp(1 - rpm * this.invRedline, 0, 1));
-    const friction = this.frictionTorque(rpm);
+    const friction = s.frictionBase + s.frictionPerRpm * (rpm > 0 ? rpm : 0);
     const gross = this.fullThrottleTorque(rpm) + friction;
 
     // Idle valve: feed in friction torque plus a proportional correction.
@@ -84,40 +83,6 @@ export class Engine {
     }
     this.charge += (target - this.charge) * (1 - Math.exp(-dt / response));
     // The turbo keeps spinning through a gear change or a short lift
-    const decayedBoost = this.boost * Math.exp(-dt / 0.8);
-    this.boost = this.charge > decayedBoost ? this.charge : decayedBoost;
-
-    if (rpm > s.limiterRpm) this.limiting = true;
-    else if (rpm < s.limiterRpm - 120) this.limiting = false;
-
-    this.torque = (this.limiting ? 0 : this.charge * gross * this.health) - friction;
-    if (this.omega <= 0 && this.torque < 0) this.torque = 0;
-    return this.torque;
-  }
-
-  /** Packed variant reading [0]=throttle, [1]=dt; writes `this.torque` without float boxing. */
-  updatePacked(buf: Float64Array) {
-    const throttle = buf[0];
-    const dt = buf[1];
-    const s = this.spec;
-    const rpm = this.omega * RPM;
-
-    const load = 1 - Math.pow(1 - clamp(throttle, 0, 1), 1 + 0.8 * clamp(1 - rpm * this.invRedline, 0, 1));
-    const friction = s.frictionBase + s.frictionPerRpm * (rpm > 0 ? rpm : 0);
-    const gross = this.fullThrottleTorque(rpm) + friction;
-
-    const health = this.health > 0.1 ? this.health : 0.1;
-    const idle = clamp((friction + (s.idleRpm - rpm) * 0.5) / (gross * health), 0, 1);
-    const target = load > idle ? load : idle;
-    let response = s.response;
-    const turbo = s.turbo;
-    if (turbo && target > this.charge) {
-      const thresh = turbo.offBoost > this.boost ? turbo.offBoost : this.boost;
-      if (this.charge > thresh) {
-        response = turbo.lag * clamp(3000 / (rpm > 500 ? rpm : 500), 0.5, 2.5);
-      }
-    }
-    this.charge += (target - this.charge) * (1 - Math.exp(-dt / response));
     const decayedBoost = this.boost * Math.exp(-dt / 0.8);
     this.boost = this.charge > decayedBoost ? this.charge : decayedBoost;
 

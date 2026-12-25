@@ -1,3 +1,4 @@
+import { Tempered } from '../src/physics/tempered';
 import { Vector3 } from 'three';
 import { describe, expect, it } from 'vitest';
 import { ALPINE_A110 } from '../src/physics/carSpec';
@@ -88,10 +89,89 @@ describe('car windows', () => {
     expect([...crash([box([4, 3, 0.5])], 4).damage.glass]).toEqual([0, 0, 0, 0]);
     const car = crash([box([4, 3, 0.5])], 40);
     expect(car.damage.glass[0]).toBeGreaterThan(0);
-    expect(car.damage.glass[2]).toBe(1);
-    expect(car.damage.glass[3]).toBe(1);
+    // Head-on the side windows only go when it is far harder
+    expect([...car.damage.glass.slice(2)]).toEqual([0, 0]);
+    expect([...crash([box([4, 3, 0.5])], 110).damage.glass.slice(2)]).toEqual([1, 1]);
     car.repair();
     expect([...car.damage.glass]).toEqual([0, 0, 0, 0]);
+    expect(car.damage.hits).toHaveLength(0);
+  });
+
+  const struck = (g: number, x: number, y: number, z: number) => {
+    const { damage, spec } = new Vehicle(ALPINE_A110, FLAT);
+    damage.shock(g, x, y - spec.cgHeight, z);
+    return [...damage.glass].map((v) => v > 0);
+  };
+  it('give way on the side that was hit, not on the far one', () => {
+    expect(struck(12, 0.85, 0.6, 0.1).slice(1)).toEqual([false, true, false]);
+    expect(struck(12, -0.85, 0.6, 0.1).slice(2)).toEqual([false, true]);
+    // Only a really hard one gets round to the other side
+    expect(struck(200, 0.85, 0.6, 0.1).slice(2)).toEqual([true, true]);
+    expect(struck(15, 0, 0.5, -1.9).slice(0, 2)).toEqual([false, true]);
+  });
+
+  it('a windscreen keeps every hit apart', () => {
+    const { damage, spec } = new Vehicle(ALPINE_A110, FLAT);
+    for (const x of [0.4, -0.4]) {
+      damage.shock(6, x, 1 - spec.cgHeight, 0.8);
+      for (let i = 0; i < 500; i++) damage.update(0, 0.001);
+    }
+    expect(damage.hits.filter((h) => !h.pane).map((h) => h.at.x)).toEqual([0.4, -0.4]);
+    expect(damage.hits.every((h) => h.pane || !h.frame)).toBe(true);
+  });
+});
+
+describe('tempered glass', () => {
+  const ring = [0, 0, 1.2, 0, 1, 0.4, 0.2, 0.4];
+  const pane = () => {
+    let s = 7;
+    return new Tempered(ring, 1, () => (s = (s * 16807) % 2147483647) / 2147483647);
+  };
+  const there = (t: Tempered) => t.cells.filter((c) => c === 1).length;
+
+  it('cracks all over at once, hangs on for a moment, then comes down in one go but for a few teeth', () => {
+    const t = pane();
+    const all = there(t);
+    t.shatter(0.6, 0.2, 1.1);
+    expect(t.broken).toBe(true);
+    expect(there(t)).toBe(all);
+    let [held, falling, dropped] = [0, 0, 0];
+    for (let i = 0; i < 600 && t.left; i++) {
+      t.step(1 / 60, 0.2);
+      if (t.fallenCount || dropped) falling += 1 / 60;
+      else held += 1 / 60;
+      dropped += t.fallenCount;
+    }
+    expect(held).toBeGreaterThan(0.1);
+    expect(falling).toBeLessThan(0.9);
+    expect(there(t)).toBe(all - dropped);
+    expect(there(t)).toBeGreaterThan(0);
+    expect(there(t)).toBeLessThan(all * 0.2);
+    t.reset();
+    expect(there(t)).toBe(all);
+  });
+
+  it('is gone almost at once after a hard blow', () => {
+    const t = pane();
+    const all = there(t);
+    t.shatter(0.6, 0.2, 12);
+    for (let i = 0; i < 12; i++) t.step(1 / 60, 1);
+    expect(there(t)).toBeLessThan(all * 0.15);
+  });
+
+  it('leaves in flakes: neighbours together, not one clump here and one there', () => {
+    const t = pane();
+    t.shatter(0.6, 0.2, 2.5);
+    const at = new Map<number, number>();
+    for (let i = 0; i < 100; i++) {
+      t.step(1 / 60, 0.5);
+      for (let k = 0; k < t.fallenCount; k++) {
+        const f = t.flake[t.fallen[k]];
+        expect(at.get(f) ?? i).toBe(i);
+        at.set(f, i);
+      }
+    }
+    expect(at.size).toBeGreaterThan(20);
   });
 });
 

@@ -1,8 +1,11 @@
 import { Quaternion, Vector3 } from 'three';
-import { createGroundSample, type Ground } from './ground';
+import { createGroundSample, type Ground, levelOf } from './ground';
 import { clamp, G } from './util';
 
 export type Shape = { kind: 'box'; half: Vector3 } | { kind: 'cylinder'; radius: number; half: number };
+
+/** What a thing is made of, for the ears: `soft` is hay, rubber and plastic, `leaf` is hedges */
+export type Matter = 'stone' | 'wood' | 'metal' | 'soft' | 'leaf';
 
 const UP = new Vector3(0, 1, 0);
 const _tmpQuat = new Quaternion();
@@ -14,6 +17,7 @@ const _stepNormal = new Vector3();
 const _stepVel = new Vector3();
 const _stepOtherVel = new Vector3();
 const _stepGround = createGroundSample();
+const _stepOthers: Obstacle[] = [];
 
 /** Something solid the car can hit. Immovable unless it has a mass. */
 export class Obstacle {
@@ -23,6 +27,7 @@ export class Obstacle {
   /** World axes */
   readonly spin = new Vector3();
   readonly mass: number;
+  matter: Matter;
   readonly movable: boolean;
   /** Force at which it snaps off its mounting, N */
   readonly breakForce: number;
@@ -30,12 +35,16 @@ export class Obstacle {
   broken: Vector3 | null = null;
   /** Hardest push since somebody last looked, N; for things that shake without giving way */
   jolt = 0;
+  /** Fastest it has run into the ground or another thing since somebody last looked, m/s */
+  knock = 0;
   /** How firm it feels to the car, in kg */
   heft: number;
   /** Fixed, but wants to hear of every push through `pushScalar`, as it bends or crumbles */
   readonly yields: boolean = false;
   /** How high the masonry that is seen stands, world; 0 = not of stone */
   stone = 0;
+  /** How far outside its box it can still be touched along its own x axis, m; for things that bend */
+  protected slack = 0;
   /** What earlier blows have taken from its strength, 0 to 1 */
   wear = 0;
   /** Has shop windows */
@@ -85,7 +94,7 @@ export class Obstacle {
   _neighbours: Obstacle[] | null = null;
   _neighbourEpoch = 0;
 
-  constructor(readonly shape: Shape, position: Vector3, options: { heading?: number; mass?: number; breakForce?: number; up?: Vector3 } = {}) {
+  constructor(readonly shape: Shape, position: Vector3, options: { heading?: number; mass?: number; breakForce?: number; up?: Vector3; matter?: Matter } = {}) {
     this.position = position.clone();
     const heading = options.heading ?? 0;
     const h2 = heading * 0.5;
@@ -93,6 +102,8 @@ export class Obstacle {
     if (options.up) this.rotation.premultiply(_tmpQuat.setFromUnitVectors(UP, options.up));
     this.mass = options.mass ?? Infinity;
     this.movable = Number.isFinite(this.mass);
+    // Houses and rocks stay where they are; most of what can be pushed around is a car or a part of one
+    this.matter = options.matter ?? (this.movable ? 'metal' : 'stone');
     this.heft = this.mass;
     this.breakForce = options.breakForce ?? Infinity;
     this._homePos = this.movable ? this.position.clone() : this.position;
@@ -236,12 +247,41 @@ export class Obstacle {
     this.broken = null;
     this.wear = 0;
     this.jolt = 0;
+    this.knock = 0;
     this.quiet = 0;
     this.awake = false;
   }
 
+  /**
+   * @internal Its box as the car sees it, so that a point can be ruled out without a call. Writes three rows of
+   * [x, y, z, offset, half size] at `at`: a point p in car axes can only touch where |row . p + offset| < half for all of them.
+   * @param pose the car's axes in the world, then its position
+   */
+  seenFrom(pose: Float64Array, out: Float64Array, at: number) {
+    const dx = pose[9] - this.position.x;
+    const dy = pose[10] - this.position.y;
+    const dz = pose[11] - this.position.z;
+    // `probeCar` takes a pole as upright whatever its rotation, so for those the world axes serve
+    const box = this.isBox;
+    for (let k = 0; k < 3; k++, at += 5) {
+      const x = box ? (k === 0 ? this._ux : k === 1 ? this._wx : this._vx) : k === 0 ? 1 : 0;
+      const y = box ? (k === 0 ? this._uy : k === 1 ? this._wy : this._vy) : k === 2 ? 1 : 0;
+      const z = box ? (k === 0 ? this._uz : k === 1 ? this._wz : this._vz) : k === 1 ? 1 : 0;
+      out[at] = pose[0] * x + pose[1] * y + pose[2] * z;
+      out[at + 1] = pose[3] * x + pose[4] * y + pose[5] * z;
+      out[at + 2] = pose[6] * x + pose[7] * y + pose[8] * z;
+      out[at + 3] = x * dx + y * dy + z * dz;
+      out[at + 4] = (k === 0 ? this.slack : 0) + 1e-6 + (box ? (k === 0 ? this.hx : k === 1 ? this.hz : this.hy) : k === 0 ? this._aabbHX : k === 1 ? this._aabbHZ : this._aabbHY);
+    }
+  }
+
   /** Penetration depth of a world point (0 = outside); writes the outward surface normal. */
   probe(point: Vector3, normal: Vector3): number {
+    return this.within(point, normal);
+  }
+
+  /** The same for the bare shape, whatever a subclass has bent it into */
+  private within(point: Vector3, normal: Vector3): number {
     if (this.movable) this.syncTransform();
     const dx = point.x - this.position.x;
     const dy = point.y - this.position.y;
@@ -317,7 +357,7 @@ export class Obstacle {
    */
   probeCar(point: Vector3, centre: Vector3, normal: Vector3): number {
     if (this.isBox) {
-      const depth = this.probe(point, normal);
+      const depth = this.within(point, normal);
       return depth > 0 && this.hx < 0.35 && !this.movable && this._yawOnly ? this.sameSide(point, centre, normal, depth) : depth;
     }
     const dy = point.y - this.position.y;
@@ -437,10 +477,6 @@ export class Obstacle {
   /** The energy of the push that comes next, J. Only for things that crumble. */
   take(_joules: number) {}
 
-  push(force: Vector3, point: Vector3, dt: number) {
-    this.pushScalar(force.x, force.y, force.z, point.x, point.y, point.z, dt);
-  }
-
   pushScalar(fx: number, fy: number, fz: number, px: number, py: number, pz: number, dt: number) {
     if (!this.movable) return;
     this.awake = true;
@@ -458,7 +494,7 @@ export class Obstacle {
     this.spin.z += (rx * fy - ry * fx) * invI;
   }
 
-  /** Write the 8 contact corners into `out` without allocating; returns count. */
+  /** Points that touch the ground and other things, world; returns how many */
   protected fillCorners(out: Vector3[]): number {
     this.syncTransform();
     const ux = this._ux * this.hx;
@@ -486,13 +522,6 @@ export class Obstacle {
     return 8;
   }
 
-  /** Points that touch the ground and other things, world */
-  protected corners(): Vector3[] {
-    const out = Array.from({ length: 8 }, () => new Vector3());
-    this.fillCorners(out);
-    return out;
-  }
-
   /** Tumble under gravity, resting on its corners and bumping into `others`. */
   step(ground: Ground, others: Obstacle[], dt: number) {
     if (!this._awake) return;
@@ -506,7 +535,19 @@ export class Obstacle {
     const quiet = this.quiet;
     const count = this.fillCorners(_stepCorners);
     const pos = this.position;
-    const otherLen = others.length;
+    // Most neighbours are out of reach of all corners
+    let otherLen = 0;
+    for (let i = 0; i < others.length; i++) {
+      const o = others[i];
+      const room = o.slack + 1e-6;
+      if (o.movable) o.syncTransform();
+      if (
+        !o.broken &&
+        Math.abs(o.position.x - pos.x) < o._aabbHX + this._aabbHX + room &&
+        Math.abs(o.position.y - pos.y) < o._aabbHY + this._aabbHY + room &&
+        Math.abs(o.position.z - pos.z) < o._aabbHZ + this._aabbHZ + room
+      ) _stepOthers[otherLen++] = o;
+    }
 
     for (let ci = 0; ci < count; ci++) {
       const p = _stepCorners[ci];
@@ -517,8 +558,7 @@ export class Obstacle {
         p.z + (pos.z - p.z) * 0.04,
       );
       for (let oi = 0; oi < otherLen; oi++) {
-        const o = others[oi];
-        if (o.broken) continue;
+        const o = _stepOthers[oi];
         const depth = o.probeFrom(_stepInner, pos, _stepNormal);
         if (depth <= 0) continue;
         const light = mass < o.mass ? mass : o.mass;
@@ -528,6 +568,7 @@ export class Obstacle {
           (_stepVel.x - _stepOtherVel.x) * _stepNormal.x +
           (_stepVel.y - _stepOtherVel.y) * _stepNormal.y +
           (_stepVel.z - _stepOtherVel.z) * _stepNormal.z;
+        if (-vn > this.knock) this.knock = -vn;
         const mag = clamp(light * (1500 * depth - 14 * vn), 0, light * 400);
         const fx = _stepNormal.x * mag;
         const fy = _stepNormal.y * mag;
@@ -537,10 +578,10 @@ export class Obstacle {
         if (o._awake || vn < -0.2) o.pushScalar(-fx, -fy, -fz, p.x, p.y, p.z, dt);
       }
 
-      const g = ground.sample(p.x, p.z, _stepGround);
-      const depth = g.height - p.y;
+      const depth = levelOf(ground, p.x, p.z, p.y, _stepGround) - p.y;
       if (depth <= 0) continue;
       this.velocityAt(p, _stepVel);
+      if (-_stepVel.y > this.knock) this.knock = -_stepVel.y;
       const push = clamp(k * depth - c * _stepVel.y, 0, maxPush);
       const hSpeed = Math.sqrt(_stepVel.x * _stepVel.x + _stepVel.z * _stepVel.z);
       const slide = hSpeed > 0.3 ? hSpeed : 0.3;
@@ -601,8 +642,8 @@ export class Obstacle {
 }
 
 /** What was fixed at `at` until something hit it: from now on it lies about, as solid as before */
-export function loosened(at: Vector3, heading: number, half: Vector3, mass: number, hit: Vector3) {
-  const body = new Obstacle({ kind: 'box', half }, at, { heading, mass });
+export function loosened(at: Vector3, heading: number, half: Vector3, mass: number, hit: Vector3, matter: Matter = 'metal') {
+  const body = new Obstacle({ kind: 'box', half }, at, { heading, mass, matter });
   const speed = Math.sqrt(hit.x * hit.x + hit.z * hit.z);
   body.velocity.set(hit.x * 0.8, Math.min(2, 0.4 + speed * 0.05), hit.z * 0.8);
   // Hit low down, it goes over backwards
@@ -653,6 +694,11 @@ export class ObstacleSet {
   private readonly untrackedMovables: Obstacle[] = [];
 
   constructor(readonly items: Obstacle[] = []) {}
+
+  /** Whatever was still on the move after the last step. The list itself, not a copy. */
+  get moving(): readonly Obstacle[] {
+    return this.awakeMovables;
+  }
 
   /** @internal Called when an owned Obstacle changes `awake`. */
   _onAwakeChange(o: Obstacle, awake: boolean) {

@@ -17,8 +17,13 @@ export interface Relief {
 /** A corner in plan */
 export type Spot = [x: number, z: number];
 
-/** Cells to a block. Level or evenly sloping blocks are drawn with two triangles instead of 32. */
+/** Cells to a block. Level or evenly sloping blocks are drawn with two triangles instead of 32, or else their quarters with two instead of 8. */
 const BLOCK = 4;
+/** What a block may leave out: bumps, m, and shades of its colours, 0 to 255 */
+const FLAT = 0.035;
+const PLAIN = 14;
+/** Columns drawn at a time: narrow enough that the graphics card still knows the corners of the row before */
+const STRIP = 2 * BLOCK;
 
 /** Part of a convex polygon where a * x + b * z <= c */
 function clip(polygon: Spot[], a: number, b: number, c: number) {
@@ -57,7 +62,8 @@ export class Terrain {
   private readonly maxU: number;
   private readonly maxV: number;
   readonly h: Float64Array;
-  private readonly even: Uint8Array;
+  /** Cells along the side of the flat square that each pair of rows and columns lies in: 1, 2 or 4 */
+  private readonly size: Uint8Array;
   private readonly across: number;
   private readonly deckMinX: number;
   private readonly deckMinZ: number;
@@ -93,55 +99,64 @@ export class Terrain {
     this.deckMinZ = dMinZ;
     this.deckMaxX = dMaxX;
     this.deckMaxZ = dMaxZ;
-    this.across = Math.ceil((columns - 1) / BLOCK);
-    const down = Math.ceil((this.rows - 1) / BLOCK);
-    this.even = new Uint8Array(this.across * down);
-    const invBlock = 1 / BLOCK;
-    for (let r = 0; r < down; r++) {
-      const j = r * BLOCK;
-      if (j + BLOCK >= this.rows) continue;
-      for (let c = 0; c < this.across; c++) {
-        const i = c * BLOCK;
-        if (i + BLOCK >= columns) continue;
-        const k00 = j * columns + i;
-        const h00 = h[k00];
-        const h10 = h[k00 + BLOCK];
-        const h01 = h[k00 + BLOCK * columns];
-        const h11 = h[k00 + BLOCK * columns + BLOCK];
-        let even = true;
-        for (let v = 0; v <= BLOCK && even; v++) {
-          const vf = v * invBlock;
-          const rowBase = (j + v) * columns + i;
-          for (let u = 0; u <= BLOCK; u++) {
-            const uf = u * invBlock;
-            const s = uf >= vf ? h00 + (h10 - h00) * uf + (h11 - h10) * vf : h00 + (h11 - h01) * uf + (h01 - h00) * vf;
-            if (Math.abs(h[rowBase + u] - s) >= 0.035) {
-              even = false;
-              break;
-            }
-          }
-        }
-        this.even[r * this.across + c] = even ? 1 : 0;
-      }
-    }
-    // Finer blocks beside an even one meet it exactly, or the sky shines through the joint
-    for (let r = 0; r < down; r++) for (let c = 0; c < this.across; c++) {
-      if (!this.even[r * this.across + c]) continue;
-      const [i, j] = [c * BLOCK, r * BLOCK];
-      const k = j * columns + i;
-      const [h00, h10, h01, h11] = [h[k], h[k + BLOCK], h[k + BLOCK * columns], h[k + BLOCK * columns + BLOCK]];
-      for (let n = 1; n < BLOCK; n++) {
-        const t = n * invBlock;
-        h[k + n] = h00 + (h10 - h00) * t;
-        h[k + BLOCK * columns + n] = h01 + (h11 - h01) * t;
-        h[k + n * columns] = h00 + (h01 - h00) * t;
-        h[k + n * columns + BLOCK] = h10 + (h11 - h10) * t;
-      }
-    }
+    this.across = Math.ceil((columns - 1) / 2);
+    this.size = new Uint8Array(this.across * Math.ceil((this.rows - 1) / 2)).fill(1);
+    const shades = relief.palette.map((c) => { const n = parseInt(c.slice(1), 16); return [n >> 16, (n >> 8) & 255, n & 255]; });
+    this.flatten(BLOCK, shades);
+    this.flatten(2, shades);
   }
 
-  isEven(column: number, row: number) {
-    return this.even[(row >> 2) * this.across + (column >> 2)] === 1;
+  /** Find the squares of `n` cells a side that two triangles can stand for */
+  private flatten(n: number, shades: number[][]) {
+    const { h, columns, rows, across, size } = this;
+    const { tints } = this.relief;
+    const inv = 1 / n;
+    const found: number[] = [];
+    for (let j = 0; j + n < rows; j += n) for (let i = 0; i + n < columns; i += n) {
+      if (size[(j >> 1) * across + (i >> 1)] > n) continue;
+      const k = j * columns + i;
+      const [k10, k01, k11] = [k + n, k + n * columns, k + n * columns + n];
+      const [h00, h10, h01, h11] = [h[k], h[k10], h[k01], h[k11]];
+      let even = true;
+      for (let v = 0; v <= n && even; v++) {
+        for (let u = 0; u <= n; u++) {
+          const [uf, vf] = [u * inv, v * inv];
+          const s = uf >= vf ? h00 + (h10 - h00) * uf + (h11 - h10) * vf : h00 + (h11 - h01) * uf + (h01 - h00) * vf;
+          if (Math.abs(h[k + v * columns + u] - s) >= FLAT) {
+            even = false;
+            break;
+          }
+        }
+      }
+      if (!even) continue;
+      const [c00, c10, c01, c11] = [shades[tints[k]], shades[tints[k10]], shades[tints[k01]], shades[tints[k11]]];
+      if (c00 && c10 && c01 && c11) {
+        for (let v = 0; v <= n && even; v++) for (let u = 0; u <= n && even; u++) {
+          const tint = shades[tints[k + v * columns + u]];
+          if (tint === c00 && c00 === c10 && c00 === c01 && c00 === c11) continue;
+          const [uf, vf] = [u * inv, v * inv];
+          for (let c = 0; tint && c < 3; c++) {
+            const s = uf >= vf ? c00[c] + (c10[c] - c00[c]) * uf + (c11[c] - c10[c]) * vf : c00[c] + (c11[c] - c01[c]) * uf + (c01[c] - c00[c]) * vf;
+            if (Math.abs(tint[c] - s) >= PLAIN) even = false;
+          }
+        }
+      }
+      if (even) found.push(i, j);
+    }
+    for (let f = 0; f < found.length; f += 2) {
+      const [i, j] = [found[f], found[f + 1]];
+      for (let r = j >> 1; r < (j + n) >> 1; r++) size.fill(n, r * across + (i >> 1), r * across + ((i + n) >> 1));
+      // Finer squares beside an even one meet it exactly, or the sky shines through the joint
+      const k = j * columns + i;
+      const [h00, h10, h01, h11] = [h[k], h[k + n], h[k + n * columns], h[k + n * columns + n]];
+      for (let m = 1; m < n; m++) {
+        const t = m * inv;
+        h[k + m] = h00 + (h10 - h00) * t;
+        h[k + n * columns + m] = h01 + (h11 - h01) * t;
+        h[k + m * columns] = h00 + (h01 - h00) * t;
+        h[k + m * columns + n] = h10 + (h11 - h10) * t;
+      }
+    }
   }
 
   covers(x: number, z: number) {
@@ -167,14 +182,10 @@ export class Terrain {
     else if (v > this.maxV) v = this.maxV;
     let i = u | 0;
     let j = v | 0;
-    let n = 1;
-    let invN = 1;
-    if (this.even[(j >> 2) * this.across + (i >> 2)] === 1) {
-      i &= ~3;
-      j &= ~3;
-      n = 4;
-      invN = 0.25;
-    }
+    const n = this.size[(j >> 1) * this.across + (i >> 1)];
+    const invN = 1 / n;
+    i &= -n;
+    j &= -n;
     const cols = this.columns;
     const h = this.h;
     const k = j * cols + i;
@@ -208,18 +219,12 @@ export class Terrain {
       if (u >= de1 && u <= this.maxU - de1 && v >= de1 && v <= this.maxV - de1) {
         let i = u | 0;
         let j = v | 0;
-        let n = 1;
-        let invN = 1;
-        let de = de1;
-        let invSpan = invStep;
-        if (this.even[(j >> 2) * this.across + (i >> 2)] === 1) {
-          i &= ~3;
-          j &= ~3;
-          n = 4;
-          invN = 0.25;
-          de = de1 * 0.25;
-          invSpan = invStep * 0.25;
-        }
+        const n = this.size[(j >> 1) * this.across + (i >> 1)];
+        const invN = 1 / n;
+        const de = de1 * invN;
+        const invSpan = invStep * invN;
+        i &= -n;
+        j &= -n;
         const fu = (u - i) * invN;
         const fv = (v - j) * invN;
         const dePad = de + 1e-9;
@@ -311,41 +316,36 @@ export class Terrain {
       const h2 = clip(p, -1, 1, -c);
       if (h2.length > 2) piece(h2);
     };
-    for (let j = j0; j <= j1; ) {
-      // A row of blocks at a time, then the cells of the blocks that need it
-      const down = Math.min(BLOCK - (j & 3), j1 - j + 1);
-      let band = polygon;
-      if (j + down <= j1) band = clip(band, 0, 1, z0 + (j + down) * step);
-      if (j > j0 && band.length > 2) band = clip(band, 0, -1, -(z0 + j * step));
-      if (band.length > 2) {
-        const jBlock = j & ~3;
-        const jEvenRow = (j >> 2) * this.across;
-        for (let i = i0; i <= i1; ) {
-          const wide = Math.min(BLOCK - (i & 3), i1 - i + 1);
-          let part = band;
-          if (i + wide <= i1) part = clip(part, 1, 0, x0 + (i + wide) * step);
-          if (i > i0 && part.length > 2) part = clip(part, -1, 0, -(x0 + i * step));
-          if (part.length > 2) {
-            if (this.even[jEvenRow + (i >> 2)] === 1) halves(part, i & ~3, jBlock);
-            else {
-              for (let r = j; r < j + down; r++) {
-                let line = part;
-                if (r < j1) line = clip(line, 0, 1, z0 + (r + 1) * step);
-                if (r > j0 && line.length > 2) line = clip(line, 0, -1, -(z0 + r * step));
-                if (line.length < 3) continue;
-                for (let c = i; c < i + wide; c++) {
-                  let cellPoly = line;
-                  if (c < i1) cellPoly = clip(cellPoly, 1, 0, x0 + (c + 1) * step);
-                  if (c > i0 && cellPoly.length > 2) cellPoly = clip(cellPoly, -1, 0, -(x0 + c * step));
-                  halves(cellPoly, c, r);
-                }
-              }
-            }
-          }
-          i += wide;
+    // A square of n cells whole if it is flat, or else its quarters
+    const square = (p: Spot[], i: number, j: number, n: number) => {
+      if (n <= this.size[(j >> 1) * this.across + (i >> 1)]) return halves(p, i, j);
+      const m = n >> 1;
+      for (let r = j; r < j + n; r += m) {
+        if (r + m <= j0 || r > j1) continue;
+        let line = p;
+        if (r === j && r + m <= j1) line = clip(line, 0, 1, z0 + (r + m) * step);
+        if (r > j && r > j0 && line.length > 2) line = clip(line, 0, -1, -(z0 + r * step));
+        if (line.length < 3) continue;
+        for (let c = i; c < i + n; c += m) {
+          if (c + m <= i0 || c > i1) continue;
+          let part = line;
+          if (c === i && c + m <= i1) part = clip(part, 1, 0, x0 + (c + m) * step);
+          if (c > i && c > i0 && part.length > 2) part = clip(part, -1, 0, -(x0 + c * step));
+          if (part.length > 2) square(part, c, r, m);
         }
       }
-      j += down;
+    };
+    for (let j = j0 & -BLOCK; j <= j1; j += BLOCK) {
+      let band = polygon;
+      if (j + BLOCK <= j1) band = clip(band, 0, 1, z0 + (j + BLOCK) * step);
+      if (j > j0 && band.length > 2) band = clip(band, 0, -1, -(z0 + j * step));
+      if (band.length < 3) continue;
+      for (let i = i0 & -BLOCK; i <= i1; i += BLOCK) {
+        let part = band;
+        if (i + BLOCK <= i1) part = clip(part, 1, 0, x0 + (i + BLOCK) * step);
+        if (i > i0 && part.length > 2) part = clip(part, -1, 0, -(x0 + i * step));
+        if (part.length > 2) square(part, i, j, BLOCK);
+      }
     }
   }
 
@@ -380,88 +380,61 @@ export class Terrain {
 
   /** The triangles of the terrain itself, as columns and rows of the grid */
   cells(draw: (corners: [column: number, row: number][]) => void) {
-    const cols1 = this.columns - 1;
-    const rows1 = this.rows - 1;
-    for (let j = 0; j < rows1; j++) {
-      const evenRow = (j >> 2) * this.across;
-      const jMod = j & 3;
-      for (let i = 0; i < cols1; i++) {
-        const even = this.even[evenRow + (i >> 2)] === 1;
-        if (even && (i & 3 || jMod)) continue;
-        const n = even ? BLOCK : 1;
-        draw([[i, j], [i + n, j + n], [i + n, j]]);
-        draw([[i, j], [i, j + n], [i + n, j + n]]);
-      }
-    }
+    this.forEachTriangle((a, b, c, d, e, f) => draw([[a, b], [c, d], [e, f]]));
   }
 
-  /** An even block with finer neighbours gets their corners on the sides they share (zero-alloc) */
-  private joins(i: number, j: number, draw: (i0: number, j0: number, i1: number, j1: number, i2: number, j2: number, n: number) => void) {
-    const c = i >> 2;
-    const r = j >> 2;
-    const across = this.across;
-    const maxRow = this.rows - 1;
-    const even = this.even;
-    const east = c + 1 < across && r * BLOCK < maxRow && !even[r * across + (c + 1)];
-    const south = r > 0 && c < across && (r - 1) * BLOCK < maxRow && !even[(r - 1) * across + c];
-    const west = c > 0 && r * BLOCK < maxRow && !even[r * across + (c - 1)];
-    const north = (r + 1) * BLOCK < maxRow && c < across && !even[(r + 1) * across + c];
-    if (!east && !south && !west && !north) return false;
-    // Lower-right half: (i,j) -> (i+4,j+4) -> (i+4,j)
-    let lx = i + 4, lz = j + 4;
-    if (east) {
-      for (let v = 3; v > 0; v--) {
-        const nz = j + v;
-        draw(i, j, lx, lz, i + 4, nz, BLOCK);
-        lx = i + 4; lz = nz;
-      }
+  /** Whether a corner of the grid on the side of a flat square is also one of the squares next to it. `i`, `j` is a cell across that side. */
+  private meets(i: number, j: number, along: number) {
+    if (i < 0 || j < 0 || i >= this.columns - 1 || j >= this.rows - 1) return false;
+    return (along & (this.size[(j >> 1) * this.across + (i >> 1)] - 1)) === 0;
+  }
+
+  /** A flat square whose neighbours are finer gets their corners on the sides they share (zero-alloc) */
+  private joins(i: number, j: number, n: number, draw: (i0: number, j0: number, i1: number, j1: number, i2: number, j2: number, n: number) => void) {
+    // Lower-right half: (i,j) -> (i+n,j+n) -> (i+n,j), as a fan around (i,j) and then around the last corner on the east side
+    let lz = j + n;
+    for (let v = n - 1; v > 0; v--) {
+      if (!this.meets(i + n, j + v, j + v)) continue;
+      draw(i, j, i + n, lz, i + n, j + v, n);
+      lz = j + v;
     }
-    if (!south) {
-      draw(i, j, lx, lz, i + 4, j, BLOCK);
-    } else {
-      let fx = i + 4;
-      for (let u = 3; u >= 0; u--) {
-        const nx = i + u;
-        draw(lx, lz, fx, j, nx, j, BLOCK);
-        fx = nx;
-      }
+    let lx = i + n;
+    for (let u = n - 1; u >= 0; u--) {
+      if (u && !this.meets(i + u, j - 1, i + u)) continue;
+      draw(i + n, lz, lx, j, i + u, j, n);
+      lx = i + u;
     }
-    // Upper-left half: (i,j) -> (i,j+4) -> (i+4,j+4) (mirrored & reversed winding)
-    lx = i + 4; lz = j + 4;
-    if (north) {
-      for (let v = 3; v > 0; v--) {
-        const nx = i + v;
-        draw(i, j, nx, j + 4, lx, lz, BLOCK);
-        lx = nx; lz = j + 4;
-      }
+    // Upper-left half, mirrored
+    lx = i + n;
+    for (let u = n - 1; u > 0; u--) {
+      if (!this.meets(i + u, j + n, i + u)) continue;
+      draw(i, j, i + u, j + n, lx, j + n, n);
+      lx = i + u;
     }
-    if (!west) {
-      draw(i, j, i, j + 4, lx, lz, BLOCK);
-    } else {
-      let fz = j + 4;
-      for (let u = 3; u >= 0; u--) {
-        const nz = j + u;
-        draw(lx, lz, i, nz, i, fz, BLOCK);
-        fz = nz;
-      }
+    lz = j + n;
+    for (let v = n - 1; v >= 0; v--) {
+      if (v && !this.meets(i - 1, j + v, j + v)) continue;
+      draw(lx, j + n, i, j + v, i, lz, n);
+      lz = j + v;
     }
-    return true;
   }
 
   /** Zero-allocation triangle iterator: calls `draw(i0, j0, i1, j1, i2, j2, n)` */
   forEachTriangle(draw: (i0: number, j0: number, i1: number, j1: number, i2: number, j2: number, n: number) => void) {
     const cols1 = this.columns - 1;
     const rows1 = this.rows - 1;
-    for (let j = 0; j < rows1; j++) {
-      const evenRow = (j >> 2) * this.across;
-      const jMod = j & 3;
-      for (let i = 0; i < cols1; i++) {
-        const even = this.even[evenRow + (i >> 2)] === 1;
-        if (even && ((i & 3) !== 0 || jMod !== 0)) continue;
-        const n = even ? BLOCK : 1;
-        if (!even || !this.joins(i, j, draw)) {
-          draw(i, j, i + n, j + n, i + n, j, n);
-          draw(i, j, i, j + n, i + n, j + n, n);
+    for (let from = 0; from < cols1; from += STRIP) {
+      const to = Math.min(from + STRIP, cols1);
+      for (let j = 0; j < rows1; j++) {
+        const row = (j >> 1) * this.across;
+        for (let i = from; i < to; i++) {
+          const n = this.size[row + (i >> 1)];
+          if (n > 1) {
+            if (((i | j) & (n - 1)) === 0) this.joins(i, j, n, draw);
+            continue;
+          }
+          draw(i, j, i + 1, j + 1, i + 1, j, 1);
+          draw(i, j, i, j + 1, i + 1, j + 1, 1);
         }
       }
     }

@@ -2,7 +2,7 @@
 
 # Car Simulator
 
-Drive an Alpine A110 around the Île de la Cité, Paris, in your browser.
+Drive an Alpine A110 or an Audi Sport Quattro S1 through Paris, Copacabana and a Portuguese rally stage, in your browser.
 
 **[▶ Play](https://mablr.github.io/car_simulator/)** · [Test track](https://mablr.github.io/car_simulator/?map=test)
 
@@ -13,9 +13,9 @@ Drive an Alpine A110 around the Île de la Cité, Paris, in your browser.
 </div>
 
 - **Physics:** suspension, tyre grip, turbo engine, gearbox and driving aids, 1000 steps per second
-- **Crashes:** bodywork that crumples, damage that changes how the car drives, and one-key repair
-- **City:** real streets and buildings from OpenStreetMap
-- **Light:** the car, buildings and sound are made in code. Ten photographed surfaces from [ambientCG](https://ambientcg.com) (CC0) add under 2 MB, after the start
+- **Crashes:** bodywork that crumples, car glass that bursts or cracks, one-key repair. Trees, poles and their cables, lamps, walls and railings give way too
+- **Places:** real streets, buildings and hills from OpenStreetMap
+- **Light:** cars, buildings and sound are made in code. Photographed surfaces from [ambientCG](https://ambientcg.com) (CC0) follow after the start
 
 ## Controls
 
@@ -30,7 +30,7 @@ Drive an Alpine A110 around the Île de la Cité, Paris, in your browser.
 | <kbd>L</kbd> | Maps |
 | <kbd>H</kbd> | Menu, with all shortcuts and options |
 
-On a phone or tablet, use the on-screen **buttons**, or steer by **sliding** a thumb or **tilting** the device: pick one in the menu. Gamepads work too.
+On a phone or tablet, use the on-screen **buttons**, or steer by **sliding** a thumb or **tilting** the device: pick one in the menu. Gamepads work too, and a phone can be the steering wheel of the game on your computer: scan the code in the menu.
 
 ## Your own maps
 

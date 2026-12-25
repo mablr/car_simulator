@@ -70,6 +70,8 @@ export interface LightingRig {
    * - Advances shared water/sky time
    * - Centers sky dome on camera (or car)
    * - Snaps directional shadow frustum to texel grid ahead of camera
+   * - `dynamicCastersActive`: something but the car moves near it. `farCastersActive`: something moves that may
+   *   throw its shadow beyond the fine map; the wide map is then renewed every third frame, and once more at the end
    * - Flags `renderer.shadowMap.needsUpdate = true` only when shadow casters/frustum moved
    */
   update(
@@ -78,6 +80,7 @@ export interface LightingRig {
     camera?: THREE.Camera,
     carRot?: THREE.Quaternion,
     dynamicCastersActive?: boolean,
+    farCastersActive?: boolean,
   ): boolean;
   /** Release GPU resources owned by the rig (PMREM environment texture & Sky noise target). */
   dispose(): void;
@@ -241,6 +244,8 @@ export function setupLighting(
 
   scene.environment = envTexture;
   scene.environmentIntensity = 0.5;
+  // Clouds cost a lot to work out: last of the solid things, so only where the sky really shows
+  sky.renderOrder = 100;
   scene.add(sky);
 
   // --- Zero-shadow coastal HemisphereLight bounce
@@ -279,6 +284,7 @@ export function setupLighting(
   const farMoveThresh = near && wide ? Math.max(sunTexel * 2, shadowReach * Math.max(0.08, qualityCost.farShadowStep)) : 0;
   const farMoveThreshSq = farMoveThresh * farMoveThresh;
   let dynamicFarTick = 0;
+  let farWasActive = false;
   let shadowDirty = true;
 
   const setHaze = (nextHaze: readonly [number, number], nextColor?: THREE.ColorRepresentation) => {
@@ -298,6 +304,7 @@ export function setupLighting(
     camera?: THREE.Camera,
     carRot?: THREE.Quaternion,
     dynamicCastersActive = false,
+    farCastersActive = dynamicCastersActive,
   ): boolean => {
     beginGpuFrame();
     if (dt > 0) {
@@ -349,12 +356,14 @@ export function setupLighting(
       // or staggered every 3rd frame while falling walls/trees are active.
       const farDistSq = desiredFar.distanceToSquared(prevFarTarget);
       let farDynamicDue = false;
-      if (dynamicCastersActive) {
+      if (farCastersActive) {
         farDynamicDue = dynamicFarTick === 0;
         dynamicFarTick = (dynamicFarTick + 1) % 3;
       } else {
+        farDynamicDue = farWasActive;
         dynamicFarTick = 0;
       }
+      farWasActive = farCastersActive;
       farUpdated =
         shadowDirty ||
         sun.shadow.map === null ||

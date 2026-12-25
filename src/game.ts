@@ -3,20 +3,24 @@ import { CarAudio } from './audio/carAudio';
 import { Driver } from './input';
 import { CAR_SPECS, CARS, type CarId } from './physics/carSpec';
 import { createGroundSample, type Ground } from './physics/ground';
+import type { Obstacle } from './physics/obstacles';
+import { Timber } from './physics/timber';
 import { Vehicle } from './physics/vehicle';
 import { CameraRig } from './render/cameras';
 import { CarModel } from './render/carModel';
 import { Debris, Sparks } from './render/debris';
 import { ForceArrows } from './render/forceArrows';
 import { setupLighting } from './render/lighting';
+import { takeLate } from './render/late';
 import { CAR_SHADE, loadPhotos, reglaze, shatter } from './render/photo';
-import { chosenQuality, COST, type Quality, saveQuality } from './render/quality';
+import { chosenQuality, COST, type Quality, saveQuality, Sharpness } from './render/quality';
 import { StreetMirror } from './render/reflections';
 import { SkidMarks } from './render/skidMarks';
 import { DUST, Smoke } from './render/smoke';
 import { Hud, NAMES, type Option } from './ui/hud';
 import { Touch } from './ui/touch';
 import type { WheelHost } from './wheel/link';
+import type { Break } from './world/breakage';
 import type { Pose } from './world/landing';
 import { chosenCar, chosenMap, openMap } from './world/maps';
 
@@ -32,8 +36,8 @@ export async function startGame(): Promise<void> {
   const handheld = matchMedia('(pointer: coarse)').matches;
   const maxDpr = Math.min(devicePixelRatio || 1, handheld ? 1.5 : 2);
   const minDpr = handheld ? 0.85 : 1;
-  let currentDpr = maxDpr;
-  renderer.setPixelRatio(currentDpr);
+  const sharpness = new Sharpness(maxDpr, minDpr, maxDpr);
+  renderer.setPixelRatio(sharpness.ratio);
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.autoUpdate = false;
 
@@ -263,7 +267,7 @@ export async function startGame(): Promise<void> {
   }
 
   function resize() {
-    renderer.setPixelRatio(currentDpr);
+    renderer.setPixelRatio(sharpness.ratio);
     renderer.setSize(innerWidth, innerHeight, false);
     rig.camera.aspect = innerWidth / innerHeight;
     rig.camera.updateProjectionMatrix();
@@ -277,6 +281,64 @@ export async function startGame(): Promise<void> {
     if (spot?.map === mapId) go(spot);
   } catch { /* from the start */ }
 
+  /** Everything on the map that breaks, falls or rustles, and tells of it */
+  const breaking = [world.breakage, ...(world.trees ? [world.trees] : []), ...(world.lines ?? [])];
+  function notice({ kind, at, v, size }: Break) {
+    const how = { away: at.distanceTo(car.position) };
+    switch (kind) {
+      case 'metal':
+        audio.play('metal', size, how);
+        break;
+      case 'window':
+        audio.play('tempered', size, how);
+        audio.pour(0.6);
+        debris.glass(at, v, size);
+        break;
+      case 'glass':
+        audio.play('glass', size, how);
+        debris.glass(at, v, size);
+        break;
+      case 'concrete':
+        audio.play('concrete', size, how);
+        debris.crumble(at, v, size);
+        if (size < 0.2) break;
+        if (sinceDust > 0.12) smoke.burst(at, v, DUST, 0.4 + 0.8 * size);
+        sinceDust = 0;
+        break;
+      case 'timber':
+        // A branch cracks higher than a trunk
+        audio.play('timber', size, { ...how, pitch: 1.6 - 0.75 * size });
+        debris.crumble(at, v, size, true);
+        break;
+      case 'wood':
+        // The knock itself has been heard already
+        debris.crumble(at, v, size, true);
+        break;
+      case 'thump':
+        audio.play('knock', size, { ...how, pitch: 0.72 });
+        break;
+      case 'wire':
+        audio.play('wire', size, how);
+        for (let i = 0; i < 14; i++) sparks.emit(at, still, 5);
+        break;
+      default:
+        audio.play(kind, size, how);
+    }
+  }
+
+  /** Whatever has been knocked loose is heard when it hits the ground. Trees and poles speak for themselves. */
+  function land(o: Obstacle) {
+    if (o instanceof Timber) return;
+    const { knock, matter, mass } = o;
+    o.knock = 0;
+    if (knock < 1.5 || mass > 500) return;
+    const size = Math.min(1, knock / 10) * Math.min(1, 0.35 + mass / 60);
+    const how = { away: o.position.distanceTo(car.position), pitch: Math.min(1.7, Math.max(0.9, (40 / mass) ** 0.25)) };
+    if (matter === 'metal') audio.play('metal', size * 0.6, how);
+    else if (matter === 'wood') audio.play('knock', size * 0.7, how);
+    else if (matter === 'stone') audio.play('concrete', size * 0.4, how);
+  }
+
   let wheelsLost = 0;
   let sinceDust = 1;
   let sinceScar = 1;
@@ -286,28 +348,39 @@ export async function startGame(): Promise<void> {
     car.update(driver.controls, dt);
     if (car.crash.frameG > 2) {
       const strength = Math.min(car.crash.frameG / 35, 1);
-      audio.impact(strength);
+      const { on } = car.crash;
+      audio.impact(strength, on?.matter);
+      // Another car is sheet metal, like this one: it does not ring
+      if (on?.movable && on.mass < 500) audio.strike(on.matter, strength, on.hy * 2);
       rig.crash(car.crash.frameG);
       debris.crash(car.crash.point, car, strength);
-      if (strength > 0.3) {
+      const hard = on?.matter ?? 'stone';
+      if (strength > 0.3 && hard === 'stone') {
         if (sinceDust > 0.5) smoke.burst(car.crash.point, car.velocity, DUST, strength);
         sinceDust = 0;
-        sparks.crash(car.crash.point, car, strength);
       }
-      const { on, point } = car.crash;
+      if (strength > 0.3 && (hard === 'stone' || hard === 'metal')) sparks.crash(car.crash.point, car, strength);
+      const { point } = car.crash;
       if (on?.glazed && sinceScar > 0.35 && strength > 0.1) {
         shatter(point, 0.9 + 2.2 * strength);
         debris.glass(point.clone().setY(point.y + 0.7), still, 0.4 + 0.6 * strength, 0.5, 0.6);
-        audio.shatter('glass', 0.4 + strength);
+        audio.play('glass', 0.4 + strength);
         sinceScar = 0;
       }
       shadowHold = 2.5;
     }
-    for (const b of car.blows) if (!world.trees?.bruise(b)) world.breakage.feed(b);
+    for (const b of car.blows) {
+      const { on } = b;
+      if (on.matter === 'stone' || on.matter === 'metal') audio.rub(b.rub / dt);
+      if (b.work > 40) audio.strike(on.matter, Math.min(1, Math.cbrt(b.work / 1000) / 4), on.hy * 2);
+      if (!world.trees?.bruise(b) && !world.lines?.some((l) => l.bruise(b))) world.breakage.feed(b);
+    }
     car.blows.length = 0;
     sinceScar += dt;
-    const panes = debris.windows(car);
-    if (panes) audio.shatter('glass', 0.3 + 0.2 * panes);
+    const glass = model.glaze(dt, cost.dice * 1.3, debris);
+    if (glass.burst) audio.play('tempered', glass.burst);
+    if (glass.crack) audio.play('laminated', glass.crack);
+    if (glass.pour) audio.pour(glass.pour);
     car.crash.frameG = 0;
     sinceDust += dt;
     sparks.scrape(car, dt);
@@ -317,7 +390,7 @@ export async function startGame(): Promise<void> {
     debris.update(car, dt);
     for (let i = 0; i < burst.length; i++) smoke.burst(car.wheels[burst[i]].contact, car.velocity, DUST, 0.3);
     if (burst.length) {
-      audio.tyreBurst();
+      audio.play('burst', 1);
       hud.toast(burst.length > 1 ? `${burst.length} tyres burst` : `${NAMES[burst[0]]} tyre burst`);
     }
     let lost = 0;
@@ -327,23 +400,12 @@ export async function startGame(): Promise<void> {
     wheelsLost = lost;
     smoke.update(car, rig.camera.position, dt);
     world.update(car.position, car.orientation, car.velocity, dt);
-    const chips = world.trees?.chips;
-    if (chips?.length) world.breakage.events.push(...chips.splice(0));
-    for (const b of world.breakage.events) {
-      if (b.kind === 'metal') audio.impact(b.size * 0.5);
-      else if (b.kind !== 'wood') audio.shatter(b.kind, b.size);
-      if (b.kind === 'wood') debris.crumble(b.at, b.v, b.size, true);
-      if (b.kind === 'glass') debris.glass(b.at, b.v, b.size);
-      if (b.kind === 'concrete') {
-        debris.crumble(b.at, b.v, b.size);
-        if (b.size < 0.2) continue;
-        if (sinceDust > 0.12) smoke.burst(b.at, b.v, DUST, 0.4 + 0.8 * b.size);
-        sinceDust = 0;
-      }
+    for (const o of world.obstacles.moving) land(o);
+    for (const p of car.parts.loose) land(p.body);
+    for (const { events } of breaking) {
+      for (const b of events) notice(b);
+      events.length = 0;
     }
-    world.breakage.events.length = 0;
-    const thud = world.thud?.() ?? 0;
-    if (thud > 0) audio.impact(thud * 0.6);
     skids.update(car, dt);
     if (world.lost(car.position)) {
       restart();
@@ -361,13 +423,9 @@ export async function startGame(): Promise<void> {
 
   function updateLighting(dt = 0) {
     if (shadowHold > 0) shadowHold = Math.max(0, shadowHold - dt);
-    lighting.update(
-      dt,
-      car.position,
-      rig.camera,
-      car.orientation,
-      shadowHold > 0 || car.parts.loose.length > 0 || debris.moving || !!world.stirring,
-    );
+    // Small bits only matter in the fine shadow map; large ones also in the wide one
+    const heavy = !!world.stirring || car.parts.loose.some((p) => p.body.awake);
+    lighting.update(dt, car.position, rig.camera, car.orientation, shadowHold > 0 || debris.moving || heavy, heavy);
   }
 
   // Pre-compile all shader programs behind the loading screen (including initially hidden effects & LOD chunks)
@@ -382,12 +440,15 @@ export async function startGame(): Promise<void> {
       obj.visible = true;
     }
   });
+  const backstage = takeLate();
+  scene.add(backstage);
   renderer.compile(scene, rig.camera);
+  // Shadows have programs of their own, made at the first drawing
+  renderer.shadowMap.needsUpdate = true;
+  renderer.render(scene, rig.camera);
+  scene.remove(backstage);
   for (let i = 0; i < hiddenDuringCompile.length; i++) hiddenDuringCompile[i].visible = false;
 
-  // Adaptive DPR controller: stays at full crisp maxDpr when hitting target FPS, steps down smoothly on sustained slow GPUs
-  let frameEmaMs = 16.67;
-  let dprCooldown = 2.0;
 
   let last = performance.now();
   document.addEventListener('visibilitychange', () => {
@@ -399,21 +460,7 @@ export async function startGame(): Promise<void> {
     last = now;
     // Cap simulation step at 50 ms (50 substeps max) to prevent spiral-of-death lag spikes after hiccups
     const dt = rawMs > 0 ? Math.min(rawMs * 0.001, 0.05) : 0;
-    if (maxDpr > minDpr && rawMs > 0 && rawMs < 250) {
-      frameEmaMs += (rawMs - frameEmaMs) * 0.1;
-      dprCooldown -= dt;
-      if (dprCooldown <= 0) {
-        let nextDpr = currentDpr;
-        if (frameEmaMs > 24 && currentDpr > minDpr) nextDpr = Math.max(minDpr, Math.round((currentDpr - 0.25) * 20) / 20);
-        else if (frameEmaMs < 12 && currentDpr < maxDpr) nextDpr = Math.min(maxDpr, Math.round((currentDpr + 0.25) * 20) / 20);
-        if (nextDpr !== currentDpr) {
-          currentDpr = nextDpr;
-          renderer.setPixelRatio(currentDpr);
-          renderer.setSize(innerWidth, innerHeight, false);
-          dprCooldown = 2.0;
-        }
-      }
-    }
+    if (sharpness.frame(rawMs)) renderer.setPixelRatio(sharpness.ratio);
 
     wheelHost?.poll(now);
     tick(dt);
@@ -441,6 +488,9 @@ export async function startGame(): Promise<void> {
     mirror?.update(car.position, unseen, lighting.sky);
     requestAnimationFrame(frame);
   }
+  // Whoever looks, be it the driver, the mirror or a reflection, gets the trees in view
+  const lamps = [lighting.sun, scene.children.find((o): o is THREE.DirectionalLight => o instanceof THREE.DirectionalLight && o !== lighting.sun)];
+  scene.onBeforeRender = (_renderer, _scene, camera) => world.trees?.view(camera, lamps);
   requestAnimationFrame((now) => {
     last = now;
     frame(now);
@@ -451,5 +501,5 @@ export async function startGame(): Promise<void> {
   });
 
   // Handle for poking at the simulation from the console during development
-  if (import.meta.env.DEV) Object.assign(window, { game: { hud, car, carId, driver, rig, tick, world, renderer, scene, restart, lighting, smoke, debris, skids, model } });
+  if (import.meta.env.DEV) Object.assign(window, { game: { hud, car, carId, driver, rig, tick, world, renderer, scene, restart, lighting, smoke, debris, skids, model, audio, mirror } });
 }
