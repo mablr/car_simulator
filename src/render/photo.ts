@@ -315,11 +315,17 @@ if ( photoGlass > 0.01 ) {
 	totalEmissiveRadiance += inside * photoGlass;
 }
 #endif
-#if defined( PHOTO_BAYS ) && defined( USE_ROUGHNESSMAP )
-if ( uDusk > 0.02 ) {
+#if ( defined( PHOTO_BAYS ) || defined( PHOTO_ROOMS ) ) && defined( USE_ROUGHNESSMAP )
+#ifdef PHOTO_ROOMS
+	// There are rooms only once the photo is there
+	float plain = 1.0 - uPhotoOn;
+#else
+	const float plain = 1.0;
+#endif
+if ( uDusk * plain > 0.02 ) {
 	vec2 cell = floor( photoAt / uPhotoBay );
 	float pane = 1.0 - smoothstep( 0.14, 0.24, photoDrawnRough.g );
-	totalEmissiveRadiance += vec3( 0.62, 0.38, 0.18 ) * pane * uDusk * step( 0.56, photoHash( cell * 1.3 + 21.0 ) ) * ( 0.4 + 0.8 * photoHash( cell + 7.0 ) );
+	totalEmissiveRadiance += vec3( 0.62, 0.38, 0.18 ) * pane * plain * uDusk * step( 0.56, photoHash( cell * 1.3 + 21.0 ) ) * ( 0.4 + 0.8 * photoHash( cell + 7.0 ) );
 }
 #endif
 `;
