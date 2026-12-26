@@ -1213,7 +1213,7 @@ export class City implements World {
       m.hills(terrain, (x, z) => ground.paved(x, z) && !decks?.covers(x, z), undefined, horizon && { bounds: map.bounds, horizon }, this.portugal);
       if (horizon) {
         m.hills(horizon, (x, z) => terrain.covers(x, z), [terrain.x0, terrain.z0, terrain.x1, terrain.z1]);
-        m.sea(horizon, 4000);
+        if (!this.water) m.sea(horizon, 4000);
       }
     }
     const levels: Partial<Record<CityMap['surfaces'][number]['k'], number>> = { asphalt: 0, sett: 0, fan: 0, stream: 0, river: 0, chippings: 0, cobble: 0, park: 0, gravel: 0, earth: 0, base: -0.06, backdrop: 0.05, lower: map.level.lowerQuay };
@@ -1910,7 +1910,7 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
     // Thick on green ground, straw here and there on dry ground, next to nothing on sand and rock
     const green = (2 * g - r - b) / (r + g + b), dry = (r - b) / (r + g + b);
     const chance = Math.abs(Math.sin(x * 12.9898 + z * 78.233) * 43758.5453) % 1;
-    if (chance > (green > 0.22 ? 0.95 : dry > 0.2 && green > 0.05 ? 0.6 : 0.03) || this.covered(x, z)) return false;
+    if (chance > (r > 0.4 ? 0.012 : green > 0.22 ? 0.95 : dry > 0.2 && green > 0.05 ? 0.6 : 0.03) || this.covered(x, z)) return false;
     if (ground.decks?.covers(x, z)) return false;
     out.y = ground.heightAt(x, z);
     const straw = green > 0.22 ? 0.12 + 0.3 * ((chance * 7.7) % 1) : 0.75;

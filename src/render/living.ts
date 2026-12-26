@@ -127,7 +127,8 @@ export class Living {
     const { car, smoke, afloat, water, spray } = this;
     const wet = CLIMATE.uWet.value;
     car.wet = wet;
-    smoke.wet = wet;
+    // Under water nothing raises dust
+    smoke.wet = afloat && afloat.depth > 0.03 ? 1 : wet;
     if (afloat && water) {
       afloat.update(dt);
       const { x, y, z } = car.position;

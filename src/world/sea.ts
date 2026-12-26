@@ -12,6 +12,12 @@ const wet = (hex: string) => {
   return b - Math.max(r, g * 0.85) > 0.04;
 };
 
+/** Closest to a stony grey */
+const grey = (hex: string) => {
+  const n = parseInt(hex.slice(1), 16), v = [n >> 16, (n >> 8) & 255, n & 255];
+  return Math.min(...v) - Math.max(...v);
+};
+
 const sandy = (hex: string) => {
   const n = parseInt(hex.slice(1), 16);
   return (n >> 16) - (n & 255) + ((n >> 8) & 255) * 0.5;
@@ -66,14 +72,19 @@ export function digSea(map: Pick<CityMap, 'relief' | 'horizon'>): WaterBody | un
     const dug = Array.from(r.heights);
     // The beach goes on below the water
     const sand = r.palette.reduce((best, c, i) => (sandy(c) > sandy(r.palette[best]) ? i : best), 0);
+    const rock = r.palette.reduce((best, c, i) => (grey(c) > grey(r.palette[best]) ? i : best), 0);
     const tints = Array.from(r.tints);
     for (let k = 0; k < n; k++) {
       if (water[k]) {
         dug[k] = level - Math.max(0.05, seabed(far[k] * r.step));
-        if (r === map.relief) tints[k] = sand;
+        tints[k] = r === map.relief ? sand : rock;
       }
       // Land behind the beach that the data puts below the sea would be flooded
-      else dug[k] = Math.max(dug[k], level + 0.02);
+      else {
+        dug[k] = Math.max(dug[k], level + 0.02);
+        // A coast coarser than the data must not stay painted as water
+        if (r !== map.relief && is[r.tints[k]]) tints[k] = rock;
+      }
     }
     // Shape both sides of the waterline into one even slope
     if (r === map.relief) {

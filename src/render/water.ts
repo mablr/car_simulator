@@ -89,7 +89,8 @@ export function foamPattern(size = 256) {
         const d = Math.hypot(i + a + spots[k * 2] - x, j + b + spots[k * 2 + 1] - y);
         if (d < first) { second = first; first = d; } else if (d < second) second = d;
       }
-      return second - first;
+      // Holes are round where a bubble has burst, with some web left between them
+      return Math.min(1, 0.55 * first * first * 2.2 + 0.45 * Math.max(0, 1 - 2.6 * (second - first)));
     };
   };
   const [large, middle, small] = [layer(7, 1), layer(17, 2), layer(38, 3)];
@@ -97,8 +98,7 @@ export function foamPattern(size = 256) {
     const [u, v] = [i / size, j / size];
     // Bubbles are pulled out of shape by the water below
     const [bu, bv] = [u + 0.022 * Math.sin(6.2832 * (2 * v + Math.sin(6.2832 * u) * 0.3)), v + 0.022 * Math.sin(6.2832 * (3 * u + Math.sin(6.2832 * v) * 0.25))];
-    const thread = Math.max(1 - 3.4 * large(bu, bv), 0.86 - 2.6 * middle(bu, bv), 0.7 - 1.9 * small(bu, bv), 0);
-    data[k] = 255 * Math.min(1, thread);
+    data[k] = 255 * Math.min(1, 0.4 * large(bu, bv) + 0.55 * middle(bu, bv) + 0.6 * small(bu, bv));
     data[k + 1] = 127 + 60 * Math.sin(6.2832 * (u * 2 + Math.sin(6.2832 * v * 2) * 0.22)) * Math.cos(6.2832 * (v * 3 + Math.sin(6.2832 * u) * 0.3)) + 60 * Math.sin(6.2832 * (u * 5 - v * 3) + 2 * Math.sin(6.2832 * v * 2));
   }
   const map = new THREE.DataTexture(data, size, size, THREE.RGFormat);
@@ -363,20 +363,24 @@ vec3 waterN;`)
 	waterN = normalize( vec3( - slope.x, 1.0, - slope.y ) );
 	normal = normalize( ( viewMatrix * vec4( waterN, 0.0 ) ).xyz );
 	// Foam is lace, not paint
+	float froth = 1.0;
 	if ( waterFoam > 0.01 ) {
 		vec2 drift = waterN.xz * 0.12;
 		vec2 lace = texture2D( uFoam, p * 0.37 + drift ).rg, broad = texture2D( uFoam, p.yx * 0.061 + uWaterClock * 0.004 + drift * 0.2 ).rg;
 		float grain = lace.r * 0.44 + texture2D( uFoam, p.yx * 0.93 - drift ).r * 0.22 + broad.r * 0.12 + broad.g * 0.22;
 		// Too far off to see single threads, foam is a paler shade of water
 		grain = mix( grain, 0.5, smoothstep( 40.0, 160.0, away ) );
-		waterFoam = smoothstep( 1.0 - waterFoam, 1.32 - waterFoam * 0.72, grain + 0.06 ) * min( waterFoam * 1.6, 1.0 );
+		froth = 0.62 + 0.62 * grain;
+		// Even the thickest has holes
+		waterFoam = min( waterFoam, 0.72 );
+		waterFoam = smoothstep( 0.92 - waterFoam, 1.36 - waterFoam * 0.72, grain + 0.06 ) * min( waterFoam * 1.6, 1.0 );
 	}
 	#ifdef SEA
 		vec3 water = mix( vec3( 0.07, 0.33, 0.31 ), vec3( 0.006, 0.062, 0.115 ), smoothstep( 0.2, 5.0, waterDeep ) );
 	#else
 		vec3 water = vec3( 0.042, 0.066, 0.04 );
 	#endif
-	diffuseColor.rgb = mix( water, vec3( 0.7, 0.75, 0.77 ), waterFoam );
+	diffuseColor.rgb = mix( water, vec3( 0.7, 0.75, 0.77 ) * froth, waterFoam );
 }`)
         .replace('#include <opaque_fragment>', /* glsl */ `
 {

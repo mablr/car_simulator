@@ -348,7 +348,9 @@ export class Climate {
     u.uSunLight.value.copy(light.sun).multiplyScalar(light.power / 9.2);
 
     const h = u.uSkyHorizon.value, w = u.uSkyAway.value;
-    const haze = graded((h.r + w.r) / 2, (h.g + w.g) / 2, (h.b + w.b) / 2, light.exposure);
+    // As dark as the clouds that hang down to the horizon
+    const dim = 0.5 * (1 - 0.24 * air.grey);
+    const haze = graded((h.r + w.r) * dim, (h.g + w.g) * dim, (h.b + w.b) * dim, light.exposure);
     light.haze.setRGB(...haze);
     const g = u.uSkyGlow.value;
     light.scatter.setRGB(...graded(h.r + g.r * 0.3, h.g + g.g * 0.3, h.b + g.b * 0.3, light.exposure));

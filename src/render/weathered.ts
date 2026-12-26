@@ -71,7 +71,7 @@ if ( uWet > 0.0 ) {
 		float brim = 0.655 - 0.155 * uWet;
 		// A film of water everywhere, standing water in the dips
 		// Earth lets it seep away
-		float film = level * uWet * ( 1.0 - 0.6 * smoothstep( 0.86, 0.97, roughnessFactor ) );
+		float film = level * uWet * ( 1.0 - 0.6 * smoothstep( 0.7, 0.92, roughnessFactor ) );
 		float pool = level * smoothstep( brim, brim + 0.055, dip ) * smoothstep( 0.35, 0.8, uWet );
 		roughnessFactor = mix( roughnessFactor, 0.27, film * 0.58 );
 		roughnessFactor = mix( roughnessFactor, 0.035, pool );
@@ -129,7 +129,7 @@ const LIGHTS = /* glsl */ `
 			vec3 tail = own - vec3( 0.0, 0.1, - uBeam.z );
 			if ( tail.z < 0.0 ) {
 				float near2 = dot( tail, tail );
-				if ( near2 < 90.0 ) glow += vec3( 1.0, 0.035, 0.015 ) * uBeam.y * 1.5 / ( 0.7 + near2 ) * smoothstep( 0.0, - 0.5, tail.z );
+				if ( near2 < 90.0 ) glow += vec3( 1.0, 0.035, 0.015 ) * uBeam.y * 0.62 / ( 0.9 + near2 ) * smoothstep( 0.0, - 0.5, tail.z );
 			}
 		}
 		reflectedLight.directDiffuse += glow * uNight * diffuseColor.rgb;
