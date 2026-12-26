@@ -366,7 +366,7 @@ vec3 waterN;`)
 	if ( waterFoam > 0.01 ) {
 		vec2 drift = waterN.xz * 0.12;
 		vec2 lace = texture2D( uFoam, p * 0.37 + drift ).rg, broad = texture2D( uFoam, p.yx * 0.061 + uWaterClock * 0.004 + drift * 0.2 ).rg;
-		float grain = lace.r * 0.62 + broad.r * 0.16 + broad.g * 0.22;
+		float grain = lace.r * 0.44 + texture2D( uFoam, p.yx * 0.93 - drift ).r * 0.22 + broad.r * 0.12 + broad.g * 0.22;
 		// Too far off to see single threads, foam is a paler shade of water
 		grain = mix( grain, 0.5, smoothstep( 40.0, 160.0, away ) );
 		waterFoam = smoothstep( 1.0 - waterFoam, 1.32 - waterFoam * 0.72, grain + 0.06 ) * min( waterFoam * 1.6, 1.0 );

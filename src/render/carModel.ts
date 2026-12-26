@@ -149,7 +149,7 @@ export class CarModel {
   /** Right, left */
   private readonly brakeLights: THREE.MeshStandardMaterial[];
   private readonly headlights: THREE.MeshStandardMaterial[];
-  private readonly glazing: Glazing;
+  readonly glazing: Glazing;
   private shed?: Shed;
   private readonly skins: THREE.Mesh[] = [];
   private readonly interior: CockpitView;

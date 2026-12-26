@@ -15,6 +15,7 @@ import { Grass } from './grass';
 import { Rain, Spray } from './rain';
 import type { Smoke } from './smoke';
 import { STREET_UNIFORMS } from './reflections';
+import { WetScreen } from './wipers';
 import { Water } from './water';
 import { type Exposed, exposeAll, LampGlow, mapLamps } from './weathered';
 
@@ -35,6 +36,7 @@ export class Living {
   readonly traffic?: Traffic;
   private readonly rain: Rain;
   private readonly spray: Spray;
+  private readonly screen: WetScreen;
   private readonly drip = [0, 0, 0, 0];
   private readonly around: Parameters<Ambience['update']>[1] = { wind: 0, rain: 0, surf: 0, night: 0, green: 0, speed: 0 };
   private trimmed = 0;
@@ -90,6 +92,7 @@ export class Living {
     this.spray = new Spray(Math.round(cost.drops * 0.8));
     scene.add(this.rain.mesh, this.spray.points);
     this.unmirrored.push(this.rain.mesh, this.spray.points);
+    this.screen = new WetScreen(model.glazing.panes[0]);
     const mirrors = cost.reflections > 0;
     exposeAll(world.group, (mat): Exposed | undefined => {
       const standard = mat as THREE.MeshStandardMaterial;
@@ -235,6 +238,7 @@ export class Living {
     u.uBeamAt.value.copy(car.position).addScaledVector(a, front).addScaledVector(v, 0.62 - car.spec.cgHeight);
     const on = model.lampsOn ? 1 : 0;
     u.uBeam.value.set(on * (model.beams[0] + model.beams[1]) * 0.5, on * (0.35 + 1.1 * brake), front + 1.9);
+    this.screen.update(dt, this.climate.rain, this.car.speed);
     this.rain.update(dt, this.climate.rain, this.climate.wind, camera);
     if (this.trimmed < 3) this.spray.update(dt, tall);
     if (!this.trimmed) this.grass?.update(car, camera, this.climate.wind);

@@ -68,9 +68,10 @@ if ( uWet > 0.0 ) {
 		float dip = texture2D( uCloudField, weatherAt.xz * 0.0125 ).r * 0.66 + texture2D( uCloudField, weatherAt.zx * 0.061 ).r * 0.34;
 		float brim = 0.655 - 0.155 * uWet;
 		// A film of water everywhere, standing water in the dips
-		float film = level * uWet;
+		// Earth lets it seep away
+		float film = level * uWet * ( 1.0 - 0.6 * smoothstep( 0.86, 0.97, roughnessFactor ) );
 		float pool = level * smoothstep( brim, brim + 0.055, dip ) * smoothstep( 0.35, 0.8, uWet );
-		roughnessFactor = mix( roughnessFactor, 0.2, film * 0.62 );
+		roughnessFactor = mix( roughnessFactor, 0.27, film * 0.58 );
 		roughnessFactor = mix( roughnessFactor, 0.035, pool );
 		diffuseColor.rgb *= 1.0 - 0.42 * pool;
 		normal = normalize( mix( normal, nonPerturbedNormal, max( pool * 0.985, film * 0.45 ) ) );
