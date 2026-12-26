@@ -242,10 +242,10 @@ export async function startGame(): Promise<void> {
   function restart() {
     if (car.damage.wheels.some((w) => w.lost)) car.repair(); // it could not drive away
     toStart();
-    living.dry();
     rig.snap(car);
     skids.clear();
     world.reset();
+    living.dry();
     reglaze();
     debris.clear();
     sparks.clear();
@@ -257,7 +257,7 @@ export async function startGame(): Promise<void> {
   function go(to: Pose) {
     if (car.damage.wheels.some((w) => w.lost)) car.repair();
     car.reset(to.x, to.z, to.heading);
-    living.dry();
+    living.afloat?.dry();
     rig.snap(car);
     skids.clear();
     debris.clear();

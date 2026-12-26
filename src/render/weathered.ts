@@ -120,7 +120,7 @@ const LIGHTS = /* glsl */ `
 				float spot = exp( - side * side * 30.0 - ( high + 0.03 ) * ( high + 0.03 ) * 420.0 );
 				float strayed = 0.02 * exp( - side * side * 1.5 );
 				float hits = 0.22 + 0.78 * max( - dot( facing, ray ) / sqrt( away2 ), 0.0 );
-				glow += vec3( 1.0, 0.93, 0.8 ) * uBeam.x * hits * ( ( wide + strayed ) * 300.0 / ( 40.0 + away2 ) + spot * 2600.0 / ( 700.0 + away2 ) ) * smoothstep( 0.35, 1.1, own.z );
+				glow += vec3( 1.0, 0.93, 0.8 ) * uBeam.x * hits * ( ( wide + strayed ) * 950.0 / ( 40.0 + away2 ) + spot * 7000.0 / ( 700.0 + away2 ) ) * smoothstep( 0.35, 1.1, own.z );
 			}
 			// The tail lamps redden what is close behind
 			vec3 tail = own - vec3( 0.0, 0.1, - uBeam.z );

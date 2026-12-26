@@ -15,6 +15,7 @@ import { type BackdropBox, BREAK, type Bridge, type Building, CityGround, type C
 import { BAY, cityMaterials, type CityMaterial, FLOOR, GROUND_FLOOR, LANCET, type Materials, PAINT, VARIANTS, WEST_FRONT } from './cityMaterials';
 import { CHART, type Chart, type WaterBody, type World } from './kit';
 import { digSea } from './sea';
+import type { Turf } from '../render/grass';
 import { insideRing } from './shapes';
 import { Crowd, type Level, type Member } from './crowd';
 import { type Decks, outline } from './decks';
@@ -1129,6 +1130,8 @@ export class City implements World {
     return new City(map, map.name || name);
   }
 
+  /** Colours of open ground, linear */
+  private readonly blades: number[][];
   /** Quays at the foot of the walls, just above the water */
   private readonly low: number[][];
 
@@ -1138,6 +1141,7 @@ export class City implements World {
     this.water = map.relief ? digSea(map) : { kind: 'river', level: map.level.water };
     this.low = map.surfaces.filter((s) => s.k === 'lower').flatMap((s) => s.p);
     this.ground = new CityGround(map);
+    this.blades = (map.relief?.palette ?? []).map((c) => new THREE.Color(c).toArray());
     this.start = map.start;
     this.haze = map.horizon ? [1500, 7500] : [180, 1250];
     this.chart = cityChart(map);
@@ -1874,6 +1878,48 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
     if (this.falling.size > 0) for (const f of this.falling) if (f.body!.awake) return true;
     return false;
   }
+
+  get busy() { return this.map.cars.length > 0; }
+
+  road(x: number, z: number) {
+    const kind = this.ground.kindAt(x, z);
+    return kind === 1 || kind === 2;
+  }
+
+  square(x: number, z: number) {
+    const kind = this.ground.kindAt(x, z);
+    return (kind >= 3 && kind <= 6 || (kind === 7 && !!this.ground.terrain)) && !this.covered(x, z);
+  }
+
+  readonly turf = (x: number, z: number, out: Turf) => {
+    const { ground } = this;
+    const kind = ground.kindAt(x, z);
+    if (kind === 6) {
+      // A lawn, kept short
+      out.y = ground.heightAt(x, z);
+      [out.r, out.g, out.b] = [0.085, 0.15, 0.035];
+      out.tall = 0.085;
+      return true;
+    }
+    const { terrain } = ground;
+    if (kind !== 7 || !terrain) return false;
+    const { relief } = terrain;
+    const [i, j] = [Math.round((x - relief.x0) / relief.step), Math.round((z - relief.z0) / relief.step)];
+    if (i < 0 || j < 0 || i >= relief.columns || j * relief.columns + i >= relief.tints.length) return false;
+    const [r, g, b] = this.blades[relief.tints[j * relief.columns + i]];
+    // Thick on green ground, straw here and there on dry ground, next to nothing on sand and rock
+    const green = (2 * g - r - b) / (r + g + b), dry = (r - b) / (r + g + b);
+    const chance = Math.abs(Math.sin(x * 12.9898 + z * 78.233) * 43758.5453) % 1;
+    if (chance > (green > 0.22 ? 0.95 : dry > 0.2 && green > 0.05 ? 0.6 : 0.03) || this.covered(x, z)) return false;
+    if (ground.decks?.covers(x, z)) return false;
+    out.y = ground.heightAt(x, z);
+    const straw = green > 0.22 ? 0.12 + 0.3 * ((chance * 7.7) % 1) : 0.75;
+    out.r = r * 1.15 + straw * 0.13;
+    out.g = g * 0.98 + straw * 0.075;
+    out.b = b * 0.6;
+    out.tall = green > 0.22 ? 0.3 + 0.16 * ((chance * 3.3) % 1) : 0.26;
+    return true;
+  };
 
   covered(x: number, z: number) {
     if (!this.water) return false;

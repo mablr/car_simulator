@@ -337,13 +337,13 @@ ${shader.fragmentShader}`
     if (thick < 0.02) return w.tire.surface < 90;
     const { pos, vel, right } = this;
     right.set(w.side, 0, 0).applyQuaternion(car.orientation);
-    this.due[i] = Math.min(this.due[i] + (7 + 0.55 * car.speed) * thick * (this.max / 420) * dt, 4);
+    this.due[i] = Math.min(this.due[i] + (9 + 0.9 * car.speed) * thick * (this.max / 420) * dt, 4);
     for (; this.due[i] >= 1; this.due[i]--) {
       pos.copy(w.contact).addScaledVector(car.velocity, -Math.random() * dt);
       pos.y += 0.25 + Math.random() * 0.2;
       vel.copy(car.velocity).multiplyScalar(0.34 + 0.12 * Math.random()).addScaledVector(right, about(1.6));
       vel.y += 0.7 + 0.03 * car.speed * Math.random();
-      this.emit(pos, vel, MIST, 0.22, 0.9 + 1.1 * thick * Math.random(), 0.7 + 0.8 * Math.random(), 0.06 + 0.1 * thick, 0, 0.5);
+      this.emit(pos, vel, MIST, 0.22, 0.9 + 1.1 * thick * Math.random(), 0.7 + 0.8 * Math.random(), 0.1 + 0.2 * thick, 0, 0.35);
     }
     return true;
   }

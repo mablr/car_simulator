@@ -1,7 +1,7 @@
 import type { Vehicle } from '../physics/vehicle';
 import { clamp } from '../physics/util';
 import type { Matter } from '../physics/obstacles';
-import { Ambience, splash, type Surroundings, thunder } from './ambience';
+import { Ambience, horn, splash, type Surroundings, thunder, wings } from './ambience';
 import * as shots from './shots';
 import type { SoundState } from './voice';
 import workletUrl from './worklet?worker&url';
@@ -25,6 +25,8 @@ const SHOTS = {
   burst: [shots.burst, 0.85, 0.05],
   splash: [splash, 0.95, 0.4],
   thunder: [thunder, 0.85, 0.5],
+  horn: [horn, 0.4, 0.8],
+  wings: [wings, 0.35, 0.6],
 } satisfies Record<string, [make: (rate: number) => Float32Array<ArrayBuffer>, loud: number, gap: number]>;
 export type Shot = keyof typeof SHOTS;
 

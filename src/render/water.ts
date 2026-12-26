@@ -173,16 +173,17 @@ void main() {
 	float l = texture2D( uLast, at - vec2( uDot, 0.0 ) ).r, r = texture2D( uLast, at + vec2( uDot, 0.0 ) ).r;
 	float d = texture2D( uLast, at - vec2( 0.0, uDot ) ).r, u = texture2D( uLast, at + vec2( 0.0, uDot ) ).r;
 	float next = ( 2.0 * c.r - c.g + 0.42 * ( l + r + d + u - 4.0 * c.r ) ) * 0.988;
-	float foam = c.b * 0.988;
+	float foam = c.b * 0.984;
 	for ( int i = 0; i < 2; i ++ ) {
 		vec4 p = uPush[ i ];
 		float hit = exp( - dot( vAt - p.xy, vAt - p.xy ) * p.w );
 		next += hit * p.z;
-		foam += hit * abs( p.z ) * 2.2;
+		foam += hit * abs( p.z ) * 1.5;
 	}
-	foam += max( abs( next - c.r ) - 0.035, 0.0 ) * 1.6;
+	foam += max( abs( next - c.r ) - 0.03, 0.0 ) * 0.5;
+	next = clamp( next, - 0.75, 0.75 );
 	vec2 rim = smoothstep( 0.0, 0.06, vAt ) * smoothstep( 1.0, 0.94, vAt );
-	gl_FragColor = vec4( next * rim.x * rim.y, c.r * rim.x * rim.y, min( foam, 1.4 ) * rim.x * rim.y, 1.0 );
+	gl_FragColor = vec4( next * rim.x * rim.y, c.r * rim.x * rim.y, min( foam, 0.95 ) * rim.x * rim.y, 1.0 );
 }`,
     }));
     if (body.bed) {
@@ -362,7 +363,7 @@ vec3 waterN;`)
 	// Foam is lace, not paint
 	if ( waterFoam > 0.01 ) {
 		vec2 drift = waterN.xz * 0.12;
-		vec2 lace = texture2D( uFoam, p * 0.21 + drift ).rg, broad = texture2D( uFoam, p.yx * 0.043 + uWaterClock * 0.004 + drift * 0.2 ).rg;
+		vec2 lace = texture2D( uFoam, p * 0.37 + drift ).rg, broad = texture2D( uFoam, p.yx * 0.061 + uWaterClock * 0.004 + drift * 0.2 ).rg;
 		float grain = lace.r * 0.62 + broad.r * 0.16 + broad.g * 0.22;
 		// Too far off to see single threads, foam is a paler shade of water
 		grain = mix( grain, 0.5, smoothstep( 40.0, 160.0, away ) );
@@ -485,6 +486,8 @@ vec3 waterN;`)
       this.at.set(x, z);
       wakePass.run(this.renderer, wake[1]);
       wake.reverse();
+      // Each push counts once
+      for (const p of u.uPush.value as THREE.Vector4[]) p.z = 0;
     }
     this.uniforms.uWake.value = wake[0].texture;
     this.uniforms.uWakeAt.value.set(this.at.x, this.at.y, Math.min(1, this.stir / 2));

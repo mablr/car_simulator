@@ -24,7 +24,7 @@ export class Rain {
     geometry.instanceCount = 0;
     const u = CLIMATE;
     this.mesh = new THREE.Mesh(geometry, new THREE.ShaderMaterial({
-      name: 'Rain', transparent: true, depthWrite: false,
+      name: 'Rain', transparent: true, depthWrite: false, side: THREE.DoubleSide,
       uniforms: { uFallen: { value: new THREE.Vector3() }, uWay: { value: new THREE.Vector3(0, -9, 0) }, uCar: CAR_SHADE, uSkyHorizon: u.uSkyHorizon, uFlash: u.uFlash, uNight: u.uNight, uBeamAt: u.uBeamAt, uBeamTurn: u.uBeamTurn, uBeam: u.uBeam },
       vertexShader: /* glsl */ `
 attribute vec3 aDrop;
@@ -39,10 +39,10 @@ void main() {
 	vec3 off = at - cameraPosition;
 	float away = length( off );
 	// What the shutter catches: a moment of its way past the camera
-	vec3 streak = uWay * 0.028;
+	vec3 streak = uWay * 0.042;
 	vec3 p = at - streak * position.y;
 	vec3 side = normalize( cross( off, uWay ) + 1e-5 );
-	p += side * position.x * ( 0.0028 + 0.0009 * away );
+	p += side * position.x * ( 0.004 + 0.0011 * away );
 	// None in the cabin
 	vec2 fromCar = at.xz - uCar.xz;
 	vec2 way = vec2( sin( uCar.w ), cos( uCar.w ) );
@@ -59,8 +59,8 @@ uniform vec3 uSkyHorizon;
 uniform float uFlash, uNight;
 varying float vShare, vLit, vAcross;
 void main() {
-	vec3 c = uSkyHorizon * 1.15 + uFlash * 1.5 + vLit * vec3( 1.0, 0.92, 0.78 ) * uNight;
-	gl_FragColor = vec4( c, vShare * 0.34 * ( 1.0 - vAcross * vAcross ) );
+	vec3 c = uSkyHorizon * 1.7 + uFlash * 1.5 + vLit * vec3( 1.0, 0.92, 0.78 ) * uNight;
+	gl_FragColor = vec4( c, vShare * 0.46 * ( 1.0 - vAcross * vAcross ) );
 	#include <tonemapping_fragment>
 	#include <colorspace_fragment>
 }`,
@@ -188,7 +188,6 @@ void main() {
     this.fresh = 0;
     const first = this.next - fresh;
     for (const a of [from, go]) {
-      a.clearUpdateRanges();
       // The newest lie in one piece, or in two around the end of the list
       if (first >= 0) a.addUpdateRange(first * 4, fresh * 4);
       else if (fresh < this.max) { a.addUpdateRange(0, this.next * 4); a.addUpdateRange((this.max + first) * 4, -first * 4); }

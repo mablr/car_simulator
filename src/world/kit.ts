@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { Ground } from '../physics/ground';
 import type { ObstacleSet } from '../physics/obstacles';
+import type { TurfAt } from '../render/grass';
 import { drawn } from '../render/texture';
 import type { Breakage } from './breakage';
 import type { PowerLines } from './powerLines';
@@ -62,6 +63,14 @@ export interface World {
   /** Street name at a point, if the map has any */
   streetAt?(x: number, z: number): string;
   readonly water?: WaterBody;
+  /** Whether other people are about in their cars */
+  readonly busy?: boolean;
+  /** Whether cars drive at a point */
+  road?(x: number, z: number): boolean;
+  /** Whether a point is paved and free of cars, for those who sit down there */
+  square?(x: number, z: number): boolean;
+  /** What grows at a point, if anything */
+  turf?: TurfAt;
   /** Whether a point lies in open water */
   covered?(x: number, z: number): boolean;
   /** Street lamps, x and z, and how high their light hangs, m */

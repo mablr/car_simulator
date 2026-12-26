@@ -142,6 +142,37 @@ export function splash(rate: number): Take {
   return level(out);
 }
 
+/** Two notes at once, as all car horns have */
+export function horn(rate: number): Take {
+  const out = new Float32Array(Math.round(rate * 0.62));
+  let low = 0;
+  for (let i = 0; i < out.length; i++) {
+    const t = i / rate;
+    const reed = (f: number) => Math.tanh(3 * Math.sin(TWO_PI * f * t) + 1.2 * Math.sin(TWO_PI * 2 * f * t));
+    low += (reed(415) + reed(523) - low) * 0.32;
+    out[i] = low * Math.min(1, t * 90) * Math.min(1, (0.62 - t) * 40);
+  }
+  return level(out);
+}
+
+/** A flock taking off */
+export function wings(rate: number): Take {
+  const out = new Float32Array(Math.round(rate * 1.4));
+  for (let b = 0; b < 7; b++) {
+    let [low, slow, at] = [0, 0, 0.12 * Math.random()];
+    const every = 0.075 + 0.03 * Math.random();
+    for (; at < 1.2; at += every * (0.9 + 0.2 * Math.random())) {
+      const from = Math.floor(at * rate), n = Math.floor(0.045 * rate), loud = (0.3 + Math.random()) * Math.exp(-at * 1.7);
+      for (let i = 0; i < n; i++) {
+        low += (noise() - low) * 0.22;
+        slow += (low - slow) * 0.03;
+        out[from + i] += (low - slow) * loud * Math.sin((Math.PI * i) / n) ** 2;
+      }
+    }
+  }
+  return level(out);
+}
+
 /** What there is to hear besides the car, each 0..1 */
 export interface Surroundings {
   wind: number;

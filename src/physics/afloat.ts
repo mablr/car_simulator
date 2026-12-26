@@ -80,7 +80,7 @@ export class Afloat {
     const under = Math.min(1, Math.max(0, (surface - foot - KEEL) / (ROOF - KEEL)));
     // Air inside carries more than twice the car's weight, until it is gone
     const lift = 2.3 * Math.exp(-this.time / FILLS) * under;
-    v.y += (9.81 * (lift - 1) - v.y * (1.4 + 0.55 * Math.abs(v.y)) * under) * dt;
+    v.y += (9.81 * (lift - 1) - v.y * (1.4 + 1.1 * Math.abs(v.y)) * under) * dt;
     const flat = Math.hypot(v.x, v.z);
     const hold = Math.exp(-dt * under * (0.35 + 0.42 * flat));
     v.x *= hold;

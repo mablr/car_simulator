@@ -322,7 +322,7 @@ export class Climate {
     u.uSkyHorizon.value.fromArray(dull(pick('horizon'), 0.9));
     u.uSkyAway.value.fromArray(dull(pick('away'), 0.9));
     u.uSkyGlow.value.fromArray(pick('glow')).multiplyScalar(1 - 0.93 * air.grey);
-    u.uCloudLit.value.fromArray(dull(pick('lit'), 0.82));
+    u.uCloudLit.value.fromArray(dull(pick('lit'), 0.94));
     u.uCloudShade.value.fromArray(shade).multiplyScalar(heavy * (1 - 0.3 * air.grey));
     u.uCloudCover.value = air.cover;
     u.uRain.value = air.rain;

@@ -8,6 +8,10 @@ import type { World } from '../world/kit';
 import type { CarModel } from './carModel';
 import { CLIMATE, type Climate } from './climate';
 import type { COST } from './quality';
+import { atSea, Boats, berthsAlong } from '../world/boats';
+import { Traffic } from '../world/traffic';
+import { Birds } from './birds';
+import { Grass } from './grass';
 import { Rain, Spray } from './rain';
 import type { Smoke } from './smoke';
 import { Water } from './water';
@@ -24,6 +28,10 @@ export class Living {
   readonly water?: Water;
   /** The car in the water, on maps with any */
   readonly afloat?: Afloat;
+  private readonly grass?: Grass;
+  private readonly birds?: Birds;
+  private readonly boats?: Boats;
+  readonly traffic?: Traffic;
   private readonly rain: Rain;
   private readonly spray: Spray;
   private readonly drip = [0, 0, 0, 0];
@@ -52,11 +60,29 @@ export class Living {
       const { water } = this;
       const { level } = world.water;
       const sample = createGroundSample();
+      const covers = (x: number, z: number) => world.covered?.(x, z) ?? false;
+      const { bounds } = world.chart;
+      const berths = world.water.kind === 'sea' ? atSea(covers, bounds, 9) : berthsAlong(covers, bounds, 14);
+      if (berths.length) scene.add((this.boats = new Boats(world.water.kind === 'sea', berths, level, (x, z) => water.heightAt(x, z), covers)).mesh);
       this.afloat = new Afloat(car, {
         surface: (x, z) => level + water.heightAt(x, z),
         covers: (x, z) => world.covered?.(x, z) ?? false,
         bed: (x, z) => world.ground.sample(x, z, sample).height,
       });
+    }
+    if (world.turf) {
+      this.grass = new Grass(cost.tufts, world.turf, cost.nearShadow > 0, cost.tufts > 5000 ? 0.42 : 0.56);
+      scene.add(this.grass.mesh);
+      this.unmirrored.push(this.grass.mesh);
+    }
+    if (world.square) {
+      this.birds = new Birds(cost.birds, { heightAt, square: (x, z) => world.square!(x, z), sea: world.water?.kind === 'sea', country: !world.busy });
+      scene.add(this.birds.mesh);
+      this.unmirrored.push(this.birds.mesh);
+    }
+    if (world.busy && world.road && world.streets && cost.traffic) {
+      this.traffic = new Traffic({ streets: world.streets, obstacles: world.obstacles, heightAt, road: (x, z) => world.road!(x, z) }, cost.traffic);
+      scene.add(this.traffic.group);
     }
     this.rain = new Rain(cost.drops);
     this.spray = new Spray(Math.round(cost.drops * 0.8));
@@ -90,7 +116,7 @@ export class Living {
         const hit = afloat.hit;
         if (hit > 0.8) {
           spray.splash(car.position, level, Math.min(hit, 14), 1.6);
-          water.push(1, x, z, -Math.min(0.5, hit * 0.045), 3.4);
+          water.push(1, x, z, -Math.min(0.55, hit * 0.05), 3);
           audio.play('splash', Math.min(1, hit / 9));
         }
         afloat.hit = 0;
@@ -111,6 +137,16 @@ export class Living {
         }
       } else water.push(0, x, z, 0, 3);
       if (y < level - 30) afloat.gone = true;
+    }
+    const { traffic, birds } = this;
+    if (traffic) {
+      traffic.update(dt, car.position, car.velocity);
+      if (traffic.honk) audio.play('horn', 0.6, { away: traffic.honk, pitch: 0.9 + 0.25 * Math.random() });
+      traffic.honk = 0;
+    }
+    if (birds) {
+      birds.update(dt, car.position, car.velocity);
+      if (birds.startled > 2) { audio.play('wings', Math.min(1, birds.startled / 8), { away: 8 }); birds.startled = 0; }
     }
     if (wet > 0.3 && car.speed > 3) this.tyres(dt, wet);
     const { thunder } = this.climate;
@@ -166,6 +202,7 @@ export class Living {
   /** Dry again, at the start of another drive */
   dry() {
     this.afloat?.dry();
+    this.traffic?.reset();
   }
 
   update(dt: number, brake: number, camera: THREE.Vector3, tall: number) {
@@ -183,6 +220,8 @@ export class Living {
     u.uBeam.value.set(on * (model.beams[0] + model.beams[1]) * 0.5, on * (0.35 + 1.1 * brake), front + 1.9);
     this.rain.update(dt, this.climate.rain, this.climate.wind, camera);
     this.spray.update(dt, tall);
+    this.grass?.update(car, camera, this.climate.wind);
+    this.boats?.update(dt, Math.min(1, this.climate.wind / 2));
     this.glow?.update();
     this.water?.update(dt, camera, this.climate.light.toLight, this.climate.wind, car.position);
   }
