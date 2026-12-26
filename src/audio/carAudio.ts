@@ -1,6 +1,7 @@
 import type { Vehicle } from '../physics/vehicle';
 import { clamp } from '../physics/util';
 import type { Matter } from '../physics/obstacles';
+import { Ambience, splash, type Surroundings, thunder } from './ambience';
 import * as shots from './shots';
 import type { SoundState } from './voice';
 import workletUrl from './worklet?worker&url';
@@ -22,6 +23,8 @@ const SHOTS = {
   metal: [shots.metalClang, 0.7, 0.12],
   wire: [shots.wireSnap, 0.6, 0.08],
   burst: [shots.burst, 0.85, 0.05],
+  splash: [splash, 0.95, 0.4],
+  thunder: [thunder, 0.85, 0.5],
 } satisfies Record<string, [make: (rate: number) => Float32Array<ArrayBuffer>, loud: number, gap: number]>;
 export type Shot = keyof typeof SHOTS;
 
@@ -43,6 +46,7 @@ export class CarAudio {
   private readonly takes: Partial<Record<Shot, AudioBuffer>> = {};
   /** When each was last heard, and how loud */
   private readonly last: Partial<Record<Shot | 'impact', [at: number, strength: number]>> = {};
+  private ambience?: Ambience;
   private rubbing = 0;
   private shifts = 0;
   private shifting = false;
@@ -86,10 +90,11 @@ export class CarAudio {
       return buffer;
     };
     // Drawn up one at a time, so that no frame has to wait for all of them
-    const jobs = [
+    const jobs: (() => void)[] = [
       ...[0, 1, 2].map((i) => () => { this.crashes[i] = record(shots.crash(ctx.sampleRate)); }),
       ...(Object.keys(SHOTS) as Shot[]).map((name) => () => { this.takes[name] = record(SHOTS[name][0](ctx.sampleRate)); }),
     ];
+    this.ambience = new Ambience(ctx, this.master, record, (job) => jobs.push(job));
     const next = () => {
       jobs.shift()?.();
       if (jobs.length) setTimeout(next, 30);
@@ -171,6 +176,11 @@ export class CarAudio {
   toggle() {
     this.muted = !this.muted;
     if (this.ctx) this.master.gain.setTargetAtTime(this.muted ? 0 : VOLUME, this.ctx.currentTime, 0.02);
+  }
+
+  /** The place itself */
+  surround(dt: number, around: Surroundings) {
+    if (!this.muted) this.ambience?.update(dt, around);
   }
 
   update(car: Vehicle) {

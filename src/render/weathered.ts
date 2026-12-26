@@ -1,0 +1,287 @@
+import * as THREE from 'three';
+import { CLIMATE } from './climate';
+import { STREET, STREET_RADIANCE, STREET_UNIFORMS } from './reflections';
+import { applyAerialPerspective, chainOnBeforeCompile } from './shaders';
+
+/** Rings where drops fall: slopes along x and z. Each cell of the grid gets a drop at its own moment. */
+export const RINGS = /* glsl */ `
+vec2 rainRings( vec2 p, float clock ) {
+	vec2 slope = vec2( 0.0 );
+	for ( int k = 0; k < 2; k ++ ) {
+		vec2 at = p * ( k == 0 ? 3.1 : 4.7 ) + float( k ) * 17.3;
+		vec2 cell = floor( at );
+		vec3 q = fract( vec3( cell.xyx ) * 0.1031 + float( k ) * 0.37 );
+		q += dot( q, q.yzx + 33.33 );
+		vec2 luck = fract( ( q.xx + q.yz ) * q.zy );
+		float beat = clock * ( 1.3 + luck.x * 0.7 ) + luck.y * 7.0;
+		float age = fract( beat );
+		// Another place each time
+		vec2 spot = 0.32 + 0.36 * fract( luck + floor( beat ) * vec2( 0.754877, 0.569840 ) );
+		vec2 off = fract( at ) - spot;
+		float r = length( off );
+		float ring = ( r - age * 0.42 ) * 26.0;
+		slope += off / max( r, 0.02 ) * sin( ring ) * exp( - ring * ring * 0.16 ) * ( 1.0 - age ) * smoothstep( 0.5, 0.34, r );
+	}
+	return slope;
+}
+`;
+
+const PARS = /* glsl */ `
+uniform float uNight, uWet, uRain, uWeatherClock, uShore;
+uniform vec3 uCloudDrift;
+uniform vec3 uCloudSun;
+uniform float uCloudShare;
+uniform sampler2D uCloudField;
+uniform sampler2D uLampMap;
+uniform vec4 uLampBox;
+uniform vec3 uBeamAt, uBeam;
+uniform mat3 uBeamTurn;
+${RINGS}
+`;
+
+/** Rain on whatever faces the sky: darker, glossier, and puddles where the ground dips */
+const SOAK = /* glsl */ `
+vec3 weatherAt = ( vec4( - vViewPosition, 0.0 ) * viewMatrix ).xyz + cameraPosition;
+#ifdef WEATHER_PUDDLES
+if ( weatherAt.y < uShore + 0.5 ) {
+	// Sand the last waves have run over
+	float tide = smoothstep( uShore + 0.4, uShore + 0.16, weatherAt.y + 0.05 * sin( weatherAt.x * 0.31 ) * sin( weatherAt.z * 0.27 ) );
+	diffuseColor.rgb *= 1.0 - tide * vec3( 0.42, 0.45, 0.5 );
+	roughnessFactor = mix( roughnessFactor, 0.3, tide * 0.8 );
+}
+#endif
+#ifdef WEATHER_SOAKS
+if ( uWet > 0.0 ) {
+	vec3 upward = ( viewMatrix * vec4( 0.0, 1.0, 0.0, 0.0 ) ).xyz;
+	float open = smoothstep( 0.25, 0.8, dot( nonPerturbedNormal, upward ) );
+	#ifdef WEATHER_LEAF
+		open = 0.6;
+	#endif
+	float soaked = uWet * ( 0.3 + 0.7 * open );
+	// Rough stuff drinks water and darkens; what shines already hardly changes
+	diffuseColor.rgb *= 1.0 - soaked * 0.46 * smoothstep( 0.2, 0.75, roughnessFactor );
+	roughnessFactor = mix( roughnessFactor, roughnessFactor * 0.5, soaked * 0.9 );
+	#ifdef WEATHER_PUDDLES
+	float level = smoothstep( 0.965, 0.996, dot( nonPerturbedNormal, upward ) );
+	if ( level > 0.0 ) {
+		float far = distance( weatherAt, cameraPosition );
+		float dip = texture2D( uCloudField, weatherAt.xz * 0.0125 ).r * 0.66 + texture2D( uCloudField, weatherAt.zx * 0.061 ).r * 0.34;
+		float brim = 0.655 - 0.155 * uWet;
+		// A film of water everywhere, standing water in the dips
+		float film = level * uWet;
+		float pool = level * smoothstep( brim, brim + 0.055, dip ) * smoothstep( 0.35, 0.8, uWet );
+		roughnessFactor = mix( roughnessFactor, 0.2, film * 0.62 );
+		roughnessFactor = mix( roughnessFactor, 0.035, pool );
+		diffuseColor.rgb *= 1.0 - 0.42 * pool;
+		normal = normalize( mix( normal, nonPerturbedNormal, max( pool * 0.985, film * 0.45 ) ) );
+		if ( uRain > 0.0 && far < 34.0 ) {
+			vec2 rings = rainRings( weatherAt.xz, uWeatherClock ) * uRain * ( 0.05 + 0.2 * pool ) * ( 1.0 - far / 34.0 ) * level;
+			normal = normalize( normal + ( viewMatrix * vec4( rings.x, 0.0, rings.y, 0.0 ) ).xyz );
+		}
+	}
+	#endif
+}
+#endif
+`;
+
+/** Shadows of clouds, street lamps, and the lamps of the car */
+const LIGHTS = /* glsl */ `
+{
+	vec3 lampSpot = ( vec4( - vViewPosition, 0.0 ) * viewMatrix ).xyz + cameraPosition;
+	if ( uCloudDrift.z > 0.0 ) {
+		// Up along the sun's rays to where the clouds hang
+		vec2 up = ( lampSpot.xz + uCloudSun.xz / max( uCloudSun.y, 0.12 ) * 420.0 ) * 0.00042 + uCloudDrift.xy;
+		float over = smoothstep( 1.0 - uCloudShare, 1.18 - uCloudShare, texture2D( uCloudField, up ).r );
+		float shine = 1.0 - over * uCloudDrift.z;
+		reflectedLight.directDiffuse *= shine;
+		reflectedLight.directSpecular *= shine;
+	}
+	if ( uNight > 0.02 ) {
+		vec3 facing = ( vec4( geometryNormal, 0.0 ) * viewMatrix ).xyz;
+		vec2 mapAt = ( lampSpot.xz - uLampBox.xy ) * uLampBox.zw;
+		vec3 glow = vec3( 0.0 );
+		if ( mapAt.x > 0.0 && mapAt.y > 0.0 && mapAt.x < 1.0 && mapAt.y < 1.0 ) {
+			// Red: how much light there is. Green: the same, times how high the lamps there stand
+			vec2 lamps = texture2D( uLampMap, mapAt ).rg;
+			if ( lamps.r > 0.002 ) {
+				float below = lamps.g / lamps.r - lampSpot.y;
+				float fall = below > 0.0 ? 1.0 / ( 1.0 + below * below * 0.012 ) : exp( below * 0.9 );
+				glow += vec3( 1.0, 0.66, 0.34 ) * lamps.r * fall * ( 0.42 + 0.58 * max( facing.y, 0.0 ) ) * 2.3;
+			}
+		}
+		if ( uBeam.x + uBeam.y > 0.0 ) {
+			vec3 ray = lampSpot - uBeamAt;
+			vec3 own = ray * uBeamTurn;
+			if ( own.z > 0.35 && uBeam.x > 0.0 && own.z < 130.0 ) {
+				float side = own.x / own.z, high = own.y / own.z;
+				float away2 = dot( own, own );
+				// Dipped beams: wide and even close by, a bright patch further out, dark above the horizon
+				float wide = exp( - side * side * 3.2 ) * smoothstep( 0.05, - 0.035, high ) * smoothstep( - 1.5, - 0.12, high );
+				float spot = exp( - side * side * 30.0 - ( high + 0.03 ) * ( high + 0.03 ) * 420.0 );
+				float strayed = 0.02 * exp( - side * side * 1.5 );
+				float hits = 0.22 + 0.78 * max( - dot( facing, ray ) / sqrt( away2 ), 0.0 );
+				glow += vec3( 1.0, 0.93, 0.8 ) * uBeam.x * hits * ( ( wide + strayed ) * 300.0 / ( 40.0 + away2 ) + spot * 2600.0 / ( 700.0 + away2 ) ) * smoothstep( 0.35, 1.1, own.z );
+			}
+			// The tail lamps redden what is close behind
+			vec3 tail = own - vec3( 0.0, 0.1, - uBeam.z );
+			if ( tail.z < 0.0 ) {
+				float near2 = dot( tail, tail );
+				if ( near2 < 90.0 ) glow += vec3( 1.0, 0.035, 0.015 ) * uBeam.y * 1.5 / ( 0.7 + near2 ) * smoothstep( 0.0, - 0.5, tail.z );
+			}
+		}
+		reflectedLight.directDiffuse += glow * uNight * diffuseColor.rgb;
+	}
+}
+`;
+
+export interface Exposed {
+  /** Gets wet */
+  soaks?: boolean;
+  /** Water can stand on it */
+  puddles?: boolean;
+  leaf?: boolean;
+  /** Mirrors the street once it is wet */
+  mirrors?: boolean;
+}
+
+type Lit = THREE.MeshStandardMaterial | THREE.MeshLambertMaterial;
+const lit = (m: THREE.Material): m is Lit => (m as THREE.MeshStandardMaterial).isMeshStandardMaterial || (m as THREE.MeshLambertMaterial).isMeshLambertMaterial;
+const seen = new WeakSet<THREE.Material>();
+
+/** Hand a material over to the weather and the hour. Each only once, and before it is first drawn. */
+export function expose(mat: THREE.Material, { soaks = false, puddles = false, leaf = false, mirrors = false }: Exposed = {}) {
+  if (seen.has(mat)) return;
+  seen.add(mat);
+  if ((mat as THREE.ShaderMaterial).isShaderMaterial) return;
+  if ((mat as THREE.MeshBasicMaterial).fog) applyAerialPerspective(mat as Lit);
+  if (!lit(mat)) return;
+  const standard = (mat as THREE.MeshStandardMaterial).isMeshStandardMaterial;
+  const wet = soaks && standard;
+  const defines = [wet && 'WEATHER_SOAKS', wet && puddles && 'WEATHER_PUDDLES', leaf && 'WEATHER_LEAF'].filter(Boolean).map((d) => `#define ${d}\n`).join('');
+  chainOnBeforeCompile(mat, `weather-${defines.length}-${mirrors}`, (shader) => {
+    const u = CLIMATE;
+    Object.assign(shader.uniforms, {
+      uNight: u.uNight, uWet: u.uWet, uRain: u.uRain, uWeatherClock: u.uClock, uShore: u.uShore, uCloudDrift: u.uCloudAt, uCloudSun: u.uSkySun, uCloudShare: u.uCloudCover, uCloudField: u.uCloudMap,
+      uLampMap: u.uLampMap, uLampBox: u.uLampBox, uBeamAt: u.uBeamAt, uBeam: u.uBeam, uBeamTurn: u.uBeamTurn,
+    });
+    shader.fragmentShader = defines + shader.fragmentShader
+      .replace('#include <common>', `#include <common>\n${PARS}`)
+      .replace('#include <lights_fragment_end>', `#include <lights_fragment_end>\n${LIGHTS}`);
+    if (!wet) return;
+    shader.fragmentShader = shader.fragmentShader.replace('#include <lights_physical_fragment>', `${SOAK}\n#include <lights_physical_fragment>`);
+    if (mirrors && !shader.fragmentShader.includes('uStreetOn')) {
+      Object.assign(shader.uniforms, STREET_UNIFORMS);
+      shader.fragmentShader = shader.fragmentShader.replace('#include <envmap_physical_pars_fragment>', `${STREET}\n${STREET_RADIANCE}`);
+    }
+  });
+}
+
+/** Everything in a part of the scene */
+export function exposeAll(root: THREE.Object3D, how: (mat: THREE.Material, mesh: THREE.Mesh) => Exposed | undefined) {
+  root.traverse((o) => {
+    const mesh = o as THREE.Mesh;
+    if (!mesh.material) return;
+    for (const mat of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
+      const as = how(mat, mesh);
+      if (as) expose(mat, as);
+    }
+  });
+}
+
+/**
+ * Where the street lamps shine, as a map of the whole place seen from above. However many there are,
+ * each pixel looks up one spot of it.
+ */
+export function mapLamps(lamps: readonly (readonly [x: number, z: number])[], heightAt: (x: number, z: number) => number, size: number, tall = 4.2) {
+  CLIMATE.uLampMap.value?.dispose();
+  if (!lamps.length) {
+    CLIMATE.uLampBox.value.set(0, 0, 0, 0);
+    CLIMATE.uLampMap.value = new THREE.DataTexture(new Uint8Array(4), 1, 1);
+    CLIMATE.uLampMap.value.needsUpdate = true;
+    return;
+  }
+  const reach = 21;
+  let [x0, z0, x1, z1] = [Infinity, Infinity, -Infinity, -Infinity];
+  for (const [x, z] of lamps) { x0 = Math.min(x0, x); z0 = Math.min(z0, z); x1 = Math.max(x1, x); z1 = Math.max(z1, z); }
+  x0 -= reach + 2; z0 -= reach + 2; x1 += reach + 2; z1 += reach + 2;
+  const [w, d] = [x1 - x0, z1 - z0];
+  const light = new Float32Array(size * size * 2);
+  for (const [x, z] of lamps) {
+    const at = heightAt(x, z) + tall;
+    const [i0, i1] = [Math.ceil(((x - reach - x0) / w) * size - 0.5), Math.floor(((x + reach - x0) / w) * size - 0.5)];
+    const [j0, j1] = [Math.ceil(((z - reach - z0) / d) * size - 0.5), Math.floor(((z + reach - z0) / d) * size - 0.5)];
+    for (let j = Math.max(0, j0); j <= Math.min(size - 1, j1); j++) for (let i = Math.max(0, i0); i <= Math.min(size - 1, i1); i++) {
+      const dx = x0 + ((i + 0.5) / size) * w - x, dz = z0 + ((j + 0.5) / size) * d - z;
+      const r2 = dx * dx + dz * dz;
+      if (r2 > reach * reach) continue;
+      const v = (1 / (1 + r2 / 15)) * (1 - r2 / (reach * reach)) ** 2;
+      const k = (j * size + i) * 2;
+      light[k] += v;
+      light[k + 1] += v * at;
+    }
+  }
+  const half = new Uint16Array(light.length);
+  for (let i = 0; i < light.length; i++) if (light[i]) half[i] = THREE.DataUtils.toHalfFloat(light[i]);
+  const map = new THREE.DataTexture(half, size, size, THREE.RGFormat, THREE.HalfFloatType);
+  map.magFilter = map.minFilter = THREE.LinearFilter;
+  map.needsUpdate = true;
+  CLIMATE.uLampMap.value = map;
+  CLIMATE.uLampBox.value.set(x0, z0, 1 / w, 1 / d);
+}
+
+/** A soft light around every street lamp, each drawn as a small disc that always faces the camera */
+export class LampGlow {
+  readonly mesh: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.ShaderMaterial>;
+
+  constructor(lamps: readonly (readonly [x: number, z: number])[], heightAt: (x: number, z: number) => number, tall: number) {
+    const geometry = new THREE.InstancedBufferGeometry();
+    const quad = new THREE.PlaneGeometry(2, 2);
+    geometry.index = quad.index;
+    geometry.setAttribute('position', quad.attributes.position);
+    const at = new Float32Array(lamps.length * 3);
+    lamps.forEach(([x, z], i) => at.set([x, heightAt(x, z) + tall, z], i * 3));
+    geometry.setAttribute('aLamp', new THREE.InstancedBufferAttribute(at, 3));
+    geometry.instanceCount = lamps.length;
+    const u = CLIMATE;
+    this.mesh = new THREE.Mesh(geometry, new THREE.ShaderMaterial({
+      name: 'LampGlow', transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+      uniforms: { uNight: u.uNight, uWet: u.uWet, uFar: { value: 1 } },
+      vertexShader: /* glsl */ `
+attribute vec3 aLamp;
+varying vec2 vSpot;
+varying float vShare;
+uniform float uWet;
+void main() {
+	vec4 mv = viewMatrix * vec4( aLamp, 1.0 );
+	float away = - mv.z;
+	// A little towards the eye, or the lantern hides its own light
+	mv.xyz *= 1.0 - min( 0.35 / max( away, 1.0 ), 0.3 );
+	float size = ( 0.95 + 0.75 * uWet ) * ( 1.0 + away * 0.011 );
+	vShare = smoothstep( 620.0, 260.0, away ) * smoothstep( 0.5, 3.0, away );
+	mv.xy += position.xy * size * step( 0.001, vShare );
+	vSpot = position.xy;
+	gl_Position = projectionMatrix * mv;
+}`,
+      fragmentShader: /* glsl */ `
+varying vec2 vSpot;
+varying float vShare;
+uniform float uNight;
+void main() {
+	float r = length( vSpot );
+	if ( r > 1.0 ) discard;
+	float core = smoothstep( 0.2, 0.05, r );
+	float halo = pow( 1.0 - r, 3.0 );
+	gl_FragColor = vec4( ( vec3( 1.0, 0.86, 0.6 ) * core * 3.0 + vec3( 1.0, 0.56, 0.22 ) * halo * 0.42 ) * uNight * vShare, 1.0 );
+	#include <tonemapping_fragment>
+	#include <colorspace_fragment>
+}`,
+    }));
+    this.mesh.frustumCulled = false;
+    this.mesh.matrixAutoUpdate = false;
+    this.mesh.renderOrder = 6;
+  }
+
+  update() {
+    this.mesh.visible = CLIMATE.uNight.value > 0.02 && this.mesh.geometry.instanceCount > 0;
+  }
+}

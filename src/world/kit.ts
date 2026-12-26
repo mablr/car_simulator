@@ -20,6 +20,15 @@ export interface Chart {
 
 export const CHART = { land: '#2a3037', road: '#8b939c', building: '#434b55', green: '#31503c', water: '#1d3d56' };
 
+/** Open water, all at one height */
+export interface WaterBody {
+  kind: 'sea' | 'river';
+  /** Height of the surface, m */
+  level: number;
+  /** Height of the ground below and around it, on a grid; deep everywhere if missing */
+  bed?: { x0: number; z0: number; step: number; columns: number; heights: ArrayLike<number> };
+}
+
 /** A map: what the car drives on and hits, and what it looks like. */
 export interface World {
   readonly name: string;
@@ -52,6 +61,11 @@ export interface World {
   open?(x: number, z: number, country?: boolean): boolean;
   /** Street name at a point, if the map has any */
   streetAt?(x: number, z: number): string;
+  readonly water?: WaterBody;
+  /** Whether a point lies in open water */
+  covered?(x: number, z: number): boolean;
+  /** Street lamps, x and z, and how high their light hangs, m */
+  readonly lamps?: { at: readonly [number, number][]; tall: number };
   /** Release GPU geometries, materials and textures when leaving a map */
   dispose?(): void;
 }

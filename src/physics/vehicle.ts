@@ -98,6 +98,8 @@ export class Vehicle {
   readonly velocity = new Vector3();
   /** Angular velocity in car axes */
   readonly angularVelocity = new Vector3();
+  /** How wet the ground is, 0..1 */
+  wet = 0;
   /** Felt acceleration in car axes, m/s² (gravity excluded) */
   readonly acceleration = new Vector3();
 
@@ -137,7 +139,7 @@ export class Vehicle {
   private readonly poles: Obstacle[] = [];
   private sinceSearch = 0;
 
-  private readonly wheelSpeeds = [0, 0, 0, 0];
+  readonly wheelSpeeds = [0, 0, 0, 0];
   private readonly wheelInertias: Float64Array;
   private readonly tires: Tire[];
   private readonly sprungMass: number;
@@ -505,7 +507,8 @@ export class Vehicle {
       pack[2] = vLat;
       pack[3] = this.wheelSpeeds[index];
       pack[4] = inclination;
-      pack[5] = g.grip * (1 - tire.flat * (0.6 - 0.15 * harm.carcass));
+      // Water between rubber and road: worst on smooth stones, least on gravel
+      pack[5] = g.grip * (1 - this.wet * (g.kind === 'asphalt' ? 0.24 : g.kind === 'cobbles' ? 0.36 : g.kind === 'dirt' ? 0.14 : 0.3)) * (1 - tire.flat * (0.6 - 0.15 * harm.carcass));
       footing += g.grip;
       pack[6] = g.drag;
       pack[7] = harm.carcass;

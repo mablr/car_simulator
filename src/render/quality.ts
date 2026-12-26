@@ -33,6 +33,15 @@ interface Cost {
   /** The street mirrored in the car: px a side, and frames between two updates */
   reflections: number;
   reflectionInterval: number;
+  /** Width of the map of street light, px */
+  lampMap: number;
+  /** Drops in the air, tufts of grass around the car, and points across the simulated water */
+  drops: number;
+  tufts: number;
+  waves: number;
+  /** Cars on the move, and birds */
+  traffic: number;
+  birds: number;
   /** Puffs of smoke, pieces of the car, lumps of masonry, dice of glass and pieces of tyre mark (184 bytes each) */
   smoke: number;
   debris: number;
@@ -53,12 +62,14 @@ export const COST: Record<Quality, Cost> = {
   low: {
     photos: 512, rooms: false, cracks: 512,
     nearShadow: 0, farShadow: 1024, farShadowStep: 0, reflections: 0, reflectionInterval: 2,
+    lampMap: 512, drops: 700, tufts: 2600, waves: 128, traffic: 6, birds: 18,
     smoke: 130, debris: 7, rubble: 12, dice: 120, marks: 5000,
     trees: 5, limbs: 8, poles: 4, posts: 5, railings: 16, gashes: 8, leaves: 50,
   },
   high: {
     photos: 1024, rooms: true, cracks: 1024,
     nearShadow: 1024, farShadow: 2048, farShadowStep: 0.08, reflections: 128, reflectionInterval: 2,
+    lampMap: 1024, drops: 2200, tufts: 9000, waves: 256, traffic: 14, birds: 46,
     smoke: 420, debris: 30, rubble: 40, dice: 900, marks: 15000,
     trees: 12, limbs: 40, poles: 10, posts: 10, railings: 40, gashes: 24, leaves: 170,
   },

@@ -156,6 +156,9 @@ export class CarModel {
   private seated = false;
   private readonly reverseLights: THREE.MeshStandardMaterial;
   private readonly brakeBroken = [false, false];
+  /** Whether the lamps are on, and which of them still work: right, left */
+  lampsOn = false;
+  readonly beams = [1, 1];
   private readonly lampPt = new THREE.Vector3();
   private readonly lampOff = new THREE.Vector3();
   private readonly isQuattro: boolean;
@@ -631,9 +634,10 @@ export class CarModel {
     }
     if (this.deformer.update()) this.breakParts();
     this.showLoose();
-    const brakeIntensity = 0.15 + 2.6 * smoothstep(0, 0.1, brake);
+    const brakeIntensity = (this.lampsOn ? 0.9 : 0.15) + 2.6 * smoothstep(0, 0.1, brake);
     this.brakeLights[0].emissiveIntensity = this.brakeBroken[0] ? 0 : brakeIntensity;
     this.brakeLights[1].emissiveIntensity = this.brakeBroken[1] ? 0 : brakeIntensity;
+    for (let i = 0; i < 2; i++) this.headlights[i].emissiveIntensity = this.beams[i] * this.headlightIntensity * (this.lampsOn ? 7 : 1);
     this.reverseLights.emissiveIntensity = car.drivetrain.gear < 0 ? 1.5 : 0;
     if (this.isQuattro) {
       const load = smoothstep(0.08, 0.9, brake) * smoothstep(4, 32, car.speed);
@@ -694,7 +698,7 @@ export class CarModel {
     for (let i = 0; i < this.headlights.length; i++) {
       const m = this.headlights[i];
       const broken = this.lampBroken(i, this.lampFrontZ);
-      m.emissiveIntensity = broken ? 0 : this.headlightIntensity;
+      this.beams[i] = broken ? 0 : 1;
       m.color.setHex(broken ? 0x3a3d40 : this.headlightColor);
     }
   }

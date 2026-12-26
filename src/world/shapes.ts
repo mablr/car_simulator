@@ -34,3 +34,13 @@ export function openBox(w: number, h: number, d: number, x: number, y: number, z
   g.clearGroups();
   return g.toNonIndexed();
 }
+
+/** Whether a point lies in a ring of x and z in turn */
+export function insideRing(ring: readonly number[], x: number, z: number) {
+  let within = false;
+  for (let i = 0, j = ring.length - 2; i < ring.length; j = i, i += 2) {
+    const [ax, az, bx, bz] = [ring[i], ring[i + 1], ring[j], ring[j + 1]];
+    if (az > z !== bz > z && x < ((bx - ax) * (z - az)) / (bz - az) + ax) within = !within;
+  }
+  return within;
+}

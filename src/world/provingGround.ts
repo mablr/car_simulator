@@ -345,6 +345,8 @@ export class ProvingGround implements World {
     this.sign('MOVABLE', -21, 40, 2.8, 0.8, '#9c2b20', post);
   }
 
+  readonly lamps = { at: [95, 120, 145, 170].map((z): [number, number] => [11.35, z]), tall: 6.15 };
+
   /** Street lights to run into: a tapered steel mast with an arm and a glass lamp */
   private columns() {
     const steel = new THREE.MeshStandardMaterial({ color: 0x8f979c, metalness: 0.65, roughness: 0.42 });

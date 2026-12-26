@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { chosenQuality, COST, isHeavyShadowFrame, markPhotoUpload } from './quality';
 import { chainOnBeforeCompile } from './shaders';
+import { CLIMATE } from './climate';
 import { STREET, STREET_RADIANCE, STREET_UNIFORMS } from './reflections';
 
 /**
@@ -85,9 +86,9 @@ export function photo<T extends THREE.MeshStandardMaterial>(mat: T, name: Photo,
   };
   if (replace && mat.bumpMap) waiting.set(name, [...(waiting.get(name) ?? []), () => { mat.bumpScale = 0; }]);
 
-  const flags = [replace && 'PHOTO_REPLACE', loose && 'PHOTO_LOOSE', ground && 'PHOTO_GROUND', options.road && 'PHOTO_ROAD', options.wall && 'PHOTO_WALL', options.shade && 'PHOTO_SHADE', rooms && 'PHOTO_ROOMS'].filter(Boolean) as string[];
+  const flags = [replace && 'PHOTO_REPLACE', loose && 'PHOTO_LOOSE', ground && 'PHOTO_GROUND', options.road && 'PHOTO_ROAD', options.wall && 'PHOTO_WALL', options.shade && 'PHOTO_SHADE', rooms && 'PHOTO_ROOMS', bay && !rooms && 'PHOTO_BAYS'].filter(Boolean) as string[];
   return chainOnBeforeCompile<T>(mat, `photo-${flags.join('-')}`, (shader) => {
-    Object.assign(shader.uniforms, own, { uPhoto: s.map, uPhotoNr: s.relief, uPhotoMean: s.mean, uPhotoOn: s.on, uCarShade: CAR_SHADE, uShattered: SHATTERED }, dark && { uShade: dark.map, uShadeNr: dark.relief, uShadeMean: dark.mean, uShadeSpan: { value: SPAN[name] / SPAN[options.shade!] } }, rooms ? STREET_UNIFORMS : {});
+    Object.assign(shader.uniforms, own, { uPhoto: s.map, uPhotoNr: s.relief, uPhotoMean: s.mean, uPhotoOn: s.on, uCarShade: CAR_SHADE, uShattered: SHATTERED }, dark && { uShade: dark.map, uShadeNr: dark.relief, uShadeMean: dark.mean, uShadeSpan: { value: SPAN[name] / SPAN[options.shade!] } }, bay && { uDusk: CLIMATE.uNight }, rooms ? STREET_UNIFORMS : {});
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', '#include <common>\nvarying vec3 vPhotoAt;')
       .replace('#include <project_vertex>', '#include <project_vertex>\nvPhotoAt = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;');
@@ -123,6 +124,9 @@ uniform vec2 uPhotoBay;
 uniform vec4 uCarShade;
 #ifdef PHOTO_ROOMS
 	uniform vec4 uShattered[ 8 ];
+#endif
+#if defined( PHOTO_ROOMS ) || defined( PHOTO_BAYS )
+	uniform float uDusk;
 #endif
 float photoHash( vec2 p ) {
 	vec3 q = fract( vec3( p.xyx ) * 0.1031 );
@@ -282,7 +286,10 @@ if ( photoGlass > 0.01 ) {
 		vec2 w = hit.xy / uPhotoBay - vec2( 0.25 + 0.5 * luck, 0.3 );
 		if ( abs( w.x ) < 0.17 && abs( w.y ) < 0.3 ) inside *= mix( vec3( 0.3, 0.22, 0.17 ), vec3( 0.8, 0.8, 0.85 ), step( 0.6, other ) );
 	}
-	inside *= ( 0.35 + 0.9 * luck ) * exp( - hit.z * 0.42 );
+	// After dark somebody is at home behind some of the windows
+	float home = uDusk * step( 0.56, photoHash( cell * 1.3 + 21.0 ) );
+	vec3 bulb = mix( vec3( 1.0, 0.62, 0.3 ), vec3( 0.95, 0.85, 0.7 ), step( 0.75, other ) );
+	inside *= mix( ( 0.35 + 0.9 * luck ) * exp( - hit.z * 0.42 ) * ( 1.0 - 0.96 * uDusk ), 1.0, home ) * mix( vec3( 1.0 ), bulb * ( 1.3 + 1.6 * luck ), home );
 	diffuseColor.rgb *= 1.0 - 0.85 * photoGlass;
 	// Broken panes: big ragged pieces are out, and nothing mirrors there any more
 	float gone = 0.0, edge = 0.0;
@@ -306,6 +313,13 @@ if ( photoGlass > 0.01 ) {
 	#endif
 	inside = mix( inside, vec3( 0.55, 0.62, 0.62 ), edge * ( 1.0 - gone ) * 0.5 );
 	totalEmissiveRadiance += inside * photoGlass;
+}
+#endif
+#if defined( PHOTO_BAYS ) && defined( USE_ROUGHNESSMAP )
+if ( uDusk > 0.02 ) {
+	vec2 cell = floor( photoAt / uPhotoBay );
+	float pane = 1.0 - smoothstep( 0.14, 0.24, photoDrawnRough.g );
+	totalEmissiveRadiance += vec3( 0.62, 0.38, 0.18 ) * pane * uDusk * step( 0.56, photoHash( cell * 1.3 + 21.0 ) ) * ( 0.4 + 0.8 * photoHash( cell + 7.0 ) );
 }
 #endif
 `;

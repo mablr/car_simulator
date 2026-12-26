@@ -118,6 +118,8 @@ export interface Building {
 }
 
 export const KERB = 0.1;
+/** How deep rivers are, m */
+export const BED = 4.5;
 const CELL = 0.25;
 const KINDS: Record<SurfaceKind, number> = { base: 0, lower: 0, backdrop: 0, asphalt: 1, sett: 2, kerb: 3, walk: 3, plaza: 4, park: 5, grass: 6, fan: 2, stream: 8, river: 8, chippings: 1, flags: 4, cobble: 2, gravel: 5, earth: 5 };
 const FIELD = 7; // whatever a map with hills leaves uncovered
@@ -651,7 +653,7 @@ export class CityGround implements Ground {
     const terrain = this.terrain;
     if (this.decks !== undefined && this.decks.under(x, z)) return terrain ? terrain.at(x, z) : 0;
     const kind = this.kindAt(x, z);
-    if (kind === 0) return this.map.level.water;
+    if (kind === 0) return this.map.level.water - BED;
     const hills = terrain ? terrain.at(x, z) : 0;
     if (hills + this.mostOnTop < above) return hills;
     let own = this.kerbAndArch(x, z);
@@ -680,7 +682,7 @@ export class CityGround implements Ground {
     const grip = feel[0], drag = feel[1], name = feel[2], rough = feel[3];
     if (kind === 0) {
       if (out) {
-        out.height = this.map.level.water;
+        out.height = this.map.level.water - BED;
         out.normal.set(0, 1, 0);
         out.grip = grip;
         out.drag = drag;
@@ -688,7 +690,7 @@ export class CityGround implements Ground {
         out.kerb = undefined;
         return out;
       }
-      return { height: this.map.level.water, normal: new Vector3(0, 1, 0), grip, drag, kind: name };
+      return { height: this.map.level.water - BED, normal: new Vector3(0, 1, 0), grip, drag, kind: name };
     }
 
     let own = 0;

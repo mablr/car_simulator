@@ -12,6 +12,7 @@ import { Debris, Sparks } from './render/debris';
 import { ForceArrows } from './render/forceArrows';
 import { setupLighting } from './render/lighting';
 import { takeLate } from './render/late';
+import { Living } from './render/living';
 import { CAR_SHADE, loadPhotos, reglaze, shatter } from './render/photo';
 import { chosenQuality, COST, type Quality, saveQuality, Sharpness } from './render/quality';
 import { StreetMirror } from './render/reflections';
@@ -95,6 +96,8 @@ export async function startGame(): Promise<void> {
   const sparks = new Sparks(heightAt, cost.debris * 5);
   const smoke = new Smoke(heightAt, cost.smoke, cost.nearShadow > 0);
   scene.add(world.group, model.root, model.loose, skids.mesh, arrows.group, debris.group, sparks.mesh, smoke.mesh);
+
+  const living = new Living(renderer, scene, world, car, model, lighting.climate, smoke, heightAt, cost);
 
   const rig = new CameraRig(canvas, model.eye);
   const audio = new CarAudio();
@@ -187,6 +190,8 @@ export async function startGame(): Promise<void> {
       case 'KeyP': repair(); break;
       case 'KeyV': hud.enlargeMap(); break;
       case 'KeyG': hud.toggle('telemetry'); break;
+      case 'KeyJ': hud.nextMoment(); break;
+      case 'KeyK': hud.nextWeather(); break;
       case 'KeyL': hud.toggle('maps'); break;
       case 'KeyH': hud.toggle('menu'); break;
       case 'Escape': hud.escape(); break;
@@ -195,6 +200,7 @@ export async function startGame(): Promise<void> {
   const hud = new Hud({
     onCar: chooseCar,
     onQuality: repaint,
+    climate: lighting.climate,
     car,
     carId,
     driver,
@@ -236,6 +242,7 @@ export async function startGame(): Promise<void> {
   function restart() {
     if (car.damage.wheels.some((w) => w.lost)) car.repair(); // it could not drive away
     toStart();
+    living.dry();
     rig.snap(car);
     skids.clear();
     world.reset();
@@ -250,6 +257,7 @@ export async function startGame(): Promise<void> {
   function go(to: Pose) {
     if (car.damage.wheels.some((w) => w.lost)) car.repair();
     car.reset(to.x, to.z, to.heading);
+    living.dry();
     rig.snap(car);
     skids.clear();
     debris.clear();
@@ -346,7 +354,8 @@ export async function startGame(): Promise<void> {
   const still = new THREE.Vector3();
   function tick(dt: number) {
     driver.update(dt);
-    car.update(driver.controls, dt);
+    if (!living.afloat?.floating) car.update(driver.controls, dt);
+    living.tick(dt, audio);
     if (car.crash.frameG > 2) {
       const strength = Math.min(car.crash.frameG / 35, 1);
       const { on } = car.crash;
@@ -408,14 +417,14 @@ export async function startGame(): Promise<void> {
       events.length = 0;
     }
     skids.update(car, dt);
-    if (world.lost(car.position)) {
+    if (world.lost(car.position) || living.afloat?.gone) {
       restart();
       hud.toast('Into the water! Back to the start');
     }
   }
 
   /** What the car's own reflections leave out */
-  const unseen = [model.root, model.loose, arrows.group, smoke.mesh, sparks.mesh];
+  const unseen = [model.root, model.loose, arrows.group, smoke.mesh, sparks.mesh, ...living.unmirrored];
   const facing = new THREE.Vector3();
   function shade() {
     facing.set(0, 0, 1).applyQuaternion(car.orientation);
@@ -443,6 +452,7 @@ export async function startGame(): Promise<void> {
   });
   const backstage = takeLate();
   scene.add(backstage);
+  living.settle();
   renderer.compile(scene, rig.camera);
   // Shadows have programs of their own, made at the first drawing
   renderer.shadowMap.needsUpdate = true;
@@ -470,6 +480,9 @@ export async function startGame(): Promise<void> {
     arrows.update(car);
     audio.update(car);
     rig.update(car, dt);
+    // Not under water
+    if (world.water && rig.view !== 'cockpit' && rig.camera.position.y < world.water.level + 0.45 && world.covered?.(rig.camera.position.x, rig.camera.position.z)) rig.camera.position.y = world.water.level + 0.45;
+    living.update(dt, driver.controls.brake, rig.camera.position, (innerHeight * sharpness.ratio) / (2 * Math.tan((rig.camera.fov * Math.PI) / 360)));
     updateLighting(dt);
     hud.update(dt);
     if (wheelHost) {
@@ -502,5 +515,5 @@ export async function startGame(): Promise<void> {
   });
 
   // Handle for poking at the simulation from the console during development
-  if (import.meta.env.DEV) Object.assign(window, { game: { hud, car, carId, driver, rig, tick, world, renderer, scene, restart, lighting, smoke, debris, skids, model, audio, mirror } });
+  if (import.meta.env.DEV) Object.assign(window, { game: { hud, car, carId, driver, rig, tick, world, renderer, scene, restart, lighting, smoke, debris, skids, model, audio, mirror, living } });
 }

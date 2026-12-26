@@ -1,8 +1,6 @@
 import * as THREE from 'three';
-import { Sky } from 'three/addons/objects/Sky.js';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
-  configureSky,
   configureSunLight,
   createEnvironmentGround,
   createHemisphereLight,
@@ -10,6 +8,7 @@ import {
   DEFAULT_HEMI_SKY,
   DEFAULT_SKY_SCALE,
 } from '../src/render/lighting';
+import { SkyDome } from '../src/render/sky';
 import {
   applyAerialPerspective,
   createFogUniforms,
@@ -296,16 +295,11 @@ describe('zero-cost material shader enhancers', () => {
 });
 
 describe('zero-cost coastal lighting rig helpers', () => {
-  it('configures Sky with 9000 m scale and without deprecated turbidity warnings', () => {
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const sky = configureSky(new Sky(), DEFAULT_SUN_DIRECTION);
-    expect(sky.scale.x).toBe(DEFAULT_SKY_SCALE);
+  it('has a sky dome that always lies behind everything', () => {
+    const sky = new SkyDome(DEFAULT_SKY_SCALE);
     expect(sky.scale.x).toBe(9000);
-    expect(sky.material.uniforms.rayleigh.value).toBeLessThan(1.1);
-    expect(sky.material.uniforms.mieCoefficient.value).toBeLessThan(0.004);
-    expect((sky.material.uniforms.sunPosition.value as THREE.Vector3).distanceTo(DEFAULT_SUN_DIRECTION)).toBeLessThan(1e-6);
-    expect(warnSpy).not.toHaveBeenCalled();
-    warnSpy.mockRestore();
+    expect(sky.material.depthWrite).toBe(false);
+    expect(sky.material.vertexShader).toContain('gl_Position.z = gl_Position.w');
     sky.dispose();
   });
 

@@ -23,7 +23,14 @@ export const STREET_RADIANCE = THREE.ShaderChunk.envmap_physical_pars_fragment.r
 	if ( uStreetOn > 0.0 && roughness < 0.6 ) {
 		vec3 streetSpot = ( vec4( - vViewPosition, 0.0 ) * viewMatrix ).xyz + cameraPosition;
 		float streetNear = uStreetOn * ( 1.0 - smoothstep( 25.0, 70.0, distance( streetSpot, uStreetAt ) ) ) * ( 1.0 - smoothstep( 0.35, 0.6, roughness ) );
-		if ( streetNear > 0.0 ) envMapColor.rgb = mix( envMapColor.rgb, min( textureLod( uStreet, reflectVec, roughness * uStreetMips ).rgb, vec3( 40.0 ) ) * 1.3, streetNear );
+		if ( streetNear > 0.0 ) {
+			// Seen from beside the car the houses stand elsewhere: look where the ray meets a drum around them
+			vec3 streetOff = streetSpot - uStreetAt;
+			float streetB = dot( streetOff, reflectVec );
+			float streetT = - streetB + sqrt( max( streetB * streetB - dot( streetOff, streetOff ) + 4900.0, 0.0 ) );
+			vec3 streetWay = streetOff + reflectVec * streetT;
+			envMapColor.rgb = mix( envMapColor.rgb, min( textureLod( uStreet, streetWay, roughness * uStreetMips ).rgb, vec3( 40.0 ) ) * 1.3, streetNear );
+		}
 	}`);
 
 /** Let a material show the street */

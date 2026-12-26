@@ -89,6 +89,8 @@ export const DUST: Tint = [0.52, 0.47, 0.4];
 /** Warm sunlit Portuguese golden-ochre gravel dust (#c9a675 / #b48d59 sunlit linear range) */
 export const GRAVEL_DUST: Tint = [0.66, 0.49, 0.28];
 const GRAVEL_DUST_DEEP: Tint = [0.50, 0.34, 0.17];
+/** Fine water that tyres whirl up from a wet road */
+const MIST: Tint = [0.74, 0.77, 0.8];
 const about = (spread: number) => (Math.random() - 0.5) * spread;
 
 /**
@@ -108,6 +110,8 @@ export class Smoke {
   private readonly geo: THREE.InstancedBufferGeometry;
   private readonly due = [0, 0, 0, 0];
   private steamDue = 0;
+  /** How wet the ground is, 0..1: no dust, hardly any smoke, but spray */
+  wet = 0;
   private next = 0;
   private readonly pos = new THREE.Vector3();
   private readonly vel = new THREE.Vector3();
@@ -261,6 +265,7 @@ ${shader.fragmentShader}`
       const { tire } = w;
       const harm = car.damage.wheels[i];
       if (!w.onGround || harm.lost || (harm.punctured && harm.carcass === 0)) continue;
+      if (this.wet > 0.3 && this.mist(car, i, dt)) continue;
       const dirt = w.groundKind === 'dirt';
       if (dirt) {
         const roll = 0.42 * smoothstep(5.5, 28, car.speed);
@@ -323,6 +328,24 @@ ${shader.fragmentShader}`
         this.emit(pos, vel, soft ? DUST : RUBBER_SMOKE, 0.2 + 0.12 * thick, 0.8 + (1 + Math.random()) * 0.95 * thick, 1.7 + 3.8 * thick * (0.6 + 0.6 * Math.random()), 0.2 + 0.5 * thick, soft ? 0 : 0.5 + thick, 0.8 * (1 - calm));
       }
     }
+  }
+
+  /** @returns whether there is nothing else to see of this wheel */
+  private mist(car: Vehicle, i: number, dt: number) {
+    const w = car.wheels[i];
+    const thick = this.wet * smoothstep(7, 34, car.speed) * (i >= 2 ? 1 : 0.55) * (w.surface === 'grass' ? 0.5 : 1);
+    if (thick < 0.02) return w.tire.surface < 90;
+    const { pos, vel, right } = this;
+    right.set(w.side, 0, 0).applyQuaternion(car.orientation);
+    this.due[i] = Math.min(this.due[i] + (7 + 0.55 * car.speed) * thick * (this.max / 420) * dt, 4);
+    for (; this.due[i] >= 1; this.due[i]--) {
+      pos.copy(w.contact).addScaledVector(car.velocity, -Math.random() * dt);
+      pos.y += 0.25 + Math.random() * 0.2;
+      vel.copy(car.velocity).multiplyScalar(0.34 + 0.12 * Math.random()).addScaledVector(right, about(1.6));
+      vel.y += 0.7 + 0.03 * car.speed * Math.random();
+      this.emit(pos, vel, MIST, 0.22, 0.9 + 1.1 * thick * Math.random(), 0.7 + 0.8 * Math.random(), 0.06 + 0.1 * thick, 0, 0.5);
+    }
+    return true;
   }
 
   private radiator(car: Vehicle, dt: number) {

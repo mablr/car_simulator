@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { CLIMATE } from './climate';
 
 /** Shared uniform block for altitude- & sun-aware aerial perspective. */
 export interface AerialPerspectiveUniforms {
@@ -272,7 +273,7 @@ function buildAerialChunks(
 			float apHorizonMask = 1.0 - smoothstep( 0.0, 0.08, max( 0.0, apViewDir.y ) );
 			float apElevMask = clamp( apViewDir.y * 3.0, 0.0, 1.0 );
 
-			vec3 apColor = mix( apHazeBase, vec3( 0.85, 0.91, 0.95 ), apHorizonMask * 0.42 );
+			vec3 apColor = mix( apHazeBase, apHazeBase * ( 2.0 - apHazeBase ), apHorizonMask * 0.36 );
 			apColor = mix( apColor, apHazeBase * vec3( 0.85, 0.94, 1.08 ), apElevMask * 0.45 );
 			apColor = mix( apColor, apSunTint, clamp( apSunScatter, 0.0, 0.65 ) );
 
@@ -647,6 +648,7 @@ export function enhanceBackdropMaterial<T extends THREE.MeshLambertMaterial | TH
 
   return chainOnBeforeCompile<T>(mat, 'backdrop-skyline-v1', (shader) => {
     shader.uniforms.uBackdropSunDir = sunUniform;
+    shader.uniforms.uDusk = CLIMATE.uNight;
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -682,6 +684,7 @@ vBackdropWorldNormal = normalize( mat3( modelMatrix ) * backdropWn );
         /* glsl */ `
 #include <common>
 uniform vec3 uBackdropSunDir;
+uniform float uDusk;
 varying vec3 vBackdropWorldPos;
 varying vec3 vBackdropWorldNormal;
 `,
@@ -710,6 +713,26 @@ varying vec3 vBackdropWorldNormal;
 		float bWindow = smoothstep( 0.15, 0.65, bFloorBand ) * smoothstep( -0.1, 0.55, bBayBand );
 		diffuseColor.rgb *= 1.0 - bWindow * 0.16 * bDetailFade;
 	}
+}
+`,
+      )
+      .replace(
+        '#include <emissivemap_fragment>',
+        /* glsl */ `
+#include <emissivemap_fragment>
+if ( uDusk > 0.02 ) {
+	// The far shore after dark: a light here and there, melting into a glimmer
+	vec3 nN = normalize( vBackdropWorldNormal );
+	vec2 nAt = vec2( ( vBackdropWorldPos.x * nN.z - vBackdropWorldPos.z * nN.x ) / 3.4, vBackdropWorldPos.y / 3.0 );
+	vec2 nCell = floor( nAt );
+	vec3 nQ = fract( vec3( nCell.xyx ) * 0.1031 + dot( nN.xz, vec2( 0.31, 0.17 ) ) );
+	nQ += dot( nQ, nQ.yzx + 33.33 );
+	vec2 nLuck = fract( ( nQ.xx + nQ.yz ) * nQ.zy );
+	vec2 nIn = abs( fract( nAt ) - 0.5 );
+	float nPane = step( nIn.x, 0.26 ) * step( nIn.y, 0.27 ) * step( 0.62, nLuck.x );
+	float nBlur = smoothstep( 0.25, 0.9, max( fwidth( nAt.x ), fwidth( nAt.y ) ) );
+	float nGleam = mix( nPane, 0.11, nBlur ) * ( 1.0 - smoothstep( 0.5, 0.8, abs( nN.y ) ) );
+	totalEmissiveRadiance += mix( vec3( 1.0, 0.6, 0.27 ), vec3( 0.85, 0.85, 0.75 ), step( 0.7, nLuck.y ) ) * nGleam * uDusk * ( 0.5 + 1.3 * nLuck.y );
 }
 `,
       );

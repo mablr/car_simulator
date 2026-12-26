@@ -13,7 +13,9 @@ import { Breakage, type PostPart } from './breakage';
 import { readCity } from './cityFile';
 import { type BackdropBox, BREAK, type Bridge, type Building, CityGround, type CityMap, cityWalls, isShrub, KERB, pairs, PARAPET, solidBox } from './cityGround';
 import { BAY, cityMaterials, type CityMaterial, FLOOR, GROUND_FLOOR, LANCET, type Materials, PAINT, VARIANTS, WEST_FRONT } from './cityMaterials';
-import { CHART, type Chart, type World } from './kit';
+import { CHART, type Chart, type WaterBody, type World } from './kit';
+import { digSea } from './sea';
+import { insideRing } from './shapes';
 import { Crowd, type Level, type Member } from './crowd';
 import { type Decks, outline } from './decks';
 import { type Spot, Terrain } from './relief';
@@ -1102,7 +1104,7 @@ export class City implements World {
   private readonly materials: Materials;
   private readonly extraMaterials: THREE.Material[] = [];
   private readonly extraGeometries: THREE.BufferGeometry[] = [];
-  private readonly water?: THREE.MeshStandardMaterial;
+  readonly water?: WaterBody;
   readonly trees?: Trees;
   readonly lines: PowerLines[] = [];
   private readonly casters: Caster[] = [];
@@ -1127,9 +1129,14 @@ export class City implements World {
     return new City(map, map.name || name);
   }
 
+  /** Quays at the foot of the walls, just above the water */
+  private readonly low: number[][];
+
   private constructor(private readonly map: CityMap, readonly name: string) {
     this.portugal = isPortugalMap(name);
     this.credit = map.credit;
+    this.water = map.relief ? digSea(map) : { kind: 'river', level: map.level.water };
+    this.low = map.surfaces.filter((s) => s.k === 'lower').flatMap((s) => s.p);
     this.ground = new CityGround(map);
     this.start = map.start;
     this.haze = map.horizon ? [1500, 7500] : [180, 1250];
@@ -1164,19 +1171,6 @@ export class City implements World {
     this.markings(m);
     m.build(materials, this.group, map.bounds, this.casters, this.trims);
     this.bridges(materials('stone'));
-
-    if (!map.relief) {
-      this.water = materials('water');
-      const riverGeo = new THREE.PlaneGeometry(6800, 6800).rotateX(-Math.PI / 2).translate(0, map.level.water, 0);
-      riverGeo.computeBoundingBox();
-      riverGeo.computeBoundingSphere();
-      const river = new THREE.Mesh(riverGeo, this.water);
-      this.water.normalMap!.repeat.set(360, 360);
-      river.receiveShadow = true;
-      river.matrixAutoUpdate = false;
-      river.updateMatrix();
-      this.group.add(river);
-    }
 
     if (map.backdrop?.length) this.buildBackdrop(map.backdrop);
 
@@ -1220,6 +1214,8 @@ export class City implements World {
     }
     const levels: Partial<Record<CityMap['surfaces'][number]['k'], number>> = { asphalt: 0, sett: 0, fan: 0, stream: 0, river: 0, chippings: 0, cobble: 0, park: 0, gravel: 0, earth: 0, base: -0.06, backdrop: 0.05, lower: map.level.lowerQuay };
     for (const s of map.surfaces) {
+      // The sea is no surface of the map any more, but a body of water
+      if (s.k === 'stream' && this.water) continue;
       const y = levels[s.k] ?? KERB;
       const raised = (x: number, z: number) => (s.k === 'lower' || s.k === 'backdrop' ? y : y + ground.hump(x, z));
       if (terrain) m.drape(s.k === 'park' ? 'dirt' : s.k, s.p.map(pairs), s.under || s.k === 'stream' || s.k === 'river' ? bare! : terrain, y, WHITE);
@@ -1823,11 +1819,6 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
   }
 
   update(carPos: THREE.Vector3, carRot: THREE.Quaternion, carVel: THREE.Vector3, dt: number) {
-    if (this.water) {
-      const drift = this.water.normalMap!.offset;
-      drift.x = (drift.x + dt * 0.012) % 1;
-      drift.y = (drift.y + dt * 0.02) % 1;
-    }
     const px = carPos.x, pz = carPos.z;
     this.ground.decks?.follow(px, carPos.y, pz);
     // Two metres change nothing
@@ -1884,7 +1875,16 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
     return false;
   }
 
+  covered(x: number, z: number) {
+    if (!this.water) return false;
+    const { ground } = this;
+    if (ground.terrain) return ground.hump(x, z) < this.water.level + 0.3;
+    return ground.kindAt(x, z) === 0 && !this.low.some((ring) => insideRing(ring, x, z));
+  }
+
   lost(at: THREE.Vector3) {
+    // In the river a car floats for a while. The quay below the streets has no way back up.
+    if (!this.ground.terrain && at.y < 0 && this.covered(at.x, at.z)) return false;
     return at.y < (this.ground.terrain ? this.ground.hump(at.x, at.z) : 0) - 4;
   }
 
@@ -1907,6 +1907,10 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
       park.awakened = false;
       for (const { obstacle, kind, index } of park.all) this.cars.get(kind)!.move(index, this.carAt(obstacle));
     }
+  }
+
+  get lamps() {
+    return { at: this.map.lamps, tall: 3.72 };
   }
 
   get streets() {

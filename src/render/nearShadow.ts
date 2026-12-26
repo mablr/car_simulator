@@ -80,8 +80,14 @@ export class NearShadow {
     c.near = 1;
     c.far = Math.min(distance * 2, this.reachDist + 40);
     c.updateProjectionMatrix();
-    this.turn.setFromRotationMatrix(new THREE.Matrix4().lookAt(direction, new THREE.Vector3(), new THREE.Vector3(0, 1, 0)));
+    this.aim();
+  }
+
+  /** The sun has moved */
+  aim() {
+    this.turn.setFromRotationMatrix(new THREE.Matrix4().lookAt(this.direction, new THREE.Vector3(), new THREE.Vector3(0, 1, 0)));
     this.back.copy(this.turn).invert();
+    this.prevAt.setScalar(NaN);
   }
 
   /**

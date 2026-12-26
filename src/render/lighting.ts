@@ -1,13 +1,13 @@
 import * as THREE from 'three';
-import { Sky } from 'three/addons/objects/Sky.js';
+import { CLIMATE, Climate } from './climate';
 import { installGrade } from './grade';
 import { installNearShadow, NearShadow } from './nearShadow';
 import { beginGpuFrame, chosenQuality, COST, markHeavyShadowFrame } from './quality';
+import { drawClouds, SkyDome } from './sky';
 import {
   type AerialPerspectiveUniforms,
   DEFAULT_HAZE_COLOR,
   DEFAULT_HEIGHT_FALLOFF,
-  DEFAULT_SUN_DIRECTION,
   DEFAULT_SUN_SCATTER_COLOR,
   installAerialPerspective,
   SHARED_FOG_UNIFORMS,
@@ -36,8 +36,8 @@ export interface LightingOptions {
   handheld?: boolean;
   /** Dots across the fine shadow around the car; 0 for none. */
   nearShadow?: number;
-  /** Override sun angles in degrees (default: polar 50°, azimuth 125°). */
-  sunAngles?: { polarDeg: number; azimuthDeg: number };
+  /** The hour and the weather; as last chosen if missing */
+  climate?: Climate;
   /** Reuse an existing DirectionalLight instead of creating a new one. */
   sun?: THREE.DirectionalLight;
   /** Sky box scale in metres (default 9000). */
@@ -56,7 +56,8 @@ export interface LightingRig {
   readonly sun: THREE.DirectionalLight;
   readonly sunDirection: THREE.Vector3;
   readonly hemi: THREE.HemisphereLight;
-  readonly sky: Sky;
+  readonly sky: SkyDome;
+  readonly climate: Climate;
   readonly envTexture: THREE.Texture;
   readonly fog: THREE.Fog;
   readonly fogUniforms: AerialPerspectiveUniforms;
@@ -109,22 +110,6 @@ export function createEnvironmentGround(radius = 6500): THREE.Mesh<THREE.BufferG
   geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   const mat = new THREE.MeshBasicMaterial({ vertexColors: true });
   return new THREE.Mesh(geo, mat);
-}
-
-/** Configures a Three.js r188 `Sky` dome for crisp coastal azure clarity & subtle fair-weather cumulus. */
-export function configureSky(sky: Sky, sunDirection: THREE.Vector3, skyScale = DEFAULT_SKY_SCALE): Sky {
-  sky.scale.setScalar(skyScale);
-  const u = sky.material.uniforms;
-  // Note: Three.js r188 deprecated `turbidity`; tune `rayleigh` and `mieCoefficient` directly.
-  if (u.rayleigh) u.rayleigh.value = 0.96;
-  if (u.mieCoefficient) u.mieCoefficient.value = 0.0024;
-  if (u.mieDirectionalG) u.mieDirectionalG.value = 0.85;
-  if (u.absorptionScale) u.absorptionScale.value = 1.1;
-  if (u.cloudCoverage) u.cloudCoverage.value = 0.28;
-  if (u.cloudDensity) u.cloudDensity.value = 0.36;
-  if (u.cloudElevation) u.cloudElevation.value = 0.58;
-  if (u.sunPosition) (u.sunPosition.value as THREE.Vector3).copy(sunDirection);
-  return sky;
 }
 
 /** Creates the zero-shadow coastal sky / warm earth bounce HemisphereLight (~0.01 ms GPU cost). */
@@ -204,16 +189,9 @@ export function setupLighting(
   renderer.shadowMap.enabled = true;
 
   // --- Sun direction (shared singleton updated in-place for zero-config shader alignment)
-  const sunDirection = SHARED_SUN_DIRECTION;
-  if (opts.sunAngles) {
-    sunDirection.setFromSphericalCoords(
-      1,
-      THREE.MathUtils.degToRad(opts.sunAngles.polarDeg),
-      THREE.MathUtils.degToRad(opts.sunAngles.azimuthDeg),
-    );
-  } else {
-    sunDirection.copy(DEFAULT_SUN_DIRECTION);
-  }
+  const climate = opts.climate ?? new Climate();
+  const { light } = climate;
+  const sunDirection = SHARED_SUN_DIRECTION.copy(light.toLight);
 
   // --- Altitude- & sun-aware aerial perspective (global ShaderChunk upgrade + synced Fog)
   const fog = new THREE.Fog(fogColor, haze[0], haze[1]);
@@ -225,26 +203,34 @@ export function setupLighting(
     heightFalloff,
   });
 
-  // --- Sky dome + one-shot PMREM environment map (sky dome + sunlit warm ground bounce)
-  const sky = configureSky(new Sky(), sunDirection, skyScale);
+  // --- Sky dome, and what it lights things with: a small filtered picture of it, taken again when the hour changes
+  const clouds = drawClouds(renderer);
+  CLIMATE.uCloudMap.value = clouds.texture;
+  const sky = new SkyDome(skyScale);
+  const { showSunDisc } = sky.material.uniforms;
   const envScene = new THREE.Scene();
   const envGround = createEnvironmentGround(Math.min(skyScale * 0.72, 6500));
-  envScene.add(sky, envGround);
-
-  // Hide the high-intensity solar disc during PMREM capture so mobile half-float cubemaps
-  // never overflow to Infinity (the directional sun lamp provides the direct specular highlight).
-  const showSunDisc = sky.material.uniforms.showSunDisc;
-  if (showSunDisc) showSunDisc.value = 0;
   const pmrem = new THREE.PMREMGenerator(renderer);
-  const envTexture = pmrem.fromScene(envScene, 0, 0.1, Math.max(10000, skyScale * 1.2)).texture;
-  pmrem.dispose();
-  envGround.geometry.dispose();
-  envGround.material.dispose();
-  if (showSunDisc) showSunDisc.value = 1;
-
-  scene.environment = envTexture;
+  let environment: THREE.WebGLRenderTarget | undefined;
+  const mirrorSky = () => {
+    // The sun itself is left out: its highlight comes from the lamp
+    showSunDisc.value = 0;
+    const { parent } = sky;
+    const at = sky.position.clone();
+    envScene.add(sky, envGround);
+    sky.position.set(0, 0, 0);
+    envGround.material.color.copy(light.hemiSky).lerp(new THREE.Color(1, 1, 1), 0.6).multiplyScalar(light.bounce);
+    const next = pmrem.fromScene(envScene, 0, 0.1, Math.max(10000, skyScale * 1.2)) as THREE.WebGLRenderTarget;
+    showSunDisc.value = 1;
+    sky.position.copy(at);
+    if (parent) parent.add(sky);
+    scene.environment = next.texture;
+    environment?.dispose();
+    environment = next;
+  };
+  mirrorSky();
   scene.environmentIntensity = 0.5;
-  // Clouds cost a lot to work out: last of the solid things, so only where the sky really shows
+  // Last of the solid things, so only where the sky really shows
   sky.renderOrder = 100;
   scene.add(sky);
 
@@ -259,6 +245,23 @@ export function setupLighting(
   const { shadowRes, wide, sunDistance } = configureSunLight(sun, shadowReach, handheld, sunShadowRes);
   sun.shadow.autoUpdate = false;
   scene.add(sun, sun.target);
+  /** Haze of the map, before the weather comes into it */
+  let clearHaze = haze;
+  const relight = () => {
+    sunDirection.copy(light.toLight);
+    sun.color.copy(light.sun);
+    sun.intensity = light.power;
+    hemi.color.copy(light.hemiSky);
+    hemi.groundColor.copy(light.hemiGround);
+    hemi.intensity = light.hemi;
+    renderer.toneMappingExposure = light.exposure * ((opts.exposure ?? DEFAULT_EXPOSURE) / DEFAULT_EXPOSURE);
+    fog.near = clearHaze[0] * light.near;
+    fog.far = Math.min(clearHaze[1], 5200) * light.far + (clearHaze[1] - Math.min(clearHaze[1], 5200)) * light.far ** 2;
+    fog.color.copy(light.haze);
+    fogUniforms.uSunScatterColor.value.copy(light.scatter);
+    updateFogUniforms(SHARED_FOG_UNIFORMS, [fog.near, fog.far], fog.color, CLIMATE.uSkySun.value, heightFalloff);
+  };
+  relight();
   let near: NearShadow | undefined;
   if (opts.nearShadow) {
     installNearShadow();
@@ -268,10 +271,16 @@ export function setupLighting(
   }
 
   // --- Precomputed constant basis & scratch vectors (ZERO per-frame heap allocations!)
-  const sunTurn = new THREE.Quaternion().setFromRotationMatrix(
-    new THREE.Matrix4().lookAt(sunDirection, new THREE.Vector3(), new THREE.Vector3(0, 1, 0)),
-  );
-  const sunTurnInv = sunTurn.clone().invert();
+  const sunTurn = new THREE.Quaternion();
+  const sunTurnInv = new THREE.Quaternion();
+  const turnMatrix = new THREE.Matrix4();
+  const [origin, upward] = [new THREE.Vector3(), new THREE.Vector3(0, 1, 0)];
+  const aim = () => {
+    sunTurn.setFromRotationMatrix(turnMatrix.lookAt(sunDirection, origin, upward));
+    sunTurnInv.copy(sunTurn).invert();
+    near?.aim();
+  };
+  aim();
   const sunTexel = (2 * shadowReach) / shadowRes;
   const camAhead = new THREE.Vector3();
   const desiredFar = new THREE.Vector3();
@@ -288,15 +297,21 @@ export function setupLighting(
   let shadowDirty = true;
 
   const setHaze = (nextHaze: readonly [number, number], nextColor?: THREE.ColorRepresentation) => {
-    fog.near = nextHaze[0];
-    fog.far = nextHaze[1];
-    if (nextColor !== undefined) fog.color.set(nextColor);
-    updateFogUniforms(SHARED_FOG_UNIFORMS, nextHaze, nextColor, sunDirection, heightFalloff);
+    clearHaze = nextHaze;
+    relight();
+    if (nextColor !== undefined) {
+      fog.color.set(nextColor);
+      SHARED_FOG_UNIFORMS.uHazeColor.value.set(nextColor);
+    }
   };
 
   const markShadowDirty = () => {
     shadowDirty = true;
   };
+
+  /** Seconds since the last picture of the sky, and the flash of lightning last shown */
+  let sinceSky = 0;
+  let pictured = 0;
 
   const update = (
     dt: number,
@@ -309,8 +324,22 @@ export function setupLighting(
     beginGpuFrame();
     if (dt > 0) {
       SHARED_TIME_UNIFORM.value += dt;
-      const skyTime = sky.material.uniforms.time;
-      if (skyTime) skyTime.value = SHARED_TIME_UNIFORM.value;
+      const flash = CLIMATE.uFlash.value;
+      sinceSky += dt;
+      if (climate.update(dt)) {
+        relight();
+        aim();
+        shadowDirty = true;
+        if (sinceSky > 0.3 || !climate.changing) {
+          mirrorSky();
+          sinceSky = 0;
+        }
+      }
+      if (flash > 0 || pictured > 0) {
+        // Lightning lights everything from above, without a shadow
+        pictured = CLIMATE.uFlash.value;
+        hemi.intensity = light.hemi + pictured * 7;
+      }
     }
 
     let hasAhead = false;
@@ -410,7 +439,11 @@ export function setupLighting(
   const dispose = () => {
     sun.shadow.map?.dispose();
     near?.light.shadow.map?.dispose();
-    envTexture.dispose();
+    environment?.dispose();
+    pmrem.dispose();
+    envGround.geometry.dispose();
+    envGround.material.dispose();
+    clouds.dispose();
     sky.dispose();
   };
 
@@ -419,7 +452,8 @@ export function setupLighting(
     sunDirection,
     hemi,
     sky,
-    envTexture,
+    climate,
+    get envTexture() { return environment!.texture; },
     fog,
     fogUniforms,
     timeUniform: SHARED_TIME_UNIFORM,

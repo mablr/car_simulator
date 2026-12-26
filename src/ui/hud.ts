@@ -2,6 +2,7 @@ import { Quaternion, Vector3 } from 'three';
 import type { Driver } from '../input';
 import { type CameraRig, type View, VIEWS } from '../render/cameras';
 import { chosenQuality, QUALITIES, type Quality } from '../render/quality';
+import { type Climate, type Moment, MOMENTS, type Weather, WEATHERS } from '../render/climate';
 import type { World } from '../world/kit';
 import { addMap, forget, localMaps, pickFile } from '../world/localMaps';
 import { localId, MAPS } from '../world/catalog';
@@ -52,6 +53,7 @@ export interface HudSetup {
   /** Id of the map being driven on */
   map: string;
   options: Option[];
+  climate: Climate;
   onCar(car: CarId): void;
   onQuality(quality: Quality): void;
   onRepair(): void;
@@ -167,6 +169,12 @@ export class Hud {
   private readonly localVel = new Vector3();
   private readonly invQuat = new Quaternion();
 
+  /** Turn to another hour or another weather, from the menu or by key */
+  readonly setMoment: (moment: Moment) => void;
+  readonly setWeather: (weather: Weather) => void;
+  readonly nextMoment: () => void;
+  readonly nextWeather: () => void;
+
   private lastRevs = -1;
   private lastRed = false;
   private lastStreet = '';
@@ -276,6 +284,10 @@ export class Hud {
             <div class="choice">${Object.entries(STEERING).map(([s, label]) => `<button type="button" data-steering="${s}">${label}</button>`).join('')}</div>
             <p id="steering-hint"></p>
           </div>
+          <h2>Time ${key('KeyJ')}</h2>
+          <div class="choice" id="moments">${Object.entries(MOMENTS).map(([m, label]) => `<button type="button" data-moment="${m}">${label}</button>`).join('')}</div>
+          <h2>Weather ${key('KeyK')}</h2>
+          <div class="choice" id="weathers">${Object.entries(WEATHERS).map(([w, label]) => `<button type="button" data-weather="${w}">${label}</button>`).join('')}</div>
           <h2>Graphics</h2>
           <div class="choice" id="graphics">${Object.entries(QUALITIES).map(([q, label]) => `<button type="button" data-quality="${q}" aria-pressed="${q === chosenQuality()}">${label}</button>`).join('')}</div>
           <h2>Car</h2>
@@ -463,6 +475,26 @@ export class Hud {
       const o = options[Number(b.dataset.option)];
       b.addEventListener('click', () => o.set(!o.get()));
     }
+    const { climate } = setup;
+    const mark = () => {
+      for (const b of this.root.querySelectorAll<HTMLElement>('[data-moment]')) b.setAttribute('aria-pressed', `${b.dataset.moment === climate.moment}`);
+      for (const b of this.root.querySelectorAll<HTMLElement>('[data-weather]')) b.setAttribute('aria-pressed', `${b.dataset.weather === climate.weather}`);
+    };
+    this.setMoment = (m) => { climate.setMoment(m); mark(); };
+    this.setWeather = (w) => { climate.setWeather(w); mark(); };
+    this.nextMoment = () => {
+      const all = Object.keys(MOMENTS) as Moment[];
+      this.setMoment(all[(all.indexOf(climate.moment) + 1) % all.length]);
+      this.toast(MOMENTS[climate.moment]);
+    };
+    this.nextWeather = () => {
+      const all = Object.keys(WEATHERS) as Weather[];
+      this.setWeather(all[(all.indexOf(climate.weather) + 1) % all.length]);
+      this.toast(WEATHERS[climate.weather]);
+    };
+    for (const b of this.root.querySelectorAll<HTMLElement>('[data-moment]')) b.addEventListener('click', () => this.setMoment(b.dataset.moment as Moment));
+    for (const b of this.root.querySelectorAll<HTMLElement>('[data-weather]')) b.addEventListener('click', () => this.setWeather(b.dataset.weather as Weather));
+    mark();
     for (const b of this.root.querySelectorAll<HTMLElement>('[data-car]')) b.addEventListener('click', () => setup.onCar(b.dataset.car as CarId));
     for (const b of this.root.querySelectorAll<HTMLElement>('[data-quality]')) b.addEventListener('click', () => setup.onQuality(b.dataset.quality as Quality));
     for (const b of this.root.querySelectorAll<HTMLElement>('[data-steering]')) b.addEventListener('click', () => touch.choose(b.dataset.steering as Steering));
