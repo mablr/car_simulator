@@ -58,11 +58,13 @@ if ( uWet > 0.0 ) {
 		open = 0.6;
 	#endif
 	float soaked = uWet * ( 0.3 + 0.7 * open );
+	// Leaves and blades hold no film that could mirror the sky
+	float growth = smoothstep( 0.06, 0.2, ( 2.0 * diffuseColor.g - diffuseColor.r - diffuseColor.b ) / ( diffuseColor.r + diffuseColor.g + diffuseColor.b + 1e-4 ) );
 	// Rough stuff drinks water and darkens; what shines already hardly changes
 	diffuseColor.rgb *= 1.0 - soaked * 0.46 * smoothstep( 0.2, 0.75, roughnessFactor );
-	roughnessFactor = mix( roughnessFactor, roughnessFactor * 0.5, soaked * 0.9 );
+	roughnessFactor = mix( roughnessFactor, roughnessFactor * 0.5, soaked * 0.9 * ( 1.0 - 0.8 * growth ) );
 	#ifdef WEATHER_PUDDLES
-	float level = smoothstep( 0.965, 0.996, dot( nonPerturbedNormal, upward ) );
+	float level = smoothstep( 0.965, 0.996, dot( nonPerturbedNormal, upward ) ) * ( 1.0 - growth );
 	if ( level > 0.0 ) {
 		float far = distance( weatherAt, cameraPosition );
 		float dip = texture2D( uCloudField, weatherAt.xz * 0.0125 ).r * 0.66 + texture2D( uCloudField, weatherAt.zx * 0.061 ).r * 0.34;
