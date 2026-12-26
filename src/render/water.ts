@@ -130,10 +130,11 @@ export class Water {
   /** Middle of the stirred square, in whole dots of it */
   private readonly at = new THREE.Vector2(NaN, NaN);
 
-  constructor(private readonly renderer: THREE.WebGLRenderer, readonly body: WaterBody, size: number) {
+  constructor(private readonly renderer: THREE.WebGLRenderer, readonly body: WaterBody, size: number, fine: boolean) {
     const type = THREE.HalfFloatType;
     this.trains = waveTrains(body.kind);
-    this.field = new THREE.WebGLRenderTarget(size, size, { type, depthBuffer: false, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, wrapS: THREE.RepeatWrapping, wrapT: THREE.RepeatWrapping });
+    // Five dots across the shortest of the waves
+    this.field = new THREE.WebGLRenderTarget(160, 160, { type, depthBuffer: false, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, wrapS: THREE.RepeatWrapping, wrapT: THREE.RepeatWrapping });
     this.field.texture.anisotropy = 4;
     this.fieldPass = new Pass(new THREE.ShaderMaterial({
       depthTest: false,
@@ -205,12 +206,13 @@ void main() {
       uSkyZenith: u.uSkyZenith, uSkyHorizon: u.uSkyHorizon, uSkyAway: u.uSkyAway, uSkyGlow: u.uSkyGlow, uSkySun: u.uSkySun, uCloudLit: u.uCloudLit, uCloudShade: u.uCloudShade, uCloudAt: u.uCloudAt,
       uCloudCover: u.uCloudCover, uFlash: u.uFlash, uCloudMap: u.uCloudMap, ...STREET_UNIFORMS,
     };
-    this.mesh = new THREE.Mesh(sheet(size > 128 ? 120 : 72, size > 128 ? 112 : 72), this.material(body));
+    this.mesh = new THREE.Mesh(sheet(fine ? 120 : 72, fine ? 112 : 72), this.material(body));
     this.mesh.position.y = body.level;
     this.mesh.frustumCulled = false;
     this.mesh.receiveShadow = true;
-    // Before all other see-through things: smoke and windows are in front of it
-    this.mesh.renderOrder = -1;
+    // The sea: before all other see-through things, as smoke and windows are in front of it. A river: after everything
+    // solid, so that what quays and houses hide costs nothing.
+    this.mesh.renderOrder = body.kind === 'sea' ? -1 : 8;
   }
 
   private material(body: WaterBody) {

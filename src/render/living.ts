@@ -14,6 +14,7 @@ import { Birds } from './birds';
 import { Grass } from './grass';
 import { Rain, Spray } from './rain';
 import type { Smoke } from './smoke';
+import { STREET_UNIFORMS } from './reflections';
 import { Water } from './water';
 import { type Exposed, exposeAll, LampGlow, mapLamps } from './weathered';
 
@@ -36,6 +37,7 @@ export class Living {
   private readonly spray: Spray;
   private readonly drip = [0, 0, 0, 0];
   private readonly around: Parameters<Ambience['update']>[1] = { wind: 0, rain: 0, surf: 0, night: 0, green: 0, speed: 0 };
+  private trimmed = 0;
   private sinceShore = 0;
   private bubbles = 0;
   private readonly side = new THREE.Vector3();
@@ -54,7 +56,7 @@ export class Living {
     }
     if (world.water) {
       if (world.water.kind === 'sea') CLIMATE.uShore.value = world.water.level;
-      this.water = new Water(renderer, world.water, cost.waves);
+      this.water = new Water(renderer, world.water, cost.waves, cost.waves > 128);
       scene.add(this.water.mesh);
       this.unmirrored.push(this.water.mesh);
       const { water } = this;
@@ -95,6 +97,21 @@ export class Living {
       return { soaks: !DRY.has(mat.type), leaf, puddles: !leaf && !mat.transparent, mirrors: mirrors && !leaf };
     });
     exposeAll(model.root, () => ({}));
+  }
+
+  /** Leave out what is nice to have, on a device that cannot keep up. @param level see `Thrift` */
+  trim(level: number) {
+    this.trimmed = level;
+    if (this.grass) this.grass.mesh.visible = false;
+    if (level > 1) {
+      this.traffic?.thin(0.5);
+      // The street mirrored in the car would stay behind
+      STREET_UNIFORMS.uStreetOn.value = 0;
+    }
+    if (level > 2) {
+      if (this.birds) this.birds.mesh.visible = false;
+      this.spray.points.visible = false;
+    }
   }
 
   /** Whatever else is in the scene takes the light of the hour, but does not get wet */
@@ -144,7 +161,7 @@ export class Living {
       if (traffic.honk) audio.play('horn', 0.6, { away: traffic.honk, pitch: 0.9 + 0.25 * Math.random() });
       traffic.honk = 0;
     }
-    if (birds) {
+    if (birds && this.trimmed < 3) {
       birds.update(dt, car.position, car.velocity);
       if (birds.startled > 2) { audio.play('wings', Math.min(1, birds.startled / 8), { away: 8 }); birds.startled = 0; }
     }
@@ -219,8 +236,8 @@ export class Living {
     const on = model.lampsOn ? 1 : 0;
     u.uBeam.value.set(on * (model.beams[0] + model.beams[1]) * 0.5, on * (0.35 + 1.1 * brake), front + 1.9);
     this.rain.update(dt, this.climate.rain, this.climate.wind, camera);
-    this.spray.update(dt, tall);
-    this.grass?.update(car, camera, this.climate.wind);
+    if (this.trimmed < 3) this.spray.update(dt, tall);
+    if (!this.trimmed) this.grass?.update(car, camera, this.climate.wind);
     this.boats?.update(dt, Math.min(1, this.climate.wind / 2));
     this.glow?.update();
     this.water?.update(dt, camera, this.climate.light.toLight, this.climate.wind, car.position);

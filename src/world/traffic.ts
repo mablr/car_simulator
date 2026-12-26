@@ -111,6 +111,7 @@ export class Traffic {
   private readonly v = new THREE.Vector3();
   private readonly e = new THREE.Euler(0, 0, 0, 'YXZ');
   private sinceHonk = 0;
+  private most = Infinity;
   private readonly materials: THREE.Material[] = [];
 
   constructor(private readonly town: Town, count: number) {
@@ -191,6 +192,11 @@ void main() {
       this.town.obstacles.add(d.body);
       if (!d.body.guided) this.park(d);
     }
+  }
+
+  /** Send some of them home. @param share that stays */
+  thin(share: number) {
+    this.most = Math.ceil(this.drivers.length * share);
   }
 
   private park(d: Driver) {
@@ -369,7 +375,7 @@ void main() {
       if (away > FAR + (body.guided ? 0 : 40) || (body.guided && away > 40 && ((d.then < 0 && d.speed < 0.2) || d.stuck > 8))) {
         if (d.to >= 0) this.park(d);
         // One a frame is quick enough
-        if (!entered) { this.enter(d, car.x, car.z, ahead); entered = true; }
+        if (!entered && i < this.most) { this.enter(d, car.x, car.z, ahead); entered = true; }
       } else if (body.guided) this.drive(d, dt, car.x, car.z, v.x, v.z);
       else d.brakes = 0;
       const { mesh, slot } = d;

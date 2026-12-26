@@ -14,7 +14,7 @@ import { setupLighting } from './render/lighting';
 import { takeLate } from './render/late';
 import { Living } from './render/living';
 import { CAR_SHADE, loadPhotos, reglaze, shatter } from './render/photo';
-import { chosenQuality, COST, type Quality, saveQuality, Sharpness } from './render/quality';
+import { chosenQuality, COST, type Quality, saveQuality, Sharpness, Thrift } from './render/quality';
 import { StreetMirror } from './render/reflections';
 import { SkidMarks } from './render/skidMarks';
 import { DUST, Smoke } from './render/smoke';
@@ -24,6 +24,9 @@ import type { WheelHost } from './wheel/link';
 import type { Break } from './world/breakage';
 import type { Pose } from './world/landing';
 import { chosenCar, chosenMap, openMap } from './world/maps';
+
+/** What three.js puts in order before it draws */
+interface RenderItem { groupOrder: number; renderOrder: number; z: number; id: number }
 
 export async function startGame(): Promise<void> {
   const canvas = document.getElementById('view') as HTMLCanvasElement;
@@ -37,10 +40,13 @@ export async function startGame(): Promise<void> {
   const handheld = matchMedia('(pointer: coarse)').matches;
   const maxDpr = Math.min(devicePixelRatio || 1, handheld ? 1.5 : 2);
   const minDpr = handheld ? 0.85 : 1;
+  const thrift = new Thrift();
   const sharpness = new Sharpness(maxDpr, minDpr, maxDpr);
   renderer.setPixelRatio(sharpness.ratio);
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.autoUpdate = false;
+  // Near things first, whatever they are made of: what they hide is not painted at all
+  renderer.setOpaqueSort((a: RenderItem, b: RenderItem) => a.groupOrder - b.groupOrder || a.renderOrder - b.renderOrder || a.z - b.z || a.id - b.id);
 
   const scene = new THREE.Scene();
   const cost = COST[chosenQuality()];
@@ -472,6 +478,7 @@ export async function startGame(): Promise<void> {
     // Cap simulation step at 50 ms (50 substeps max) to prevent spiral-of-death lag spikes after hiccups
     const dt = rawMs > 0 ? Math.min(rawMs * 0.001, 0.05) : 0;
     if (sharpness.frame(rawMs)) renderer.setPixelRatio(sharpness.ratio);
+    if (thrift.frame(rawMs, sharpness.spent)) living.trim(thrift.level);
 
     wheelHost?.poll(now);
     tick(dt);
@@ -499,7 +506,7 @@ export async function startGame(): Promise<void> {
     }
     shade();
     renderer.render(scene, rig.camera);
-    mirror?.update(car.position, unseen, lighting.sky);
+    if (thrift.level < 2) mirror?.update(car.position, unseen, lighting.sky);
     requestAnimationFrame(frame);
   }
   // Whoever looks, be it the driver, the mirror or a reflection, gets the trees in view
@@ -515,5 +522,5 @@ export async function startGame(): Promise<void> {
   });
 
   // Handle for poking at the simulation from the console during development
-  if (import.meta.env.DEV) Object.assign(window, { game: { hud, car, carId, driver, rig, tick, world, renderer, scene, restart, lighting, smoke, debris, skids, model, audio, mirror, living } });
+  if (import.meta.env.DEV) Object.assign(window, { game: { hud, car, carId, driver, rig, tick, world, renderer, scene, restart, lighting, smoke, debris, skids, model, audio, mirror, living, thrift } });
 }

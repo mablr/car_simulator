@@ -11,7 +11,9 @@ export function chosenQuality(): Quality {
     // There used to be a step in between
     if (saved === 'medium') return 'low';
   } catch { /* private window */ }
-  return 'high';
+  // Few phones tell how much memory they have. Those that do and have little are the slow ones.
+  const memory = typeof navigator === 'undefined' ? undefined : (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+  return memory !== undefined && memory <= 3 ? 'low' : 'high';
 }
 
 export function saveQuality(quality: Quality) {
@@ -124,6 +126,9 @@ export class Sharpness {
 
   constructor(public ratio: number, private readonly least: number, private readonly most: number) {}
 
+  /** Whether the picture cannot get any coarser */
+  get spent() { return this.ratio <= this.least; }
+
   /** @param ms since the frame before. @returns whether `ratio` has changed */
   frame(ms: number) {
     if (this.most <= this.least || ms <= 0 || ms >= 250) return false;
@@ -145,6 +150,28 @@ export class Sharpness {
     this.ratio = Math.min(this.most, Math.max(this.least, Math.round((this.ratio + by) * 20) / 20));
     this.since = 0;
     this.tried = by > 0;
+    return true;
+  }
+}
+
+/**
+ * The next thing to go when the coarsest picture is still too slow: what is nice to have is left out, a step at a
+ * time, dearest first. It never goes back up: things that come and go are worse than things that are not there.
+ */
+export class Thrift {
+  /** 0: everything there is. 1: no blades of grass. 2: nothing new mirrored in the car, half the traffic. 3: neither birds nor spray */
+  level = 0;
+  private average = 1000 / 60;
+  private slow = 0;
+
+  /** @param ms since the frame before. @param coarse whether the picture cannot get any coarser. @returns whether `level` has changed */
+  frame(ms: number, coarse: boolean) {
+    if (ms <= 0 || ms >= 250 || this.level >= 3) return false;
+    this.average += (ms - this.average) * 0.05;
+    this.slow = coarse && this.average > 21 ? this.slow + ms / 1000 : 0;
+    if (this.slow < 4) return false;
+    this.slow = 0;
+    this.level++;
     return true;
   }
 }
