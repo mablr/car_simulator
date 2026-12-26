@@ -76,6 +76,10 @@ interface Driver {
   speed: number;
   hurry: number;
   waited: number;
+  /** Seconds for which it goes first, after a long wait at a crossing */
+  bold: number;
+  /** Seconds since it last got anywhere */
+  stuck: number;
   brakes: number;
 }
 
@@ -138,7 +142,7 @@ export class Traffic {
         const color = kind === 'van' ? colors[0] : colors[Math.floor(Math.random() * colors.length)];
         mesh.setColorAt(slot, color);
         const body = new Driven({ kind: 'box', half: halfSize(kind) }, new THREE.Vector3(0, -500 - this.drivers.length * 10, 0), { mass: MASS[kind] });
-        this.drivers.push({ body, kind, mesh, slot, from: -1, to: -1, then: -1, lane: 1.5, x: 0, z: 0, heading: 0, pitch: 0, speed: 0, hurry: 1, waited: 0, brakes: 0 });
+        this.drivers.push({ body, kind, mesh, slot, from: -1, to: -1, then: -1, lane: 1.5, x: 0, z: 0, heading: 0, pitch: 0, speed: 0, hurry: 1, waited: 0, bold: 0, stuck: 0, brakes: 0 });
       }
     }
 
@@ -219,7 +223,8 @@ void main() {
           if (Math.abs(ox * uz - oz * ux) < 1.05 + Math.min(o.hx, o.hz) && Math.abs(ox * ux + oz * uz) < 2.5 + Math.max(o.hx, o.hz)) { clear = false; break; }
         }
       }
-      if (clear) { lane = off; break; }
+      // Too narrow for two: one way, along the direction the street is drawn in
+      if (clear) { lane = off < 1 && a > b ? 0 : off; break; }
     }
     this.checked.set(key, lane);
     return lane;
@@ -233,7 +238,9 @@ void main() {
       if (k === from || !this.laneOf(at, k)) continue;
       const turn = Math.abs(Math.atan2(Math.sin(Math.atan2(x[k] - x[at], z[k] - z[at]) - h), Math.cos(Math.atan2(x[k] - x[at], z[k] - z[at]) - h)));
       if (turn > 2.1) continue;
-      const w = Math.random() * (1.3 - 0.4 * turn);
+      // Rather not into a dead end
+      const on = next[k].some((o) => o !== at && this.laneOf(k, o) > 0);
+      const w = Math.random() * (1.3 - 0.4 * turn) * (on ? 1 : 0.02);
       if (w > most) { most = w; best = k; }
     }
     return best;
@@ -254,7 +261,8 @@ void main() {
       const h = Math.atan2(x[b] - x[a], z[b] - z[a]);
       const [sx, sz] = [x[a] - Math.cos(h) * lane, z[a] + Math.sin(h) * lane];
       if (this.drivers.some((o) => o !== d && o.to >= 0 && Math.hypot(o.x - sx, o.z - sz) < 14)) continue;
-      Object.assign(d, { from: a, to: b, then: this.choose(a, b), lane, x: sx, z: sz, heading: h, pitch: 0, speed: 7, hurry: 0.8 + Math.random() * 0.45, waited: 0 });
+      Object.assign(d, { from: a, to: b, then: this.choose(a, b), lane, x: sx, z: sz, heading: h, pitch: 0, speed: 7, hurry: 0.8 + Math.random() * 0.45, waited: 0, bold: 0, stuck: 0 });
+      d.body.position.set(sx, this.town.heightAt(sx, sz) + d.body.hy, sz);
       d.body.guided = true;
       d.body.jolt = 0;
       d.body.velocity.set(0, 0, 0);
@@ -307,7 +315,7 @@ void main() {
     const look = (ox: number, oz: number, ov: number, wide: number) => {
       const [rx, rz] = [ox - d.x, oz - d.z];
       const front = rx * s + rz * c, side = Math.abs(rx * c - rz * s - curve * front * front * 0.5);
-      if (front < 0 || front > stop + 6 || side > wide) return false;
+      if (front < 0.5 || front > stop + 6 || side > wide) return false;
       fast = Math.min(fast, Math.max(0, Math.max(0, ov) + (front - 5.6) * 0.9));
       return true;
     };
@@ -315,8 +323,20 @@ void main() {
       blocked = true;
       if (d.waited > 2.2 && this.sinceHonk > 4) { this.honk = Math.hypot(px - d.x, pz - d.z); this.sinceHonk = -Math.random() * 3; }
     }
-    if (d.waited < 7) for (const o of this.drivers) if (o !== d && o.to >= 0 && look(o.x, o.z, o.speed * Math.cos(o.heading - d.heading), 1.5)) blocked = true;
+    d.bold = d.waited > 2.5 + d.slot ? 5 : d.bold - dt;
+    if (d.bold > 0) d.waited = 0;
+    for (const o of this.drivers) if (o !== d && o.to >= 0 && (d.bold <= 0 || Math.cos(o.heading - d.heading) > 0.8) && look(o.x, o.z, o.speed * Math.cos(o.heading - d.heading), 1.5)) blocked = true;
     d.waited = blocked && d.speed < 1 ? d.waited + dt : Math.max(0, d.waited - dt * 2);
+    // Turning round takes the whole width of the road
+    const room = Math.hypot(px - d.x, pz - d.z);
+    if (Math.abs(off) > 0.8 && room > 6.5) fast = Math.max(fast, 2.6);
+    d.stuck = d.speed < 0.5 ? d.stuck + dt : 0;
+    if (d.stuck > 6 + d.slot && room > 9 && this.laneOf(d.to, d.from) && along > 4) {
+      d.lane = this.laneOf(d.to, d.from);
+      [d.from, d.to] = [d.to, d.from];
+      d.then = this.choose(d.from, d.to);
+      d.stuck = 0;
+    }
     const change = Math.max(-7.5 * dt, Math.min(2.4 * dt, fast - d.speed));
     d.speed = Math.max(0, d.speed + change);
     d.brakes += ((change < -1.2 * dt || d.speed < 0.3 ? 1 : 0) - d.brakes) * Math.min(1, dt * 14);
@@ -346,7 +366,7 @@ void main() {
       const d = this.drivers[i];
       const { body } = d;
       const away = d.to < 0 ? Infinity : Math.hypot(body.position.x - car.x, body.position.z - car.z);
-      if (away > FAR + (body.guided ? 0 : 40) || (body.guided && d.then < 0 && d.speed < 0.2 && away > 60 && d.waited < 1)) {
+      if (away > FAR + (body.guided ? 0 : 40) || (body.guided && away > 40 && ((d.then < 0 && d.speed < 0.2) || d.stuck > 8))) {
         if (d.to >= 0) this.park(d);
         // One a frame is quick enough
         if (!entered) { this.enter(d, car.x, car.z, ahead); entered = true; }
