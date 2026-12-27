@@ -251,7 +251,7 @@ export class Living {
       ahead.set(Math.sin(w.steerAngle), 0, Math.cos(w.steerAngle)).applyQuaternion(car.orientation);
       side.set(w.side, 0, 0).applyQuaternion(car.orientation);
       const spin = Math.max(-16, Math.min(16, car.wheelSpeed(i) * w.tire.radius - car.velocity.dot(ahead)));
-      clods[i] += dt * slip * wet * 120 * spray.share;
+      clods[i] += dt * slip * wet * (w.groundKind === 'dirt' ? 35 : 160) * spray.share;
       for (; clods[i] >= 1; clods[i]--) {
         const r = Math.random(), up = 0.5 + (1 + 3.4 * slip) * Math.random() ** 1.5, back = -spin * (0.25 + 0.4 * r), off = (Math.random() - 0.35) * 2.6;
         spray.throw(w.contact.x + side.x * 0.1 - ahead.x * 0.15, w.contact.y + 0.05, w.contact.z + side.z * 0.1 - ahead.z * 0.15,

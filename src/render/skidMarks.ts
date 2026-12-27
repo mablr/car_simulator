@@ -247,7 +247,7 @@ ${shader.fragmentShader}`
           kind = GRAVEL;
           const roll = 0.22 * clamp((car.speed - 2.5) / 14, 0, 1);
           const slip = clamp(slideSpeed / 2.2, 0, 0.9) * 0.78 + clamp((rho - 0.5) * 0.75, 0, 0.45);
-          strength = clamp(Math.max(roll, slip), 0, 0.92) * pressed;
+          strength = clamp(Math.max(roll, slip), 0, 0.92) * pressed * 0.55;
         } else strength = clamp((rho - 1.05) * 1.1, 0, 0.9) * clamp(slideSpeed / 2.2, 0, 1) * pressed;
       }
       if (l.active && l.kind !== kind) l.active = false;

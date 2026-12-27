@@ -43,12 +43,18 @@ describe('ruts', () => {
   });
 
   it('are deeper where the tyres slide, but never swallow the car', () => {
-    drive(car('dirt'), 0, 12);
+    drive(car('grass'), 0, 12);
     const rolling = mud.sink;
     mud.clear();
-    drive(car('dirt', 'dirt', 9), 0, 12);
+    drive(car('grass', 'grass', 9), 0, 12);
     expect(mud.sink).toBeGreaterThan(rolling * 1.5);
-    expect(mud.sink).toBeLessThanOrEqual(0.06);
+    expect(mud.sink).toBeLessThanOrEqual(0.075);
+    const earth = mud.sink;
+    mud.clear();
+    drive(car('dirt', 'dirt', 9), 0, 12);
+    // Gravel is firm
+    expect(mud.sink).toBeGreaterThan(0);
+    expect(mud.sink).toBeLessThan(earth * 0.4);
   });
 
   it('are forgotten once far away, so that the texture can be used again', () => {

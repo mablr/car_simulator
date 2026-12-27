@@ -26,7 +26,7 @@ Slide a rally legend over Portuguese gravel, thread an Alpine through Paris, or 
 - **Four maps:** Île de la Cité in Paris, Copacabana in Rio, the Fafe stage of the Rally de Portugal, and a test track with room to crash. Or bring your own
 - **Real physics:** suspension, turbo, differentials and tyres that heat up and wear out, 1000 steps per second. ABS and stability control can be switched off
 - **Real damage:** bodywork crumples and glass shatters. Trees, lamp posts, walls, railings and parked cars give way too. One key repairs the car
-- **Any hour, any weather:** day, golden hour, dusk or night, under a clear sky, in mist, rain or a storm. Streets get wet and mirror the lights, tyres lose grip, wipers run. Drive through a puddle and the water flies, ripples and closes again behind the wheels. With High graphics, tyres dig ruts into mud, grass and sand, plough it up into ridges when they slide, and water gathers in them
+- **Any hour, any weather:** day, golden hour, dusk or night, under a clear sky, in mist, rain or a storm. Streets get wet and mirror the lights, tyres lose grip, wipers run. Drive through a puddle and the water flies, ripples and closes again behind the wheels. With High graphics, tyres dig ruts into grass and the earth below, slides plough it up into ridges, and water gathers in the ruts. Gravel tracks are firm and only marked lightly
 - **Living water:** waves break and run up the beach, the car pushes water aside, throws spray, floats for a while and then sinks
 - **Living places:** pigeons that take off, grass that bends under the wheels, boats, and the sound of surf, birds and thunder
 - **Any phone:** what the device cannot draw in time is left out step by step, sharpness first

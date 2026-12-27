@@ -14,7 +14,7 @@ const CORNER = SCRATCH / 2;
 /** How far from the middle of a tyre the ground moves, m */
 const AROUND = 0.42;
 /** The highest ridge and the deepest rut there can be, m */
-const TOP = 0.07;
+const TOP = 0.09;
 const DEEP = 0.14;
 
 /** What the ground and the flat tyre marks need to know */
@@ -185,7 +185,7 @@ void main() {
       fragmentShader: /* glsl */ `
 varying vec2 vAt;
 uniform sampler2D uLast, uDips;
-/** From and to, m. Half width, depth it presses to, slip 0..1, and the way it has rolled. Softness, what it digs out beyond, and the side it leans to */
+/** From and to, m. Half width, depth it presses to, slip 0..1, and the way it has rolled. Softness, what it digs out beyond, the side it leans to, and how much is earth rather than stones */
 uniform vec4 uPath[ 4 ], uTyre[ 4 ], uSoft[ 4 ];
 vec2 last( vec2 p ) { return textureLod( uLast, p / ${(size * DOT).toFixed(4)}, 0.0 ).rg; }
 void main() {
@@ -209,12 +209,13 @@ void main() {
 		float smears = ( textureLod( uDips, vec2( s * 1.15 + float( i ) * 0.31, along * 0.045 ), 0.0 ).r - 0.5 ) * 0.034 * slip;
 		float bed = ( lugs + smears ) * soft - uTyre[ i ].y;
 		float under = smoothstep( half1 + 0.022, half1 - 0.02, away + ( lump - 0.5 ) * 0.045 * ( 0.4 + slip ) );
-		h = mix( h, max( min( h, bed ) - uSoft[ i ].y, ${(-DEEP + 0.005).toFixed(3)} ), under );
+		// Under loose gravel the ground is hard
+		h = mix( h, min( h, max( min( h, bed ) - uSoft[ i ].y, mix( - 0.03, ${(-DEEP + 0.005).toFixed(3)}, uSoft[ i ].w ) ) ), under );
 		// What was there stands beside it and ahead of it, in lumps
 		float broad = 0.04 + 0.055 * slip, x = ( away - half1 - broad * 0.95 ) / broad;
 		float ridge = exp( - x * x ) * smoothstep( - 0.03, 0.03, t ) * soft * ( 0.012 + 0.062 * slip ) * ( 0.35 + 1.1 * lump ) * clamp( 1.0 + uSoft[ i ].z * sign( s ), 0.25, 1.75 ) * ( 1.0 - under );
 		h = h < 0.0 ? min( h + ridge, max( ridge, 0.0 ) ) : max( h, ridge );
-		g = max( g, max( under * ( 0.6 + 0.4 * slip ), smoothstep( 0.003, 0.016, ridge ) ) );
+		g = max( g, max( under * ( 0.6 + 0.4 * slip ), smoothstep( 0.003, 0.016, ridge ) ) * mix( 0.32, 1.0, uSoft[ i ].w ) );
 	}
 	gl_FragColor = vec4( clamp( h, ${(-DEEP + 0.005).toFixed(3)}, ${(TOP - 0.002).toFixed(3)} ), g, 0.0, 1.0 );
 }`,
@@ -308,13 +309,15 @@ void main() {
       const w = car.wheels[i], b = before[i];
       boxes[i].set(0, 0, 0, 0);
       softs[i].set(0, 0, 0, 0);
-      const soft = !w.onGround ? 0 : w.groundKind === 'dirt' ? 0.4 + 0.6 * wet : w.surface === 'grass' ? 0.15 + 0.6 * wet : 0;
+      // Tracks are made of gravel, rolled firm; the soft earth is where the grass grows
+      const firm = w.groundKind === 'dirt';
+      const soft = !w.onGround ? 0 : firm ? 0.12 + 0.16 * wet : w.surface === 'grass' ? 0.35 + 0.85 * wet : 0;
       const { x, z } = w.contact;
       if (!soft || Number.isNaN(b.x)) { b.set(soft ? x : NaN, z); continue; }
       const dx = x - b.x, dz = z - b.y, moved = Math.hypot(dx, dz);
       const slip = clamp((w.tire.slideSpeed - 0.35) / 3.2, 0, 1);
       const load = clamp(w.load / 3600, 0.3, 1.3);
-      const depth = soft * load * (0.022 + 0.052 * slip);
+      const depth = soft * load * (0.022 + 0.06 * slip);
       sunk += depth;
       if (moved > (CORNER - 6) * DOT - 2 * AROUND) { b.set(x, z); continue; }
       if (moved < 0.004 && slip < 0.05) continue;
@@ -328,13 +331,13 @@ void main() {
       tyres[i].set(half, depth, slip, along[i]);
       // A slide pushes most of it out on the side it goes to
       const lean = moved > 1e-4 ? ((-dz * axle.x + dx * axle.z) / moved) * Math.sign(dx * axle.x + dz * axle.z) * straight : 0;
-      softs[i].set(soft, soft * slip * dt * 0.16, lean * 0.6, 0);
+      softs[i].set(soft, soft * slip * dt * 0.16, lean * 0.6, firm ? 0 : 1);
       along[i] = (along[i] + moved) % 251.327;
       b.set(x, z);
       this.mark(boxes[i]);
       any = true;
     }
-    this.sink += (Math.min(sunk / 4, 0.06) - this.sink) * Math.min(1, dt * 7);
+    this.sink += (Math.min(sunk / 4, 0.075) - this.sink) * Math.min(1, dt * 7);
     if (!any) return;
     const target = renderer.getRenderTarget();
     const { autoClear, shadowMap: { autoUpdate, needsUpdate } } = renderer;
