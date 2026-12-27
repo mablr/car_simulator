@@ -41,7 +41,8 @@ export async function startGame(): Promise<void> {
   const maxDpr = Math.min(devicePixelRatio || 1, handheld ? 1.5 : 2);
   const minDpr = handheld ? 0.85 : 1;
   const thrift = new Thrift();
-  const sharpness = new Sharpness(maxDpr, minDpr, maxDpr);
+  // A phone begins a little below its best, and gets there once it has shown that it can
+  const sharpness = new Sharpness(handheld ? Math.min(maxDpr, 1.25) : maxDpr, minDpr, maxDpr);
   renderer.setPixelRatio(sharpness.ratio);
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.autoUpdate = false;
@@ -98,9 +99,9 @@ export async function startGame(): Promise<void> {
   const heightAt = heightHelper
     ? (x: number, z: number) => heightHelper.call(world.ground, x, z)
     : (x: number, z: number) => world.ground.sample(x, z, groundScratch).height;
-  const debris = new Debris(world.ground, world.obstacles, cost.debris, cost.nearShadow > 0, cost.dice);
+  const debris = new Debris(world.ground, world.obstacles, cost.debris, cost.fineSurroundings, cost.dice);
   const sparks = new Sparks(heightAt, cost.debris * 5);
-  const smoke = new Smoke(heightAt, cost.smoke, cost.nearShadow > 0);
+  const smoke = new Smoke(heightAt, cost.smoke, cost.fineSurroundings);
   scene.add(world.group, model.root, model.loose, skids.mesh, arrows.group, debris.group, sparks.mesh, smoke.mesh);
 
   const living = new Living(renderer, scene, world, car, model, lighting.climate, smoke, heightAt, cost);
@@ -519,6 +520,7 @@ export async function startGame(): Promise<void> {
     loading.classList.add('done');
     setTimeout(() => loading.remove(), 600);
     void loadPhotos(renderer);
+    world.opened?.();
   });
 
   // Handle for poking at the simulation from the console during development

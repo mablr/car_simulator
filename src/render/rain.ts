@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { CLIMATE } from './climate';
 import { CAR_SHADE } from './photo';
+import { PUDDLES } from './puddles';
 
 /** Size of the block of rain that goes along with the camera, m */
 const BOX = [26, 15, 26] as const;
@@ -105,7 +106,11 @@ export class Spray {
   /** When the last of them will have fallen */
   private until = 0;
 
+  /** Drops there are to throw, next to the most any device has */
+  readonly share: number;
+
   constructor(private readonly max: number) {
+    this.share = Math.min(1, max / 1760);
     const geometry = new THREE.BufferGeometry();
     const attribute = (name: string) => {
       const a = new THREE.BufferAttribute(new Float32Array(max * 4), 4).setUsage(THREE.DynamicDrawUsage);
@@ -120,11 +125,12 @@ export class Spray {
     const u = CLIMATE;
     this.points = new THREE.Points(geometry, new THREE.ShaderMaterial({
       name: 'Spray', transparent: true, depthWrite: false,
-      uniforms: { uNow: { value: 0 }, uTall: { value: 500 }, uSkyHorizon: u.uSkyHorizon, uSunLight: u.uSunLight, uFlash: u.uFlash },
+      uniforms: { uNow: { value: 0 }, uTall: { value: 500 }, uMud: { value: 0 }, uDips: PUDDLES.uDips, uSkyHorizon: u.uSkyHorizon, uSunLight: u.uSunLight, uFlash: u.uFlash, uNight: u.uNight },
       vertexShader: /* glsl */ `
 attribute vec4 aFrom, aGo;
 uniform float uNow, uTall;
-varying float vShare;
+varying float vShare, vVeil;
+varying vec3 vWay;
 void main() {
 	// Fourth numbers: when it was thrown, and how large it is (whole mm) and for how long it flies
 	float age = uNow - aFrom.w, life = fract( aGo.w ) * 4.0, size = floor( aGo.w ) * 0.001;
@@ -133,18 +139,37 @@ void main() {
 	vec3 p = aFrom.xyz + aGo.xyz * slowed - vec3( 0.0, 4.4 * age * age, 0.0 );
 	vec4 mv = viewMatrix * vec4( p, 1.0 );
 	gl_Position = projectionMatrix * mv;
-	gl_PointSize = clamp( size * ( 1.0 + age * 1.6 ) * uTall / max( - mv.z, 0.1 ), 1.0, 42.0 );
+	// Round things drawn flat would be cut off along a line where they touch the road
+	vec4 nearer = projectionMatrix * vec4( mv.xy, min( mv.z + size * ( 1.0 + age * 1.6 ) + 0.05, - 0.15 ), 1.0 );
+	gl_Position.z = nearer.z / nearer.w * gl_Position.w;
+	gl_PointSize = clamp( size * ( 1.0 + age * 1.6 ) * uTall / max( - mv.z, 0.1 ), 1.0, size > 0.1 ? 110.0 : 42.0 );
+	// The largest are no drops but torn sheets of water
+	vVeil = step( 0.1, size );
 	vShare = smoothstep( 1.0, 0.55, age / life ) * smoothstep( 0.3, 1.4, - mv.z );
+	vShare *= mix( 1.0, exp( - 2.4 * age ), vVeil );
+	// Which way it flies across the picture, and how much that draws it out
+	vec3 go = mat3( viewMatrix ) * ( aGo.xyz * exp( - 1.1 * age ) - vec3( 0.0, 8.8 * age, 0.0 ) );
+	vec2 over = go.xy - mv.xy / mv.z * go.z;
+	float fast = length( over );
+	vWay = vec3( fast > 0.01 ? over / fast : vec2( 0.0, 1.0 ), 1.0 + min( fast * 0.42, 3.0 ) );
 }`,
       fragmentShader: /* glsl */ `
 uniform vec3 uSkyHorizon, uSunLight;
-uniform float uFlash;
-varying float vShare;
+uniform float uFlash, uMud, uNight;
+varying float vShare, vVeil;
+varying vec3 vWay;
+uniform sampler2D uDips;
 void main() {
 	vec2 q = gl_PointCoord * 2.0 - 1.0;
+	q.y = - q.y;
+	q = vec2( dot( q, vWay.xy ), dot( q, vec2( - vWay.y, vWay.x ) ) * mix( vWay.z, 1.0 + ( vWay.z - 1.0 ) * 0.62, vVeil ) );
 	float r = dot( q, q );
 	if ( r > 1.0 ) discard;
-	gl_FragColor = vec4( uSkyHorizon * 0.62 + uSunLight * 0.55 + uFlash, vShare * ( 1.0 - r ) * 0.62 );
+	vec3 light = uSkyHorizon * 0.62 + uSunLight * 0.55 + uFlash + uNight * vec3( 0.2, 0.15, 0.1 );
+	light = mix( light, vec3( dot( light, vec3( 0.3, 0.5, 0.2 ) ) ), 0.6 );
+	float body = 1.0 - r;
+	if ( vVeil > 0.5 ) body *= 1.15 * smoothstep( 0.28, 0.98, texture2D( uDips, q * vec2( 0.035, 0.075 ) + vShare * 0.13 + vWay.xy * 0.37 ).r );
+	gl_FragColor = vec4( light * mix( vec3( 1.0 ), vec3( 1.0, 0.84, 0.66 ), uMud ), vShare * body * mix( 0.68, 0.9, uMud ) );
 	#include <tonemapping_fragment>
 	#include <colorspace_fragment>
 }`,
@@ -155,7 +180,10 @@ void main() {
     this.points.visible = false;
   }
 
-  /** @param size mm @param life s, under 4 */
+  /** How brown the water is, 0..1 */
+  set mud(share: number) { this.points.material.uniforms.uMud.value = share; }
+
+  /** @param size mm; from 100 on a torn sheet of water @param life s, under 4 */
   throw(x: number, y: number, z: number, vx: number, vy: number, vz: number, size: number, life: number) {
     const k = this.next * 4;
     const [a, b] = [this.from.array as Float32Array, this.go.array as Float32Array];

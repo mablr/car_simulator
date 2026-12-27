@@ -83,7 +83,7 @@ describe('shadows and reflections', () => {
 
   it('are left out on Low, which never costs more than High', () => {
     expect(Object.keys(COST)).toEqual(Object.keys(QUALITIES));
-    expect(COST.low).toMatchObject({ nearShadow: 0, reflections: 0 });
+    expect(COST.low).toMatchObject({ fineSurroundings: false, reflections: 0 });
     for (const [part, low] of Object.entries(COST.low)) expect(Number(low), part).toBeLessThanOrEqual(Number(COST.high[part as keyof typeof COST.high]));
   });
 });

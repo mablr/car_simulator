@@ -9,10 +9,10 @@ import type { CarModel } from './carModel';
 import { CLIMATE, type Climate } from './climate';
 import type { COST } from './quality';
 import { atSea, Boats, berthsAlong } from '../world/boats';
-import { Traffic } from '../world/traffic';
 import { Birds } from './birds';
 import { Grass } from './grass';
 import { Rain, Spray } from './rain';
+import { Puddles } from './puddles';
 import type { Smoke } from './smoke';
 import { STREET_UNIFORMS } from './reflections';
 import { WetScreen } from './wipers';
@@ -33,7 +33,12 @@ export class Living {
   private readonly grass?: Grass;
   private readonly birds?: Birds;
   private readonly boats?: Boats;
-  readonly traffic?: Traffic;
+  private readonly puddles: Puddles;
+  /** For each wheel: drops still owed, and how deep it stood in water a moment ago, m */
+  private readonly gush = [0, 0, 0, 0];
+  private readonly stood = [0, 0, 0, 0];
+  private sinceSlap = 0;
+  private mud = 0;
   private readonly rain: Rain;
   private readonly spray: Spray;
   private readonly screen: WetScreen;
@@ -75,7 +80,7 @@ export class Living {
       });
     }
     if (world.turf) {
-      this.grass = new Grass(cost.tufts, world.turf, cost.nearShadow > 0, cost.tufts > 5000 ? 0.42 : 0.56);
+      this.grass = new Grass(cost.tufts, world.turf, cost.fineSurroundings, cost.tufts > 5000 ? 0.42 : 0.56);
       scene.add(this.grass.mesh);
       this.unmirrored.push(this.grass.mesh);
     }
@@ -84,12 +89,9 @@ export class Living {
       scene.add(this.birds.mesh);
       this.unmirrored.push(this.birds.mesh);
     }
-    if (world.busy && world.road && world.streets && cost.traffic) {
-      this.traffic = new Traffic({ streets: world.streets, obstacles: world.obstacles, heightAt, road: (x, z) => world.road!(x, z) }, cost.traffic);
-      scene.add(this.traffic.group);
-    }
+    this.puddles = new Puddles(renderer, world.ground, cost.puddles);
     this.rain = new Rain(cost.drops);
-    this.spray = new Spray(Math.round(cost.drops * 0.8));
+    this.spray = new Spray(Math.max(1000, Math.round(cost.drops * 0.8)));
     scene.add(this.rain.mesh, this.spray.points);
     this.unmirrored.push(this.rain.mesh, this.spray.points);
     this.screen = new WetScreen(model.glazing.panes[0]);
@@ -107,7 +109,6 @@ export class Living {
     this.trimmed = level;
     if (this.grass) this.grass.mesh.visible = false;
     if (level > 1) {
-      this.traffic?.thin(0.5);
       // The street mirrored in the car would stay behind
       STREET_UNIFORMS.uStreetOn.value = 0;
     }
@@ -159,17 +160,13 @@ export class Living {
       } else water.push(0, x, z, 0, 3);
       if (y < level - 30) afloat.gone = true;
     }
-    const { traffic, birds } = this;
-    if (traffic) {
-      traffic.update(dt, car.position, car.velocity);
-      if (traffic.honk) audio.play('horn', 0.6, { away: traffic.honk, pitch: 0.9 + 0.25 * Math.random() });
-      traffic.honk = 0;
-    }
+    const { birds } = this;
     if (birds && this.trimmed < 3) {
       birds.update(dt, car.position, car.velocity);
       if (birds.startled > 2) { audio.play('wings', Math.min(1, birds.startled / 8), { away: 8 }); birds.startled = 0; }
     }
-    if (wet > 0.3 && car.speed > 3) this.tyres(dt, wet);
+    this.wade(dt, audio);
+    if (wet > 0.3 && car.speed > 3 && this.trimmed < 3) this.tyres(dt, wet);
     const { thunder } = this.climate;
     for (let i = thunder.length - 1; i >= 0; i--) {
       thunder[i] -= dt;
@@ -178,6 +175,53 @@ export class Living {
       thunder.splice(i, 1);
     }
     this.listen(dt, audio);
+  }
+
+  /** Through standing water: each tyre throws up a wing of it, the car is held back a little and may swim up */
+  private wade(dt: number, audio: CarAudio) {
+    const { car, spray, side, ahead, puddles, gush, stood } = this;
+    puddles.feel(car);
+    this.sinceSlap += dt;
+    const flat = Math.hypot(car.velocity.x, car.velocity.z);
+    const swims = Math.min(1, Math.max(0, (flat - 13) / 17));
+    ahead.set(0, 0, 1).applyQuaternion(car.orientation);
+    const way = Math.sign(car.forwardSpeed || 1);
+    let held = 0, dirt = 0;
+    for (let i = 0; i < 4; i++) {
+      const depth = puddles.depth[i];
+      const much = Math.min(1, depth / 0.03);
+      car.swim[i] = much * swims;
+      held += much;
+      const entered = depth > 0.006 && stood[i] <= 0.006;
+      stood[i] = depth;
+      if (much < 0.06 || flat < 1.2) { gush[i] = 0; continue; }
+      const w = car.wheels[i];
+      if (w.surface === 'dirt') dirt = 1;
+      const pace = Math.min(1, flat / 17);
+      gush[i] += dt * much * (24 + 520 * pace) * spray.share + (entered ? (8 + 60 * pace) * spray.share : 0);
+      if (entered && this.sinceSlap > 0.16 && flat > 3) {
+        this.sinceSlap = 0;
+        audio.play('splash', Math.min(0.75, 0.1 + 0.6 * pace * (0.5 + 0.5 * much)), { pitch: 1.75 - 0.6 * pace + 0.2 * Math.random() });
+      }
+      if (this.trimmed > 2) { gush[i] = 0; continue; }
+      for (; gush[i] >= 1; gush[i]--) {
+        // Most of it goes outwards; what goes inwards strikes the underside
+        const out = Math.random() < 0.8 ? w.side : -w.side;
+        const r = Math.random(), veil = Math.random() < 0.42;
+        const off = (0.7 + 4.6 * pace) * (0.3 + 0.8 * r), up = (0.7 + 6 * pace) * (0.15 + 0.85 * Math.random() ** 1.4) * (out === w.side ? 1 : 0.4);
+        const drag = 0.55 + 0.4 * Math.random();
+        side.set(out, 0, 0).applyQuaternion(car.orientation);
+        spray.throw(w.contact.x + side.x * 0.15 + ahead.x * 0.12 * way * r, w.contact.y + 0.03, w.contact.z + side.z * 0.15 + ahead.z * 0.12 * way * r,
+          car.velocity.x * drag + side.x * off, up, car.velocity.z * drag + side.z * off,
+          veil ? 110 + 260 * pace * Math.random() + 60 * pace : 7 + 26 * Math.random() ** 2 * (0.4 + pace), Math.min(1.5, 0.25 + up * 0.23));
+      }
+    }
+    if (held > 0) {
+      car.velocity.x -= car.velocity.x * Math.min(1, dt * held * 0.05 * (0.3 + flat / 25));
+      car.velocity.z -= car.velocity.z * Math.min(1, dt * held * 0.05 * (0.3 + flat / 25));
+      this.mud += (dirt - this.mud) * Math.min(1, dt * 6);
+      spray.mud = this.mud;
+    } else if (this.afloat && this.afloat.depth > 0) spray.mud = this.mud = 0;
   }
 
   /** Drops flung off the tread and out from under it */
@@ -223,7 +267,6 @@ export class Living {
   /** Dry again, at the start of another drive */
   dry() {
     this.afloat?.dry();
-    this.traffic?.reset();
   }
 
   update(dt: number, brake: number, camera: THREE.Vector3, tall: number) {
@@ -244,6 +287,7 @@ export class Living {
     if (this.trimmed < 3) this.spray.update(dt, tall);
     if (!this.trimmed) this.grass?.update(car, camera, this.climate.wind);
     this.boats?.update(dt, Math.min(1, this.climate.wind / 2));
+    this.puddles.update(dt, car);
     this.glow?.update();
     this.water?.update(dt, camera, this.climate.light.toLight, this.climate.wind, car.position);
   }

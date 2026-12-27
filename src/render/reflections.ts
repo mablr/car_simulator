@@ -59,8 +59,8 @@ export class StreetMirror {
   private lastDrawn = 0;
 
   // STREET_RADIANCE fades out completely by 70 m, and Sky renders at z = w regardless of `far`.
-  // Culling beyond 160 m skips far terrain chunks & distant `trees:far` (> 168 m) from every reflection pass!
-  constructor(private readonly renderer: THREE.WebGLRenderer, private readonly scene: THREE.Scene, size: number, far = 160) {
+  // Culling beyond 110 m skips far terrain chunks & distant `trees:far` (> 168 m) from every reflection pass!
+  constructor(private readonly renderer: THREE.WebGLRenderer, private readonly scene: THREE.Scene, size: number, far = 110) {
     this.target = new THREE.WebGLCubeRenderTarget(size, { type: THREE.HalfFloatType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });
     // Generate full cubemap mipmaps ONLY on face 5 instead of regenerating all 6 faces every frame (6x savings).
     this.target.texture.mipmapsAutoUpdate = false;

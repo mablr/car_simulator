@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { crickets, horn, rain, song, splash, surf, thunder, wind, wings } from '../src/audio/ambience';
+import { crickets, rain, song, splash, surf, thunder, wind, wings } from '../src/audio/ambience';
 
 const RATE = 48000;
 const rms = (a: Float32Array, from = 0, to = a.length) => { let s = 0; for (let i = from; i < to; i++) s += a[i] * a[i]; return Math.sqrt(s / (to - from)); };
 
 describe('sounds of the place', () => {
-  for (const [name, make] of Object.entries({ wind, rain, surf, crickets, song, thunder, splash, horn, wings })) it(`${name} is sound, neither silent nor clipped`, () => {
+  for (const [name, make] of Object.entries({ wind, rain, surf, crickets, song, thunder, splash, wings })) it(`${name} is sound, neither silent nor clipped`, () => {
     const take = make(RATE);
     let peak = 0, sum = 0;
     for (const v of take) { peak = Math.max(peak, Math.abs(v)); sum += v; }

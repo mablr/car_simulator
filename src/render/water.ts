@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { WaterBody } from '../world/kit';
 import { CLIMATE, SKY_PARS } from './climate';
+import { Pass } from './pass';
 import { STREET, STREET_UNIFORMS } from './reflections';
 import { chainOnBeforeCompile } from './shaders';
 import { expose } from './weathered';
@@ -11,35 +12,6 @@ const TILE = 46;
 const WAVES = 26;
 /** Side of the square around the car in which it makes waves of its own, m */
 const WAKE = 44;
-
-/** One pass over a texture */
-class Pass {
-  private readonly scene = new THREE.Scene();
-  private readonly camera = new THREE.Camera();
-  private readonly quad: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
-
-  constructor(readonly material: THREE.ShaderMaterial) {
-    this.quad = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), material);
-    this.quad.frustumCulled = false;
-    this.scene.add(this.quad);
-  }
-
-  run(renderer: THREE.WebGLRenderer, target: THREE.WebGLRenderTarget) {
-    const before = renderer.getRenderTarget();
-    const { autoUpdate, needsUpdate } = renderer.shadowMap;
-    renderer.shadowMap.autoUpdate = renderer.shadowMap.needsUpdate = false;
-    renderer.setRenderTarget(target);
-    renderer.render(this.scene, this.camera);
-    renderer.setRenderTarget(before);
-    renderer.shadowMap.autoUpdate = autoUpdate;
-    renderer.shadowMap.needsUpdate = needsUpdate;
-  }
-
-  dispose() {
-    this.quad.geometry.dispose();
-    this.material.dispose();
-  }
-}
 
 /**
  * Wind waves as an oceanographer adds them up: many trains of different lengths, their heights from a wave spectrum,

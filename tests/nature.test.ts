@@ -1,6 +1,6 @@
 // @ts-expect-error node types are not installed; tests run in node
 import { readFileSync } from 'node:fs';
-import { PerspectiveCamera, Vector3 } from 'three';
+import { PerspectiveCamera } from 'three';
 import { describe, expect, it } from 'vitest';
 import { Afloat } from '../src/physics/afloat';
 import { CAR_SPECS } from '../src/physics/carSpec';
@@ -15,7 +15,6 @@ import { berthsAlong } from '../src/world/boats';
 import { readCity } from '../src/world/cityFile';
 import { digSea, distanceToShore, seabed } from '../src/world/sea';
 import { insideRing } from '../src/world/shapes';
-import { Driven, Roads, Traffic } from '../src/world/traffic';
 
 const file = (name: string) => new Blob([readFileSync(new URL(`../public/maps/${name}.bin`, import.meta.url))]);
 const still = { throttle: 0, brake: 0, steer: 0, handbrake: 0 };
@@ -149,36 +148,6 @@ it('needs more road to stop in the wet', () => {
   const [dry, wet] = [stop(0), stop(1)];
   expect(wet / dry).toBeGreaterThan(1.15);
   expect(wet / dry).toBeLessThan(1.6);
-});
-
-describe('traffic', () => {
-  const streets = [{ p: [-200, 0, 0, 0, 200, 0] }, { p: [0, -200, 0, 0, 0, 200] }, { p: [200, 0, 200, 200, 0, 200] }];
-  const town = () => ({ streets, obstacles: new ObstacleSet(), heightAt: () => 0, road: (x: number, z: number) => Math.min(Math.abs(x), Math.abs(z), Math.abs(x - 200), Math.abs(z - 200)) < 5 });
-
-  it('joins streets where they meet', () => {
-    const roads = new Roads(streets);
-    expect(roads.x).toHaveLength(6);
-    const middle = roads.x.findIndex((x, i) => x === 0 && roads.z[i] === 0);
-    expect(roads.next[middle]).toHaveLength(4);
-  });
-
-  it('stays on the road and apart, and gives way to physics when it is hit', () => {
-    const t = town();
-    const traffic = new Traffic(t, 6);
-    const me = new Vector3(60, 0, 60), v = new Vector3();
-    const drivers = (traffic as unknown as { drivers: { body: Driven; x: number; z: number; to: number; speed: number }[] }).drivers;
-    let moved = 0;
-    for (let i = 0; i < 60 * 40; i++) {
-      traffic.update(1 / 60, me, v);
-      for (const d of drivers) if (d.to >= 0) { moved += d.speed / 60; expect(t.road(d.x, d.z) || d.speed < 7).toBe(true); }
-    }
-    expect(moved).toBeGreaterThan(300);
-    const one = drivers.find((d) => d.to >= 0 && d.body.guided)!;
-    one.body.pushScalar(9000, 0, 0, one.body.position.x, one.body.position.y, one.body.position.z, 0.001);
-    expect(one.body.guided).toBe(false);
-    traffic.reset();
-    expect(one.body.guided).toBe(true);
-  });
 });
 
 it('sows grass once per place and carries the square along with the camera', () => {

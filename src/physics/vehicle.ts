@@ -100,6 +100,8 @@ export class Vehicle {
   readonly angularVelocity = new Vector3();
   /** How wet the ground is, 0..1 */
   wet = 0;
+  /** How far the water under each wheel lifts it off the road at speed, 0..1 */
+  readonly swim = [0, 0, 0, 0];
   /** Felt acceleration in car axes, m/s² (gravity excluded) */
   readonly acceleration = new Vector3();
 
@@ -508,7 +510,7 @@ export class Vehicle {
       pack[3] = this.wheelSpeeds[index];
       pack[4] = inclination;
       // Water between rubber and road: worst on smooth stones, least on gravel
-      pack[5] = g.grip * (1 - this.wet * (g.kind === 'asphalt' ? 0.24 : g.kind === 'cobbles' ? 0.36 : g.kind === 'dirt' ? 0.14 : 0.3)) * (1 - tire.flat * (0.6 - 0.15 * harm.carcass));
+      pack[5] = g.grip * (1 - this.wet * (g.kind === 'asphalt' ? 0.24 : g.kind === 'cobbles' ? 0.36 : g.kind === 'dirt' ? 0.14 : 0.3)) * (1 - 0.35 * this.swim[index]) * (1 - tire.flat * (0.6 - 0.15 * harm.carcass));
       footing += g.grip;
       pack[6] = g.drag;
       pack[7] = harm.carcass;

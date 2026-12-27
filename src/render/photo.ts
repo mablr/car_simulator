@@ -88,7 +88,7 @@ export function photo<T extends THREE.MeshStandardMaterial>(mat: T, name: Photo,
 
   const flags = [replace && 'PHOTO_REPLACE', loose && 'PHOTO_LOOSE', ground && 'PHOTO_GROUND', options.road && 'PHOTO_ROAD', options.wall && 'PHOTO_WALL', options.shade && 'PHOTO_SHADE', rooms && 'PHOTO_ROOMS', bay && !rooms && 'PHOTO_BAYS'].filter(Boolean) as string[];
   return chainOnBeforeCompile<T>(mat, `photo-${flags.join('-')}`, (shader) => {
-    Object.assign(shader.uniforms, own, { uPhoto: s.map, uPhotoNr: s.relief, uPhotoMean: s.mean, uPhotoOn: s.on, uCarShade: CAR_SHADE, uShattered: SHATTERED }, dark && { uShade: dark.map, uShadeNr: dark.relief, uShadeMean: dark.mean, uShadeSpan: { value: SPAN[name] / SPAN[options.shade!] } }, bay && { uDusk: CLIMATE.uNight }, rooms ? STREET_UNIFORMS : {});
+    Object.assign(shader.uniforms, own, { uPhoto: s.map, uPhotoNr: s.relief, uPhotoMean: s.mean, uPhotoOn: s.on, uPhotoDice: { value: photoDice() }, uCarShade: CAR_SHADE, uShattered: SHATTERED }, dark && { uShade: dark.map, uShadeNr: dark.relief, uShadeMean: dark.mean, uShadeSpan: { value: SPAN[name] / SPAN[options.shade!] } }, bay && { uDusk: CLIMATE.uNight }, rooms ? STREET_UNIFORMS : {});
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', '#include <common>\nvarying vec3 vPhotoAt;')
       .replace('#include <project_vertex>', '#include <project_vertex>\nvPhotoAt = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;');
@@ -102,6 +102,17 @@ export function photo<T extends THREE.MeshStandardMaterial>(mat: T, name: Photo,
       .replace('#include <aomap_fragment>', `#include <aomap_fragment>\n${SHADE}`);
     if (rooms) shader.fragmentShader = shader.fragmentShader.replace('#include <envmap_physical_pars_fragment>', `${STREET}\n${STREET_RADIANCE}`);
   });
+}
+
+let dice: THREE.DataTexture | undefined;
+/** 256 by 256 random numbers, each its own dot */
+function photoDice() {
+  if (dice) return dice;
+  dice = new THREE.DataTexture(Uint8Array.from({ length: 65536 }, () => Math.random() * 256), 256, 256, THREE.RedFormat);
+  dice.wrapS = dice.wrapT = THREE.RepeatWrapping;
+  dice.magFilter = dice.minFilter = THREE.LinearFilter;
+  dice.needsUpdate = true;
+  return dice;
 }
 
 const PARS = /* glsl */ `
@@ -133,10 +144,11 @@ float photoHash( vec2 p ) {
 	q += dot( q, q.yzx + 33.33 );
 	return fract( ( q.x + q.y ) * q.z );
 }
+uniform sampler2D uPhotoDice;
+/** Random numbers on a grid, smoothly joined: the graphics chip does the joining while it reads them */
 float photoNoise( vec2 p ) {
-	vec2 i = floor( p ), f = fract( p );
-	f = f * f * ( 3.0 - 2.0 * f );
-	return mix( mix( photoHash( i ), photoHash( i + vec2( 1, 0 ) ), f.x ), mix( photoHash( i + vec2( 0, 1 ) ), photoHash( i + vec2( 1, 1 ) ), f.x ), f.y );
+	vec2 i = floor( p ), f = p - i;
+	return textureLod( uPhotoDice, ( i + f * f * ( 3.0 - 2.0 * f ) + 0.5 ) / 256.0, 0.0 ).r;
 }
 `;
 
@@ -147,39 +159,52 @@ const COLOUR = /* glsl */ `
 #endif
 vec2 photoAt = vMapUv * uPhotoTile;
 vec2 photoUv = photoAt * uPhotoSpan;
+// Far off a photo blurs into its own average, which is what remains without it: spare the trouble
+float photoAway = length( vViewPosition );
 float photoMask = uPhotoOn;
+float photoNear = uPhotoOn * ( 1.0 - smoothstep( 150.0, 230.0, photoAway ) );
 float photoGlass = 0.0;
 #ifdef PHOTO_ROOMS
 	// The drawn roughness tells wall, frame and pane apart
 	float photoDrawn = photoDrawnRough.g;
 	photoMask *= smoothstep( 0.68, 0.86, photoDrawn );
-	photoGlass = uPhotoOn * ( 1.0 - smoothstep( 0.14, 0.24, photoDrawn ) );
+	photoGlass = uPhotoOn * ( 1.0 - smoothstep( 110.0, 160.0, photoAway ) ) * ( 1.0 - smoothstep( 0.14, 0.24, photoDrawn ) );
 #endif
 #ifdef PHOTO_WALL
 	photoMask *= photoDrawnRough.r;
 #endif
-vec4 photoNr = texture2D( uPhotoNr, photoUv );
+vec4 photoNr = vec4( 0.5, 0.5, uPhotoMean.w, 1.0 );
 {
+	vec3 grain = vec3( 1.0 );
+	if ( photoNear > 0.0 ) {
+	photoNr = texture2D( uPhotoNr, photoUv );
 	vec3 shotColour = texture2D( uPhoto, photoUv ).rgb;
 	#ifdef PHOTO_LOOSE
 		// A second look at the same photo, turned and shifted, in patches
+		float patchy = smoothstep( 0.35, 0.65, photoNoise( vPhotoAt.xz * 0.45 + vPhotoAt.y * 0.4 ) ) * ( 1.0 - smoothstep( 45.0, 80.0, photoAway ) );
+		if ( patchy > 0.0 ) {
 		vec2 turned = mat2( 0.8, 0.6, -0.6, 0.8 ) * photoUv * 0.83 + 0.37;
-		float patchy = smoothstep( 0.35, 0.65, photoNoise( vPhotoAt.xz * 0.45 + vPhotoAt.y * 0.4 ) );
 		shotColour = mix( shotColour, texture2D( uPhoto, turned ).rgb, patchy );
 		vec4 turnedNr = texture2D( uPhotoNr, turned );
 		turnedNr.xy = ( turnedNr.xy - 0.5 ) * mat2( 0.8, 0.6, -0.6, 0.8 ) + 0.5;
 		photoNr = mix( photoNr, turnedNr, patchy );
+		}
 	#endif
 	// Only how the photo differs from its own average: the drawn tone stays
 	vec3 photoMean = max( uPhotoMean.rgb, 0.004 );
 	#ifdef PHOTO_SHADE
 		float gloom = 1.0 - smoothstep( 0.012, 0.05, dot( vColor.rgb, vec3( 0.3, 0.6, 0.1 ) ) + 0.02 * photoNoise( vPhotoAt.xz * 0.6 ) );
-		shotColour = mix( shotColour / photoMean, texture2D( uShade, photoUv * uShadeSpan ).rgb / max( uShadeMean.rgb, 0.004 ), gloom );
+		shotColour /= photoMean;
+		if ( gloom > 0.0 ) {
+		shotColour = mix( shotColour, texture2D( uShade, photoUv * uShadeSpan ).rgb / max( uShadeMean.rgb, 0.004 ), gloom );
 		photoNr = mix( photoNr, texture2D( uShadeNr, photoUv * uShadeSpan ), gloom );
+		}
 		photoMean = vec3( 1.0 );
 	#endif
 	// Tamed: a white petal in a photo that has next to no blue would shine out of all proportion
-	vec3 grain = clamp( mix( vec3( 1.0 ), shotColour / photoMean, uPhotoColour ), 0.0, 2.2 );
+	grain = mix( grain, clamp( mix( vec3( 1.0 ), shotColour / photoMean, uPhotoColour ), 0.0, 2.2 ), photoNear );
+	photoNr = mix( vec4( 0.5, 0.5, uPhotoMean.w, 1.0 ), photoNr, photoNear );
+	}
 	#ifdef PHOTO_REPLACE
 		diffuseColor.rgb = mix( diffuseColor.rgb, diffuse * textureLod( map, vMapUv, 12.0 ).rgb * grain, photoMask );
 	#else
@@ -318,7 +343,7 @@ if ( photoGlass > 0.01 ) {
 #if ( defined( PHOTO_BAYS ) || defined( PHOTO_ROOMS ) ) && defined( USE_ROUGHNESSMAP )
 #ifdef PHOTO_ROOMS
 	// There are rooms only once the photo is there
-	float plain = 1.0 - uPhotoOn;
+	float plain = 1.0 - uPhotoOn * ( 1.0 - smoothstep( 110.0, 160.0, photoAway ) );
 #else
 	const float plain = 1.0;
 #endif

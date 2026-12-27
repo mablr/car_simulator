@@ -142,19 +142,6 @@ export function splash(rate: number): Take {
   return level(out);
 }
 
-/** Two notes at once, as all car horns have */
-export function horn(rate: number): Take {
-  const out = new Float32Array(Math.round(rate * 0.62));
-  let low = 0;
-  for (let i = 0; i < out.length; i++) {
-    const t = i / rate;
-    const reed = (f: number) => Math.tanh(3 * Math.sin(TWO_PI * f * t) + 1.2 * Math.sin(TWO_PI * 2 * f * t));
-    low += (reed(415) + reed(523) - low) * 0.32;
-    out[i] = low * Math.min(1, t * 90) * Math.min(1, (0.62 - t) * 40);
-  }
-  return level(out);
-}
-
 /** A flock taking off */
 export function wings(rate: number): Take {
   const out = new Float32Array(Math.round(rate * 1.4));

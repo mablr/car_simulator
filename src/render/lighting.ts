@@ -240,7 +240,8 @@ export function setupLighting(
 
   // --- Single shadow-casting directional sun key light
   const qualityCost = COST[chosenQuality()];
-  const sunShadowRes = handheld ? Math.min(1024, qualityCost.farShadow) : qualityCost.farShadow;
+  // Drawn anew only every few metres, so a phone can afford it as well
+  const sunShadowRes = qualityCost.farShadow;
   const sun = opts.sun ?? new THREE.DirectionalLight();
   const { shadowRes, wide, sunDistance } = configureSunLight(sun, shadowReach, handheld, sunShadowRes);
   sun.shadow.autoUpdate = false;
@@ -264,8 +265,10 @@ export function setupLighting(
   relight();
   let near: NearShadow | undefined;
   if (opts.nearShadow) {
-    installNearShadow();
-    near = new NearShadow(sun, sunDirection, sunDistance, opts.nearShadow);
+    // Houses and trees stand still, so on a phone, or with Low graphics, the wide map does for them
+    const carOnly = handheld || !qualityCost.fineSurroundings;
+    installNearShadow(carOnly);
+    near = new NearShadow(sun, sunDirection, sunDistance, opts.nearShadow, carOnly);
     near.light.shadow.autoUpdate = false;
     scene.add(near.light, near.light.target);
   }

@@ -207,18 +207,6 @@ export function parkedCar(kind: Kind, detail: 1 | 2) {
   return { paint: welded(mergeGeometries(paint)), glass: welded(mergeGeometries(glass)), trim: welded(mergeGeometries(trim)) };
 }
 
-/** All in one piece, with its lamps marked in `aLamp`: 1 for those in front, -1 for the red ones */
-export function movingCar(kind: Kind) {
-  const { paint, glass, trim } = build(kind, 1);
-  for (const g of glass) g.deleteAttribute('aScreen');
-  const g = mergeGeometries([...paint.map((p) => colorGeo(p, PAINT)), ...glass.map((p) => colorGeo(p, GLASS)), ...trim]);
-  const { color } = g.attributes;
-  const [front, rear] = [new THREE.Color(LAMP), new THREE.Color(REAR)];
-  const same = (i: number, c: THREE.Color) => Math.abs(color.getX(i) - c.r) + Math.abs(color.getY(i) - c.g) + Math.abs(color.getZ(i) - c.b) < 0.02;
-  g.setAttribute('aLamp', new THREE.BufferAttribute(Float32Array.from({ length: color.count }, (_, i) => (same(i, front) ? 1 : same(i, rear) ? -1 : 0)), 1));
-  return g;
-}
-
 /** From further off: all in one piece, to be tinted like the paint */
 export function parkedCarFar(kind: Kind) {
   const { paint, glass, trim } = build(kind, 0);

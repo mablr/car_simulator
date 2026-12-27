@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { CLIMATE } from './climate';
+import { PUDDLE_PARS, PUDDLES } from './puddles';
 import { STREET, STREET_RADIANCE, STREET_UNIFORMS } from './reflections';
 import { applyAerialPerspective, chainOnBeforeCompile } from './shaders';
 
@@ -52,7 +53,7 @@ if ( weatherAt.y < uShore + 0.5 ) {
 #endif
 #ifdef WEATHER_SOAKS
 if ( uWet > 0.0 ) {
-	vec3 upward = ( viewMatrix * vec4( 0.0, 1.0, 0.0, 0.0 ) ).xyz;
+	vec3 upward = viewMatrix[ 1 ].xyz;
 	float open = smoothstep( 0.25, 0.8, dot( nonPerturbedNormal, upward ) );
 	#ifdef WEATHER_LEAF
 		open = 0.6;
@@ -64,21 +65,32 @@ if ( uWet > 0.0 ) {
 	diffuseColor.rgb *= 1.0 - soaked * 0.46 * smoothstep( 0.2, 0.75, roughnessFactor );
 	roughnessFactor = mix( roughnessFactor, roughnessFactor * 0.5, soaked * 0.9 * ( 1.0 - 0.8 * growth ) );
 	#ifdef WEATHER_PUDDLES
-	float level = smoothstep( 0.965, 0.996, dot( nonPerturbedNormal, upward ) ) * ( 1.0 - growth );
+	float level = smoothstep( 0.962, 0.988, dot( nonPerturbedNormal, upward ) ) * ( 1.0 - growth );
 	if ( level > 0.0 ) {
 		float far = distance( weatherAt, cameraPosition );
-		float dip = texture2D( uCloudField, weatherAt.xz * 0.0125 ).r * 0.66 + texture2D( uCloudField, weatherAt.zx * 0.061 ).r * 0.34;
-		float brim = 0.655 - 0.155 * uWet;
+		float dip = puddleDip( weatherAt.xz, uWet );
+		vec4 stirred = puddleStir( weatherAt.xz );
 		// A film of water everywhere, standing water in the dips
 		// Earth lets it seep away
-		float film = level * uWet * ( 1.0 - 0.6 * smoothstep( 0.7, 0.92, roughnessFactor ) );
-		float pool = level * smoothstep( brim, brim + 0.055, dip ) * smoothstep( 0.35, 0.8, uWet );
+		float film = level * uWet * ( 1.0 - 0.72 * smoothstep( 0.7, 0.92, roughnessFactor ) ) * ( 1.0 - 0.8 * stirred.w );
+		// Waves shift its edge
+		float pool = level * smoothstep( 0.0, 0.035, dip + stirred.x * 0.02 ) * ( 1.0 - 0.75 * stirred.w );
+		float froth = level * stirred.z * smoothstep( - 0.02, 0.03, dip );
 		roughnessFactor = mix( roughnessFactor, 0.27, film * 0.58 );
 		roughnessFactor = mix( roughnessFactor, 0.035, pool );
 		diffuseColor.rgb *= 1.0 - 0.42 * pool;
 		normal = normalize( mix( normal, nonPerturbedNormal, max( pool * 0.985, film * 0.45 ) ) );
-		if ( uRain > 0.0 && far < 34.0 ) {
-			vec2 rings = rainRings( weatherAt.xz, uWeatherClock ) * uRain * ( 0.05 + 0.2 * pool ) * ( 1.0 - far / 34.0 ) * level;
+		if ( pool > 0.0 && dot( stirred.xy, stirred.xy ) > 1e-6 ) normal = normalize( normal - ( viewMatrix * vec4( clamp( stirred.xy, - 0.7, 0.7 ) * pool, 0.0, 0.0 ).xzyw ).xyz );
+		if ( froth > 0.01 ) {
+			// White only where bubbles crowd
+			float bubbles = froth * smoothstep( 0.3, 0.9, texture2D( uDips, weatherAt.xz * 0.23 ).r * 0.45 + texture2D( uDips, weatherAt.zx * 0.71 ).r * 0.55 );
+			diffuseColor.rgb = mix( diffuseColor.rgb, mix( vec3( 0.5, 0.53, 0.54 ), diffuseColor.rgb * 3.0, 0.45 ), bubbles * 0.62 );
+			roughnessFactor = mix( roughnessFactor, 0.5, bubbles * 0.6 );
+		}
+		// On a mere film nothing is seen of them but close by
+		float ringed = uRain * ( 0.2 * pool * ( 1.0 - far / 34.0 ) + 0.05 * max( 1.0 - far / 12.0, 0.0 ) );
+		if ( ringed > 0.004 && far < 34.0 ) {
+			vec2 rings = rainRings( weatherAt.xz, uWeatherClock ) * ringed * level;
 			normal = normalize( normal + ( viewMatrix * vec4( rings.x, 0.0, rings.y, 0.0 ) ).xyz );
 		}
 	}
@@ -171,6 +183,10 @@ export function expose(mat: THREE.Material, { soaks = false, puddles = false, le
       .replace('#include <common>', `#include <common>\n${PARS}`)
       .replace('#include <lights_fragment_end>', `#include <lights_fragment_end>\n${LIGHTS}`);
     if (!wet) return;
+    if (puddles) {
+      Object.assign(shader.uniforms, PUDDLES);
+      shader.fragmentShader = shader.fragmentShader.replace('#include <common>', `#include <common>\n${PUDDLE_PARS}`);
+    }
     shader.fragmentShader = shader.fragmentShader.replace('#include <lights_physical_fragment>', `${SOAK}\n#include <lights_physical_fragment>`);
     if (mirrors && !shader.fragmentShader.includes('uStreetOn')) {
       Object.assign(shader.uniforms, STREET_UNIFORMS);

@@ -25,6 +25,7 @@ import { halfSize, type Kind, kindOf, parkedCar, parkedCarFar } from './parkedCa
 import { isPortugalMap, RallyScenery } from './rallyScenery';
 import { colorGeo, openBox, welded } from './shapes';
 import { type Planted, Trees } from './trees';
+import { Thin } from './thin';
 import { addVillageBuilding, isVillage } from './village';
 
 export type Point = [x: number, y: number, z: number];
@@ -642,7 +643,7 @@ export class Mesher {
   }
 
   /** `casters` collects what throws shadows */
-  build(materials: Materials, group: THREE.Group, shadowBounds: CityMap['bounds'] = [-1e9, -1e9, 1e9, 1e9], casters: Caster[] = [], trims: Caster[] = []) {
+  build(materials: Materials, group: THREE.Group, shadowBounds: CityMap['bounds'] = [-1e9, -1e9, 1e9, 1e9], casters: Caster[] = [], trims: Caster[] = [], thin?: Thin) {
     const kinds = new Map<string, Part[]>();
     const spans = new Map<Part, Traced['spans']>();
     for (const t of this.traces) for (const s of t.spans) spans.set(s.part!, [...(spans.get(s.part!) ?? []), s]);
@@ -674,6 +675,7 @@ export class Mesher {
         }
         if (casts) casters.push({ ...box, mesh });
         if (trim) trims.push({ ...box, mesh });
+        else thin?.add(mesh, box);
       }
     }
     this.parts.clear();
@@ -1110,6 +1112,7 @@ export class City implements World {
   readonly lines: PowerLines[] = [];
   private readonly casters: Caster[] = [];
   private readonly trims: Caster[] = [];
+  private readonly thin = new Thin();
   /** Where the car was when distances were last looked at */
   private readonly sorted = new THREE.Vector2(Infinity, Infinity);
   private readonly crowds: Crowd[] = [];
@@ -1173,7 +1176,7 @@ export class City implements World {
     this.westFront(m);
     for (const line of map.hedge) this.hedge(m, line);
     this.markings(m);
-    m.build(materials, this.group, map.bounds, this.casters, this.trims);
+    m.build(materials, this.group, map.bounds, this.casters, this.trims, this.thin);
     this.bridges(materials('stone'));
 
     if (map.backdrop?.length) this.buildBackdrop(map.backdrop);
@@ -1819,14 +1822,19 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
       c.mesh.castShadow = distanceSq(px, pz, c) < CAST_SQ;
     }
     for (const t of this.trims) t.mesh.visible = distanceSq(px, pz, t) < TRIM_SQ;
+    this.thin.look(px, pz);
     for (const crowd of this.crowds) crowd.look(px, pz);
   }
+
+  /** The map is open and on the screen */
+  opened() { this.thin.start(this.sorted.x || 0, this.sorted.y || 0); }
 
   update(carPos: THREE.Vector3, carRot: THREE.Quaternion, carVel: THREE.Vector3, dt: number) {
     const px = carPos.x, pz = carPos.z;
     this.ground.decks?.follow(px, carPos.y, pz);
     // Two metres change nothing
     if ((px - this.sorted.x) ** 2 + (pz - this.sorted.y) ** 2 > 4) this.updateLOD(px, pz);
+    if (!this.thin.settled) this.thin.look(px, pz);
     this.trees?.update(carPos, carVel, dt);
     this.rallyScenery?.update(dt);
 
@@ -1880,11 +1888,6 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
   }
 
   get busy() { return this.map.cars.length > 0; }
-
-  road(x: number, z: number) {
-    const kind = this.ground.kindAt(x, z);
-    return kind === 1 || kind === 2;
-  }
 
   square(x: number, z: number) {
     const kind = this.ground.kindAt(x, z);
@@ -1972,6 +1975,7 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
   }
 
   dispose() {
+    this.thin.stop();
     this.trees?.dispose();
     this.breakage.dispose();
     for (const l of this.lines) l.dispose();

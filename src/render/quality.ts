@@ -30,6 +30,8 @@ interface Cost {
   cracks: number;
   /** Shadow maps, px. 0: none of its own around the car */
   nearShadow: number;
+  /** Whether that one also shows what stands around the car */
+  fineSurroundings: boolean;
   farShadow: number;
   farShadowStep: number;
   /** The street mirrored in the car: px a side, and frames between two updates */
@@ -41,8 +43,8 @@ interface Cost {
   drops: number;
   tufts: number;
   waves: number;
-  /** Cars on the move, and birds */
-  traffic: number;
+  /** Dots across the square in which puddles move */
+  puddles: number;
   birds: number;
   /** Puffs of smoke, pieces of the car, lumps of masonry, dice of glass and pieces of tyre mark (184 bytes each) */
   smoke: number;
@@ -63,15 +65,15 @@ interface Cost {
 export const COST: Record<Quality, Cost> = {
   low: {
     photos: 512, rooms: false, cracks: 512,
-    nearShadow: 0, farShadow: 1024, farShadowStep: 0, reflections: 0, reflectionInterval: 2,
-    lampMap: 512, drops: 700, tufts: 2600, waves: 128, traffic: 6, birds: 18,
+    nearShadow: 512, fineSurroundings: false, farShadow: 1024, farShadowStep: 0.08, reflections: 0, reflectionInterval: 3,
+    lampMap: 512, drops: 700, tufts: 2600, waves: 128, puddles: 112, birds: 18,
     smoke: 130, debris: 7, rubble: 12, dice: 120, marks: 5000,
     trees: 5, limbs: 8, poles: 4, posts: 5, railings: 16, gashes: 8, leaves: 50,
   },
   high: {
     photos: 1024, rooms: true, cracks: 1024,
-    nearShadow: 1024, farShadow: 2048, farShadowStep: 0.08, reflections: 128, reflectionInterval: 2,
-    lampMap: 1024, drops: 2200, tufts: 9000, waves: 256, traffic: 14, birds: 46,
+    nearShadow: 1024, fineSurroundings: true, farShadow: 2048, farShadowStep: 0.08, reflections: 128, reflectionInterval: 3,
+    lampMap: 1024, drops: 2200, tufts: 9000, waves: 256, puddles: 192, birds: 46,
     smoke: 420, debris: 30, rubble: 40, dice: 900, marks: 15000,
     trees: 12, limbs: 40, poles: 10, posts: 10, railings: 40, gashes: 24, leaves: 170,
   },
@@ -109,6 +111,8 @@ export function consumeGpuBusyForReflection(): boolean {
 
 /** Slower than this for a while and the picture gets coarser, ms per frame */
 const TOO_SLOW = 19;
+/** Slower than this and it gets coarser sooner, by twice as much, ms per frame */
+const FAR_TOO_SLOW = 28;
 /** Seconds after a change before the next one */
 const PAUSE = 2;
 /** Seconds without trouble before a sharper picture gets another try, at first and at most */
@@ -134,12 +138,13 @@ export class Sharpness {
     if (this.most <= this.least || ms <= 0 || ms >= 250) return false;
     this.average += (ms - this.average) * 0.1;
     this.since += ms / 1000;
-    if (this.since < PAUSE) return false;
+    const crawling = this.average > FAR_TOO_SLOW;
+    if (this.since < (crawling ? PAUSE / 2 : PAUSE)) return false;
     if (this.average > TOO_SLOW) {
       if (this.ratio <= this.least) return false;
       // The last try was too much
       if (this.tried && this.since < RETRY) this.retry = Math.min(RETRY_MOST, this.retry * 2);
-      return this.change(-0.25);
+      return this.change(crawling ? -0.5 : -0.25);
     }
     // Clearly fast, or fast enough for long
     if (this.ratio < this.most && (this.average < 12 || (this.average < 18 && this.since > this.retry))) return this.change(0.25);
@@ -159,7 +164,7 @@ export class Sharpness {
  * time, dearest first. It never goes back up: things that come and go are worse than things that are not there.
  */
 export class Thrift {
-  /** 0: everything there is. 1: no blades of grass. 2: nothing new mirrored in the car, half the traffic. 3: neither birds nor spray */
+  /** 0: everything there is. 1: no blades of grass. 2: nothing new mirrored in the car. 3: neither birds nor spray */
   level = 0;
   private average = 1000 / 60;
   private slow = 0;

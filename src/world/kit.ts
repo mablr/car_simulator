@@ -63,10 +63,8 @@ export interface World {
   /** Street name at a point, if the map has any */
   streetAt?(x: number, z: number): string;
   readonly water?: WaterBody;
-  /** Whether other people are about in their cars */
+  /** Whether it is a town, with cars parked in the streets */
   readonly busy?: boolean;
-  /** Whether cars drive at a point */
-  road?(x: number, z: number): boolean;
   /** Whether a point is paved and free of cars, for those who sit down there */
   square?(x: number, z: number): boolean;
   /** What grows at a point, if anything */
@@ -75,6 +73,8 @@ export interface World {
   covered?(x: number, z: number): boolean;
   /** Street lamps, x and z, and how high their light hangs, m */
   readonly lamps?: { at: readonly [number, number][]; tall: number };
+  /** The first picture is on the screen: work that nobody has to wait for can begin */
+  opened?(): void;
   /** Release GPU geometries, materials and textures when leaving a map */
   dispose?(): void;
 }
