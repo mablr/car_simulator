@@ -12,6 +12,7 @@ import { Debris, Sparks } from './render/debris';
 import { ForceArrows } from './render/forceArrows';
 import { setupLighting } from './render/lighting';
 import { takeLate } from './render/late';
+import { Lens } from './render/lens';
 import { Living } from './render/living';
 import { CAR_SHADE, loadPhotos, reglaze, shatter } from './render/photo';
 import { chosenQuality, COST, type Quality, saveQuality, Sharpness, Thrift } from './render/quality';
@@ -28,21 +29,34 @@ import { chosenCar, chosenMap, openMap } from './world/maps';
 /** What three.js puts in order before it draws */
 interface RenderItem { groupOrder: number; renderOrder: number; z: number; id: number }
 
+const BLUR = 'car-simulator-blur';
+/** Off from the start for those who ask their device for less movement */
+function readBlur() {
+  try {
+    const saved = localStorage.getItem(BLUR);
+    if (saved) return saved === 'on';
+  } catch { /* private window */ }
+  return !matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
 export async function startGame(): Promise<void> {
   const canvas = document.getElementById('view') as HTMLCanvasElement;
+  // Phones and tablets have dense screens but less power to fill them
+  const handheld = matchMedia('(pointer: coarse)').matches;
+  const cost = COST[chosenQuality()];
   const renderer = new THREE.WebGLRenderer({
     canvas,
-    antialias: true,
+    // The lens smooths edges on a sheet of its own. A phone may have to do without it, and then needs this.
+    antialias: !cost.air || handheld,
     powerPreference: 'high-performance',
     stencil: false,
   });
-  // Phones and tablets have dense screens but less power to fill them
-  const handheld = matchMedia('(pointer: coarse)').matches;
   const maxDpr = Math.min(devicePixelRatio || 1, handheld ? 1.5 : 2);
   const minDpr = handheld ? 0.85 : 1;
   const thrift = new Thrift();
   // A phone begins a little below its best, and gets there once it has shown that it can
-  const sharpness = new Sharpness(handheld ? Math.min(maxDpr, 1.25) : maxDpr, minDpr, maxDpr);
+  const startDpr = handheld ? Math.min(maxDpr, 1.25) : maxDpr;
+  const sharpness = new Sharpness(startDpr, minDpr, maxDpr);
   renderer.setPixelRatio(sharpness.ratio);
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.autoUpdate = false;
@@ -50,7 +64,6 @@ export async function startGame(): Promise<void> {
   renderer.setOpaqueSort((a: RenderItem, b: RenderItem) => a.groupOrder - b.groupOrder || a.renderOrder - b.renderOrder || a.z - b.z || a.id - b.id);
 
   const scene = new THREE.Scene();
-  const cost = COST[chosenQuality()];
 
   const mapId = chosenMap();
   const loading = document.getElementById('loading')!;
@@ -83,6 +96,9 @@ export async function startGame(): Promise<void> {
     nearShadow: cost.nearShadow,
   });
   const mirror = cost.reflections ? new StreetMirror(renderer, scene, cost.reflections) : undefined;
+  let lens = cost.air ? new Lens(renderer, lighting.sun, handheld ? 4 : 3, handheld ? 8 : cost.air, handheld ? 5 : cost.blur) : undefined;
+  let blur = readBlur();
+  if (lens) lens.blur = blur;
   let shadowHold = 0;
 
   // --- World and car
@@ -120,6 +136,18 @@ export async function startGame(): Promise<void> {
     { group: 'extras', label: 'Tyre force arrows', key: 'KeyF', get: () => arrows.group.visible, set: (on) => { arrows.group.visible = on; } },
   ];
 
+  if (lens) {
+    options.push({
+      group: 'extras',
+      label: 'Motion blur',
+      get: () => blur,
+      set: (on) => {
+        blur = on;
+        if (lens) lens.blur = on;
+        try { localStorage.setItem(BLUR, on ? 'on' : 'off'); } catch { /* private window */ }
+      },
+    });
+  }
   if (document.fullscreenEnabled && matchMedia('(any-pointer: coarse)').matches) {
     options.push({
       group: 'extras',
@@ -480,6 +508,11 @@ export async function startGame(): Promise<void> {
     const dt = rawMs > 0 ? Math.min(rawMs * 0.001, 0.05) : 0;
     if (sharpness.frame(rawMs)) renderer.setPixelRatio(sharpness.ratio);
     if (thrift.frame(rawMs, sharpness.spent)) living.trim(thrift.level);
+    if (lens && handheld && sharpness.ratio < startDpr) {
+      // A phone that has trouble goes back to drawing straight onto the screen, for good
+      lens.dispose();
+      lens = undefined;
+    } else if (lens) lens.plain = thrift.level > 0;
 
     wheelHost?.poll(now);
     tick(dt);
@@ -506,7 +539,8 @@ export async function startGame(): Promise<void> {
       }, now);
     }
     shade();
-    renderer.render(scene, rig.camera);
+    if (lens) lens.render(scene, rig.camera, car, lighting.climate.light, rig.view, dt);
+    else renderer.render(scene, rig.camera);
     if (thrift.level < 2) mirror?.update(car.position, unseen, lighting.sky);
     requestAnimationFrame(frame);
   }
@@ -524,5 +558,5 @@ export async function startGame(): Promise<void> {
   });
 
   // Handle for poking at the simulation from the console during development
-  if (import.meta.env.DEV) Object.assign(window, { game: { hud, car, carId, driver, rig, tick, world, renderer, scene, restart, lighting, smoke, debris, skids, model, audio, mirror, living, thrift } });
+  if (import.meta.env.DEV) Object.assign(window, { game: { hud, car, carId, driver, rig, tick, world, renderer, scene, restart, lighting, smoke, debris, skids, model, audio, mirror, living, thrift, lens, sharpness } });
 }

@@ -47,6 +47,9 @@ interface Cost {
   puddles: number;
   /** Dots across the ground that remembers ruts, 2.5 cm each. 0: tyre marks are flat */
   mud: number;
+  /** Light that hangs in the air: steps along each line of sight. And looks along the way of what is blurred. 0: neither */
+  air: number;
+  blur: number;
   birds: number;
   /** Puffs of smoke, pieces of the car, lumps of masonry, dice of glass and pieces of tyre mark (184 bytes each) */
   smoke: number;
@@ -68,14 +71,14 @@ export const COST: Record<Quality, Cost> = {
   low: {
     photos: 512, rooms: false, cracks: 512,
     nearShadow: 512, fineSurroundings: false, farShadow: 1024, farShadowStep: 0.08, reflections: 0, reflectionInterval: 3,
-    lampMap: 512, drops: 700, tufts: 2600, waves: 128, puddles: 112, mud: 0, birds: 18,
+    lampMap: 512, drops: 700, tufts: 2600, waves: 128, puddles: 112, mud: 0, air: 0, blur: 0, birds: 18,
     smoke: 130, debris: 7, rubble: 12, dice: 120, marks: 5000,
     trees: 5, limbs: 8, poles: 4, posts: 5, railings: 16, gashes: 8, leaves: 50,
   },
   high: {
     photos: 1024, rooms: true, cracks: 1024,
     nearShadow: 1024, fineSurroundings: true, farShadow: 2048, farShadowStep: 0.08, reflections: 128, reflectionInterval: 3,
-    lampMap: 1024, drops: 2200, tufts: 9000, waves: 256, puddles: 192, mud: 2048, birds: 46,
+    lampMap: 1024, drops: 2200, tufts: 9000, waves: 256, puddles: 192, mud: 2048, air: 12, blur: 8, birds: 46,
     smoke: 420, debris: 30, rubble: 40, dice: 900, marks: 15000,
     trees: 12, limbs: 40, poles: 10, posts: 10, railings: 40, gashes: 24, leaves: 170,
   },
@@ -166,7 +169,7 @@ export class Sharpness {
  * time, dearest first. It never goes back up: things that come and go are worse than things that are not there.
  */
 export class Thrift {
-  /** 0: everything there is. 1: no blades of grass. 2: nothing new mirrored in the car. 3: neither birds nor spray */
+  /** 0: everything there is. 1: no blades of grass, no light in the air and no blur. 2: nothing new mirrored in the car. 3: neither birds nor spray */
   level = 0;
   private average = 1000 / 60;
   private slow = 0;

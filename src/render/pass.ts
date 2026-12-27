@@ -12,7 +12,7 @@ export class Pass {
     this.scene.add(this.quad);
   }
 
-  run(renderer: THREE.WebGLRenderer, target: THREE.WebGLRenderTarget) {
+  run(renderer: THREE.WebGLRenderer, target: THREE.WebGLRenderTarget | null) {
     const before = renderer.getRenderTarget();
     const { autoUpdate, needsUpdate } = renderer.shadowMap;
     renderer.shadowMap.autoUpdate = renderer.shadowMap.needsUpdate = false;
