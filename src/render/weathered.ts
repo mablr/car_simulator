@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { CLIMATE } from './climate';
+import { MUD, MUD_LOOK, MUD_PARS } from './mud';
 import { PUDDLE_PARS, PUDDLES } from './puddles';
 import { STREET, STREET_RADIANCE, STREET_UNIFORMS } from './reflections';
 import { applyAerialPerspective, chainOnBeforeCompile } from './shaders';
@@ -43,6 +44,9 @@ ${RINGS}
 /** Rain on whatever faces the sky: darker, glossier, and puddles where the ground dips */
 const SOAK = /* glsl */ `
 vec3 weatherAt = ( vec4( - vViewPosition, 0.0 ) * viewMatrix ).xyz + cameraPosition;
+#ifdef WEATHER_MUD
+${MUD_LOOK}
+#endif
 #ifdef WEATHER_PUDDLES
 if ( weatherAt.y < uShore + 0.5 ) {
 	// Sand the last waves have run over
@@ -69,6 +73,10 @@ if ( uWet > 0.0 ) {
 	if ( level > 0.0 ) {
 		float far = distance( weatherAt, cameraPosition );
 		float dip = puddleDip( weatherAt.xz, uWet );
+		#ifdef WEATHER_MUD
+			// Ruts reach down to the water, ridges stand out of it
+			dip -= mudHigh * 4.2;
+		#endif
 		vec4 stirred = puddleStir( weatherAt.xz );
 		// A film of water everywhere, standing water in the dips
 		// Earth lets it seep away
@@ -79,7 +87,7 @@ if ( uWet > 0.0 ) {
 		roughnessFactor = mix( roughnessFactor, 0.27, film * 0.58 );
 		roughnessFactor = mix( roughnessFactor, 0.035, pool );
 		diffuseColor.rgb *= 1.0 - 0.42 * pool;
-		normal = normalize( mix( normal, nonPerturbedNormal, max( pool * 0.985, film * 0.45 ) ) );
+		normal = normalize( mix( normal, nonPerturbedNormal, max( pool * 0.985, film * WEATHER_FILM ) ) );
 		if ( pool > 0.0 && dot( stirred.xy, stirred.xy ) > 1e-6 ) normal = normalize( normal - ( viewMatrix * vec4( clamp( stirred.xy, - 0.7, 0.7 ) * pool, 0.0, 0.0 ).xzyw ).xyz );
 		if ( froth > 0.01 ) {
 			// White only where bubbles crowd
@@ -111,6 +119,10 @@ const LIGHTS = /* glsl */ `
 		reflectedLight.directDiffuse *= shine;
 		reflectedLight.directSpecular *= shine;
 	}
+	#ifdef WEATHER_MUD
+		reflectedLight.directDiffuse *= mudShade;
+		reflectedLight.directSpecular *= mudShade;
+	#endif
 	if ( uNight > 0.02 ) {
 		vec3 facing = ( vec4( geometryNormal, 0.0 ) * viewMatrix ).xyz;
 		vec2 mapAt = ( lampSpot.xz - uLampBox.xy ) * uLampBox.zw;
@@ -155,6 +167,8 @@ export interface Exposed {
   /** Water can stand on it */
   puddles?: boolean;
   leaf?: boolean;
+  /** Takes ruts. 'grown': there is grass or litter on top, and earth below */
+  soft?: 'bare' | 'grown';
   /** Mirrors the street once it is wet */
   mirrors?: boolean;
 }
@@ -164,7 +178,7 @@ const lit = (m: THREE.Material): m is Lit => (m as THREE.MeshStandardMaterial).i
 const seen = new WeakSet<THREE.Material>();
 
 /** Hand a material over to the weather and the hour. Each only once, and before it is first drawn. */
-export function expose(mat: THREE.Material, { soaks = false, puddles = false, leaf = false, mirrors = false }: Exposed = {}) {
+export function expose(mat: THREE.Material, { soaks = false, puddles = false, leaf = false, soft, mirrors = false }: Exposed = {}) {
   if (seen.has(mat)) return;
   seen.add(mat);
   if ((mat as THREE.ShaderMaterial).isShaderMaterial) return;
@@ -172,8 +186,8 @@ export function expose(mat: THREE.Material, { soaks = false, puddles = false, le
   if (!lit(mat)) return;
   const standard = (mat as THREE.MeshStandardMaterial).isMeshStandardMaterial;
   const wet = soaks && standard;
-  const defines = [wet && 'WEATHER_SOAKS', wet && puddles && 'WEATHER_PUDDLES', leaf && 'WEATHER_LEAF'].filter(Boolean).map((d) => `#define ${d}\n`).join('');
-  chainOnBeforeCompile(mat, `weather-${defines.length}-${mirrors}`, (shader) => {
+  const defines = [wet && 'WEATHER_SOAKS', wet && puddles && 'WEATHER_PUDDLES', leaf && 'WEATHER_LEAF', wet && soft && 'WEATHER_MUD', soft === 'grown' && 'MUD_GROWN', `WEATHER_FILM ${soft ? '0.45 * ( 1.0 - 0.8 * mudBare )' : '0.45'}`].filter(Boolean).map((d) => `#define ${d}\n`).join('');
+  chainOnBeforeCompile(mat, `weather-${defines.length}-${soft}-${mirrors}`, (shader) => {
     const u = CLIMATE;
     Object.assign(shader.uniforms, {
       uNight: u.uNight, uWet: u.uWet, uRain: u.uRain, uWeatherClock: u.uClock, uShore: u.uShore, uCloudDrift: u.uCloudAt, uCloudSun: u.uSkySun, uCloudShare: u.uCloudCover, uCloudField: u.uCloudMap,
@@ -183,6 +197,10 @@ export function expose(mat: THREE.Material, { soaks = false, puddles = false, le
       .replace('#include <common>', `#include <common>\n${PARS}`)
       .replace('#include <lights_fragment_end>', `#include <lights_fragment_end>\n${LIGHTS}`);
     if (!wet) return;
+    if (soft) {
+      Object.assign(shader.uniforms, PUDDLES, MUD);
+      shader.fragmentShader = shader.fragmentShader.replace('#include <common>', `#include <common>\n${puddles ? '' : 'uniform sampler2D uDips;'}\n${MUD_PARS}`);
+    }
     if (puddles) {
       Object.assign(shader.uniforms, PUDDLES);
       shader.fragmentShader = shader.fragmentShader.replace('#include <common>', `#include <common>\n${PUDDLE_PARS}`);

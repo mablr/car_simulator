@@ -91,6 +91,7 @@ export const GRAVEL_DUST: Tint = [0.66, 0.49, 0.28];
 const GRAVEL_DUST_DEEP: Tint = [0.50, 0.34, 0.17];
 /** Fine water that tyres whirl up from a wet road */
 const MIST: Tint = [0.74, 0.77, 0.8];
+const MUDDY_MIST: Tint = [0.6, 0.52, 0.43];
 const about = (spread: number) => (Math.random() - 0.5) * spread;
 
 /**
@@ -328,6 +329,17 @@ ${shader.fragmentShader}`
         this.emit(pos, vel, soft ? DUST : RUBBER_SMOKE, 0.2 + 0.12 * thick, 0.8 + (1 + Math.random()) * 0.95 * thick, 1.7 + 3.8 * thick * (0.6 + 0.6 * Math.random()), 0.2 + 0.5 * thick, soft ? 0 : 0.5 + thick, 0.8 * (1 - calm));
       }
     }
+  }
+
+  /** Water torn into a haze by a wheel that goes through a puddle. @param side which way is out, 1 m long */
+  vapour({ x, y, z }: THREE.Vector3, going: THREE.Vector3, side: THREE.Vector3, pace: number, muddy: boolean) {
+    if (Math.random() > this.max / 420) return;
+    const { pos, vel } = this;
+    const out = 0.5 + 2.6 * pace * Math.random();
+    pos.set(x, y + 0.15 + 0.3 * Math.random(), z).addScaledVector(side, 0.15 + 0.35 * Math.random());
+    vel.copy(going).multiplyScalar(0.3 + 0.3 * Math.random()).addScaledVector(side, out);
+    vel.y += 0.6 + 2.4 * pace * Math.random();
+    this.emit(pos, vel, muddy ? MUDDY_MIST : MIST, 0.16, 0.6 + 1.3 * pace * Math.random(), 0.6 + 0.9 * Math.random(), 0.08 + 0.13 * pace, 0, 0.3);
   }
 
   /** @returns whether there is nothing else to see of this wheel */

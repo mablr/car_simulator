@@ -45,6 +45,8 @@ interface Cost {
   waves: number;
   /** Dots across the square in which puddles move */
   puddles: number;
+  /** Dots across the ground that remembers ruts, 2.5 cm each. 0: tyre marks are flat */
+  mud: number;
   birds: number;
   /** Puffs of smoke, pieces of the car, lumps of masonry, dice of glass and pieces of tyre mark (184 bytes each) */
   smoke: number;
@@ -66,14 +68,14 @@ export const COST: Record<Quality, Cost> = {
   low: {
     photos: 512, rooms: false, cracks: 512,
     nearShadow: 512, fineSurroundings: false, farShadow: 1024, farShadowStep: 0.08, reflections: 0, reflectionInterval: 3,
-    lampMap: 512, drops: 700, tufts: 2600, waves: 128, puddles: 112, birds: 18,
+    lampMap: 512, drops: 700, tufts: 2600, waves: 128, puddles: 112, mud: 0, birds: 18,
     smoke: 130, debris: 7, rubble: 12, dice: 120, marks: 5000,
     trees: 5, limbs: 8, poles: 4, posts: 5, railings: 16, gashes: 8, leaves: 50,
   },
   high: {
     photos: 1024, rooms: true, cracks: 1024,
     nearShadow: 1024, fineSurroundings: true, farShadow: 2048, farShadowStep: 0.08, reflections: 128, reflectionInterval: 3,
-    lampMap: 1024, drops: 2200, tufts: 9000, waves: 256, puddles: 192, birds: 46,
+    lampMap: 1024, drops: 2200, tufts: 9000, waves: 256, puddles: 192, mud: 2048, birds: 46,
     smoke: 420, debris: 30, rubble: 40, dice: 900, marks: 15000,
     trees: 12, limbs: 40, poles: 10, posts: 10, railings: 40, gashes: 24, leaves: 170,
   },

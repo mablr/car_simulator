@@ -666,7 +666,8 @@ export class Debris {
       const wheelSlip = Math.abs(car.wheelSpeed(i) * w.tire.radius - car.velocity.dot(ahead));
       const slipFactor = clamp((w.tire.slideSpeed + wheelSlip * 0.7) / 7, 0.25, 1.5);
       const axleBias = i >= 2 ? 1.25 : 0.75;
-      const rate = (10 + 36 * spray) * slipFactor * axleBias * scaleRate;
+      // Wet earth holds its stones, and coats those that come loose
+      const rate = (10 + 36 * spray) * slipFactor * axleBias * scaleRate * (1 - 0.75 * car.wet);
       this.gravelDue[i] = Math.min(this.gravelDue[i] + rate * dt, 5);
       for (; this.gravelDue[i] >= 1; this.gravelDue[i]--) {
         const slot = this.gravelNext;
@@ -687,13 +688,13 @@ export class Debris {
         this.gravelVel[k + 2] = vel.z;
         this.gravelAge[slot] = 0;
         this.gravelLife[slot] = 0.45 + 0.55 * Math.random();
-        this.gravelSize[slot] = 0.024 + 0.026 * Math.random();
+        this.gravelSize[slot] = (0.024 + 0.026 * Math.random()) * (1 - 0.4 * car.wet);
         this.gravelSpin[slot] = 10 + 22 * Math.random();
         this.gravelFloor[slot] = w.contact.y;
         this.gravelFloorX[slot] = pos.x;
         this.gravelFloorZ[slot] = pos.z;
         const c = GRAVEL_COLORS[Math.floor(Math.random() * GRAVEL_COLORS.length)];
-        const shade = 0.85 + 0.3 * Math.random();
+        const shade = (0.85 + 0.3 * Math.random()) * (1 - 0.62 * car.wet);
         this.gravelColor[k] = c.r * shade;
         this.gravelColor[k + 1] = c.g * shade;
         this.gravelColor[k + 2] = c.b * shade;

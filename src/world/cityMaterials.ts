@@ -861,7 +861,7 @@ export function cityMaterials() {
   };
   const made: Record<string, THREE.MeshStandardMaterial> = {};
   /** Drawn when first asked for: no map needs them all */
-  const get = ((name: string) => (made[name] ??= name.includes(':') ? dressed(name) : make[name as keyof typeof make]())) as ((name: keyof typeof make | `${keyof typeof make}:${Finish}`) => THREE.MeshStandardMaterial) & { dispose(): void };
+  const get = ((name: string) => (made[name] ??= yielding(name, name.includes(':') ? dressed(name) : make[name as keyof typeof make]()))) as ((name: keyof typeof make | `${keyof typeof make}:${Finish}`) => THREE.MeshStandardMaterial) & { dispose(): void };
   get.dispose = () => {
     const textures = new Set<THREE.Texture>();
     for (const mat of Object.values(made)) {
@@ -875,6 +875,15 @@ export function cityMaterials() {
     for (const t of textures) t.dispose();
   };
   return get;
+}
+/** Ground that tyres leave ruts in: bare, or with something growing on it */
+const SOFT: Record<string, 'bare' | 'grown'> = {
+  dirt: 'bare', earth: 'bare', gravel: 'bare', park: 'bare',
+  grass: 'grown', field: 'grown', verge: 'grown', dirtVerge: 'grown', mountainMeadow: 'grown', pineFloor: 'grown',
+};
+function yielding(name: string, mat: THREE.MeshStandardMaterial) {
+  if (SOFT[name]) mat.userData.soft = SOFT[name];
+  return mat;
 }
 export type Materials = ReturnType<typeof cityMaterials>;
 export type CityMaterial = Parameters<Materials>[0];

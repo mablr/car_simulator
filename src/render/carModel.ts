@@ -141,6 +141,8 @@ export class CarModel {
   /** Moves with the sprung body */
   readonly body = new THREE.Group();
   readonly root = new THREE.Group();
+  /** How far it stands in soft ground, m: only seen, not felt */
+  sink = 0;
   /** Parts torn off, in world axes */
   readonly loose = new THREE.Group();
   private readonly shown = new Map<LoosePart, THREE.Object3D>();
@@ -614,6 +616,7 @@ export class CarModel {
   update(brake: number) {
     const { car, wheels } = this;
     this.root.position.copy(car.position);
+    this.root.position.y -= this.sink;
     this.root.quaternion.copy(car.orientation);
     const carWheels = car.wheels;
     const dmgWheels = car.damage.wheels;

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { Vehicle } from '../physics/vehicle';
 import { clamp } from '../physics/util';
+import { MUD, MUD_CELLS } from './mud';
 import { chainOnBeforeCompile } from './shaders';
 
 /** What a wheel leaves behind. A blot is a tyre spinning on the spot. */
@@ -115,8 +116,8 @@ export class SkidMarks {
       polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -12,
     });
     chainOnBeforeCompile(material, 'skidMarks', (shader) => {
-      shader.uniforms.ring = this.ring;
-      shader.vertexShader = `attribute vec4 mark;\nuniform vec2 ring;\nvarying vec4 vMark;\nvarying float vFresh;\n${shader.vertexShader}`.replace('#include <begin_vertex>', '#include <begin_vertex>\n	vMark = mark;\n	float age = mod( ring.x - 1.0 - float( gl_VertexID / 4 ) + ring.y, ring.y ) / ring.y;\n	vFresh = 1.0 - smoothstep( 0.8, 1.0, age );');
+      Object.assign(shader.uniforms, { ring: this.ring, uMudCells: MUD.uMudCells, uMudAt: MUD.uMudAt });
+      shader.vertexShader = `attribute vec4 mark;\nuniform vec2 ring;\nvarying vec4 vMark;\nvarying float vFresh;\n${MUD_CELLS}\n${shader.vertexShader}`.replace('#include <begin_vertex>', '#include <begin_vertex>\n	vMark = mark;\n	float age = mod( ring.x - 1.0 - float( gl_VertexID / 4 ) + ring.y, ring.y ) / ring.y;\n	vFresh = 1.0 - smoothstep( 0.8, 1.0, age );\n	// Where the ruts themselves are seen, nothing needs to be drawn over them\n	if ( uMudAt.z > 0.0 && ( mark.w == ' + EARTH.toFixed(1) + ' || mark.w == ' + GRAVEL.toFixed(1) + ' ) ) vFresh *= 1.0 - mudShown( position.xz );');
       shader.fragmentShader = /* glsl */ `varying vec4 vMark;
 varying float vFresh;
 float markHash( vec2 p ) { p = fract( p * vec2( 0.1031, 0.103 ) ); p += dot( p, p.yx + 33.33 ); return fract( ( p.x + p.y ) * p.x ); }

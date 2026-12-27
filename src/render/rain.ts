@@ -125,30 +125,40 @@ export class Spray {
     const u = CLIMATE;
     this.points = new THREE.Points(geometry, new THREE.ShaderMaterial({
       name: 'Spray', transparent: true, depthWrite: false,
-      uniforms: { uNow: { value: 0 }, uTall: { value: 500 }, uMud: { value: 0 }, uDips: PUDDLES.uDips, uSkyHorizon: u.uSkyHorizon, uSunLight: u.uSunLight, uFlash: u.uFlash, uNight: u.uNight },
+      uniforms: { uNow: { value: 0 }, uTall: { value: 500 }, uMud: { value: 0 }, uDips: PUDDLES.uDips, uSkySun: u.uSkySun, uSkyHorizon: u.uSkyHorizon, uSunLight: u.uSunLight, uFlash: u.uFlash, uNight: u.uNight },
       vertexShader: /* glsl */ `
 attribute vec4 aFrom, aGo;
 uniform float uNow, uTall;
-varying float vShare, vVeil;
+uniform vec3 uSkySun;
+varying float vShare, vVeil, vClod, vGlint;
 varying vec3 vWay;
 void main() {
 	// Fourth numbers: when it was thrown, and how large it is (whole mm) and for how long it flies
-	float age = uNow - aFrom.w, life = fract( aGo.w ) * 4.0, size = floor( aGo.w ) * 0.001;
+	float about = abs( aGo.w ), age = uNow - aFrom.w, life = fract( about ) * 4.0, size = floor( about ) * 0.001;
 	if ( age < 0.0 || age > life ) { gl_Position = vec4( 2.0, 2.0, 2.0, 1.0 ); gl_PointSize = 0.0; return; }
-	float slowed = ( 1.0 - exp( - 1.1 * age ) ) / 1.1;
-	vec3 p = aFrom.xyz + aGo.xyz * slowed - vec3( 0.0, 4.4 * age * age, 0.0 );
+	// The largest are no drops but torn sheets of water; below zero they are lumps of mud
+	vVeil = step( 0.1, size );
+	vClod = step( aGo.w, 0.0 );
+	// Air stops small drops within a metre, while large ones and mud fly on
+	float held = mix( 0.3 + 0.009 / max( size, 0.004 ), 1.9, vVeil );
+	held = mix( held, 0.3, vClod );
+	float left = exp( - held * age );
+	vec3 sinks = vec3( 0.0, - 9.8 / held, 0.0 );
+	vec3 p = aFrom.xyz + sinks * age + ( aGo.xyz - sinks ) * ( 1.0 - left ) / held;
 	vec4 mv = viewMatrix * vec4( p, 1.0 );
 	gl_Position = projectionMatrix * mv;
 	// Round things drawn flat would be cut off along a line where they touch the road
-	vec4 nearer = projectionMatrix * vec4( mv.xy, min( mv.z + size * ( 1.0 + age * 1.6 ) + 0.05, - 0.15 ), 1.0 );
+	float grown = size * ( 1.0 + age * mix( 0.0, 2.4, vVeil ) );
+	vec4 nearer = projectionMatrix * vec4( mv.xy, min( mv.z + grown + 0.05, - 0.15 ), 1.0 );
 	gl_Position.z = nearer.z / nearer.w * gl_Position.w;
-	gl_PointSize = clamp( size * ( 1.0 + age * 1.6 ) * uTall / max( - mv.z, 0.1 ), 1.0, size > 0.1 ? 110.0 : 42.0 );
-	// The largest are no drops but torn sheets of water
-	vVeil = step( 0.1, size );
+	gl_PointSize = clamp( grown * uTall / max( - mv.z, 0.1 ), 1.4, vVeil > 0.5 ? 130.0 : 42.0 );
 	vShare = smoothstep( 1.0, 0.55, age / life ) * smoothstep( 0.3, 1.4, - mv.z );
-	vShare *= mix( 1.0, exp( - 2.4 * age ), vVeil );
+	vShare *= mix( 1.0, exp( - 2.6 * age ), vVeil );
+	// Water lights up between the eye and the sun
+	float facing = max( dot( normalize( p - cameraPosition ), uSkySun ), 0.0 );
+	vGlint = facing * facing * facing * facing * step( 0.0, uSkySun.y );
 	// Which way it flies across the picture, and how much that draws it out
-	vec3 go = mat3( viewMatrix ) * ( aGo.xyz * exp( - 1.1 * age ) - vec3( 0.0, 8.8 * age, 0.0 ) );
+	vec3 go = mat3( viewMatrix ) * ( sinks + ( aGo.xyz - sinks ) * left );
 	vec2 over = go.xy - mv.xy / mv.z * go.z;
 	float fast = length( over );
 	vWay = vec3( fast > 0.01 ? over / fast : vec2( 0.0, 1.0 ), 1.0 + min( fast * 0.42, 3.0 ) );
@@ -156,20 +166,35 @@ void main() {
       fragmentShader: /* glsl */ `
 uniform vec3 uSkyHorizon, uSunLight;
 uniform float uFlash, uMud, uNight;
-varying float vShare, vVeil;
+varying float vShare, vVeil, vClod, vGlint;
 varying vec3 vWay;
 uniform sampler2D uDips;
 void main() {
 	vec2 q = gl_PointCoord * 2.0 - 1.0;
 	q.y = - q.y;
-	q = vec2( dot( q, vWay.xy ), dot( q, vec2( - vWay.y, vWay.x ) ) * mix( vWay.z, 1.0 + ( vWay.z - 1.0 ) * 0.62, vVeil ) );
+	float up = q.y;
+	q = vec2( dot( q, vWay.xy ), dot( q, vec2( - vWay.y, vWay.x ) ) * mix( mix( vWay.z, 1.0 + ( vWay.z - 1.0 ) * 0.62, vVeil ), 1.0 + ( vWay.z - 1.0 ) * 0.25, vClod ) );
 	float r = dot( q, q );
 	if ( r > 1.0 ) discard;
 	vec3 light = uSkyHorizon * 0.62 + uSunLight * 0.55 + uFlash + uNight * vec3( 0.2, 0.15, 0.1 );
 	light = mix( light, vec3( dot( light, vec3( 0.3, 0.5, 0.2 ) ) ), 0.6 );
-	float body = 1.0 - r;
-	if ( vVeil > 0.5 ) body *= 1.15 * smoothstep( 0.28, 0.98, texture2D( uDips, q * vec2( 0.035, 0.075 ) + vShare * 0.13 + vWay.xy * 0.37 ).r );
-	gl_FragColor = vec4( light * mix( vec3( 1.0 ), vec3( 1.0, 0.84, 0.66 ), uMud ), vShare * body * mix( 0.68, 0.9, uMud ) );
+	vec3 colour = mix( vec3( 1.0 ), vec3( 1.0, 0.84, 0.66 ), uMud );
+	float body;
+	if ( vClod > 0.5 ) {
+		// Ragged, thick and dark, with a wet edge towards the sky
+		body = smoothstep( 1.0, 0.75, r + 0.7 * texture2D( uDips, q * 0.05 + vWay.xy * 0.37 ).r );
+		colour = vec3( 0.23, 0.15, 0.085 ) * ( 0.75 + 0.55 * up ) + 0.12 * smoothstep( 0.35, 0.8, up );
+	} else if ( vVeil > 0.5 ) {
+		// A sheet tears into strings and holes as it flies
+		float torn = texture2D( uDips, q * vec2( 0.035, 0.075 ) + vWay.xy * 0.37 ).r * 0.65 + texture2D( uDips, q * vec2( 0.09, 0.26 ) + vWay.yx * 0.71 ).r * 0.35;
+		body = ( 1.0 - r ) * smoothstep( 0.66 - 0.5 * vShare, 1.0 - 0.35 * vShare, torn );
+		colour *= 0.92 + 0.3 * torn + vGlint * 1.6;
+	} else {
+		// A drop shows the world upside down: bright below, dark above, and a rim that mirrors the sky
+		body = ( 1.0 - smoothstep( 0.8, 1.0, r ) ) * ( 0.55 + 0.45 * r );
+		colour *= mix( 1.25, 0.62, smoothstep( - 0.6, 0.5, up ) ) + 0.7 * smoothstep( 0.45, 0.9, r ) * step( 0.0, up ) + vGlint * 2.6;
+	}
+	gl_FragColor = vec4( light * colour, vShare * body * mix( mix( 0.8, 0.95, uMud ), 1.0, vClod ) );
 	#include <tonemapping_fragment>
 	#include <colorspace_fragment>
 }`,
@@ -183,12 +208,12 @@ void main() {
   /** How brown the water is, 0..1 */
   set mud(share: number) { this.points.material.uniforms.uMud.value = share; }
 
-  /** @param size mm; from 100 on a torn sheet of water @param life s, under 4 */
+  /** @param size mm; from 100 on a torn sheet of water; below zero a lump of mud @param life s, under 4 */
   throw(x: number, y: number, z: number, vx: number, vy: number, vz: number, size: number, life: number) {
     const k = this.next * 4;
     const [a, b] = [this.from.array as Float32Array, this.go.array as Float32Array];
     a[k] = x; a[k + 1] = y; a[k + 2] = z; a[k + 3] = this.clock;
-    b[k] = vx; b[k + 1] = vy; b[k + 2] = vz; b[k + 3] = Math.round(size) + Math.min(life / 4, 0.99);
+    b[k] = vx; b[k + 1] = vy; b[k + 2] = vz; b[k + 3] = (size < 0 ? -1 : 1) * (Math.round(Math.abs(size)) + Math.min(life / 4, 0.99));
     this.next = (this.next + 1) % this.max;
     this.fresh++;
     this.until = Math.max(this.until, this.clock + life);

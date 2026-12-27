@@ -1,0 +1,68 @@
+import * as THREE from 'three';
+import { beforeEach, describe, expect, it } from 'vitest';
+import type { Vehicle } from '../src/physics/vehicle';
+import { Mud, MUD } from '../src/render/mud';
+
+const SIZE = 1024, CELLS = SIZE / 32, SIDE = 32 * 0.025;
+
+/** Counts what is drawn */
+const drawn = { times: 0 };
+const renderer = {
+  getRenderTarget: () => null, setRenderTarget() {}, getClearAlpha: () => 1, getClearColor: (c: THREE.Color) => c, setClearColor() {}, clear() {},
+  render() { drawn.times++; }, autoClear: true, shadowMap: { autoUpdate: false, needsUpdate: false },
+} as unknown as THREE.WebGLRenderer;
+
+function car(groundKind: string, surface = groundKind, slideSpeed = 0) {
+  const wheel = (x: number, z: number) => ({ onGround: true, groundKind, surface, load: 3000, steerAngle: 0, contact: new THREE.Vector3(x, 0, z), tire: { slideSpeed }, axle: { tire: { width: 0.22 } } });
+  const wheels = [wheel(-0.7, 1.2), wheel(0.7, 1.2), wheel(-0.7, -1.2), wheel(0.7, -1.2)];
+  const body = { position: new THREE.Vector3(), orientation: new THREE.Quaternion(), wheels };
+  return { body: body as unknown as Vehicle, to(z: number) { const by = z - body.position.z; body.position.z = z; for (const w of wheels) w.contact.z += by; } };
+}
+const cells = () => (MUD.uMudCells.value as THREE.DataTexture).image.data as Uint8Array;
+const marked = () => cells().reduce((n, v) => n + Number(v > 0), 0);
+
+describe('ruts', () => {
+  let mud: Mud;
+  beforeEach(() => { mud = new Mud(renderer, SIZE); drawn.times = 0; });
+  const drive = (c: ReturnType<typeof car>, from: number, to: number) => { for (let z = from; z <= to; z += 0.25) { c.to(z); mud.update(1 / 60, c.body); } };
+
+  it('are left in earth and grass, not on a road, and cost nothing there', () => {
+    drive(car('asphalt'), 0, 5);
+    expect([marked(), drawn.times, mud.sink]).toEqual([0, 0, 0]);
+    drive(car('dirt'), 0, 5);
+    expect(marked()).toBeGreaterThan(10);
+    expect(drawn.times).toBeGreaterThan(10);
+  });
+
+  it('are nothing new while the car stands still', () => {
+    const c = car('dirt');
+    drive(c, 0, 2);
+    drawn.times = 0;
+    for (let i = 0; i < 30; i++) mud.update(1 / 60, c.body);
+    expect(drawn.times).toBe(0);
+  });
+
+  it('are deeper where the tyres slide, but never swallow the car', () => {
+    drive(car('dirt'), 0, 12);
+    const rolling = mud.sink;
+    mud.clear();
+    drive(car('dirt', 'dirt', 9), 0, 12);
+    expect(mud.sink).toBeGreaterThan(rolling * 1.5);
+    expect(mud.sink).toBeLessThanOrEqual(0.06);
+  });
+
+  it('are forgotten once far away, so that the texture can be used again', () => {
+    const c = car('dirt');
+    drive(c, 0, 200);
+    // Two tracks of two or three cells each, as far as the square reaches
+    expect(marked()).toBeLessThanOrEqual(CELLS * 6);
+    expect(marked()).toBeGreaterThan(CELLS);
+    const at = MUD.uMudAt.value;
+    expect(Math.abs(at.y - 200)).toBeLessThanOrEqual(SIDE);
+    // Off to somewhere else on a road: not a trace
+    const road = car('asphalt');
+    road.to(1000);
+    mud.update(1 / 60, road.body);
+    expect(marked()).toBe(0);
+  });
+});
