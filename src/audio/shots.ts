@@ -289,3 +289,49 @@ export function wireSnap(rate: number) {
   snap(out, rate, 0, 1, 1100, 0.004);
   return loudest(out);
 }
+
+/** An electric arc: the bang as it strikes, then a buzz at twice the pace of the mains, in fits and starts */
+export function arc(rate: number) {
+  const out = new Float32Array(Math.round(rate * 0.75));
+  const [bright, body] = [new Filter(rate, 3800, 0.6), new Filter(rate, 900, 0.8)];
+  let [on, until] = [1, 0.09];
+  for (let i = 0; i < out.length; i++) {
+    const t = i / rate;
+    if (t > until) {
+      on = on ? 0.04 : 0.4 + 0.6 * Math.random();
+      until = t + (on > 0.1 ? 0.02 + 0.07 * Math.random() : 0.008 + 0.03 * Math.random());
+    }
+    const pulse = Math.max(0, Math.sin(TWO_PI * 100 * t)) ** 4;
+    const n = noise();
+    out[i] = Math.min(1, t * 6000) * on * Math.exp(-t / 0.3) * (bright.run(n) * (0.25 + pulse) + body.run(n) * pulse * 1.2);
+  }
+  snap(out, rate, 0, 1.6, 1500, 0.003);
+  return loudest(out);
+}
+
+/** A bale of straw bursting: a dull, heavy thud, and a long dry rustle as it all comes down */
+export function straw(rate: number) {
+  const out = new Float32Array(Math.round(rate * 1.5));
+  ring(out, rate, 0, [[58, 1, 0.07], [96, 0.7, 0.05], [171, 0.3, 0.03]], 0.9);
+  for (let n = 0; n < 520; n++) {
+    const start = Math.random() ** 2.2 * 1.3;
+    const from = Math.floor(start * rate);
+    const len = Math.min(Math.floor((0.006 + 0.03 * Math.random()) * rate), out.length - from);
+    const band = new Filter(rate, 2200 + 3600 * Math.random(), 0.8);
+    const loud = (0.22 + 0.5 * Math.random() ** 2) * Math.exp(-start / 0.5);
+    for (let i = 0; i < len; i++) out[from + i] += loud * Math.sin((Math.PI * i) / len) ** 2 * band.run(noise());
+  }
+  return loudest(out);
+}
+
+/** Plastic tape or canvas tearing: a thousand threads one after the other, faster and higher towards the end */
+export function rip(rate: number) {
+  const out = new Float32Array(Math.round(rate * 0.32));
+  const long = 0.24;
+  for (let t = 0, n = 0; t < long; n++) {
+    const far = t / long;
+    snap(out, rate, t, (0.35 + 0.65 * Math.random()) * Math.sin(Math.PI * Math.min(1, far + 0.12)) ** 0.7, 1500 + 2600 * far, 0.0009);
+    t += 0.0009 + 0.0026 * Math.random() * (1.2 - far);
+  }
+  return loudest(out);
+}

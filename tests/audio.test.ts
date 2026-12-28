@@ -1,7 +1,7 @@
 import { Vector3 } from 'three';
 import { describe, expect, it, vi } from 'vitest';
 import { CarAudio } from '../src/audio/carAudio';
-import { crash, dicePour, laminatedCrack, leaves, metalClang, rubble, shatter, temperedBurst, treeFall, wireSnap, woodCrack, woodKnock } from '../src/audio/shots';
+import { arc, crash, dicePour, laminatedCrack, leaves, metalClang, rip, rubble, shatter, straw, temperedBurst, treeFall, wireSnap, woodCrack, woodKnock } from '../src/audio/shots';
 import { CarVoice, SILENT, type SoundState } from '../src/audio/voice';
 import { ALPINE_A110, AUDI_QUATTRO } from '../src/physics/carSpec';
 import { FLAT, type Ground, type GroundSample } from '../src/physics/ground';
@@ -86,6 +86,22 @@ describe('sound', () => {
     const [low, high] = [[80, 150, 260, 420], [1500, 2200, 3200, 4500]];
     expect(bandEnergy(takes.knock, low)).toBeGreaterThan(3 * bandEnergy(takes.knock, high));
     expect(bandEnergy(takes.leaves, high)).toBeGreaterThan(3 * bandEnergy(takes.leaves, low));
+  });
+
+  it('an arc spits, tape rips, and a bale lands with a thud before it rustles', () => {
+    seededRandom(5);
+    const takes = { arc: arc(RATE), straw: straw(RATE), rip: rip(RATE) };
+    vi.restoreAllMocks();
+    for (const [name, x] of Object.entries(takes)) {
+      expect(x.every((v) => Math.abs(v) <= 1), name).toBe(true);
+      expect(Math.max(...x.map(Math.abs)), name).toBeCloseTo(1, 3);
+      expect(loudness(x.subarray(x.length - 200)), name).toBeLessThan(0.1);
+      expect(loudness(x), name).toBeGreaterThan(0.01);
+    }
+    const [low, high] = [[60, 90, 120, 170], [2200, 3000, 3800, 4800]];
+    const [thud, rustle] = [takes.straw.subarray(0, RATE * 0.12), takes.straw.subarray(RATE * 0.35)];
+    expect(bandEnergy(thud, low)).toBeGreaterThan(3 * bandEnergy(thud, high));
+    expect(bandEnergy(rustle, high)).toBeGreaterThan(3 * bandEnergy(rustle, low));
   });
 
   it('sounds like an inline four: two firings per crank turn, uneven ones quieter', () => {

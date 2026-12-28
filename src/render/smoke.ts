@@ -86,6 +86,8 @@ const RUBBER_SMOKE: Tint = [0.62, 0.63, 0.65];
 const STEAM: Tint = [0.95, 0.95, 0.95];
 const BURNT: Tint = [0.13, 0.13, 0.14];
 export const DUST: Tint = [0.52, 0.47, 0.4];
+/** Fine bits of straw */
+export const CHAFF: Tint = [0.72, 0.6, 0.36];
 /** Warm sunlit Portuguese golden-ochre gravel dust (#c9a675 / #b48d59 sunlit linear range) */
 export const GRAVEL_DUST: Tint = [0.66, 0.49, 0.28];
 const GRAVEL_DUST_DEEP: Tint = [0.50, 0.34, 0.17];

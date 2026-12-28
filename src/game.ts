@@ -6,6 +6,7 @@ import { createGroundSample, type Ground } from './physics/ground';
 import type { Obstacle } from './physics/obstacles';
 import { Timber } from './physics/timber';
 import { Vehicle } from './physics/vehicle';
+import { Arcs } from './render/arcs';
 import { CameraRig } from './render/cameras';
 import { CarModel } from './render/carModel';
 import { Debris, Sparks } from './render/debris';
@@ -18,7 +19,8 @@ import { CAR_SHADE, loadPhotos, reglaze, shatter } from './render/photo';
 import { chosenQuality, COST, type Quality, saveQuality, Sharpness, Thrift } from './render/quality';
 import { StreetMirror } from './render/reflections';
 import { SkidMarks } from './render/skidMarks';
-import { DUST, Smoke } from './render/smoke';
+import { CHAFF, DUST, Smoke } from './render/smoke';
+import { Straw } from './render/straw';
 import { Hud, NAMES, type Option } from './ui/hud';
 import { Touch } from './ui/touch';
 import type { WheelHost } from './wheel/link';
@@ -117,8 +119,11 @@ export async function startGame(): Promise<void> {
     : (x: number, z: number) => world.ground.sample(x, z, groundScratch).height;
   const debris = new Debris(world.ground, world.obstacles, cost.debris, cost.fineSurroundings, cost.dice);
   const sparks = new Sparks(heightAt, cost.debris * 5);
+  const arcs = new Arcs(cost.arcs, sparks);
+  const straw = world.bales ? new Straw(cost.straw, world.ground, heightAt, world.obstacles, cost.fineSurroundings) : undefined;
   const smoke = new Smoke(heightAt, cost.smoke, cost.fineSurroundings);
-  scene.add(world.group, model.root, model.loose, skids.mesh, arrows.group, debris.group, sparks.mesh, smoke.mesh);
+  scene.add(world.group, model.root, model.loose, skids.mesh, arrows.group, debris.group, sparks.mesh, smoke.mesh, arcs.mesh);
+  if (straw) scene.add(straw.group);
 
   const living = new Living(renderer, scene, world, car, model, lighting.climate, smoke, heightAt, cost);
 
@@ -283,6 +288,8 @@ export async function startGame(): Promise<void> {
     living.dry();
     reglaze();
     debris.clear();
+    straw?.clear();
+    arcs.clear();
     sparks.clear();
     smoke.clear();
     lighting.markShadowDirty();
@@ -327,7 +334,7 @@ export async function startGame(): Promise<void> {
 
   /** Everything on the map that breaks, falls or rustles, and tells of it */
   const breaking = [world.breakage, ...(world.trees ? [world.trees] : []), ...(world.lines ?? [])];
-  function notice({ kind, at, v, size }: Break) {
+  function notice({ kind, at, v, size, to }: Break) {
     const how = { away: at.distanceTo(car.position) };
     switch (kind) {
       case 'metal':
@@ -365,6 +372,19 @@ export async function startGame(): Promise<void> {
         audio.play('wire', size, how);
         for (let i = 0; i < 14; i++) sparks.emit(at, still, 5);
         break;
+      case 'arc':
+        audio.play('arc', size, how);
+        arcs.strike(at, to ?? at, size);
+        for (let i = 0; i < 10 * size; i++) sparks.emit(at, still, 6);
+        break;
+      case 'straw':
+        audio.play('straw', size, { ...how, pitch: size < 0.5 ? 1.35 : 1 });
+        straw?.burst(at, v, size);
+        if (size < 0.5) break;
+        // Fine chaff, some of it left behind and some drawn along
+        smoke.burst(at, v, CHAFF, 0.25 + 0.2 * size);
+        smoke.burst(at, chaff.copy(v).multiplyScalar(2.6), CHAFF, 0.15 + 0.2 * size);
+        break;
       default:
         audio.play(kind, size, how);
     }
@@ -387,6 +407,7 @@ export async function startGame(): Promise<void> {
   let sinceDust = 1;
   let sinceScar = 1;
   const still = new THREE.Vector3();
+  const chaff = new THREE.Vector3();
   function tick(dt: number) {
     driver.update(dt);
     if (!living.afloat?.floating) car.update(driver.controls, dt);
@@ -429,7 +450,9 @@ export async function startGame(): Promise<void> {
     car.crash.frameG = 0;
     sinceDust += dt;
     sparks.scrape(car, dt);
+    arcs.update(dt);
     sparks.update(dt);
+    straw?.update(dt, car);
     const burst = debris.shed(car);
     debris.gravel(car, dt);
     debris.update(car, dt);
@@ -459,7 +482,7 @@ export async function startGame(): Promise<void> {
   }
 
   /** What the car's own reflections leave out */
-  const unseen = [model.root, model.loose, arrows.group, smoke.mesh, sparks.mesh, ...living.unmirrored];
+  const unseen = [model.root, model.loose, arrows.group, smoke.mesh, sparks.mesh, arcs.mesh, ...living.unmirrored];
   const facing = new THREE.Vector3();
   function shade() {
     facing.set(0, 0, 1).applyQuaternion(car.orientation);

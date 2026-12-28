@@ -29,6 +29,7 @@ vec2 rainRings( vec2 p, float clock ) {
 `;
 
 const PARS = /* glsl */ `
+uniform vec4 uArc;
 uniform float uNight, uWet, uRain, uWeatherClock, uShore;
 uniform vec3 uCloudDrift;
 uniform vec3 uCloudSun;
@@ -123,6 +124,15 @@ const LIGHTS = /* glsl */ `
 		reflectedLight.directDiffuse *= mudShade;
 		reflectedLight.directSpecular *= mudShade;
 	#endif
+	if ( uArc.w > 0.0 ) {
+		// An electric arc lights up all around it, by day as well
+		vec3 toArc = uArc.xyz - lampSpot;
+		float near2 = dot( toArc, toArc );
+		if ( near2 < 900.0 ) {
+			vec3 turned = ( vec4( geometryNormal, 0.0 ) * viewMatrix ).xyz;
+			reflectedLight.directDiffuse += vec3( 0.62, 0.78, 1.0 ) * uArc.w * ( 0.15 + 0.85 * max( dot( turned, toArc ) / sqrt( near2 + 0.01 ), 0.0 ) ) / ( 0.6 + near2 ) * ( 1.0 - near2 / 900.0 ) * diffuseColor.rgb;
+		}
+	}
 	if ( uNight > 0.02 ) {
 		vec3 facing = ( vec4( geometryNormal, 0.0 ) * viewMatrix ).xyz;
 		vec2 mapAt = ( lampSpot.xz - uLampBox.xy ) * uLampBox.zw;
@@ -190,7 +200,7 @@ export function expose(mat: THREE.Material, { soaks = false, puddles = false, le
   chainOnBeforeCompile(mat, `weather-${defines.length}-${soft}-${mirrors}`, (shader) => {
     const u = CLIMATE;
     Object.assign(shader.uniforms, {
-      uNight: u.uNight, uWet: u.uWet, uRain: u.uRain, uWeatherClock: u.uClock, uShore: u.uShore, uCloudDrift: u.uCloudAt, uCloudSun: u.uSkySun, uCloudShare: u.uCloudCover, uCloudField: u.uCloudMap,
+      uArc: u.uArc, uNight: u.uNight, uWet: u.uWet, uRain: u.uRain, uWeatherClock: u.uClock, uShore: u.uShore, uCloudDrift: u.uCloudAt, uCloudSun: u.uSkySun, uCloudShare: u.uCloudCover, uCloudField: u.uCloudMap,
       uLampMap: u.uLampMap, uLampBox: u.uLampBox, uBeamAt: u.uBeamAt, uBeam: u.uBeam, uBeamTurn: u.uBeamTurn,
     });
     shader.fragmentShader = defines + shader.fragmentShader
@@ -225,50 +235,100 @@ export function exposeAll(root: THREE.Object3D, how: (mat: THREE.Material, mesh:
   });
 }
 
+/** How far a street lamp reaches, m */
+const REACH = 21;
+
 /**
  * Where the street lamps shine, as a map of the whole place seen from above. However many there are,
- * each pixel looks up one spot of it.
+ * each pixel looks up one spot of it. Each can be put out and lit again.
  */
-export function mapLamps(lamps: readonly (readonly [x: number, z: number])[], heightAt: (x: number, z: number) => number, size: number, tall = 4.2) {
-  CLIMATE.uLampMap.value?.dispose();
-  if (!lamps.length) {
-    CLIMATE.uLampBox.value.set(0, 0, 0, 0);
-    CLIMATE.uLampMap.value = new THREE.DataTexture(new Uint8Array(4), 1, 1);
-    CLIMATE.uLampMap.value.needsUpdate = true;
-    return;
+export class LampMap {
+  private readonly half: Uint16Array;
+  private readonly map?: THREE.DataTexture;
+  private readonly tops: Float32Array;
+  private readonly shine: Float32Array;
+  /** x0, z0, and dots per metre along each */
+  private readonly from: [number, number, number, number] = [0, 0, 1, 1];
+
+  constructor(private readonly lamps: readonly (readonly [x: number, z: number])[], heightAt: (x: number, z: number) => number, private readonly size: number, tall = 4.2) {
+    CLIMATE.uLampMap.value?.dispose();
+    this.tops = Float32Array.from(lamps, ([x, z]) => heightAt(x, z) + tall);
+    this.shine = new Float32Array(lamps.length).fill(1);
+    if (!lamps.length) {
+      this.half = new Uint16Array(0);
+      CLIMATE.uLampBox.value.set(0, 0, 0, 0);
+      CLIMATE.uLampMap.value = new THREE.DataTexture(new Uint8Array(4), 1, 1);
+      CLIMATE.uLampMap.value.needsUpdate = true;
+      return;
+    }
+    let [x0, z0, x1, z1] = [Infinity, Infinity, -Infinity, -Infinity];
+    for (const [x, z] of lamps) { x0 = Math.min(x0, x); z0 = Math.min(z0, z); x1 = Math.max(x1, x); z1 = Math.max(z1, z); }
+    x0 -= REACH + 2; z0 -= REACH + 2; x1 += REACH + 2; z1 += REACH + 2;
+    const [w, d] = [x1 - x0, z1 - z0];
+    this.from = [x0, z0, size / w, size / d];
+    const light = new Float32Array(size * size * 2);
+    lamps.forEach((_, i) => this.add(i, light, 0, 0, size, size));
+    this.half = new Uint16Array(light.length);
+    for (let i = 0; i < light.length; i++) if (light[i]) this.half[i] = THREE.DataUtils.toHalfFloat(light[i]);
+    this.map = new THREE.DataTexture(this.half, size, size, THREE.RGFormat, THREE.HalfFloatType);
+    this.map.magFilter = this.map.minFilter = THREE.LinearFilter;
+    this.map.needsUpdate = true;
+    CLIMATE.uLampMap.value = this.map;
+    CLIMATE.uLampBox.value.set(x0, z0, 1 / w, 1 / d);
   }
-  const reach = 21;
-  let [x0, z0, x1, z1] = [Infinity, Infinity, -Infinity, -Infinity];
-  for (const [x, z] of lamps) { x0 = Math.min(x0, x); z0 = Math.min(z0, z); x1 = Math.max(x1, x); z1 = Math.max(z1, z); }
-  x0 -= reach + 2; z0 -= reach + 2; x1 += reach + 2; z1 += reach + 2;
-  const [w, d] = [x1 - x0, z1 - z0];
-  const light = new Float32Array(size * size * 2);
-  for (const [x, z] of lamps) {
-    const at = heightAt(x, z) + tall;
-    const [i0, i1] = [Math.ceil(((x - reach - x0) / w) * size - 0.5), Math.floor(((x + reach - x0) / w) * size - 0.5)];
-    const [j0, j1] = [Math.ceil(((z - reach - z0) / d) * size - 0.5), Math.floor(((z + reach - z0) / d) * size - 0.5)];
-    for (let j = Math.max(0, j0); j <= Math.min(size - 1, j1); j++) for (let i = Math.max(0, i0); i <= Math.min(size - 1, i1); i++) {
-      const dx = x0 + ((i + 0.5) / size) * w - x, dz = z0 + ((j + 0.5) / size) * d - z;
+
+  /** The dots one lamp lights, both ends included */
+  private span(lamp: number, axis: 0 | 1): [number, number] {
+    const at = (this.lamps[lamp][axis] - this.from[axis]) * this.from[axis + 2], r = REACH * this.from[axis + 2];
+    return [Math.max(0, Math.ceil(at - r - 0.5)), Math.min(this.size - 1, Math.floor(at + r - 0.5))];
+  }
+
+  /** Light of one lamp, into a window of the map */
+  private add(lamp: number, light: Float32Array, i0: number, j0: number, wide: number, deep: number) {
+    const [x0, z0, sx, sz] = this.from;
+    const [x, z] = this.lamps[lamp];
+    const [a, b] = this.span(lamp, 0), [c, d] = this.span(lamp, 1);
+    for (let j = Math.max(c, j0); j <= Math.min(d, j0 + deep - 1); j++) for (let i = Math.max(a, i0); i <= Math.min(b, i0 + wide - 1); i++) {
+      const dx = x0 + (i + 0.5) / sx - x, dz = z0 + (j + 0.5) / sz - z;
       const r2 = dx * dx + dz * dz;
-      if (r2 > reach * reach) continue;
-      const v = (1 / (1 + r2 / 15)) * (1 - r2 / (reach * reach)) ** 2;
-      const k = (j * size + i) * 2;
+      if (r2 > REACH * REACH) continue;
+      const v = this.shine[lamp] * (1 / (1 + r2 / 15)) * (1 - r2 / (REACH * REACH)) ** 2;
+      const k = ((j - j0) * wide + i - i0) * 2;
       light[k] += v;
-      light[k + 1] += v * at;
+      light[k + 1] += v * this.tops[lamp];
     }
   }
-  const half = new Uint16Array(light.length);
-  for (let i = 0; i < light.length; i++) if (light[i]) half[i] = THREE.DataUtils.toHalfFloat(light[i]);
-  const map = new THREE.DataTexture(half, size, size, THREE.RGFormat, THREE.HalfFloatType);
-  map.magFilter = map.minFilter = THREE.LinearFilter;
-  map.needsUpdate = true;
-  CLIMATE.uLampMap.value = map;
-  CLIMATE.uLampBox.value.set(x0, z0, 1 / w, 1 / d);
+
+  /** @param shine 0 to 1. Only the few dots around it are worked out and sent again. */
+  dim(lamp: number, shine: number) {
+    if (!this.map || this.shine[lamp] === shine) return;
+    this.shine[lamp] = shine;
+    const [i0, i1] = this.span(lamp, 0), [j0, j1] = this.span(lamp, 1);
+    const [wide, deep] = [i1 - i0 + 1, j1 - j0 + 1];
+    if (wide <= 0 || deep <= 0) return;
+    const light = new Float32Array(wide * deep * 2);
+    const [x, z] = this.lamps[lamp];
+    for (let k = 0; k < this.lamps.length; k++) {
+      const [ox, oz] = this.lamps[k];
+      if (this.shine[k] > 0 && Math.abs(ox - x) < REACH * 2 && Math.abs(oz - z) < REACH * 2) this.add(k, light, i0, j0, wide, deep);
+    }
+    for (let j = 0; j < deep; j++) {
+      const row = (j0 + j) * this.size + i0;
+      for (let i = 0; i < wide * 2; i++) this.half[row * 2 + i] = THREE.DataUtils.toHalfFloat(light[j * wide * 2 + i]);
+      // three.js counts four numbers to a dot here, whatever the format
+      this.map.addUpdateRange(row * 4, wide * 4);
+    }
+    this.map.needsUpdate = true;
+  }
 }
 
 /** A soft light around every street lamp, each drawn as a small disc that always faces the camera */
 export class LampGlow {
   readonly mesh: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.ShaderMaterial>;
+
+  private readonly shine: THREE.InstancedBufferAttribute;
+  private readonly at: THREE.InstancedBufferAttribute;
+  private readonly home: Float32Array;
 
   constructor(lamps: readonly (readonly [x: number, z: number])[], heightAt: (x: number, z: number) => number, tall: number) {
     const geometry = new THREE.InstancedBufferGeometry();
@@ -277,7 +337,11 @@ export class LampGlow {
     geometry.setAttribute('position', quad.attributes.position);
     const at = new Float32Array(lamps.length * 3);
     lamps.forEach(([x, z], i) => at.set([x, heightAt(x, z) + tall, z], i * 3));
-    geometry.setAttribute('aLamp', new THREE.InstancedBufferAttribute(at, 3));
+    this.home = at.slice();
+    this.at = new THREE.InstancedBufferAttribute(at, 3);
+    geometry.setAttribute('aLamp', this.at);
+    this.shine = new THREE.InstancedBufferAttribute(new Float32Array(lamps.length).fill(1), 1);
+    geometry.setAttribute('aShine', this.shine);
     geometry.instanceCount = lamps.length;
     const u = CLIMATE;
     this.mesh = new THREE.Mesh(geometry, new THREE.ShaderMaterial({
@@ -285,6 +349,7 @@ export class LampGlow {
       uniforms: { uNight: u.uNight, uWet: u.uWet, uFar: { value: 1 } },
       vertexShader: /* glsl */ `
 attribute vec3 aLamp;
+attribute float aShine;
 varying vec2 vSpot;
 varying float vShare;
 uniform float uWet;
@@ -294,7 +359,7 @@ void main() {
 	// A little towards the eye, or the lantern hides its own light
 	mv.xyz *= 1.0 - min( 0.35 / max( away, 1.0 ), 0.3 );
 	float size = ( 0.95 + 0.75 * uWet ) * ( 1.0 + away * 0.011 );
-	vShare = smoothstep( 620.0, 260.0, away ) * smoothstep( 0.5, 3.0, away );
+	vShare = aShine * smoothstep( 620.0, 260.0, away ) * smoothstep( 0.5, 3.0, away );
 	mv.xy += position.xy * size * step( 0.001, vShare );
 	vSpot = position.xy;
 	gl_Position = projectionMatrix * mv;
@@ -316,6 +381,15 @@ void main() {
     this.mesh.frustumCulled = false;
     this.mesh.matrixAutoUpdate = false;
     this.mesh.renderOrder = 6;
+  }
+
+  /** @param at where its lantern has got to, if it is no longer where it was */
+  dim(lamp: number, shine: number, at?: THREE.Vector3) {
+    this.shine.setX(lamp, shine);
+    this.shine.needsUpdate = true;
+    if (at) this.at.setXYZ(lamp, at.x, at.y, at.z);
+    else this.at.setXYZ(lamp, this.home[lamp * 3], this.home[lamp * 3 + 1], this.home[lamp * 3 + 2]);
+    this.at.needsUpdate = true;
   }
 
   update() {

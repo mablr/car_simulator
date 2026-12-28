@@ -73,6 +73,8 @@ export interface World {
   covered?(x: number, z: number): boolean;
   /** Street lamps, x and z, and how high their light hangs, m */
   readonly lamps?: { at: readonly [number, number][]; tall: number };
+  /** Whether there are bales of straw that may burst */
+  readonly bales?: boolean;
   /** The first picture is on the screen: work that nobody has to wait for can begin */
   opened?(): void;
   /** Release GPU geometries, materials and textures when leaving a map */

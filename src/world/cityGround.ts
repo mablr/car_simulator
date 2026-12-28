@@ -6,7 +6,7 @@ import { clamp, lerp } from '../physics/util';
 import { wallThickness } from './cityFile';
 import { type Deck, Decks, outline } from './decks';
 import { type Relief, Terrain } from './relief';
-import { treeStrength, trunkRadius } from './treeShapes';
+import { SLENDER, treeStrength, trunkRadius } from './treeShapes';
 
 /** Rings of flat [x, z, x, z...] coordinates; the first is the outside, the rest are holes. */
 export type Rings = number[][];
@@ -801,7 +801,7 @@ export function pairs(ring: number[]) {
 /** What of a tree stops a car; nothing for shrubs and those out of reach */
 export function treeTrunk([x, y, z, h]: CityMap['trees'][number], ground: CityGround, palm = false) {
   if (y || (!palm && isShrub(h))) return undefined;
-  return new Obstacle({ kind: 'cylinder', radius: trunkRadius(h, palm), half: 2 }, new Vector3(x, ground.hump(x, z) + 2, z), { breakForce: treeStrength(h, palm), matter: 'wood' });
+  return new Obstacle({ kind: 'cylinder', radius: Math.max(SLENDER, trunkRadius(h, palm)), half: 2 }, new Vector3(x, ground.hump(x, z) + 2, z), { breakForce: treeStrength(h, palm), matter: 'wood' });
 }
 
 /** A free-standing wall gives way to a hard enough hit; a longer or thicker one than usual counts as a house */

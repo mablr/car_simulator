@@ -102,7 +102,7 @@ interface Bit {
 const STEP = 1 / 240;
 
 /** Copies of one shape, each a small rigid body like the panels that come off: it falls flat and lies still. One draw call. */
-class Pieces {
+export class Pieces {
   readonly mesh: THREE.InstancedMesh;
   readonly bits: (Bit | undefined)[];
   private readonly size = new THREE.Vector3();

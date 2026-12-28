@@ -14,12 +14,14 @@ import { Masonry } from './masonry';
 /**
  * Something for the eyes and ears: `size` 0 to 1. `window` is that of a car, `glass` any other. `wood` is chips and splinters,
  * `timber` a limb or a whole trunk snapping, `fall` a crown and `thump` a bare log hitting the ground. A `wire` parts with a spark.
+ * An `arc` jumps from `at` to `to`; whoever sends it may go on moving both. `straw` flies out of a bale, all of it from 0.5 up. `rip` is tape or cloth.
  */
 export interface Break {
-  kind: 'glass' | 'window' | 'concrete' | 'metal' | 'wood' | 'timber' | 'fall' | 'thump' | 'leaves' | 'wire';
+  kind: 'glass' | 'window' | 'concrete' | 'metal' | 'wood' | 'timber' | 'fall' | 'thump' | 'leaves' | 'wire' | 'arc' | 'straw' | 'rip';
   at: THREE.Vector3;
   v: THREE.Vector3;
   size: number;
+  to?: THREE.Vector3;
 }
 
 /** One part of a post, modelled standing on y = 0. Glass goes at the first real shock, and a hat that rests on it comes off. */
@@ -34,7 +36,7 @@ export interface WallLook {
   fit?: boolean;
 }
 
-interface Bent { post: Post; parts: PostPart[]; home: THREE.Matrix4; show: (on: boolean) => void; group?: THREE.Group; shape: number; wobble: number; age: number; glassGone: boolean; bare?: boolean; body?: Timber; base?: THREE.Matrix4; active: boolean }
+interface Bent { post: Post; parts: PostPart[]; home: THREE.Matrix4; show: (on: boolean) => void; group?: THREE.Group; shape: number; wobble: number; age: number; glassGone: boolean; bare?: boolean; body?: Timber; base?: THREE.Matrix4; active: boolean; lamp: number; /** Where current still jumps, for as long as somebody draws it: across the lamp, and at the foot */ head?: [THREE.Vector3, THREE.Vector3]; foot?: THREE.Vector3 }
 interface Broken { wall: Wall; look: WallLook; show: (on: boolean) => void; seen: number; mesh?: THREE.Mesh; queued: boolean }
 interface Fence { rail: Rail; geometry: THREE.BufferGeometry; material: THREE.Material; home: THREE.Matrix4; show: (on: boolean) => void; seen: number; mesh?: THREE.Mesh; body?: Obstacle; queued: boolean }
 interface Hat { mesh: THREE.Mesh; body: Obstacle; base: THREE.Matrix4; hops: number }
@@ -50,6 +52,8 @@ const INV_FOLD_SPAN = 1 / FOLD_SPAN;
 const WHITE = new THREE.Color(1, 1, 1);
 const LIMESTONE = new THREE.Color(1.12, 1.06, 0.95);
 const DARK = new THREE.Color(0x4a4640);
+/** How a street lamp dies: from each moment on, s, how bright it still is */
+const DYING = [[0, 0.1], [0.06, 0.9], [0.13, 0], [0.24, 0.6], [0.3, 0.05], [0.42, 0.35], [0.47, 0]];
 /** Bends in one crack */
 const STEPS = 6;
 const PIECES_DROP = [0.92];
@@ -139,6 +143,12 @@ export class Breakage {
   private readonly postByObs = new Map<Obstacle, Bent>();
   private readonly fenceByObs = new Map<Obstacle, Fence>();
   private torn: Bent[] = [];
+  /** How bright each street lamp of the map is, 0 to 1, and those that have changed since somebody last emptied the list */
+  readonly shine: number[] = [];
+  readonly relit: number[] = [];
+  /** Where the lantern of a broken one is */
+  readonly lanterns: (THREE.Vector3 | undefined)[] = [];
+  private readonly dying: { lamp: number; age: number; step: number }[] = [];
   private readonly chunks: Chunk[] = [];
   private readonly lumps: THREE.InstancedMesh[];
   private readonly free: number[][];
@@ -177,10 +187,11 @@ export class Breakage {
     this.empty();
   }
 
-  /** @param show puts the sound one on the map, or takes it away */
-  post(post: Post, parts: PostPart[], home: THREE.Matrix4, show: (on: boolean) => void) {
+  /** @param show puts the sound one on the map, or takes it away. @param lamp which of the map's street lamps it carries */
+  post(post: Post, parts: PostPart[], home: THREE.Matrix4, show: (on: boolean) => void, lamp = -1) {
+    if (lamp >= 0) this.shine[lamp] = 1;
     for (const p of parts) late(p.material);
-    const entry: Bent = { post, parts, home, show, shape: 0, wobble: 0, age: 0, glassGone: false, active: false };
+    const entry: Bent = { post, parts, home, show, shape: 0, wobble: 0, age: 0, glassGone: false, active: false, lamp };
     this.posts.push(entry);
     this.postByObs.set(post, entry);
   }
@@ -284,12 +295,14 @@ export class Breakage {
       h.mesh.matrixWorldNeedsUpdate = true;
     }
 
+    this.fade(dt);
     const activePosts = this.activePosts;
     if (activePosts.length > 0) {
       let write = 0;
       for (let i = 0; i < activePosts.length; i++) {
         const b = activePosts[i];
         if (b.post.stirred || b.group) this.sway(b, dt);
+        this.trail(b);
         if (b.group && !b.body) {
           activePosts[write++] = b;
         } else {
@@ -319,6 +332,8 @@ export class Breakage {
       this.moving = true;
       b.group!.matrix.compose(body.position, body.rotation, this.size.set(1, 1, 1)).multiply(b.base!);
       b.group!.matrixWorldNeedsUpdate = true;
+      this.trail(b);
+      b.foot?.set(0, 0.06, 0).applyMatrix4(b.group!.matrix);
     }
 
     const chunks = this.chunks;
@@ -353,7 +368,15 @@ export class Breakage {
       if (!b.glassGone && post.jolt > 7000 && b.parts.some((p) => p.glass)) {
         b.glassGone = true;
         evalCurve(post.height * 0.88, post.angle);
-        this.events.push({ kind: 'glass', at: this.v.setFromMatrixPosition(b.home).clone().setY(b.home.elements[13] + _curveUp), v: new THREE.Vector3(), size: 0.35 });
+        const at = this.v.setFromMatrixPosition(b.home).clone().setY(b.home.elements[13] + _curveUp);
+        if (b.lamp >= 0) {
+          b.head = [new THREE.Vector3(), new THREE.Vector3()];
+          this.lanterns[b.lamp] = b.head[1];
+          this.trail(b);
+          at.copy(b.head[1]);
+        }
+        this.events.push({ kind: 'glass', at, v: new THREE.Vector3(), size: 0.35 });
+        this.douse(b);
       }
       post.jolt = 0;
       if (!b.group) {
@@ -384,6 +407,49 @@ export class Breakage {
     if (shake <= 0.0004) {
       b.wobble = 0;
       if (angle < 0.008 && !b.glassGone) this.straighten(b);
+    }
+  }
+
+  /** Its lamp goes out, not without a fight */
+  private douse(b: Bent) {
+    const { lamp, post } = b;
+    if (lamp < 0 || this.shine[lamp] < 1 || this.dying.some((d) => d.lamp === lamp)) return;
+    this.dying.push({ lamp, age: 0, step: 0 });
+    // Between what is left of its socket and the frame
+    this.trail(b);
+    this.events.push({ kind: 'arc', at: b.head![0], to: b.head![1], v: post.lean, size: 0.8 });
+  }
+
+  /** The broken lamp, wherever its post has got to */
+  private trail(b: Bent) {
+    const g = b.parts.find((p) => p.glass)?.geometry;
+    if (!g || !b.head) return;
+    if (!g.boundingBox) g.computeBoundingBox();
+    const { min, max } = g.boundingBox!;
+    const [x, z] = [(min.x + max.x) / 2, (min.z + max.z) / 2];
+    const way = this.v.copy(b.post.lean).setY(0);
+    if (way.lengthSq() < 1e-8) way.set(1, 0, 0);
+    way.normalize().transformDirection(this.m.copy(b.home).invert());
+    const along = x * way.x + z * way.z, across = x * way.z - z * way.x;
+    b.head.forEach((out, end) => {
+      evalCurve(end ? min.y - 0.12 : max.y + 0.04, b.post.angle);
+      const over = _curveOver + along * Math.cos(_curveA);
+      out.set(way.x * over + way.z * across, _curveUp - along * Math.sin(_curveA), way.z * over - way.x * across).applyMatrix4(b.group?.matrix ?? b.home);
+    });
+  }
+
+  private fade(dt: number) {
+    const { dying, shine } = this;
+    for (let i = dying.length - 1; i >= 0; i--) {
+      const d = dying[i];
+      d.age += dt;
+      let now = -1;
+      while (d.step < DYING.length && DYING[d.step][0] <= d.age) now = DYING[d.step++][1];
+      if (now >= 0) {
+        shine[d.lamp] = now;
+        this.relit.push(d.lamp);
+      }
+      if (d.step === DYING.length) dying.splice(i, 1);
     }
   }
 
@@ -448,6 +514,7 @@ export class Breakage {
       b.glassGone = true;
       this.doff(b);
     }
+    this.douse(b);
     this.form(b, post.angle);
     const way = this.v.copy(post.lean).setY(0).normalize().clone();
     const foot = new THREE.Vector3().setFromMatrixPosition(b.home);
@@ -467,6 +534,11 @@ export class Breakage {
     b.base = new THREE.Matrix4().makeTranslation(-body.origin.x, -body.origin.y, -body.origin.z).multiply(b.home);
     this.obstacles.add(body);
     this.torn.push(b);
+    if (b.lamp >= 0) {
+      // The cable in the ground is torn out of its foot
+      b.foot = foot.clone();
+      this.events.push({ kind: 'arc', at: foot.clone().setY(foot.y + 0.04), to: b.foot, v: post.lean, size: 0.9 });
+    }
     this.events.push({ kind: 'metal', at: foot, v: hit, size: 0.8 });
     if (this.torn.length > this.cost.posts) {
       const old = this.torn.shift()!;
@@ -678,7 +750,7 @@ export class Breakage {
     for (let i = 0; i < this.posts.length; i++) {
       const b = this.posts[i];
       if (b.group || b.body) this.straighten(b);
-      b.body = b.base = undefined;
+      b.body = b.base = b.foot = b.head = undefined;
       b.glassGone = b.bare = false;
       b.wobble = b.age = 0;
       b.active = false;
@@ -703,6 +775,12 @@ export class Breakage {
       f.mesh.geometry.dispose();
       f.mesh = undefined;
       f.show(true);
+    }
+    this.dying.length = this.lanterns.length = 0;
+    for (let i = 0; i < this.shine.length; i++) {
+      if (this.shine[i] === 1) continue;
+      this.shine[i] = 1;
+      this.relit.push(i);
     }
     this.activePosts.length = 0;
     this.dirtyWalls.length = 0;

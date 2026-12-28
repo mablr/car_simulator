@@ -40,6 +40,8 @@ export const CLIMATE = {
   /** Height of the sea, whose edge keeps the sand wet */
   uShore: { value: -1e4 },
   uFlash: { value: 0 },
+  /** The brightest electric arc: where, and how bright; w is 0 without any */
+  uArc: { value: new THREE.Vector4(0, 0, 0, 0) },
   uClock: { value: 0 },
   uLampMap: { value: null as THREE.Texture | null },
   /** x0, z0, and one over width and depth of the map of lamps */

@@ -2,11 +2,15 @@ import * as THREE from 'three';
 import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import { loosened, Obstacle, type ObstacleSet, type Shape } from '../physics/obstacles';
 import { photo } from '../render/photo';
-import { drawn, lettering } from '../render/texture';
+import { chosenQuality, COST } from '../render/quality';
+import { drawn, lettering, paintStraw } from '../render/texture';
+import type { Break } from './breakage';
+import { Cordon, type Ram, type Run } from './cordon';
 import { FAFE_SCENERY_DATA, type FafeSceneryData } from './fafeSceneryData';
 import { noiseTexture } from './kit';
 import { type Pole, PowerLines } from './powerLines';
 import { byDistance, type Place, scatter, squareOf } from './scatter';
+import { Tents } from './tents';
 
 /**
  * Dedicated 3D daylight WRC Rally de Portugal (Fafe) scenery layer.
@@ -21,6 +25,8 @@ export interface RallySceneryHost {
   addObstacle?(obstacle: Obstacle): void;
   /** Where poles and signs go once they have been knocked down */
   obstacles?: ObstacleSet;
+  /** Where to tell of what breaks */
+  events?: Break[];
   /** Optional road clearance guard so no prop can ever spawn inside a road */
   kindAt?(x: number, z: number): number;
 }
@@ -115,6 +121,10 @@ class MeshBuilder {
 
   get empty(): boolean {
     return this.pos.length === 0;
+  }
+
+  get corners(): number {
+    return this.pos.length / 3;
   }
 
   /** Push a single quad (a, b, c, d in CCW order as seen from the front). */
@@ -299,6 +309,11 @@ class Patches {
     let square = this.squares.get(key);
     if (!square) this.squares.set(key, (square = new MeshBuilder(this.colored)));
     return square;
+  }
+
+  /** Which of the built ones comes from this builder */
+  indexOf(square: MeshBuilder): number {
+    return [...this.squares.values()].filter((b) => !b.empty).indexOf(square);
   }
 
   build(): THREE.BufferGeometry[] {
@@ -934,37 +949,8 @@ function makeSafetyTapeTexture(): THREE.Texture {
   return tex;
 }
 
-/** 512×512 fibrous weathered golden straw texture for protective farm hay bales. */
 function makeStrawTexture(): THREE.Texture {
-  const tex = safeDrawn(512, 512, (ctx) => {
-    ctx.fillStyle = '#b99345';
-    ctx.fillRect(0, 0, 512, 512);
-    let s = 0x51a7c3d1;
-    const rand = () => {
-      s ^= s << 13;
-      s ^= s >>> 17;
-      s ^= s << 5;
-      return (s >>> 0) / 4294967296;
-    };
-    const palette = ['#cfb05f', '#dfc477', '#a88138', '#8d6a2b', '#c6a250', '#e6cf88'];
-    ctx.lineCap = 'round';
-    for (let i = 0; i < 4200; i++) {
-      const x = rand() * 512;
-      const y = rand() * 512;
-      const len = 14 + rand() * 34;
-      const ang = (rand() - 0.5) * 0.42; // mostly horizontal compressed straw layers
-      ctx.strokeStyle = palette[Math.floor(rand() * palette.length)];
-      ctx.lineWidth = 1.2 + rand() * 2.2;
-      ctx.beginPath();
-      ctx.moveTo(x, y);
-      ctx.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len);
-      ctx.stroke();
-    }
-    // Two weathered sisal twine bindings across the bale
-    ctx.fillStyle = '#5a4326';
-    ctx.fillRect(128, 0, 12, 512);
-    ctx.fillRect(372, 0, 12, 512);
-  }, 8);
+  const tex = safeDrawn(512, 512, paintStraw, 8);
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
   return tex;
@@ -1085,14 +1071,27 @@ function buildGorseScrubGeometry(): THREE.BufferGeometry {
 // Movable Barrier Tracking (Hay Bales & Stacked Rally Tyres)
 // ---------------------------------------------------------------------------
 
+/** Thin things are wider for the car than they look, so that they cannot slip between the points at which it feels what it touches, m */
+const FELT = 0.12;
+/** How suddenly a bale of straw has to gain or lose speed to burst, and to lose some straw, m/s */
+const BURSTS = 8;
+const SHEDS = 2.5;
+
 interface MovableProp {
   place: Place;
   obstacle: Obstacle;
   halfH: number;
+  /** A bale of straw: it bursts */
+  bale: boolean;
+  /** Its speed a moment ago */
+  pace: THREE.Vector3;
+  gone: boolean;
   /** Where it was last drawn */
   at: THREE.Vector3;
   turn: THREE.Quaternion;
 }
+
+interface Corners { of: MeshBuilder; first: number; count: number }
 
 interface Sign {
   obstacle: Obstacle;
@@ -1112,6 +1111,10 @@ interface Sign {
 export class RallyScenery {
   readonly group = new THREE.Group();
   readonly lines?: PowerLines;
+  /** Whether there are bales of straw that may burst */
+  bales = false;
+  private cordon?: Cordon;
+  private tents?: Tents;
 
   private readonly geometries: THREE.BufferGeometry[] = [];
   private readonly materials: THREE.Material[] = [];
@@ -1132,6 +1135,7 @@ export class RallyScenery {
   private readonly movedMeshes = new Set<THREE.InstancedMesh>();
 
   private readonly signs: Sign[] = [];
+  private readonly ram: Ram = { at: new THREE.Vector3(), turn: new THREE.Quaternion(), v: new THREE.Vector3() };
   private boards?: THREE.BufferGeometry;
   private boardsHome?: { position: Float32Array; normal: Float32Array };
 
@@ -1635,7 +1639,7 @@ export class RallyScenery {
       // Light, and only stuck in the ground: a car snaps it off and it goes flying
       const high = (postH + h * 0.5) / 2;
       const obstacle = new Obstacle(
-        { kind: 'box', half: new THREE.Vector3(isChevron ? w * 0.34 + 0.05 : 0.06, high, 0.06) },
+        { kind: 'box', half: new THREE.Vector3(Math.max(FELT, isChevron ? w * 0.34 + 0.05 : 0), high, FELT) },
         new THREE.Vector3(x, y + high, z),
         { heading: yaw, breakForce: 9000, matter: 'wood' },
       );
@@ -1677,9 +1681,7 @@ export class RallyScenery {
   private buildTapeRuns(host: RallySceneryHost, data: FafeSceneryData): void {
     if (!data.tapeRuns.length) return;
     const stakes: [number, number, number][] = [];
-    const ribbons = new Patches(300, false);
-    const tapeHeight = 0.085;
-    const postTop = 0.88;
+    const tape: Run[] = [];
     const maxSpan = 3.6;
 
     for (let ri = 0; ri < data.tapeRuns.length; ri++) {
@@ -1718,68 +1720,24 @@ export class RallyScenery {
 
       const v0 = run.color === 0 ? 0.54 : 0.04;
       const v1 = run.color === 0 ? 0.96 : 0.46;
-      let uCursor = 0;
+      let u = 0;
 
       for (let ni = 0; ni < nodes.length; ni++) {
         const cur = nodes[ni];
         if (cur) stakes.push(cur);
-        if (ni === 0 || !cur || !nodes[ni - 1]) continue;
-        const prev = nodes[ni - 1]!;
-        const dx = cur[0] - prev[0];
-        const dz = cur[2] - prev[2];
-        const dist = Math.hypot(dx, dz);
+        const prev = ni ? nodes[ni - 1] : null;
+        if (!cur || !prev) continue;
+        const dist = Math.hypot(cur[0] - prev[0], cur[2] - prev[2]);
         if (dist < 0.2 || dist > 7.5) continue;
         // Never string tape across a road carriageway
         if (!isClearOfRoad(host, (prev[0] + cur[0]) * 0.5, (prev[2] + cur[2]) * 0.5, 1.4)) continue;
-
-        const sag = Math.min(0.09, dist * 0.018);
-        const sub = 3;
-        const ribbonBuilder = ribbons.at(prev[0], prev[2]);
-        for (let k = 0; k < sub; k++) {
-          const t0 = k / sub;
-          const t1 = (k + 1) / sub;
-          const x0 = prev[0] + dx * t0;
-          const z0 = prev[2] + dz * t0;
-          const y0 = prev[1] + (cur[1] - prev[1]) * t0 + postTop - sag * 4 * t0 * (1 - t0);
-          const x1 = prev[0] + dx * t1;
-          const z1 = prev[2] + dz * t1;
-          const y1 = prev[1] + (cur[1] - prev[1]) * t1 + postTop - sag * 4 * t1 * (1 - t1);
-          const ua = uCursor + (dist * t0) / 0.55;
-          const ub = uCursor + (dist * t1) / 0.55;
-          ribbonBuilder.quad(
-            x0, y0 - tapeHeight * 0.5, z0,
-            x1, y1 - tapeHeight * 0.5, z1,
-            x1, y1 + tapeHeight * 0.5, z1,
-            x0, y0 + tapeHeight * 0.5, z0,
-            ua, v0, ub, v1,
-          );
-        }
-        uCursor += dist / 0.55;
+        tape.push({ a: stakes.length - 2, b: stakes.length - 1, u0: u, v0, u1: (u += dist / 0.55), v1 });
       }
     }
-
-    if (stakes.length) {
-      const stakeGeo = this.trackGeo(withoutUnderside(new THREE.BoxGeometry(0.068, 1.35, 0.068)).translate(0, 0.36, 0));
-      const stakeMat = this.trackMat(
-        new THREE.MeshStandardMaterial({ color: 0x7b654a, roughness: 0.94, metalness: 0.02 }),
-      );
-      scatter(this.group, { name: 'fafe-tape-stakes', material: stakeMat, looks: [{ geometry: stakeGeo, upTo: 350 }], side: 250, casts: false },
-        stakes.map(([x, y, z], i) => this.pose(x, y, z, (i * 1.9) % (Math.PI * 2))));
-    }
-
-    const tapes = ribbons.build();
-    if (tapes.length) {
-      const tapeTex = this.trackTex(makeSafetyTapeTexture());
-      const tapeMat = this.trackMat(
-        new THREE.MeshStandardMaterial({
-          map: tapeTex,
-          roughness: 0.62,
-          metalness: 0.02,
-          side: THREE.DoubleSide,
-        }),
-      );
-      this.addStatic('fafe-safety-tape', tapes, tapeMat, { upTo: 500, casts: false });
-    }
+    if (!stakes.length) return;
+    const wood = this.trackMat(new THREE.MeshStandardMaterial({ color: 0x7b654a, roughness: 0.94, metalness: 0.02 }));
+    const ribbon = this.trackMat(new THREE.MeshStandardMaterial({ map: this.trackTex(makeSafetyTapeTexture()), roughness: 0.62, metalness: 0.02, side: THREE.DoubleSide }));
+    this.cordon = new Cordon(this.group, stakes, tape, wood, ribbon, host, COST[chosenQuality()].stakes);
   }
 
   // ---- 6. Protective Hay Bales & Stacked Rally Tyre Barriers ----
@@ -1814,7 +1772,8 @@ export class RallyScenery {
       const hayTints = [0xffffff, 0xf2e6c8, 0xe8d9b2, 0xf7edd5];
       const places = scatter(this.group, { name: 'fafe-hay-bales', material: hayMat, looks: [{ geometry: hayGeo, upTo: 900 }], side: 450, casts: true },
         hays.map(([x, y, z, yaw]) => this.pose(x, y, z, yaw)), hays.map((_, i) => hayTints[i % hayTints.length]));
-      this.movable(host, hays, places, { kind: 'box', half: new THREE.Vector3(0.68, 0.36, 0.43) }, 0.36, 100, 70);
+      this.movable(host, hays, places, { kind: 'box', half: new THREE.Vector3(0.68, 0.36, 0.43) }, 0.36, 100, 70, true);
+      this.bales = true;
     }
 
     if (tyres.length) {
@@ -1833,13 +1792,13 @@ export class RallyScenery {
   }
 
   /** Things that stand loose on the ground: the car pushes them about */
-  private movable(host: RallySceneryHost, at: readonly (readonly [number, number, number, number, ...unknown[]])[], places: Place[], shape: Shape, halfH: number, mass: number, heft: number): void {
+  private movable(host: RallySceneryHost, at: readonly (readonly [number, number, number, number, ...unknown[]])[], places: Place[], shape: Shape, halfH: number, mass: number, heft: number, bale = false): void {
     if (!host.addObstacle) return;
     at.forEach(([x, y, z, heading], i) => {
       const obstacle = new Obstacle(shape, new THREE.Vector3(x, y + halfH, z), { heading, mass, matter: 'soft' });
       obstacle.heft = heft;
       host.addObstacle!(obstacle);
-      this.movables.push({ place: places[i], obstacle, halfH, at: obstacle.position.clone(), turn: obstacle.rotation.clone() });
+      this.movables.push({ place: places[i], obstacle, halfH, bale, pace: new THREE.Vector3(), gone: false, at: obstacle.position.clone(), turn: obstacle.rotation.clone() });
     });
   }
 
@@ -1849,6 +1808,7 @@ export class RallyScenery {
     if (!data.structures.length) return;
     const timbers = new Patches(400, true);
     const canopies = new Patches(400, true);
+    const tents: { poles: Obstacle[]; table: Obstacle; floor: number; cloth: Corners; boards: Corners }[] = [];
 
     for (let i = 0; i < data.structures.length; i++) {
       const [rawX, rawZ, yaw, kind, rawScale] = data.structures[i];
@@ -1962,17 +1922,19 @@ export class RallyScenery {
         const colB = kind === 2 ? 0xf2eee4 : 0x1e4484;
         const poleCol = 0xc8ccce;
 
-        // 4 slender steel tent poles sunk -1.2 m into slope
+        // 4 slender steel tent poles sunk -1.2 m into slope: the whole frame goes over with the first of them
+        const canopyFrom = canopy.corners, timberFrom = timber.corners;
+        const poles: Obstacle[] = [];
         for (const px of [-hs + 0.08, hs - 0.08]) {
           for (const pz of [-hs + 0.08, hs - 0.08]) {
             canopy.box(x, y, z, cosY, sinY, px, (eaveY - 1.2) * 0.5, pz, 0.06, eaveY + 1.2, 0.06, poleCol);
-            host.addObstacle?.(
-              new Obstacle(
-                { kind: 'cylinder', radius: 0.04, half: (eaveY + 1.2) / 2 },
-                new THREE.Vector3(x + px * cosY + pz * sinY, y + (eaveY - 1.2) / 2, z - px * sinY + pz * cosY),
-                { matter: 'metal' },
-              ),
+            const pole = new Obstacle(
+              { kind: 'box', half: new THREE.Vector3(FELT, (eaveY + 1.2) / 2, FELT) },
+              new THREE.Vector3(x + px * cosY + pz * sinY, y + (eaveY - 1.2) / 2, z - px * sinY + pz * cosY),
+              { heading: yaw, breakForce: 8000, matter: 'metal' },
             );
+            host.addObstacle?.(pole);
+            poles.push(pole);
           }
         }
         // Striped perimeter valance around canopy eaves
@@ -2005,17 +1967,17 @@ export class RallyScenery {
         timber.box(x, y, z, cosY, sinY, 0, 0.78, -0.35 * sc, 1.5 * sc, 0.07, 0.72 * sc, 0x9b7e5c);
         timber.box(x, y, z, cosY, sinY, -0.62 * sc, 0.38, -0.35 * sc, 0.08, 0.76, 0.62 * sc, 0x6f583e);
         timber.box(x, y, z, cosY, sinY, 0.62 * sc, 0.38, -0.35 * sc, 0.08, 0.76, 0.62 * sc, 0x6f583e);
-        host.addObstacle?.(
-          new Obstacle(
-            { kind: 'box', half: new THREE.Vector3(0.75 * sc, 0.41, 0.36 * sc) },
-            new THREE.Vector3(x - 0.35 * sc * sinY, y + 0.41, z - 0.35 * sc * cosY),
-            { heading: yaw, matter: 'wood' },
-          ),
+        const table = new Obstacle(
+          { kind: 'box', half: new THREE.Vector3(0.75 * sc, 0.41, 0.36 * sc) },
+          new THREE.Vector3(x - 0.35 * sc * sinY, y + 0.41, z - 0.35 * sc * cosY),
+          { heading: yaw, breakForce: 9000, matter: 'wood' },
         );
+        host.addObstacle?.(table);
+        tents.push({ poles, table, floor: y, cloth: { of: canopy, first: canopyFrom, count: canopy.corners - canopyFrom }, boards: { of: timber, first: timberFrom, count: timber.corners - timberFrom } });
       }
     }
 
-    const wood = timbers.build();
+    const wood = timbers.build(), cloth = canopies.build();
     if (wood.length) {
       const tex = this.trackTex(safeNoiseTexture([154, 132, 102], 24, 1.6, 1 / 1.4, 1.4));
       const mat = this.trackMat(
@@ -2033,7 +1995,6 @@ export class RallyScenery {
       this.addStatic('fafe-spectator-timber', wood, mat);
     }
 
-    const cloth = canopies.build();
     if (cloth.length) {
       const mat = this.trackMat(
         new THREE.MeshStandardMaterial({
@@ -2044,6 +2005,8 @@ export class RallyScenery {
         }),
       );
       this.addStatic('fafe-rally-canopies', cloth, mat);
+      const part = ({ of, first, count }: Corners, patches: Patches, built: THREE.BufferGeometry[]) => ({ geometry: built[patches.indexOf(of)], first, count });
+      this.tents = new Tents(tents.map((t) => ({ ...t, cloth: part(t.cloth, canopies, cloth), boards: part(t.boards, timbers, wood) })), host);
     }
   }
 
@@ -2135,7 +2098,8 @@ export class RallyScenery {
 
   // ---- Per-frame Zero-GC Animation & Movable Barrier Sync ----
 
-  update(dt: number): void {
+  /** @param at where the car is, how it is turned and how fast it goes */
+  update(dt: number, at?: THREE.Vector3, turn?: THREE.Quaternion, v?: THREE.Vector3): void {
     if (!Number.isFinite(dt) || dt <= 0) return;
     const stepDt = dt > 0.25 ? 0.25 : dt;
 
@@ -2153,7 +2117,10 @@ export class RallyScenery {
       if (sign.obstacle.broken && !sign.body) this.knockOff(sign);
       if (sign.body?.awake) this.carry(sign, this._mat.compose(sign.body.position, sign.body.rotation, this._scale.set(1, 1, 1)));
     }
-    this.syncMovables();
+    if (at && turn && v) Object.assign(this.ram, { at, turn, v });
+    this.cordon?.update(stepDt, at && this.ram);
+    this.tents?.update(stepDt);
+    this.syncMovables(stepDt);
   }
 
   /** Put everything that was knocked about back, once the obstacles themselves are */
@@ -2163,13 +2130,35 @@ export class RallyScenery {
       sign.body = undefined;
       this.carry(sign);
     }
+    this.cordon?.reset();
+    this.tents?.reset();
+    for (const m of this.movables) {
+      m.pace.set(0, 0, 0);
+      if (!m.gone) continue;
+      m.gone = false;
+      m.at.set(NaN, 0, 0);
+    }
     this.syncMovables();
   }
 
   /** Draw hay bales and tyre stacks where they are now (zero work when untouched) */
-  private syncMovables(): void {
+  private syncMovables(dt = 0): void {
     for (let i = 0; i < this.movables.length; i++) {
-      const { place, obstacle: o, halfH, at, turn } = this.movables[i];
+      const m = this.movables[i];
+      if (m.gone) continue;
+      const { place, obstacle: o, halfH, at, turn } = m;
+      if (m.bale && dt > 0 && (o.awake || m.pace.x || m.pace.z)) {
+        // What counts is how suddenly its speed changes, whoever is to blame
+        const jerk = m.pace.distanceTo(o.velocity);
+        if (jerk > BURSTS && this.host.events) {
+          this.burst(m, jerk);
+          continue;
+        }
+        if (jerk > SHEDS && m.obstacle.jolt > 0) this.host.events?.push({ kind: 'straw', at: o.position.clone(), v: o.velocity.clone(), size: Math.min(0.45, jerk / 18) });
+        o.jolt = 0;
+        if (o.awake) m.pace.lerp(o.velocity, 1 - Math.exp(-dt / 0.12));
+        else m.pace.set(0, 0, 0);
+      }
       if (at.equals(o.position) && turn.equals(o.rotation)) continue;
       at.copy(o.position);
       turn.copy(o.rotation);
@@ -2178,6 +2167,17 @@ export class RallyScenery {
       this.movedMeshes.add(place.mesh);
     }
     this.redraw();
+  }
+
+  /** Its strings snap, and nothing is left but loose straw */
+  private burst(m: MovableProp, jerk: number): void {
+    const { obstacle: o, place } = m;
+    m.gone = true;
+    this.host.events!.push({ kind: 'straw', at: o.position.clone(), v: o.velocity.clone(), size: Math.min(1, 0.5 + (jerk - BURSTS) / 24) });
+    o.broken = o.velocity.clone();
+    o.awake = false;
+    place.mesh.setMatrixAt(place.index, this._mat.makeScale(0, 0, 0).setPosition(o.position));
+    this.movedMeshes.add(place.mesh);
   }
 
   /** What has moved must also be found in its new place */
@@ -2234,6 +2234,7 @@ export class RallyScenery {
     this.geometries.length = 0;
     this.materials.length = 0;
     this.textures.length = 0;
+    this.cordon?.dispose();
     this.movables.length = 0;
     this.signs.length = 0;
     this.rotors.length = 0;

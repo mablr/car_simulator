@@ -651,6 +651,9 @@ function gorse(): TreeShape {
 
 export const treeShapes = () => [...PLANS.map(grow), palm(), pine(), eucalyptus(), gorse()];
 
+/** Anything thinner than this would slip through between the points at which the body of a car feels what it touches, m */
+export const SLENDER = 0.12;
+
 /** Trunk radius at chest height, m */
 export const trunkRadius = (height: number, kind: boolean | TreeSpecies = false) => {
   if (kind === true || kind === 'palm') return 0.11 + 0.004 * height;

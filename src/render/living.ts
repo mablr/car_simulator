@@ -18,7 +18,7 @@ import type { Smoke } from './smoke';
 import { STREET_UNIFORMS } from './reflections';
 import { WetScreen } from './wipers';
 import { Water } from './water';
-import { type Exposed, exposeAll, LampGlow, mapLamps } from './weathered';
+import { type Exposed, exposeAll, LampGlow, LampMap } from './weathered';
 
 /** Things in the world that water runs off without leaving a trace */
 const DRY = new Set(['MeshBasicMaterial', 'ShaderMaterial']);
@@ -28,6 +28,7 @@ export class Living {
   /** What a mirror leaves out */
   readonly unmirrored: THREE.Object3D[] = [];
   private readonly glow?: LampGlow;
+  private readonly lampMap: LampMap;
   readonly water?: Water;
   /** The car in the water, on maps with any */
   readonly afloat?: Afloat;
@@ -61,7 +62,7 @@ export class Living {
     private readonly climate: Climate, private readonly smoke: Smoke, heightAt: (x: number, z: number) => number, cost: (typeof COST)['high'],
   ) {
     const lamps = world.lamps;
-    mapLamps(lamps?.at ?? [], heightAt, cost.lampMap, lamps?.tall);
+    this.lampMap = new LampMap(lamps?.at ?? [], heightAt, cost.lampMap, lamps?.tall);
     if (lamps?.at.length) {
       this.glow = new LampGlow(lamps.at, heightAt, lamps.tall);
       scene.add(this.glow.mesh);
@@ -328,6 +329,14 @@ export class Living {
     if (this.mud) {
       this.mud.update(dt, car);
       model.sink = this.mud.sink;
+    }
+    const { relit, shine, lanterns } = this.world.breakage;
+    if (relit.length) {
+      for (const lamp of relit) {
+        this.lampMap.dim(lamp, shine[lamp]);
+        this.glow?.dim(lamp, shine[lamp], lanterns[lamp]);
+      }
+      relit.length = 0;
     }
     this.glow?.update();
     this.water?.update(dt, camera, this.climate.light.toLight, this.climate.wind, car.position);

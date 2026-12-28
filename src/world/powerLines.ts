@@ -38,7 +38,10 @@ const ROUNDS = 10;
 /** How a cable pulls once it is taut, N/m and N s/m, and what its fastening bears, N */
 const STIFF = 9000;
 const DAMP = 260;
-const HOLDS = 5200;
+const HOLDS = 4300;
+/** A cable that has just parted is live until the fuse blows, s. A loose end near the ground or the car arcs across, m. */
+const LIVE = 2.4;
+const JUMPS = 0.7;
 /** Half of the car's body, m */
 const CAR = new THREE.Vector3(0.9, 0.66, 2.1);
 const UP = new THREE.Vector3(0, 1, 0);
@@ -55,13 +58,21 @@ export const poleStrength = (radius: number) => 62e6 * radius ** 3;
 interface Rope {
   span: number;
   arm: number;
+  /** One node more than at first once it has parted: the two at `cut` and after it were one */
   at: Float64Array;
   was: Float64Array;
+  nodes: number;
+  /** Last node before the gap; -1 while it is whole */
+  cut: number;
   /** Length of one link */
   link: number;
   /** Its ends still hang on their insulators */
   held: [boolean, boolean];
+  /** Loose ends where current still wants to go, for whoever draws the arcs, and s until each spits again */
+  tips: Tip[];
+  live: number;
 }
+interface Tip { node: number; at: THREE.Vector3; to: THREE.Vector3; wait: number }
 
 interface Standing extends Pole { obstacle: Obstacle; chunk: THREE.InstancedMesh; index: number; kJ: number; /** Not yet thrown out as splinters */ fresh: number; /** Since the last blow, and since the first of this series, s */ quiet: number; age: number; slot: number; gash?: THREE.Matrix4; down?: Down; line: number; place: number }
 interface Down { body: Timber; top: THREE.Mesh; stump: THREE.Mesh; home: THREE.Matrix4; base: THREE.Matrix4; quiet: number }
@@ -229,10 +240,13 @@ export class PowerLines {
     }
   }
 
-  private write(span: number, arm: number, rope: Float64Array) {
+  private write(span: number, arm: number, rope: Float64Array, cut = -1) {
     const at = this.cables!.geometry.attributes.position.array as Float32Array;
     let o = (span * this.kind.arms.length + arm) * LINKS * 6;
-    for (let k = 0; k < LINKS; k++, o += 6) for (let c = 0; c < 6; c++) at[o + c] = rope[k * 3 + c];
+    for (let k = 0; k < LINKS; k++, o += 6) {
+      const from = (cut >= 0 && k >= cut ? k + 1 : k) * 3;
+      for (let c = 0; c < 6; c++) at[o + c] = rope[from + c];
+    }
   }
 
   /** What the car has just done to something fixed. @returns whether it was a pole */
@@ -334,7 +348,7 @@ export class PowerLines {
     }
     const span = this.spans.indexOf(s);
     s.ropes = this.kind.arms.map((_, arm) => {
-      const at = new Float64Array(NODES * 3);
+      const at = new Float64Array((NODES + 1) * 3);
       // As it hung before the pole went
       const [a, b] = [s.a.down, s.b.down];
       s.a.down = s.b.down = undefined;
@@ -342,7 +356,7 @@ export class PowerLines {
       [s.a.down, s.b.down] = [a, b];
       let long = 0;
       for (let k = 0; k < LINKS; k++) long += Math.hypot(at[k * 3 + 3] - at[k * 3], at[k * 3 + 4] - at[k * 3 + 1], at[k * 3 + 5] - at[k * 3 + 2]);
-      return { span, arm, at, was: at.slice(), link: long / LINKS, held: [true, true] as [boolean, boolean] };
+      return { span, arm, at, was: at.slice(), nodes: NODES, cut: -1, link: long / LINKS, held: [true, true] as [boolean, boolean], tips: [], live: 0 };
     });
     this.live.push(s);
   }
@@ -353,7 +367,7 @@ export class PowerLines {
     const { down } = p;
     if (!down) return;
     for (const r of s.ropes!) {
-      if (!r.held[0] || !r.held[1]) continue;
+      if (r.cut >= 0 || !r.held[0] || !r.held[1]) continue;
       const at = this.insulator(p, r.arm, this.v);
       const way = this.insulator(end ? s.a : s.b, r.arm, this.w).sub(at);
       const far = way.length();
@@ -365,16 +379,89 @@ export class PowerLines {
       const most = Math.max(0, apart + over / dt) / down.body.give(at, this.n.copy(way));
       const j = Math.min(force * dt, most);
       if (down.body.awake) down.body.shove(way.x * j, way.y * j, way.z * j, at.x, at.y, at.z);
-      if (force > HOLDS * (0.75 + 0.5 * hash(r.span * 7 + r.arm * 3 + end))) this.part(s, r, end, at);
+      if (force > this.strength(r)) this.give(s, r, end);
     }
   }
 
-  private part(s: Span, r: Rope, end: 0 | 1, at: THREE.Vector3) {
+  private strength(r: Rope) {
+    return HOLDS * (0.75 + 0.5 * hash(r.span * 7 + r.arm * 3));
+  }
+
+  /** Too much: it comes off an insulator, or parts somewhere along its way */
+  private give(s: Span, r: Rope, end: 0 | 1) {
+    const luck = hash(r.span * 11 + r.arm * 5 + 7);
+    if (luck < 0.4) this.part(s, r, end);
+    // Rather near the end that is being pulled at
+    else this.snap(s, r, end ? 9 - Math.floor(luck * 6) : 1 + Math.floor(luck * 6));
+  }
+
+  /** Whatever drags a cable along pulls at both of its fastenings: with the car caught in it, it parts there */
+  private strain(s: Span, r: Rope, car: THREE.Vector3) {
+    if (r.cut >= 0 || !r.held[0] || !r.held[1]) return;
+    const { at } = r;
+    let long = 0, near = 0, nearest = Infinity;
+    for (let i = 0; i < NODES * 3; i += 3) {
+      if (i) long += Math.hypot(at[i] - at[i - 3], at[i + 1] - at[i - 2], at[i + 2] - at[i - 1]);
+      const d = (at[i] - car.x) ** 2 + (at[i + 1] - car.y) ** 2 + (at[i + 2] - car.z) ** 2;
+      if (d < nearest) { nearest = d; near = i / 3; }
+    }
+    if (STIFF * (long - r.link * LINKS) > this.strength(r)) this.snap(s, r, Math.max(1, Math.min(LINKS - 1, near)));
+  }
+
+  /** It parts at a node: from there on two loose ends, flung apart by the pull that was in it */
+  private snap(s: Span, r: Rope, node: number) {
+    const { at, was } = r;
+    const k = node * 3;
+    at.copyWithin(k + 3, k, NODES * 3);
+    was.copyWithin(k + 3, k, NODES * 3);
+    r.cut = node;
+    r.nodes = NODES + 1;
+    s.still = 0;
+    for (const [i, from] of [[k, k - 3], [k + 3, k + 6]]) {
+      const [dx, dy, dz] = [at[from] - at[i], at[from + 1] - at[i + 1], at[from + 2] - at[i + 2]];
+      const far = Math.hypot(dx, dy, dz) || 1;
+      const kick = (7 + 5 * Math.random()) * STEP;
+      was[i] = at[i] - (dx / far) * kick;
+      was[i + 1] = at[i + 1] - (dy / far) * kick - 1.5 * STEP;
+      was[i + 2] = at[i + 2] - (dz / far) * kick;
+    }
+    const [a, b] = [this.tip(r, node, 0.5), this.tip(r, node + 1, 0.8)];
+    r.live = LIVE;
+    this.events.push({ kind: 'wire', at: a.at.clone(), v: new THREE.Vector3(), size: 0.9 }, { kind: 'arc', at: a.at, to: b.at, v: b.at, size: 1 });
+  }
+
+  private tip(r: Rope, node: number, wait: number) {
+    const t: Tip = { node, at: new THREE.Vector3().fromArray(r.at, node * 3), to: new THREE.Vector3(), wait };
+    r.tips.push(t);
+    return t;
+  }
+
+  /** Current jumps from a loose end to the ground, or to the car, as often as it comes near one */
+  private spit(r: Rope, car: THREE.Vector3, dt: number) {
+    for (const t of r.tips) {
+      t.at.fromArray(r.at, t.node * 3);
+      if (r.live <= 0 || (t.wait -= dt) > 0) continue;
+      const floor = this.ground(t.at.x, t.at.z);
+      const metal = t.at.distanceToSquared(car) < 4;
+      if (!metal && t.at.y - floor > JUMPS) continue;
+      if (metal) t.to.copy(car).lerp(t.at, 0.35);
+      else t.to.set(t.at.x + (Math.random() - 0.5) * 0.9, floor, t.at.z + (Math.random() - 0.5) * 0.9);
+      this.events.push({ kind: 'arc', at: t.at, to: t.to, v: t.to, size: 0.35 + 0.5 * Math.random() });
+      t.wait = 0.12 + 0.6 * Math.random();
+    }
+    r.live -= dt;
+  }
+
+  private part(s: Span, r: Rope, end: 0 | 1) {
     // Mostly it tears off the falling pole; now and then it is the other end that lets go
     const far = hash(r.span * 13 + r.arm * 5 + 2) < 0.25;
-    r.held[far ? (end ? 0 : 1) : end] = false;
+    const off = far ? (end ? 0 : 1) : end;
+    r.held[off] = false;
     s.still = 0;
-    this.events.push({ kind: 'wire', at: far ? this.insulator(end ? s.a : s.b, r.arm, new THREE.Vector3()) : at.clone(), v: new THREE.Vector3(), size: 0.7 });
+    const t = this.tip(r, off ? LINKS : 0, 0.5);
+    this.insulator(off ? s.b : s.a, r.arm, t.at);
+    r.live = LIVE;
+    this.events.push({ kind: 'wire', at: t.at.clone(), v: new THREE.Vector3(), size: 0.7 }, { kind: 'arc', at: t.at, to: t.at.clone(), v: t.to, size: 0.8 });
   }
 
   update(car: THREE.Vector3, turn: THREE.Quaternion, velocity: THREE.Vector3, dt: number) {
@@ -415,7 +502,11 @@ export class PowerLines {
       this.pull(s, 1, dt);
       let fastest = 0;
       for (let k = 0; k < steps; k++) for (const r of s.ropes!) fastest = Math.max(fastest, this.swing(s, r, car, turn, velocity));
-      if (steps) for (const r of s.ropes!) this.write(r.span, r.arm, r.at);
+      for (const r of s.ropes!) {
+        if (steps) this.strain(s, r, car);
+        if (r.tips.length) this.spit(r, car, dt);
+        if (steps) this.write(r.span, r.arm, r.at, r.cut);
+      }
       if (steps) {
         position.addUpdateRange(s.ropes![0].span * size, size);
         position.needsUpdate = true;
@@ -439,8 +530,10 @@ export class PowerLines {
   private swing(s: Span, r: Rope, car: THREE.Vector3, turn: THREE.Quaternion, velocity: THREE.Vector3) {
     const half = CAR;
     const { at, was, link } = r;
+    const last = r.nodes * 3 - 3;
+    const gap = r.cut * 3;
     let fastest = 0;
-    for (let i = 0; i < at.length; i += 3) {
+    for (let i = 0; i <= last; i += 3) {
       const [vx, vy, vz] = [at[i] - was[i], at[i + 1] - was[i + 1], at[i + 2] - was[i + 2]];
       fastest = Math.max(fastest, vx * vx + vy * vy + vz * vz);
       was[i] = at[i];
@@ -451,13 +544,13 @@ export class PowerLines {
       at[i + 1] += vy * 0.994 - 9.81 * STEP * STEP;
       at[i + 2] += vz * 0.994;
     }
-    const last = at.length - 3;
     const a = r.held[0] ? this.insulator(s.a, r.arm, this.v) : undefined;
     const b = r.held[1] ? this.insulator(s.b, r.arm, this.w) : undefined;
     for (let round = 0; round < ROUNDS; round++) {
       if (a) { at[0] = a.x; at[1] = a.y; at[2] = a.z; }
       if (b) { at[last] = b.x; at[last + 1] = b.y; at[last + 2] = b.z; }
       for (let i = 0; i < last; i += 3) {
+        if (i === gap) continue;
         const [dx, dy, dz] = [at[i + 3] - at[i], at[i + 4] - at[i + 1], at[i + 5] - at[i + 2]];
         const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
         // It can be slack but hardly stretched
@@ -478,6 +571,7 @@ export class PowerLines {
     // Over the car: links are longer than a car is wide, so it is the nearest point of each that counts
     const { q, n } = this;
     for (let i = 0; i < last; i += 3) {
+      if (i === gap) continue;
       const [dx, dy, dz] = [at[i + 3] - at[i], at[i + 4] - at[i + 1], at[i + 5] - at[i + 2]];
       const t = Math.max(0, Math.min(1, ((car.x - at[i]) * dx + (car.y - at[i + 1]) * dy + (car.z - at[i + 2]) * dz) / (dx * dx + dy * dy + dz * dz || 1)));
       n.set(at[i] + dx * t - car.x, at[i + 1] + dy * t - car.y, at[i + 2] + dz * t - car.z);

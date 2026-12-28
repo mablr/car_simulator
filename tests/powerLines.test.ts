@@ -57,9 +57,38 @@ describe('power lines', () => {
     // A cable keeps its length
     for (const s of r.spans) for (const rope of s.ropes ?? []) {
       let long = 0;
-      for (let k = 0; k < 10; k++) long += Math.hypot(...[0, 1, 2].map((c) => rope.at[k * 3 + 3 + c] - rope.at[k * 3 + c]));
+      for (let k = 0; k < rope.nodes - 1; k++) if (k !== rope.cut) long += Math.hypot(...[0, 1, 2].map((c) => rope.at[k * 3 + 3 + c] - rope.at[k * 3 + c]));
       expect(long).toBeLessThan(rope.link * 10 * 1.06);
     }
+  });
+
+  it('cables part along their way under too much pull, and the loose ends spit arcs until the fuse blows', () => {
+    const r = hit(90, 10);
+    const ropes = r.spans.flatMap((s) => s.ropes ?? []);
+    const cut = ropes.filter((o) => o.cut >= 0);
+    expect(cut.length).toBeGreaterThan(0);
+    for (const o of cut) {
+      expect(o.nodes).toBe(12);
+      // The two ends have come apart, and nothing is drawn between them
+      expect(Math.hypot(...[0, 1, 2].map((c) => o.at[o.cut * 3 + c] - o.at[o.cut * 3 + 3 + c]))).toBeGreaterThan(1);
+    }
+    for (let i = 0; i < r.cable.length; i += 6) expect(Math.hypot(r.cable[i] - r.cable[i + 3], r.cable[i + 1] - r.cable[i + 4], r.cable[i + 2] - r.cable[i + 5])).toBeLessThan(5);
+    expect(r.kinds.has('arc')).toBe(true);
+    expect(ropes.every((o) => o.live <= 0)).toBe(true);
+  });
+
+  it('a car caught in a cable that hangs low tears it', () => {
+    const { lines, spans } = hit(0, 0.1);
+    const l = lines as any;
+    l.wake(spans[1]);
+    const rope = spans[1].ropes[0];
+    // Held at both ends, and dragged along in the middle
+    for (let i = 0; i < 240 && rope.cut < 0; i++) {
+      for (let c = 0; c < 3; c++) rope.at[15 + c] += [0, 0, 0.15][c];
+      l.strain(spans[1], rope, new THREE.Vector3().fromArray(rope.at, 15));
+    }
+    expect(rope.cut).toBe(5);
+    expect(lines.events.map((e) => e.kind)).toEqual(['wire', 'arc']);
   });
 
   it('stand again, cables and all, once the map starts over', () => {

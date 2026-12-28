@@ -12,7 +12,7 @@ import { Wall } from '../physics/wall';
 import { Breakage } from './breakage';
 import { PowerLines } from './powerLines';
 import { type Planted, Trees } from './trees';
-import { treeStrength, trunkRadius } from './treeShapes';
+import { SLENDER, treeStrength, trunkRadius } from './treeShapes';
 import { CHART, type Chart, type Loose, noiseTexture, tumble, type World, worldUv } from './kit';
 
 /**
@@ -205,8 +205,9 @@ export class ProvingGround implements World {
       return m;
     };
 
-    add(worldUv(flat(9000, 9000, 0, 600)).translate(0, -0.03, 0), grass);
-    add(worldUv(flat(120, 1600, 0, 600)), asphalt);
+    // In squares: across a triangle of many kilometres depth is too coarse, and the grass comes through the tarmac
+    add(worldUv(flat(9000, 9000, 0, 600, 36, 36)).translate(0, -0.03, 0), grass);
+    add(worldUv(flat(120, 1600, 0, 600, 1, 12)), asphalt);
     add(worldUv(new THREE.CircleGeometry(PAD.r, 128).rotateX(-Math.PI / 2).translate(PAD.x, -0.004, PAD.z)), asphalt);
 
     // Relief patches, tinted so they can be read from a distance
@@ -358,7 +359,7 @@ export class ProvingGround implements World {
     const head = new THREE.BoxGeometry(0.62, 0.09, 0.26).translate(-1.65, tall + 0.11, 0);
     const body = mergeGeometries([mast, arm, head])!;
     const glass = new THREE.BoxGeometry(0.5, 0.05, 0.2).translate(-1.65, tall + 0.04, 0);
-    for (const z of [95, 120, 145, 170]) {
+    for (const [lamp, [, z]] of this.lamps.at.entries()) {
       const o = new Post(0.13, tall, new THREE.Vector3(13, 0, z), 40000, 95);
       const meshes = [[body, steel], [glass, lens]].map(([g, m]) => new THREE.Mesh(g as THREE.BufferGeometry, m as THREE.Material));
       for (const m of meshes) {
@@ -367,7 +368,7 @@ export class ProvingGround implements World {
         this.group.add(m);
       }
       this.obstacles.items.push(o);
-      this.breakage.post(o, [{ geometry: body, material: steel }, { geometry: glass, material: lens, glass: true }], new THREE.Matrix4().makeTranslation(13, 0, z), (on) => { for (const m of meshes) m.visible = on; });
+      this.breakage.post(o, [{ geometry: body, material: steel }, { geometry: glass, material: lens, glass: true }], new THREE.Matrix4().makeTranslation(13, 0, z), (on) => { for (const m of meshes) m.visible = on; }, lamp);
     }
   }
 
@@ -410,7 +411,7 @@ export class ProvingGround implements World {
       const z = -480 + Math.random() * 2200;
       if (offRoad(x, z) < 35) continue;
       const height = 5 + Math.random() ** 1.6 * 13;
-      const obstacle = new Obstacle({ kind: 'cylinder', radius: trunkRadius(height), half: 2 }, new THREE.Vector3(x, 2, z), { breakForce: treeStrength(height), matter: 'wood' });
+      const obstacle = new Obstacle({ kind: 'cylinder', radius: Math.max(SLENDER, trunkRadius(height)), half: 2 }, new THREE.Vector3(x, 2, z), { breakForce: treeStrength(height), matter: 'wood' });
       this.obstacles.items.push(obstacle);
       planted.push({ x, z, y: 0, height, obstacle, soil: true });
     }

@@ -62,6 +62,10 @@ interface Cost {
   limbs: number;
   poles: number;
   posts: number;
+  stakes: number;
+  /** Tufts of straw in the air and on the ground, and electric arcs at once */
+  straw: number;
+  arcs: number;
   railings: number;
   /** Wounds in bark, and leaves in the air */
   gashes: number;
@@ -73,14 +77,14 @@ export const COST: Record<Quality, Cost> = {
     nearShadow: 512, fineSurroundings: false, farShadow: 1024, farShadowStep: 0.08, reflections: 0, reflectionInterval: 3,
     lampMap: 512, drops: 700, tufts: 2600, waves: 128, puddles: 112, mud: 0, air: 0, blur: 0, birds: 18,
     smoke: 130, debris: 7, rubble: 12, dice: 120, marks: 5000,
-    trees: 5, limbs: 8, poles: 4, posts: 5, railings: 16, gashes: 8, leaves: 50,
+    trees: 5, limbs: 8, poles: 4, posts: 5, stakes: 10, straw: 420, arcs: 3, railings: 16, gashes: 8, leaves: 50,
   },
   high: {
     photos: 1024, rooms: true, cracks: 1024,
     nearShadow: 1024, fineSurroundings: true, farShadow: 2048, farShadowStep: 0.08, reflections: 128, reflectionInterval: 3,
     lampMap: 1024, drops: 2200, tufts: 9000, waves: 256, puddles: 192, mud: 2048, air: 12, blur: 8, birds: 46,
     smoke: 420, debris: 30, rubble: 40, dice: 900, marks: 15000,
-    trees: 12, limbs: 40, poles: 10, posts: 10, railings: 40, gashes: 24, leaves: 170,
+    trees: 12, limbs: 40, poles: 10, posts: 10, stakes: 26, straw: 1800, arcs: 7, railings: 40, gashes: 24, leaves: 170,
   },
 };
 

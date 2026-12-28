@@ -1198,6 +1198,7 @@ export class City implements World {
         addObstacle: (o) => { this.obstacles.items.push(o); },
         kindAt: (x, z) => this.ground.kindAt(x, z),
         obstacles: this.obstacles,
+        events: this.breakage.events,
       });
       if (this.rallyScenery.lines) this.lines.push(this.rallyScenery.lines);
       this.group.add(this.rallyScenery.group);
@@ -1636,6 +1637,7 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
       make: (x: number, y: number, z: number, heading: number) => Obstacle,
       bent?: PostPart[],
       loose: [thin: number, mass: number] = [0.3, 60],
+      lamps = false,
     ) => {
       if (!at.length) return;
       const spots = at.map(([x, z, heading = 0]) => ({ x, y: ground.hump(x, z) + KERB, z, heading }));
@@ -1647,7 +1649,7 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
         this.obstacles.items.push(obstacle);
         const home = homes[index];
         const show = (on: boolean) => crowd.show(index, on);
-        if (bent && obstacle instanceof Post) this.breakage.post(obstacle, bent, home, show);
+        if (bent && obstacle instanceof Post) this.breakage.post(obstacle, bent, home, show, lamps ? index : -1);
         else if (bent && obstacle instanceof Rail) this.breakage.rail(obstacle, bent[0].geometry, bent[0].material, home, show);
         else fragile.push({ crowd, index, obstacle, home, thin: loose[0], mass: loose[1] });
       });
@@ -1674,7 +1676,7 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
       { geometry: finer(lathe(refined(column), 12)), material: iron },
       { geometry: finer(cap.clone()), material: iron, hat: true },
       { geometry: panes(6), material: lantern, glass: true },
-    ]);
+    ], undefined, true);
 
     if (map.wires?.length) {
       const pole = lathe([[0.15, -0.3], [0.09, 8.2], [0, 8.21]], 7);
@@ -1836,7 +1838,7 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
     if ((px - this.sorted.x) ** 2 + (pz - this.sorted.y) ** 2 > 4) this.updateLOD(px, pz);
     if (!this.thin.settled) this.thin.look(px, pz);
     this.trees?.update(carPos, carVel, dt);
-    this.rallyScenery?.update(dt);
+    this.rallyScenery?.update(dt, carPos, carRot, carVel);
 
     for (const park of this.parks) {
       if (!park.awakened && distanceSq(px, pz, park) > HIT_SQ) continue;
@@ -1956,6 +1958,10 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
       park.awakened = false;
       for (const { obstacle, kind, index } of park.all) this.cars.get(kind)!.move(index, this.carAt(obstacle));
     }
+  }
+
+  get bales() {
+    return this.rallyScenery?.bales ?? false;
   }
 
   get lamps() {
