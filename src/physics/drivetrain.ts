@@ -105,6 +105,12 @@ export class Drivetrain {
       const rolling = smoothstep(1050, 1650, inputRpm);
       const target = launch > rolling ? launch : rolling;
       this.clutchEngagement += clamp(target - this.clutchEngagement, -12 * dt, 10 * dt);
+    } else if (engine.spec.idleRpm > 1500) {
+      const idle = engine.spec.idleRpm;
+      const launch = 0.78 * smoothstep(idle + 250, idle + 3800, engine.omega * RPM);
+      const rolling = smoothstep(idle * 0.85, idle * 1.15, inputRpm);
+      const target = launch > rolling ? launch : rolling;
+      this.clutchEngagement += clamp(target - this.clutchEngagement, -16 * dt, 14 * dt);
     } else {
       const launch = 0.62 * smoothstep(1000, 4200, engine.omega * RPM);
       const rolling = smoothstep(900, 1500, inputRpm);

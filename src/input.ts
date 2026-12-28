@@ -153,7 +153,15 @@ export class Driver {
     const v = onDirt ? Math.hypot(local.x, Math.max(local.z, 0)) : Math.max(local.z, 0);
     const wheelbase = front.z - rear.z;
     const slipMargin = awdDirt ? 1.05 * 1.65 : onDirt ? 1.05 * 1.45 : 1.05;
-    const latG = awdDirt ? 6.2 : onDirt ? 7.0 : 9.5;
+    const downforceArea = -(car.spec.aero.liftAreaFront + car.spec.aero.liftAreaRear);
+    const highAero = !onDirt && downforceArea > 0.8;
+    let latG = awdDirt ? 6.2 : onDirt ? 7.0 : 9.5;
+    if (highAero) {
+      const staticLoad = car.spec.mass * 9.81;
+      const downforce = 0.5 * 1.225 * downforceArea * v * v;
+      const mu = 0.5 * (front.tire.muY + rear.tire.muY);
+      latG = clamp(9.81 * mu * ((staticLoad + downforce) / staticLoad), 12, 46);
+    }
     const limit = Math.min(steering.maxAngle, Math.atan((wheelbase * latG) / Math.max(v * v, 1)) + front.tire.peakSlipY * slipMargin);
     const slideCap = awdDirt ? 0.78 : onDirt ? 0.62 : 0.5;
     const slide = onDirt
@@ -169,16 +177,18 @@ export class Driver {
       if (Math.abs(target - controls.steer) < 1e-4) controls.steer = target;
     } else {
       const returning = Math.abs(target) < Math.abs(controls.steer) || target * controls.steer < 0;
-      const baseRate = awdDirt
-        ? (analog ? 5.2 : returning ? 4.0 : 2.35)
-        : onDirt
-          ? (analog ? 5 : returning ? 3.6 : 1.85)
-          : analog
-            ? 5
-            : returning
-              ? 3.2
-              : 2;
-      const rate = baseRate / (1 + v * 0.018);
+      const baseRate = highAero
+        ? (analog ? 7.5 : returning ? 5.2 : 3.4)
+        : awdDirt
+          ? (analog ? 5.2 : returning ? 4.0 : 2.35)
+          : onDirt
+            ? (analog ? 5 : returning ? 3.6 : 1.85)
+            : analog
+              ? 5
+              : returning
+                ? 3.2
+                : 2;
+      const rate = baseRate / (1 + v * (highAero ? 0.011 : 0.018));
       controls.steer = approach(controls.steer, target, rate * dt);
     }
   }

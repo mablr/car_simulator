@@ -273,14 +273,18 @@ export class StabilityControl {
       const dirtStiff = awdDirt ? 0.58 : 1;
       const frontStiff = this.front * dirtStiff;
       const rearStiff = this.rear * dirtStiff;
-      const most = buf[5] * ((G * (a + b)) / (speed * speed) + 1 / frontStiff - 1 / rearStiff);
+      const load = this.spec.mass * G;
+      const qDyn = 0.5 * 1.225 * speed * speed;
+      const downF = Math.max(0, -this.spec.aero.liftAreaFront * qDyn);
+      const downR = Math.max(0, -this.spec.aero.liftAreaRear * qDyn);
+      const aeroScale = (load + downF + downR) / load;
+      const most = buf[5] * aeroScale * ((G * (a + b)) / (speed * speed) + 1 / frontStiff - 1 / rearStiff);
       const steer = clamp(buf[4], -most, most);
       // Side force per unit of load at each axle
       const front = frontStiff * (steer - this.slide - (a * this.yaw) / speed);
       const rear = rearStiff * ((b * this.yaw) / speed - this.slide);
-      const load = this.spec.mass * G;
-      const atFront = (load * b) / (a + b);
-      const atRear = (load * a) / (a + b);
+      const atFront = (load * b) / (a + b) + downF;
+      const atRear = (load * a) / (a + b) + downR;
       this.yaw += ((a * atFront * front - b * atRear * rear) / this.spec.inertia.y) * dt;
       this.slide += ((atFront * front + atRear * rear) / (this.spec.mass * speed) - this.yaw) * dt;
 

@@ -1119,16 +1119,24 @@ export class Vehicle {
   private shoveLoose(o: Obstacle, dt: number) {
     const { bodywork: b, position: p, spec, _la: at, _lb: n, _colPoint: point, _colNormal: normal } = this;
     const isQuattro = spec.bodyProfile === 'quattro';
-    const low = (isQuattro ? 0.24 : 0.16) - spec.cgHeight;
+    const isRb19 = spec.bodyProfile === 'rb19';
+    const low = (isRb19 ? 0.06 : isQuattro ? 0.24 : 0.16) - spec.cgHeight;
     const { hx, hy, hz } = o;
     const turn = 3 / (hx * hx + hy * hy + hz * hz);
+    const bodyHalfX = isRb19 ? 0.8 : isQuattro ? 0.88 : 0.84;
+    const bodyHalfY = isRb19 ? 0.24 : 0.33;
+    const cabY = (isRb19 ? 0.72 : isQuattro ? 1.12 : 1) - spec.cgHeight;
+    const cabZ = isRb19 ? -0.35 : isQuattro ? -0.25 : -0.15;
+    const cabHX = isRb19 ? 0.34 : isQuattro ? 0.62 : 0.58;
+    const cabHY = isRb19 ? 0.22 : isQuattro ? 0.24 : 0.2;
+    const cabHZ = isRb19 ? 1.05 : 0.85;
     for (let c = 0; c < 9; c++) {
       if (c === 8) point.copy(o.position);
       else point.set(c & 1 ? hx : -hx, c & 2 ? hy : -hy, c & 4 ? hz : -hz).applyQuaternion(o.rotation).add(o.position);
       const [dx, dy, dz] = [point.x - p.x, point.y - p.y, point.z - p.z];
       at.set(this._ux * dx + this._uy * dy + this._uz * dz, this._vx * dx + this._vy * dy + this._vz * dz, this._wx * dx + this._wy * dy + this._wz * dz);
-      let depth = this.sunk(at, n, 0, low + 0.33, (b.minZ + b.maxZ) / 2, isQuattro ? 0.88 : 0.84, 0.33, (b.maxZ - b.minZ) / 2 - 0.1);
-      if (!depth) depth = this.sunk(at, n, 0, (isQuattro ? 1.12 : 1) - spec.cgHeight, isQuattro ? -0.25 : -0.15, isQuattro ? 0.62 : 0.58, isQuattro ? 0.24 : 0.2, 0.85);
+      let depth = this.sunk(at, n, 0, low + bodyHalfY, (b.minZ + b.maxZ) / 2, bodyHalfX, bodyHalfY, (b.maxZ - b.minZ) / 2 - 0.1);
+      if (!depth) depth = this.sunk(at, n, 0, cabY, cabZ, cabHX, cabHY, cabHZ);
       // Only the wheel of its own corner of the car can reach it
       const i = (at.z > 0 ? 0 : 2) + (at.x > 0 ? 0 : 1);
       if (!depth && !this.damage.wheels[i].lost) {

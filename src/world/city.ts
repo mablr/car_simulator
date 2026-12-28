@@ -24,6 +24,7 @@ import { PowerLines } from './powerLines';
 import { halfSize, type Kind, kindOf, parkedCar, parkedCarFar } from './parkedCar';
 import { isPortugalMap, RallyScenery } from './rallyScenery';
 import { colorGeo, openBox, welded } from './shapes';
+import { isSpaMap, SpaScenery } from './spaScenery';
 import { type Planted, Trees } from './trees';
 import { Thin } from './thin';
 import { addVillageBuilding, isVillage } from './village';
@@ -1103,7 +1104,9 @@ export class City implements World {
   readonly credit: string;
   readonly chart: Chart;
   private readonly portugal: boolean;
+  private readonly spa: boolean;
   private readonly rallyScenery?: RallyScenery;
+  private readonly spaScenery?: SpaScenery;
   private readonly materials: Materials;
   private readonly extraMaterials: THREE.Material[] = [];
   private readonly extraGeometries: THREE.BufferGeometry[] = [];
@@ -1140,13 +1143,14 @@ export class City implements World {
 
   private constructor(private readonly map: CityMap, readonly name: string) {
     this.portugal = isPortugalMap(name);
+    this.spa = isSpaMap(name);
     this.credit = map.credit;
-    this.water = map.relief ? digSea(map) : { kind: 'river', level: map.level.water };
+    this.water = this.spa ? undefined : map.relief ? digSea(map) : { kind: 'river', level: map.level.water };
     this.low = map.surfaces.filter((s) => s.k === 'lower').flatMap((s) => s.p);
     this.ground = new CityGround(map);
     this.blades = (map.relief?.palette ?? []).map((c) => new THREE.Color(c).toArray());
     this.start = map.start;
-    this.haze = map.horizon ? [1500, 7500] : [180, 1250];
+    this.haze = this.spa ? [1800, 7800] : map.horizon ? [1500, 7500] : [180, 1250];
     this.chart = cityChart(map);
     this.streetIndex = new StreetIndex(map.streets);
     this.materials = cityMaterials();
@@ -1203,6 +1207,23 @@ export class City implements World {
       if (this.rallyScenery.lines) this.lines.push(this.rallyScenery.lines);
       this.group.add(this.rallyScenery.group);
     }
+    if (this.spa) {
+      const { terrain } = this.ground;
+      this.spaScenery = new SpaScenery({
+        groundAt: (x, z) => this.ground.hump(x, z),
+        normalAt: terrain
+          ? (x, z) => {
+              const gx = terrain.gradientX(x, z);
+              const gz = terrain.gradientZ(x, z);
+              const inv = 1 / Math.hypot(gx, 1, gz);
+              return [-gx * inv, inv, -gz * inv];
+            }
+          : () => [0, 1, 0],
+        addObstacle: (o) => { this.obstacles.items.push(o); },
+        kindAt: (x, z) => this.ground.kindAt(x, z),
+      });
+      this.group.add(this.spaScenery.group);
+    }
 
     // Initialize LOD and distance culling around start pose so frame 1 is already optimal
     this.updateLOD(map.start.x, map.start.z);
@@ -1214,10 +1235,10 @@ export class City implements World {
     const bare = decks && terrain ? new Terrain(terrain.relief, horizon) : terrain;
     if (terrain) {
       // Leave out what streets hide
-      m.hills(terrain, (x, z) => ground.paved(x, z) && !decks?.covers(x, z), undefined, horizon && { bounds: map.bounds, horizon }, this.portugal);
+      m.hills(terrain, (x, z) => ground.paved(x, z) && !decks?.covers(x, z), undefined, !this.spa && horizon ? { bounds: map.bounds, horizon } : undefined, this.portugal);
       if (horizon) {
         m.hills(horizon, (x, z) => terrain.covers(x, z), [terrain.x0, terrain.z0, terrain.x1, terrain.z1]);
-        if (!this.water) m.sea(horizon, 4000);
+        if (!this.water && !this.spa) m.sea(horizon, 4000);
       }
     }
     const levels: Partial<Record<CityMap['surfaces'][number]['k'], number>> = { asphalt: 0, sett: 0, fan: 0, stream: 0, river: 0, chippings: 0, cobble: 0, park: 0, gravel: 0, earth: 0, base: -0.06, backdrop: 0.05, lower: map.level.lowerQuay };
@@ -1839,6 +1860,7 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
     if (!this.thin.settled) this.thin.look(px, pz);
     this.trees?.update(carPos, carVel, dt);
     this.rallyScenery?.update(dt, carPos, carRot, carVel);
+    this.spaScenery?.update(dt);
 
     for (const park of this.parks) {
       if (!park.awakened && distanceSq(px, pz, park) > HIT_SQ) continue;
@@ -1986,6 +2008,7 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
     this.breakage.dispose();
     for (const l of this.lines) l.dispose();
     this.rallyScenery?.dispose();
+    this.spaScenery?.dispose();
     for (const crowd of this.crowds) crowd.dispose();
     const geos = new Set<THREE.BufferGeometry>(this.extraGeometries);
     this.group.traverse((obj) => {

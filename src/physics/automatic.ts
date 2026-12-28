@@ -26,10 +26,12 @@ export class AutoShifter {
 
     // Use road speed rather than wheel speed so wheelspin does not trigger a shift.
     const base = (car.forwardSpeed / car.spec.rear.tire.radius) * RPM;
-    const { redlineRpm } = car.spec.engine;
+    const { idleRpm, redlineRpm } = car.spec.engine;
+    const seamless = d.spec.shiftTime < 0.05;
     const braking = brake > 0.15;
     const rpm = base * d.ratio(d.gear);
-    const up = lerp(2500, redlineRpm - 100, this.demand);
+    const upFloor = seamless ? Math.max(2500, idleRpm * 1.15) : 2500;
+    const up = lerp(upFloor, redlineRpm - 100, this.demand);
     const down = braking ? lerp(1550, redlineRpm * 0.58, brake) : lerp(1300, redlineRpm * 0.52, this.demand);
 
     // Wait a little before undoing the last change
@@ -37,9 +39,9 @@ export class AutoShifter {
     const early = !braking && this.lastShift === 1 && this.sinceShift < 1.15 ? down * 0.84 : down;
     const limiting = d.engine.limiting && rpm > redlineRpm * 0.8;
     if ((rpm > late || limiting) && d.gear < d.spec.gears.length && brake < 0.1) {
-      this.change(car, 1, 0.55);
+      this.change(car, 1, seamless ? 0.16 : 0.55);
     } else if (rpm < early && d.gear > 1 && base * d.ratio(d.gear - 1) < (braking ? redlineRpm * 0.86 : up * 0.86)) {
-      this.change(car, -1, braking ? 0.2 : 0.36);
+      this.change(car, -1, braking ? (seamless ? 0.11 : 0.2) : 0.36);
     }
   }
 

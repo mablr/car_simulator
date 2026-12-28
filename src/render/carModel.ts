@@ -12,6 +12,8 @@ import { QUATTRO_EYE, QuattroInterior } from './quattroInterior';
 import { buildQuattroExterior, quattroEncloses, quattroPanelAt } from './quattroModel';
 import { CAR_LAYER } from './nearShadow';
 import { clearCabin, cutOpenings } from './openings';
+import { RB19_EYE, Rb19Interior } from './rb19Interior';
+import { buildRb19Exterior, rb19Encloses, rb19PanelAt } from './rb19Model';
 import { mirrorStreet } from './reflections';
 import { enhanceCarPaint } from './shaders';
 import { curve, loft, type Point, Projector, range, type View } from './surface';
@@ -164,6 +166,7 @@ export class CarModel {
   private readonly lampPt = new THREE.Vector3();
   private readonly lampOff = new THREE.Vector3();
   private readonly isQuattro: boolean;
+  private readonly isRb19: boolean;
   private readonly headlightColor: number;
   private readonly headlightIntensity: number;
   private readonly lampFrontZ: number;
@@ -179,12 +182,14 @@ export class CarModel {
   constructor(private readonly car: Vehicle) {
     const { spec } = car;
     const isQuattro = spec.id === 'quattro';
+    const isRb19 = spec.id === 'rb19';
     this.isQuattro = isQuattro;
-    this.eye = isQuattro ? QUATTRO_EYE : EYE;
+    this.isRb19 = isRb19;
+    this.eye = isRb19 ? RB19_EYE : isQuattro ? QUATTRO_EYE : EYE;
     this.headlightColor = isQuattro ? 0xfff3d4 : 0xdfe8f2;
     this.headlightIntensity = isQuattro ? 0.72 : 0.55;
-    this.lampFrontZ = isQuattro ? 1.96 : 2;
-    this.lampRearZ = isQuattro ? -1.95 : -1.85;
+    this.lampFrontZ = isRb19 ? 2.5 : isQuattro ? 1.96 : 2;
+    this.lampRearZ = isRb19 ? -2.45 : isQuattro ? -1.95 : -1.85;
 
     const windows = [0, 1, 2, 3].map(() => mirrorStreet(new THREE.MeshPhysicalMaterial({ color: 0x0b0e12, roughness: 0.03, clearcoat: 1, clearcoatRoughness: 0.02, opacity: 0.32 })));
     this.glazing = new Glazing(windows);
@@ -204,6 +209,58 @@ export class CarModel {
     const shell = new THREE.Group();
     shell.position.y = -spec.cgHeight;
     this.body.add(shell);
+
+    if (isRb19) {
+      const rb19 = buildRb19Exterior({
+        car,
+        shell,
+        windows,
+        brakeLights: this.brakeLights,
+        headlights: this.headlights,
+        reverseLights: this.reverseLights,
+      });
+      const r = new Rb19Interior(rb19.makeInteriorShell());
+      this.interior = { group: r.group, frame: r.frame, update: (now, close) => { if (close) r.update(car, now, car.damage.glass[0] > 0); } };
+
+      this.deformer = new Deformer(car.bodywork, spec.cgHeight);
+      for (const part of merged(shell.children as THREE.Mesh[], rb19PanelAt, rb19Encloses)) {
+        part.matrixAutoUpdate = false;
+        part.updateMatrix();
+        shell.add(part);
+        this.deformer.bind(part, part.userData.owners);
+        if (!this.glazing.fit(part)) this.skins.push(part);
+      }
+      this.furnish(shell);
+      this.interior.group.visible = false;
+      shell.matrixAutoUpdate = false;
+      shell.updateMatrix();
+      this.body.matrixAutoUpdate = false;
+      this.body.updateMatrix();
+      this.root.add(this.body);
+
+      rb19.wheelMaterials.steel.emissive.setHex(0xff5212);
+      rb19.wheelMaterials.steel.emissiveIntensity = 0;
+      this.wheelMaterials = rb19.wheelMaterials;
+      for (const w of car.wheels) {
+        const hub = new THREE.Group();
+        const spin = new THREE.Group();
+        hub.add(spin);
+        const rubber = rb19.buildWheel(spin, hub, w.axle.tire, w.side, 0.175);
+        for (const part of [hub, spin]) {
+          const meshes = merged(part.children.filter((c) => c !== spin) as THREE.Mesh[], rb19PanelAt, rb19Encloses);
+          for (const m of meshes) {
+            m.matrixAutoUpdate = false;
+            m.updateMatrix();
+          }
+          part.add(...meshes);
+        }
+        this.body.add(hub);
+        const tyre = spin.children.find((c) => (c as THREE.Mesh).material === rubber) as THREE.Mesh;
+        this.wheels.push({ hub, spin, tyre, whole: tyre.geometry });
+      }
+      aboard(this.root, true);
+      return;
+    }
 
     if (isQuattro) {
       const quattro = buildQuattroExterior({
@@ -577,7 +634,7 @@ export class CarModel {
     aboard(group, true);
     this.deformer.bind(frame, new Int8Array(frame.geometry.index!.count / 3).fill(-1));
     const room = (x: number, y: number, z: number) => Math.max(0, Math.min(0.74 - Math.abs(x), 1 - z, 1.2 - y, z + 1.3));
-    for (const part of group.children) if (part instanceof THREE.Mesh && part !== frame) this.deformer.follow(part, part.userData.shell ? () => 0 : room);
+    for (const part of group.children) if (part instanceof THREE.Mesh && part !== frame && part.geometry.index) this.deformer.follow(part, part.userData.shell ? () => 0 : room);
     shell.add(group);
   }
 
@@ -586,6 +643,7 @@ export class CarModel {
     this.interior.update(now, inside);
     if (this.seated === inside) return;
     this.seated = inside;
+    if (this.isRb19) this.interior.group.visible = inside;
     for (const { geometry, userData } of this.skins) geometry.setDrawRange(0, inside ? userData.outside : Infinity);
     this.glazing.sit(inside);
   }
@@ -637,15 +695,25 @@ export class CarModel {
     }
     if (this.deformer.update()) this.breakParts();
     this.showLoose();
-    const brakeIntensity = (this.lampsOn ? 0.9 : 0.15) + 2.6 * smoothstep(0, 0.1, brake);
-    this.brakeLights[0].emissiveIntensity = this.brakeBroken[0] ? 0 : brakeIntensity;
-    this.brakeLights[1].emissiveIntensity = this.brakeBroken[1] ? 0 : brakeIntensity;
+    if (this.isRb19) {
+      const braking = smoothstep(0, 0.1, brake);
+      const blink = Math.sin(performance.now() * 0.025) > 0 ? 1 : 0.2;
+      const harvest = car.speed > 25 && car.acceleration.z < -6;
+      const rainIntensity = braking > 0.05 ? 0.8 + 2.8 * braking : harvest ? 0.35 + 2.2 * blink : this.lampsOn ? 1.4 : 0.45;
+      const sideIntensity = braking > 0.05 ? 0.6 + 2.4 * braking : harvest ? 0.25 + 1.8 * blink : this.lampsOn ? 1.1 : 0.35;
+      this.brakeLights[0].emissiveIntensity = this.brakeBroken[0] ? 0 : rainIntensity;
+      this.brakeLights[1].emissiveIntensity = this.brakeBroken[1] ? 0 : sideIntensity;
+    } else {
+      const brakeIntensity = (this.lampsOn ? 0.9 : 0.15) + 2.6 * smoothstep(0, 0.1, brake);
+      this.brakeLights[0].emissiveIntensity = this.brakeBroken[0] ? 0 : brakeIntensity;
+      this.brakeLights[1].emissiveIntensity = this.brakeBroken[1] ? 0 : brakeIntensity;
+    }
     for (let i = 0; i < 2; i++) this.headlights[i].emissiveIntensity = this.beams[i] * this.headlightIntensity * (this.lampsOn ? 7 : 1);
     this.reverseLights.emissiveIntensity = car.drivetrain.gear < 0 ? 1.5 : 0;
-    if (this.isQuattro) {
-      const load = smoothstep(0.08, 0.9, brake) * smoothstep(4, 32, car.speed);
-      this.brakeHeat += (load - this.brakeHeat) * (load > this.brakeHeat ? 0.14 : 0.025);
-      this.wheelMaterials.steel.emissiveIntensity = smoothstep(0.18, 0.95, this.brakeHeat) * 2.2;
+    if (this.isQuattro || this.isRb19) {
+      const load = smoothstep(0.08, 0.9, brake) * smoothstep(4, this.isRb19 ? 55 : 32, car.speed);
+      this.brakeHeat += (load - this.brakeHeat) * (load > this.brakeHeat ? (this.isRb19 ? 0.22 : 0.14) : 0.025);
+      this.wheelMaterials.steel.emissiveIntensity = smoothstep(0.14, 0.92, this.brakeHeat) * (this.isRb19 ? 3.2 : 2.2);
     }
   }
 
