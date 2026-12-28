@@ -466,7 +466,7 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
         break;
       case 'waiting':
         elStatus.dataset.state = 'waiting';
-        elStatus.textContent = 'Pairing with desktop…';
+        elStatus.textContent = s.reason || 'Pairing with desktop…';
         break;
       case 'connected': {
         elStatus.dataset.state = s.mode;

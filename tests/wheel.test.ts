@@ -1,5 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
-import { buildWheelUrl, WheelHost, type ControlMsg } from '../src/wheel/link';
+import {
+  buildWheelUrl,
+  clearWheelSession,
+  loadWheelSession,
+  saveWheelSession,
+  WHEEL_SESSION_KEY,
+  WheelController,
+  WheelHost,
+  type BrokerConnector,
+  type ControlMsg,
+  type WheelPhoneStatus,
+} from '../src/wheel/link';
 import {
   BROKERS,
   decodeVarInt,
@@ -356,5 +367,155 @@ describe('Steering curve & WheelHost protocol', () => {
     expect(Math.abs(state.angle - 2.0)).toBeLessThan(0.05);
     for (let i = 0; i < 6; i++) stepWheelSpring(state, 2.0, dt);
     expect(Math.abs(state.angle - 2.0)).toBeLessThan(1e-3);
+  });
+});
+
+describe('Phone wheel persistence & seamless reconnect across map/car/quality reloads', () => {
+  function makeInMemoryBroker() {
+    const subs = new Map<string, Set<{ onMessage: (t: string, p: string) => void; connected: boolean }>>();
+    const published: { topic: string; payload: string }[] = [];
+    const connect: BrokerConnector = async (preferredIdx) => {
+      const myTopics = new Set<string>();
+      const client = {
+        onMessage: (_t: string, _p: string) => {},
+        onClose: () => {},
+        connected: true,
+        bufferedAmount: 0,
+        async subscribe(topic: string) {
+          myTopics.add(topic);
+          let set = subs.get(topic);
+          if (!set) subs.set(topic, (set = new Set()));
+          set.add(client);
+        },
+        publish(topic: string, payload: string) {
+          if (!client.connected) return;
+          published.push({ topic, payload });
+          const targets = subs.get(topic);
+          if (!targets) return;
+          for (const target of [...targets]) {
+            if (target.connected) target.onMessage(topic, payload);
+          }
+        },
+        close() {
+          client.connected = false;
+          for (const t of myTopics) subs.get(t)?.delete(client);
+          myTopics.clear();
+        },
+      };
+      return { client, brokerIdx: preferredIdx ?? 0 };
+    };
+    return { connect, published };
+  }
+
+  it('persists and validates SavedWheelSession in sessionStorage cleanly', () => {
+    const store = new Map<string, string>();
+    const prev = globalThis.sessionStorage;
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => store.set(k, v),
+        removeItem: (k: string) => store.delete(k),
+      },
+    });
+    try {
+      expect(loadWheelSession()).toBeNull();
+      saveWheelSession({ room: 'k8m4p2x9', brokerIdx: 1, paired: true });
+      expect(loadWheelSession()).toEqual({ room: 'k8m4p2x9', brokerIdx: 1, paired: true });
+
+      store.set(WHEEL_SESSION_KEY, '{bad json');
+      expect(loadWheelSession()).toBeNull();
+      store.set(WHEEL_SESSION_KEY, JSON.stringify({ room: 'bad room!', brokerIdx: 0, paired: true }));
+      expect(loadWheelSession()).toBeNull();
+
+      saveWheelSession({ room: 'abcd1234', brokerIdx: 0, paired: false });
+      clearWheelSession();
+      expect(loadWheelSession()).toBeNull();
+    } finally {
+      Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: prev });
+    }
+  });
+
+  it('keeps the phone paired across desktop suspend -> reload -> resume without re-scanning QR or re-firing old actions', async () => {
+    const broker = makeInMemoryBroker();
+    const phoneStatuses: WheelPhoneStatus[] = [];
+
+    const host1Shifts = vi.fn();
+    const host1 = new WheelHost({ onShift: host1Shifts });
+    const started1 = await host1.start({ brokerIdx: 1, connect: broker.connect });
+
+    const phone = new WheelController(
+      started1.room,
+      started1.brokerIdx,
+      { onStatus: (st) => phoneStatuses.push(st) },
+      { connect: broker.connect },
+    );
+    await phone.start();
+
+    // Paired over relay immediately
+    expect(phoneStatuses.some((s) => s.state === 'connected' && s.mode === 'relay')).toBe(true);
+    phone.shiftUp();
+    phone.shiftUp();
+    phone.setControls(0.42, 0.8, 0, false);
+    expect(host1.input.active).toBe(true);
+    expect(host1Shifts).toHaveBeenCalledTimes(2);
+
+    // Desktop reloads (map / car / quality change): calls suspend() instead of close()
+    broker.published.length = 0;
+    host1.suspend();
+    expect(broker.published.some((p) => JSON.parse(p.payload).t === 'pause')).toBe(true);
+    expect(broker.published.some((p) => JSON.parse(p.payload).t === 'bye')).toBe(false);
+
+    // Phone stays alive in waiting state (NEVER transitions to disconnected!)
+    const lastAfterPause = phoneStatuses[phoneStatuses.length - 1];
+    expect(lastAfterPause.state).toBe('waiting');
+    expect(phoneStatuses.some((s) => s.state === 'disconnected')).toBe(false);
+
+    // Reloaded desktop creates Host 2 with the exact saved { room, brokerIdx }
+    const host2Shifts = vi.fn();
+    const host2Connect = vi.fn();
+    const host2 = new WheelHost({ onShift: host2Shifts, onConnect: host2Connect });
+    const started2 = await host2.start({
+      room: started1.room,
+      brokerIdx: started1.brokerIdx,
+      connect: broker.connect,
+    });
+    expect(started2.room).toBe(started1.room);
+    expect(started2.brokerIdx).toBe(started1.brokerIdx);
+    expect(host2Connect).toHaveBeenCalledWith('relay');
+    expect(phoneStatuses[phoneStatuses.length - 1].state).toBe('connected');
+
+    // Phone continues driving on Host 2: steering works and old shiftUp counts do NOT spuriously replay
+    phone.setControls(-0.35, 0.65, 0, false);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(host2.input.active).toBe(true);
+    expect(host2.rawSteer).toBeCloseTo(-0.35, 2);
+    expect(host2.input.gas).toBeCloseTo(0.65, 2);
+    expect(host2Shifts).not.toHaveBeenCalled();
+
+    // New shift on Host 2 DOES work cleanly
+    phone.shiftUp();
+    expect(host2Shifts).toHaveBeenCalledTimes(1);
+
+    // Explicit Disconnect button calls host2.close() -> sends 'bye' -> phone disconnects cleanly
+    broker.published.length = 0;
+    host2.close();
+    expect(broker.published.some((p) => JSON.parse(p.payload).t === 'bye')).toBe(true);
+    expect(phoneStatuses[phoneStatuses.length - 1].state).toBe('disconnected');
+    phone.close();
+  });
+
+  it('announces host_ready if a relay control packet arrives before hello on a reloaded host', async () => {
+    const broker = makeInMemoryBroker();
+    const host = new WheelHost();
+    const started = await host.start({ room: 'z9x8c7v6', brokerIdx: 0, connect: broker.connect });
+
+    broker.published.length = 0;
+    // Simulate a stray relay control packet arriving after a super-fast reload where pause was missed
+    host.handleControl({ t: 'c', s: 0.5, g: 0.7, b: 0, h: 0, u: 3, d: 1, c: 0, r: 0, q: 50 }, 'relay', 5000);
+    expect(host.input.active).toBe(true);
+    expect(host.rawSteer).toBe(0.5);
+    expect(broker.published.some((p) => p.topic.includes(started.room) && JSON.parse(p.payload).t === 'host_ready')).toBe(true);
+    host.close();
   });
 });
