@@ -24,7 +24,7 @@
 - **The world reacts.** Puddles splash, mud ruts, waves roll in, pigeons take off. Golden hour or thunderstorm, you choose
 - **It runs on a phone.** Cars, buildings and sounds are made in code, so you are driving within seconds
 
-Two cars, the Alpine A110 and the Audi Sport Quattro S1. Four maps: Paris, Copacabana, the Fafe rally stage and a test track.
+Three cars: the Alpine A110, the Audi Sport Quattro S1 and the Red Bull RB19 Formula 1 car. Five maps: Paris, Copacabana, the Fafe rally stage, Spa-Francorchamps and a test track.
 
 ## Controls
 
@@ -60,4 +60,4 @@ The code is in `src/`: `physics`, `world` (maps), `render`, `audio` and `ui`. To
 
 Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), under the [ODbL](https://opendatacommons.org/licenses/odbl/). This also covers `data/cite.osm.json.gz` and the files in `public/maps`. The Portuguese stage also uses Overture Maps, DGT Portugal COS2023 (CC BY 4.0) and FABDEM V1-2 elevation. Photographed surfaces are from [ambientCG](https://ambientcg.com) (CC0).
 
-Unofficial project, not affiliated with Alpine or Audi. Their names are trademarks of their owners.
+Unofficial project, not affiliated with Alpine, Audi or Red Bull. Their names are trademarks of their owners.
