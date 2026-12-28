@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { Driver } from '../src/input';
 import { Abs, StabilityControl, TractionControl } from '../src/physics/assists';
 import { AutoShifter } from '../src/physics/automatic';
-import { ALPINE_A110 } from '../src/physics/carSpec';
+import { ALPINE_A110, AUDI_QUATTRO, RED_BULL_RB19 } from '../src/physics/carSpec';
 import {
   createGroundSample,
   FLAT,
@@ -632,5 +632,46 @@ describe('vehicle dirt telemetry & surface tracking', () => {
     expect(dirtCar.wheels.every((w) => w.groundKind === 'asphalt')).toBe(true);
     expect(dirtCar.dirtIntensity).toBe(0);
     expect(dirtCar.gravelSpray).toBe(0);
+  });
+});
+
+describe('grass / lawn recovery (accelerates and steers back cleanly without bogging)', () => {
+  const FLAT_GRASS = makeUniformGround('grass', 0.72, 1.7);
+
+  it('allows brisk acceleration and responsive turn-back on dry and wet grass for A110, Quattro, and RB19', () => {
+    for (const [spec, minLaunchKmh] of [
+      [ALPINE_A110, 40],
+      [AUDI_QUATTRO, 50],
+      [RED_BULL_RB19, 36],
+    ] as const) {
+      for (const wet of [0, 0.8]) {
+        const car = new Vehicle(spec, FLAT_GRASS);
+        car.wet = wet;
+        runCar(car, 3.0, () => ({ throttle: 1 }));
+        expect(car.surfaceKind).toBe('grass');
+        expect(car.speed * 3.6).toBeGreaterThan(minLaunchKmh);
+        expect(car.esc.throttle).toBeGreaterThan(0.5);
+
+        // Rolling recovery turn at 80 km/h: car steers cleanly back onto road without ESC locking throttle to 0
+        car.reset(0, 0, 0);
+        car.wet = wet;
+        const v0 = 80 / 3.6;
+        car.velocity.z = v0;
+        car.drivetrain.gear = car.drivetrain.targetGear = 2;
+        for (let i = 0; i < 4; i++) (car as unknown as { wheelSpeeds: number[] }).wheelSpeeds[i] = v0 / car.wheels[i].axle.tire.radius;
+        let minEsc = 1;
+        runCar(
+          car,
+          2.0,
+          () => ({ throttle: 1, steer: 0.22 }),
+          () => {
+            if (car.esc.throttle < minEsc) minEsc = car.esc.throttle;
+          },
+        );
+        expect(minEsc).toBeGreaterThanOrEqual(0.55);
+        expect(car.position.x).toBeGreaterThan(7);
+        expect(car.speed * 3.6).toBeGreaterThan(50);
+      }
+    }
   });
 });

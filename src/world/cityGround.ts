@@ -120,7 +120,8 @@ export interface Building {
 export const KERB = 0.1;
 /** How deep rivers are, m */
 export const BED = 4.5;
-const CELL = 0.25;
+const CELL_FINE = 0.25;
+const CELL_LARGE = 0.5;
 const KINDS: Record<SurfaceKind, number> = { base: 0, lower: 0, backdrop: 0, asphalt: 1, sett: 2, kerb: 3, walk: 3, plaza: 4, park: 5, grass: 6, fan: 2, stream: 8, river: 8, chippings: 1, flags: 4, cobble: 2, gravel: 5, earth: 5 };
 const FIELD = 7; // whatever a map with hills leaves uncovered
 const FEEL: [grip: number, drag: number, kind: GroundSample['kind'], rough: number][] = [
@@ -130,8 +131,8 @@ const FEEL: [grip: number, drag: number, kind: GroundSample['kind'], rough: numb
   [0.95, 1.1, 'asphalt', 0],
   [0.88, 1.2, 'cobbles', 0.001],
   [0.72, 2.1, 'dirt', 0.013],
-  [0.5, 5, 'grass', 0.012],
-  [0.6, 4, 'grass', 0.006],
+  [0.72, 1.7, 'grass', 0.008],
+  [0.76, 1.6, 'grass', 0.005],
   [0.4, 30, 'grass', 0.01],
 ];
 
@@ -167,8 +168,7 @@ const C_7E_M1 = Math.cos(7 * SAMPLE_E) - 1;
 const S_7E = Math.sin(7 * SAMPLE_E);
 
 /** Call `span(row, from, to)` for every run of cell centres inside a polygon. */
-function scan(rings: Rings, x0: number, z0: number, columns: number, lines: number, span: (row: number, from: number, to: number) => void) {
-  const invCell = 1 / CELL;
+function scan(rings: Rings, x0: number, z0: number, columns: number, lines: number, invCell: number, span: (row: number, from: number, to: number) => void) {
   let minR = lines;
   let maxR = -1;
   for (let ri = 0; ri < rings.length; ri++) {
@@ -250,6 +250,8 @@ function scan(rings: Rings, x0: number, z0: number, columns: number, lines: numb
 
 /** Streets, pavements, kerbs and humped bridges, looked up in a fine grid. */
 export class CityGround implements Ground {
+  private readonly cell: number;
+  private readonly invCell: number;
   private readonly columns: number;
   private readonly lines: number;
   private readonly kinds: Uint8Array;
@@ -274,8 +276,10 @@ export class CityGround implements Ground {
     const [x0, z0, x1, z1] = map.bounds;
     this.x0 = x0;
     this.z0 = z0;
-    const w = (this.columns = Math.ceil((x1 - x0) / CELL));
-    const h = (this.lines = Math.ceil((z1 - z0) / CELL));
+    const cell = (this.cell = (x1 - x0) * (z1 - z0) > 9e6 ? CELL_LARGE : CELL_FINE);
+    const invCell = (this.invCell = 1 / cell);
+    const w = (this.columns = Math.ceil((x1 - x0) * invCell));
+    const h = (this.lines = Math.ceil((z1 - z0) * invCell));
     this.blockCols = (w + 3) >> 2;
     this.blockState = new Uint8Array(this.blockCols * ((h + 3) >> 2));
     const kinds = (this.kinds = new Uint8Array(w * h));
@@ -289,7 +293,7 @@ export class CityGround implements Ground {
     for (let si = 0; si < map.surfaces.length; si++) {
       const s = map.surfaces[si];
       const kind = s.under ? 0 : KINDS[s.k];
-      if (kind) scan(s.p, x0, z0, w, h, (r, a, b) => {
+      if (kind) scan(s.p, x0, z0, w, h, invCell, (r, a, b) => {
         if (r < minRow) minRow = r;
         if (r > maxRow) maxRow = r;
         if (a < rowMin[r]) rowMin[r] = a;
@@ -360,8 +364,8 @@ export class CityGround implements Ground {
   }
 
   private index(x: number, z: number) {
-    const c = Math.floor((x - this.x0) * 4);
-    const r = Math.floor((z - this.z0) * 4);
+    const c = Math.floor((x - this.x0) * this.invCell);
+    const r = Math.floor((z - this.z0) * this.invCell);
     return c < 0 || r < 0 || c >= this.columns || r >= this.lines ? -1 : r * this.columns + c;
   }
 
@@ -394,8 +398,8 @@ export class CityGround implements Ground {
 
   /** Height above the hills, but for the roughness of the surface */
   private kerbAndArch(x: number, z: number) {
-    const gx = (x - this.x0) * 4;
-    const gz = (z - this.z0) * 4;
+    const gx = (x - this.x0) * this.invCell;
+    const gz = (z - this.z0) * this.invCell;
     const kc = Math.floor(gx);
     const kr = Math.floor(gz);
     const w = this.columns;
@@ -479,10 +483,10 @@ export class CityGround implements Ground {
       state = uniform ? (first ? 1 : 2) : 3;
     }
     if (this.spans.length > 0) {
-      const bx0 = this.x0 + ((bc << 2) + 0.5) * CELL;
-      const bx1 = bx0 + 4 * CELL;
-      const bz0 = this.z0 + ((br << 2) + 0.5) * CELL;
-      const bz1 = bz0 + 4 * CELL;
+      const bx0 = this.x0 + ((bc << 2) + 0.5) * this.cell;
+      const bx1 = bx0 + 4 * this.cell;
+      const bz0 = this.z0 + ((br << 2) + 0.5) * this.cell;
+      const bz1 = bz0 + 4 * this.cell;
       if (bx1 >= this.bridgeMinX && bx0 <= this.bridgeMaxX && bz1 >= this.bridgeMinZ && bz0 <= this.bridgeMaxZ) {
         const spans = this.spans;
         for (let i = 0; i < spans.length; i++) {
@@ -499,8 +503,8 @@ export class CityGround implements Ground {
 
   /** `raised` looks at the cells around, so keep one clear of the edge: beyond the map its last kerb goes on */
   private kerbHeight(x: number, z: number) {
-    const u = clamp((x - this.x0) * 4 - 0.5, 1, this.columns - 3);
-    const v = clamp((z - this.z0) * 4 - 0.5, 1, this.lines - 3);
+    const u = clamp((x - this.x0) * this.invCell - 0.5, 1, this.columns - 3);
+    const v = clamp((z - this.z0) * this.invCell - 0.5, 1, this.lines - 3);
     const c = u | 0;
     const r = v | 0;
     const fu = u - c;
@@ -671,8 +675,8 @@ export class CityGround implements Ground {
 
   sample(x: number, z: number, out?: GroundSample): GroundSample {
     const below = this.decks !== undefined && this.decks.under(x, z);
-    const gx = (x - this.x0) * 4;
-    const gz = (z - this.z0) * 4;
+    const gx = (x - this.x0) * this.invCell;
+    const gz = (z - this.z0) * this.invCell;
     const kc = Math.floor(gx);
     const kr = Math.floor(gz);
     const w = this.columns;

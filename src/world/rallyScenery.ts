@@ -644,7 +644,7 @@ const BOULDER_FIT: readonly { round: readonly (readonly [number, number, number]
 // 3. Crisp Vintage 1980s WRC Canvas Textures (Gantries, Signs, Tape, Straw)
 // ---------------------------------------------------------------------------
 
-/** 1024×512 multi-band atlas for the 3 iconic Rally de Portugal — Fafe gantry banners. */
+/** 1024×512 4-band atlas for the Rally de Portugal — Fafe gantry banners (Start, Salto, Confurco, Finish). */
 function makeGantryBannerTexture(): THREE.Texture {
   const tex = safeDrawn(1024, 512, (ctx) => {
     const drawBand = (
@@ -657,6 +657,7 @@ function makeGantryBannerTexture(): THREE.Texture {
       textColor: string,
       title: string,
       subtitle: string,
+      checkered = false,
     ) => {
       // Base weathered tarpaulin
       ctx.fillStyle = bg;
@@ -666,86 +667,109 @@ function makeGantryBannerTexture(): THREE.Texture {
       ctx.fillStyle = 'rgba(0,0,0,0.045)';
       for (let x = 0; x < 1024; x += 8) ctx.fillRect(x, y, 2, h);
 
-      // Diagonal 1980s rally end-flashes on left & right ends
-      const drawEnd = (left: boolean) => {
-        ctx.save();
-        ctx.beginPath();
-        if (left) {
-          ctx.moveTo(0, y);
-          ctx.lineTo(132, y);
-          ctx.lineTo(92, y + h);
-          ctx.lineTo(0, y + h);
-        } else {
-          ctx.moveTo(1024, y);
-          ctx.lineTo(892, y);
-          ctx.lineTo(932, y + h);
-          ctx.lineTo(1024, y + h);
+      if (checkered) {
+        // Bold FIA chequered finish panels at both ends
+        const sq = 16;
+        for (let col = 0; col < 10; col++) {
+          for (let row = 0; row < Math.ceil(h / sq); row++) {
+            const dark = (col + row) % 2 === 0;
+            ctx.fillStyle = dark ? '#141619' : '#f7f4ec';
+            ctx.fillRect(col * sq, y + row * sq, sq, Math.min(sq, y + h - (y + row * sq)));
+            ctx.fillRect(1024 - (col + 1) * sq, y + row * sq, sq, Math.min(sq, y + h - (y + row * sq)));
+          }
         }
-        ctx.closePath();
-        ctx.fillStyle = stripeA;
-        ctx.fill();
+      } else {
+        // Diagonal 1980s rally end-flashes on left & right ends
+        const drawEnd = (left: boolean) => {
+          ctx.save();
+          ctx.beginPath();
+          if (left) {
+            ctx.moveTo(0, y);
+            ctx.lineTo(132, y);
+            ctx.lineTo(92, y + h);
+            ctx.lineTo(0, y + h);
+          } else {
+            ctx.moveTo(1024, y);
+            ctx.lineTo(892, y);
+            ctx.lineTo(932, y + h);
+            ctx.lineTo(1024, y + h);
+          }
+          ctx.closePath();
+          ctx.fillStyle = stripeA;
+          ctx.fill();
 
-        ctx.beginPath();
-        if (left) {
-          ctx.moveTo(132, y);
-          ctx.lineTo(168, y);
-          ctx.lineTo(128, y + h);
-          ctx.lineTo(92, y + h);
-        } else {
-          ctx.moveTo(892, y);
-          ctx.lineTo(856, y);
-          ctx.lineTo(896, y + h);
-          ctx.lineTo(932, y + h);
-        }
-        ctx.closePath();
-        ctx.fillStyle = stripeB;
-        ctx.fill();
-        ctx.restore();
-      };
-      drawEnd(true);
-      drawEnd(false);
+          ctx.beginPath();
+          if (left) {
+            ctx.moveTo(132, y);
+            ctx.lineTo(168, y);
+            ctx.lineTo(128, y + h);
+            ctx.lineTo(92, y + h);
+          } else {
+            ctx.moveTo(892, y);
+            ctx.lineTo(856, y);
+            ctx.lineTo(896, y + h);
+            ctx.lineTo(932, y + h);
+          }
+          ctx.closePath();
+          ctx.fillStyle = stripeB;
+          ctx.fill();
+          ctx.restore();
+        };
+        drawEnd(true);
+        drawEnd(false);
+      }
 
       // Classic top & bottom border bands + subtle vintage checkered corners
       ctx.fillStyle = accent;
-      ctx.fillRect(0, y, 1024, 11);
-      ctx.fillRect(0, y + h - 11, 1024, 11);
+      ctx.fillRect(0, y, 1024, 9);
+      ctx.fillRect(0, y + h - 9, 1024, 9);
 
-      for (let c = 0; c < 6; c++) {
-        for (let r = 0; r < 2; r++) {
-          ctx.fillStyle = (c + r) % 2 === 0 ? '#181a1c' : '#f4f0e4';
-          ctx.fillRect(14 + c * 11, y + 16 + r * 11, 11, 11);
-          ctx.fillRect(1010 - (c + 1) * 11, y + 16 + r * 11, 11, 11);
+      if (!checkered) {
+        for (let c = 0; c < 6; c++) {
+          for (let r = 0; r < 2; r++) {
+            ctx.fillStyle = (c + r) % 2 === 0 ? '#181a1c' : '#f4f0e4';
+            ctx.fillRect(14 + c * 10, y + 12 + r * 10, 10, 10);
+            ctx.fillRect(1010 - (c + 1) * 10, y + 12 + r * 10, 10, 10);
+          }
         }
       }
 
       // Main crisp lettering
-      lettering(ctx, title, '900 50px', textColor, 512, y + h * 0.44, undefined, 700);
+      lettering(ctx, title, '900 42px', textColor, 512, y + h * 0.43, undefined, 680);
       // Sub-bar
       ctx.fillStyle = stripeA;
-      ctx.fillRect(210, y + h * 0.67, 604, 34);
-      lettering(ctx, subtitle, '700 21px', '#faf6ec', 512, y + h * 0.67 + 18, undefined, 580);
+      ctx.fillRect(210, y + h * 0.66, 604, 28);
+      lettering(ctx, subtitle, '700 18px', '#faf6ec', 512, y + h * 0.66 + 15, undefined, 580);
     };
 
-    // Band 0 (top, v = 2/3..1): START — Portuguese green, crimson, gold
+    // Band 0 (v = 3/4..1): START — Portuguese green, crimson, gold
     drawBand(
-      0, 170,
+      0, 128,
       '#155b33', '#b32024', '#e0b228', '#e0b228', '#f7f3e8',
       'RALLY DE PORTUGAL · FAFE',
-      'PARTIDA · CLASSIFICATIVA DE FAFE · WRC',
+      'PARTIDA · CLASSIFICATIVA DE FAFE · 11.2 KM',
     );
-    // Band 1 (middle, v = 1/3..2/3): SALTO — 1980s cream/white, rally gold, royal blue, motorsport red
+    // Band 1 (v = 2/4..3/4): SALTO — 1980s cream/white, rally gold, royal blue, motorsport red
     drawBand(
-      171, 170,
+      128, 128,
       '#f2eee2', '#1b4182', '#e4b41c', '#bc2224', '#17202b',
       'SALTO DA PEDRA SENTADA',
-      'FAFE · RALLY DE PORTUGAL · 1985',
+      'FAFE · RALLY DE PORTUGAL · WRC',
     );
-    // Band 2 (bottom, v = 0..1/3): CONFURCO — classic crimson, green, gold
+    // Band 2 (v = 1/4..2/4): CONFURCO — classic crimson, green, gold
     drawBand(
-      342, 170,
+      256, 128,
       '#a82124', '#155b33', '#e0b228', '#f3eee0', '#faf6eb',
       'FAFE — CONFURCO',
       'RALLY DE PORTUGAL · BANCADA DO CONFURCO',
+    );
+    // Band 3 (v = 0..1/4): FINISH — iconic FIA chequered finish gantry
+    drawBand(
+      384, 128,
+      '#181b20', '#c42426', '#f0b820', '#f0b820', '#fbf8f0',
+      'CHEGADA · FINISH',
+      'FIM DE CLASSIFICATIVA · SS FAFE · WRC',
+      true,
     );
   }, 8);
   tex.wrapS = THREE.ClampToEdgeWrapping;
@@ -1444,7 +1468,7 @@ export class RallyScenery {
         }
 
         // Classic 1980s painted vertical leg sponsor boards (facing traffic)
-        const boardCol = bannerKind === 1 ? 0xe0b21e : (side < 0 ? 0x165c34 : 0xb52124);
+        const boardCol = bannerKind === 1 ? 0xe0b21e : bannerKind === 3 ? 0x181b20 : side < 0 ? 0x165c34 : 0xb52124;
         trussBuilder.box(cx, 0, cz, cosY, sinY, sx, groundSide + 2.35, -legHalf - 0.05, 0.56, 2.2, 0.05, boardCol);
         trussBuilder.box(cx, 0, cz, cosY, sinY, sx, groundSide + 2.35, legHalf + 0.05, 0.56, 2.2, 0.05, boardCol);
 
@@ -1495,10 +1519,10 @@ export class RallyScenery {
       }
 
       // Double-sided high-contrast canvas banner mounted on front (-Z) & rear (+Z) of overhead truss
-      // Band 0 (START) = top of canvas -> v in [2/3..1], Band 1 (SALTO) -> [1/3..2/3], Band 2 (CONFURCO) -> [0..1/3]
-      const bandIdx = bannerKind === 0 || bannerKind === 1 || bannerKind === 2 ? bannerKind : 0;
-      const v1 = 1 - bandIdx / 3;
-      const v0 = 1 - (bandIdx + 1) / 3;
+      // 4 bands: 0=START [3/4..1], 1=SALTO [2/4..3/4], 2=CONFURCO [1/4..2/4], 3=FINISH [0..1/4]
+      const bandIdx = bannerKind >= 0 && bannerKind <= 3 ? bannerKind : 0;
+      const v1 = 1 - bandIdx / 4;
+      const v0 = 1 - (bandIdx + 1) / 4;
       const bw = legOffset - legHalf - 0.08;
       const by0 = beamBotY + 0.04;
       const by1 = beamTopY - 0.04;
@@ -1688,6 +1712,25 @@ export class RallyScenery {
       const run = data.tapeRuns[ri];
       const pts = run.points;
       if (pts.length < 4) continue;
+
+      // Side-track closure tape (`cross: true`): two off-road stakes flanking a non-stage fork
+      // with breakable fluttering ribbon stretched cleanly between them (never solid).
+      if (run.cross && pts.length >= 4) {
+        const ax = pts[0], az = pts[1], bx = pts[2], bz = pts[3];
+        if (isClearOfRoad(host, ax, az, 1.55) && isClearOfRoad(host, bx, bz, 1.55)) {
+          const ay = host.groundAt(ax, az);
+          const by = host.groundAt(bx, bz);
+          const dist = Math.hypot(bx - ax, bz - az);
+          if (Number.isFinite(ay) && Number.isFinite(by) && dist >= 1.5 && dist <= 13) {
+            const v0 = run.color === 0 ? 0.54 : 0.04;
+            const v1 = run.color === 0 ? 0.96 : 0.46;
+            const i0 = stakes.length;
+            stakes.push([ax, ay, az], [bx, by, bz]);
+            tape.push({ a: i0, b: i0 + 1, u0: 0, v0, u1: dist / 0.55, v1 });
+          }
+        }
+        continue;
+      }
 
       // Subdivide polyline into ~3.2 m stake intervals and verify strict road clearance
       const nodes: ([number, number, number] | null)[] = [];

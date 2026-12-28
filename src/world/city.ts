@@ -22,6 +22,7 @@ import { type Decks, outline } from './decks';
 import { type Spot, Terrain } from './relief';
 import { PowerLines } from './powerLines';
 import { halfSize, type Kind, kindOf, parkedCar, parkedCarFar } from './parkedCar';
+import { FAFE_SCENERY_DATA } from './fafeSceneryData';
 import { isPortugalMap, RallyScenery } from './rallyScenery';
 import { colorGeo, openBox, welded } from './shapes';
 import { isSpaMap, SpaScenery } from './spaScenery';
@@ -1152,6 +1153,17 @@ export class City implements World {
     this.start = map.start;
     this.haze = this.spa ? [1800, 7800] : map.horizon ? [1500, 7500] : [180, 1250];
     this.chart = cityChart(map);
+    if (this.portugal && FAFE_SCENERY_DATA.stageRoute && FAFE_SCENERY_DATA.stageRoute.length >= 4) {
+      this.chart.route = {
+        points: FAFE_SCENERY_DATA.stageRoute,
+        markers: FAFE_SCENERY_DATA.stageMarkers?.map(([x, z, label, k]) => ({
+          x,
+          z,
+          label,
+          kind: k === 0 ? 'start' : k === 2 ? 'finish' : 'sector',
+        })),
+      };
+    }
     this.streetIndex = new StreetIndex(map.streets);
     this.materials = cityMaterials();
     const materials = this.materials;

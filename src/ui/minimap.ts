@@ -56,6 +56,8 @@ export class Minimap {
   large = false;
   /** Point picked on the large map */
   pin: { x: number; z: number } | null = null;
+  /** Live next stage waypoint (e.g. ~110 m ahead on rally stage) */
+  waypoint: { x: number; z: number } | null = null;
 
   constructor(private readonly canvas: HTMLCanvasElement, private readonly chart: Chart, private readonly car: Vehicle) {
     this.ctx = canvas.getContext('2d', { alpha: false })!;
@@ -69,6 +71,9 @@ export class Minimap {
     // Seen from above, +X points left and +Z up
     p.setTransform(-px, 0, 0, -px, x1 * px, z1 * px);
     chart.paint(p);
+    if (chart.route && chart.route.points.length >= 4) {
+      this.paintRoute(p, chart.route, px);
+    }
 
     // Pre-measure and pre-rasterize every label once into an offscreen sprite atlas so draw()
     // never invokes font parsing, glyph shaping, strokeText, or fillText per frame.
@@ -175,6 +180,123 @@ export class Minimap {
       }).observe(canvas);
     }
     this.resize();
+  }
+
+  /** Bake glowing WRC stage route, arrowheads & start/sector/finish pins onto static map canvas. */
+  private paintRoute(p: CanvasRenderingContext2D, route: NonNullable<Chart['route']>, px: number) {
+    const pts = route.points;
+    const trace = () => {
+      p.beginPath();
+      p.moveTo(pts[0], pts[1]);
+      for (let i = 2; i < pts.length; i += 2) p.lineTo(pts[i], pts[i + 1]);
+    };
+    p.save();
+    p.lineCap = 'round';
+    p.lineJoin = 'round';
+    // Dark contrast casing
+    trace();
+    p.strokeStyle = 'rgba(14, 16, 20, 0.92)';
+    p.lineWidth = Math.max(18, 12 / px);
+    p.stroke();
+    // Glowing WRC orange stage line
+    trace();
+    p.strokeStyle = '#ff6d1f';
+    p.lineWidth = Math.max(10.5, 6.8 / px);
+    p.stroke();
+    // Bright golden core
+    trace();
+    p.strokeStyle = '#ffd591';
+    p.lineWidth = Math.max(3.6, 2.2 / px);
+    p.stroke();
+
+    // Directional arrowheads every ~320 m along the stage
+    const arrowLen = Math.max(14, 9.5 / px);
+    const arrowHalfW = arrowLen * 0.62;
+    let sinceArrow = 160;
+    p.fillStyle = '#ffffff';
+    p.strokeStyle = 'rgba(14, 16, 20, 0.9)';
+    p.lineWidth = Math.max(2.5, 1.8 / px);
+    for (let i = 2; i < pts.length; i += 2) {
+      const ax = pts[i - 2], az = pts[i - 1];
+      const bx = pts[i], bz = pts[i + 1];
+      const dx = bx - ax, dz = bz - az;
+      const seg = Math.hypot(dx, dz);
+      if (seg < 1e-3) continue;
+      const tx = dx / seg, tz = dz / seg;
+      let cursor = 320 - sinceArrow;
+      while (cursor <= seg) {
+        const cx = ax + tx * cursor;
+        const cz = az + tz * cursor;
+        const nx = -tz, nz = tx;
+        p.beginPath();
+        p.moveTo(cx + tx * arrowLen * 0.65, cz + tz * arrowLen * 0.65);
+        p.lineTo(cx - tx * arrowLen * 0.45 + nx * arrowHalfW, cz - tz * arrowLen * 0.45 + nz * arrowHalfW);
+        p.lineTo(cx - tx * arrowLen * 0.15, cz - tz * arrowLen * 0.15);
+        p.lineTo(cx - tx * arrowLen * 0.45 - nx * arrowHalfW, cz - tz * arrowLen * 0.45 - nz * arrowHalfW);
+        p.closePath();
+        p.stroke();
+        p.fill();
+        cursor += 320;
+      }
+      sinceArrow = (sinceArrow + seg) % 320;
+    }
+
+    // Start, sector & finish markers
+    if (route.markers) {
+      for (const m of route.markers) {
+        const r = m.kind === 'sector' ? Math.max(11, 7.5 / px) : Math.max(17, 11.5 / px);
+        p.beginPath();
+        p.arc(m.x, m.z, r, 0, TWO_PI);
+        p.fillStyle = m.kind === 'start' ? '#22c55e' : m.kind === 'finish' ? '#ef4444' : '#f5b82e';
+        p.fill();
+        p.strokeStyle = '#ffffff';
+        p.lineWidth = Math.max(3.5, 2.5 / px);
+        p.stroke();
+      }
+    }
+    p.restore();
+  }
+
+  /** Crisp screen-space route overlay baked once into largeCache so the full 11 km stage pops cleanly. */
+  private drawLargeRoute(ctx: CanvasRenderingContext2D, route: NonNullable<Chart['route']>, cx: number, cy: number, mx: number, mz: number, scale: number) {
+    const pts = route.points;
+    const trace = () => {
+      ctx.beginPath();
+      ctx.moveTo(cx - (pts[0] - mx) * scale, cy - (pts[1] - mz) * scale);
+      for (let i = 2; i < pts.length; i += 2) {
+        ctx.lineTo(cx - (pts[i] - mx) * scale, cy - (pts[i + 1] - mz) * scale);
+      }
+    };
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    trace();
+    ctx.strokeStyle = 'rgba(14, 16, 20, 0.9)';
+    ctx.lineWidth = 6.5;
+    ctx.stroke();
+    trace();
+    ctx.strokeStyle = '#ff6d1f';
+    ctx.lineWidth = 3.6;
+    ctx.stroke();
+    trace();
+    ctx.strokeStyle = '#ffd591';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+    if (route.markers) {
+      for (const m of route.markers) {
+        const x = cx - (m.x - mx) * scale;
+        const y = cy - (m.z - mz) * scale;
+        const r = m.kind === 'sector' ? 3.5 : 6;
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, TWO_PI);
+        ctx.fillStyle = m.kind === 'start' ? '#22c55e' : m.kind === 'finish' ? '#ef4444' : '#f5b82e';
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.8;
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
   }
 
   /** Refresh cached CSS size without causing per-frame forced layout inside draw(). */
@@ -397,6 +519,9 @@ export class Minimap {
         lCtx.scale(ratio, ratio);
         lCtx.drawImage(pic, -picCx, -picCy);
         lCtx.restore();
+        if (chart.route && chart.route.points.length >= 4) {
+          this.drawLargeRoute(lCtx, chart.route, cx, cy, mx, mz, scale);
+        }
         this.drawLabels(lCtx, w, h, cx, cy, mx, mz, scale, 1, 0, true);
         this.drawNorth(lCtx, w, h, 0, 1);
       }
@@ -430,6 +555,22 @@ export class Minimap {
       }
       this.drawLabels(ctx, w, h, cx, cy, mx, mz, scale, c, s, false);
       this.drawNorth(ctx, w, h, s, c);
+    }
+
+    if (this.waypoint) {
+      const wu = -(this.waypoint.x - mx) * scale;
+      const wv = -(this.waypoint.z - mz) * scale;
+      const wx = cx + wu * c - wv * s;
+      const wy = cy + wu * s + wv * c;
+      if (wx >= -12 && wx <= w + 12 && wy >= -12 && wy <= h + 12) {
+        ctx.beginPath();
+        ctx.arc(wx, wy, large ? 6 : 5.5, 0, TWO_PI);
+        ctx.fillStyle = '#ffe14d';
+        ctx.fill();
+        ctx.strokeStyle = '#11161d';
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+      }
     }
 
     if (hasPin) {

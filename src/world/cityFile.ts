@@ -13,7 +13,7 @@ const KINDS: SurfaceKind[] = ['asphalt', 'sett', 'kerb', 'grass', 'park', 'plaza
 const STYLES: Building['s'][] = ['haussmann', 'old', 'civic', 'gothic', 'village', 'shop', 'rubble', 'villa', 'shed', 'church', 'hall', 'wall'];
 const ROOFS: (Roof | undefined)[] = [undefined, 'canal', 'slate', 'metal', 'gravel', 'tile'];
 const FINISHES: (Finish | undefined)[] = [undefined, 'roughcast', 'limewash', 'worn', 'granite', 'ashlar', 'brick', 'planks'];
-const LARGEST = 9e6; // m2, for the memory the ground takes
+const LARGEST = 20e6; // m2, for the memory the ground takes
 const cm = (v: number) => Math.round(v * 100);
 
 function steps(values: number[]) {
@@ -426,7 +426,7 @@ export function cityFrom(data: any): CityMap {
   const map = Array.isArray(data.surfaces) ? complete(data) : decode(data);
   const { bounds: [x0, z0, x1, z1], start } = map;
   if (!(x1 > x0 && z1 > z0) || ![start.x, start.z, start.heading].every(Number.isFinite)) throw new Error('The size or the start is wrong');
-  if ((x1 - x0) * (z1 - z0) > LARGEST) throw new Error('The map is larger than 9 km²');
+  if ((x1 - x0) * (z1 - z0) > LARGEST) throw new Error('The map is larger than 20 km²');
   return map;
 }
 

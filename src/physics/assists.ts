@@ -44,13 +44,14 @@ export class Abs {
     coupled: number,
     buf: Float64Array,
     onDirt = false,
+    onGrass = false,
   ) {
     const speed = buf[0];
     const dt = buf[1];
     const { cap, torque, spec } = this;
     const regulating = speed > CRAWL;
     const slowing = -(tires[0].fx + tires[1].fx + tires[2].fx + tires[3].fx) / spec.mass;
-    const slipScale = onDirt ? 1.45 : 1;
+    const slipScale = onDirt ? 1.45 : onGrass ? 1.2 : 1;
     const isAwd = spec.drive === 'awd';
     const frontCoupled = isAwd ? (spec.frontTorqueShare ?? 0.45) ** 2 * coupled : 0;
     const rearCoupled = isAwd ? (1 - (spec.frontTorqueShare ?? 0.45)) ** 2 * coupled : coupled;
@@ -130,6 +131,7 @@ export class TractionControl {
     clutch: number,
     buf: Float64Array,
     onDirt = false,
+    onGrass = false,
   ) {
     const { brakes, frontBrakes, spec } = this;
     brakes[0] = brakes[1] = 0;
@@ -144,7 +146,7 @@ export class TractionControl {
     const dt = buf[1];
     const way = ratio < 0 ? -1 : 1;
     const pace = speed > 5 ? speed : 5;
-    const slipScale = onDirt ? 1.75 : 1;
+    const slipScale = onDirt ? 1.75 : onGrass ? 1.35 : 1;
     const apartThresh = 0.4 * slipScale;
     const spinThresh = 0.8 * slipScale;
 
@@ -172,7 +174,7 @@ export class TractionControl {
       const gaining = (frontFx + rearFx) / spec.mass;
       const more = (inertia * (gaining + 12 * pace * peakSlipX * (0.95 * slipScale - slip))) / avgRadius;
       const least = 0.45 * (1 - clutch);
-      const floor = onDirt ? Math.max(least, 0.58) : least;
+      const floor = onDirt ? Math.max(least, 0.58) : onGrass ? Math.max(least, 0.52) : least;
       const wanted = clamp((road + more) / full, floor, 1);
       this.limit += clamp(wanted - this.limit, -25 * dt, 8 * dt);
 
@@ -199,7 +201,7 @@ export class TractionControl {
     const more = (inertia * (gaining + 12 * pace * tire.peakSlipX * (0.95 * slipScale - (left + right) / 2))) / tire.radius;
     // The clutch needs some revs to pull away
     const least = 0.45 * (1 - clutch);
-    const floor = onDirt ? Math.max(least, 0.42) : least;
+    const floor = onDirt ? Math.max(least, 0.42) : onGrass ? Math.max(least, 0.36) : least;
     const wanted = clamp((road + more) / full, floor, 1);
     this.limit += clamp(wanted - this.limit, -25 * dt, 8 * dt);
 
@@ -256,7 +258,7 @@ export class StabilityControl {
    *               [4] = mean front wheel angle, rad, [5] = grip of the ground
    * @param onDirt true on loose gravel/dirt for generous rally drift leeway (+0.20 rad slide)
    */
-  update(enabled: boolean, buf: Float64Array, onDirt = false) {
+  update(enabled: boolean, buf: Float64Array, onDirt = false, onGrass = false) {
     const speed = buf[0];
     const dt = buf[1];
     const yawRate = buf[2];
@@ -270,9 +272,9 @@ export class StabilityControl {
       const b = -this.spec.rear.z;
       const isAwd = this.spec.drive === 'awd';
       const awdDirt = onDirt && isAwd;
-      const dirtStiff = awdDirt ? 0.58 : 1;
-      const frontStiff = this.front * dirtStiff;
-      const rearStiff = this.rear * dirtStiff;
+      const looseStiff = awdDirt ? 0.58 : onGrass ? 0.78 : 1;
+      const frontStiff = this.front * looseStiff;
+      const rearStiff = this.rear * looseStiff;
       const load = this.spec.mass * G;
       const qDyn = 0.5 * 1.225 * speed * speed;
       const downF = Math.max(0, -this.spec.aero.liftAreaFront * qDyn);
@@ -289,13 +291,13 @@ export class StabilityControl {
       this.slide += ((atFront * front + atRear * rear) / (this.spec.mass * speed) - this.yaw) * dt;
 
       const turn = yawRate < 0 ? -1 : 1;
-      const yawMargin = awdDirt ? YAW_MARGIN + 0.34 : onDirt ? YAW_MARGIN + 0.19 : YAW_MARGIN;
-      const slideMargin = awdDirt ? SLIDE_MARGIN + 0.3 : onDirt ? SLIDE_MARGIN + 0.2 : SLIDE_MARGIN;
+      const yawMargin = awdDirt ? YAW_MARGIN + 0.34 : onDirt ? YAW_MARGIN + 0.19 : onGrass ? YAW_MARGIN + 0.14 : YAW_MARGIN;
+      const slideMargin = awdDirt ? SLIDE_MARGIN + 0.3 : onDirt ? SLIDE_MARGIN + 0.2 : onGrass ? SLIDE_MARGIN + 0.14 : SLIDE_MARGIN;
       const spin = (yawRate - this.yaw) * turn - yawMargin;
       const tail = (this.slide - slide) * turn - slideMargin;
-      const over = (spin > 0 ? spin : 0) + (awdDirt ? 1.3 : onDirt ? 1.5 : 2) * (tail > 0 ? tail : 0);
+      const over = (spin > 0 ? spin : 0) + (awdDirt ? 1.3 : onDirt ? 1.5 : onGrass ? 1.6 : 2) * (tail > 0 ? tail : 0);
       const side = this.yaw < 0 ? -1 : 1;
-      const under = (this.yaw - yawRate) * side - (awdDirt ? 0.38 : onDirt ? 0.3 : 0.15);
+      const under = (this.yaw - yawRate) * side - (awdDirt ? 0.38 : onDirt ? 0.3 : onGrass ? 0.24 : 0.15);
       if (over > 0) {
         // Spinning: brake the outer front, and let the rear tyres spend their grip on holding the line
         if (awdDirt) {
@@ -304,6 +306,12 @@ export class StabilityControl {
           slip[2] = slip[3] = clamp(1 - 1.1 * over * speedScale, 0.55, 1);
           slip[turn > 0 ? 0 : 1] = clamp(1 - 1.1 * over * speedScale, 0.55, 1);
           cut = clamp(over * 0.55, 0, 0.28) * speedScale;
+        } else if (onGrass) {
+          const speedScale = smoothstep(5.5, 11, speed);
+          brakes[turn > 0 ? 1 : 0] = clamp(over * 3000, 0, 1200) * speedScale;
+          slip[2] = slip[3] = clamp(1 - 1.3 * over * speedScale, 0.5, 1);
+          slip[turn > 0 ? 0 : 1] = clamp(1 - 1.3 * over * speedScale, 0.5, 1);
+          cut = clamp(over * 1.1, 0, 0.4) * speedScale;
         } else {
           brakes[turn > 0 ? 1 : 0] = clamp(over * (onDirt ? 5000 : 7000), 0, 2400);
           slip[2] = slip[3] = clamp(1 - 2 * over, 0.4, 1);
@@ -314,7 +322,11 @@ export class StabilityControl {
         // Pushing wide: brake the inner rear, and give the front tyres back their grip to steer
         brakes[side > 0 ? 2 : 3] = clamp(under * (awdDirt ? 1600 : 1500), 0, awdDirt ? 750 : 500);
         slip[0] = slip[1] = clamp(1 - under, 0.6, 1);
-        cut = awdDirt ? clamp(under * 0.2, 0, 0.1) : clamp(under * (onDirt ? 0.7 : 1.2), 0, onDirt ? 0.4 : 0.6);
+        cut = awdDirt
+          ? clamp(under * 0.2, 0, 0.1)
+          : onGrass
+            ? clamp(under * 0.25, 0, 0.15)
+            : clamp(under * (onDirt ? 0.7 : 1.2), 0, onDirt ? 0.4 : 0.6);
       }
     } else {
       this.yaw = yawRate;

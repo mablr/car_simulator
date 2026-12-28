@@ -509,8 +509,8 @@ export class Vehicle {
       pack[2] = vLat;
       pack[3] = this.wheelSpeeds[index];
       pack[4] = inclination;
-      // Water between rubber and road: worst on smooth stones, least on gravel
-      pack[5] = g.grip * (1 - this.wet * (g.kind === 'asphalt' ? 0.24 : g.kind === 'cobbles' ? 0.36 : g.kind === 'dirt' ? 0.14 : 0.3)) * (1 - 0.35 * this.swim[index]) * (1 - tire.flat * (0.6 - 0.15 * harm.carcass));
+      // Water between rubber and road: worst on smooth stones, least on gravel & grass turf
+      pack[5] = g.grip * (1 - this.wet * (g.kind === 'asphalt' ? 0.24 : g.kind === 'cobbles' ? 0.36 : g.kind === 'dirt' ? 0.14 : 0.16)) * (1 - 0.35 * this.swim[index]) * (1 - tire.flat * (0.6 - 0.15 * harm.carcass));
       footing += g.grip;
       pack[6] = g.drag;
       pack[7] = harm.carcass;
@@ -632,6 +632,7 @@ export class Vehicle {
     const governor = spec.topSpeed ? clamp((spec.topSpeed + 1 - vbz) / 1.5, 0, 1) : 1;
     const pedal = controls.throttle * governor;
     const onDirt = this.surfaceKind === 'dirt';
+    const onGrass = this.surfaceKind === 'grass';
     const absVbz = vbz < 0 ? -vbz : vbz;
     pack[0] = vbz;
     pack[1] = dt;
@@ -639,12 +640,12 @@ export class Vehicle {
     pack[3] = Math.atan2(vbx, absVbz);
     pack[4] = (wheels[0].steerAngle + wheels[1].steerAngle) * 0.5;
     pack[5] = footing * 0.25;
-    this.esc.update(this.tcEnabled, pack, onDirt);
+    this.esc.update(this.tcEnabled, pack, onDirt, onGrass);
     pack[0] = absVbz;
     const ratio = this.drivetrain.ratio();
     const clutch = this.drivetrain.clutchEngagement;
-    this.tc.update(this.tcEnabled, pedal, this.tires, ratio, engine.fullThrottleTorque(engine.rpm), clutch, pack, onDirt);
-    this.abs.update(this.absEnabled, controls.brake, this.tires, this.esc, this.tc, 0.5 * clutch * ratio * ratio * spec.engine.inertia, pack, onDirt);
+    this.tc.update(this.tcEnabled, pedal, this.tires, ratio, engine.fullThrottleTorque(engine.rpm), clutch, pack, onDirt, onGrass);
+    this.abs.update(this.absEnabled, controls.brake, this.tires, this.esc, this.tc, 0.5 * clutch * ratio * ratio * spec.engine.inertia, pack, onDirt, onGrass);
 
     const brakeTorque = this._brakeTorque;
     const before = this._before;

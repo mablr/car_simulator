@@ -73,8 +73,8 @@ export const provingGround: Ground & { sample(x: number, z: number, out?: Ground
     if (out) {
       out.height = h;
       out.normal.set(nx * inv, inv, nz * inv);
-      out.grip = grass ? 0.5 : 1;
-      out.drag = grass ? 5 : 1;
+      out.grip = grass ? 0.72 : 1;
+      out.drag = grass ? 1.7 : 1;
       out.kind = grass ? 'grass' : 'asphalt';
       out.kerb = undefined;
       return out;
@@ -82,8 +82,8 @@ export const provingGround: Ground & { sample(x: number, z: number, out?: Ground
     return {
       height: h,
       normal: new THREE.Vector3(nx * inv, inv, nz * inv),
-      grip: grass ? 0.5 : 1,
-      drag: grass ? 5 : 1,
+      grip: grass ? 0.72 : 1,
+      drag: grass ? 1.7 : 1,
       kind: grass ? 'grass' : 'asphalt',
     };
   },

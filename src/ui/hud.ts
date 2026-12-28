@@ -8,6 +8,7 @@ import { addMap, forget, localMaps, pickFile } from '../world/localMaps';
 import { localId, MAPS } from '../world/catalog';
 import { landing, type Pose } from '../world/landing';
 import { Minimap } from './minimap';
+import { RallyHud } from './rallyHud';
 import { HINTS, STEERING, type Steering, type Touch } from './touch';
 import { CARS, type CarId } from '../physics/carSpec';
 import type { Vehicle } from '../physics/vehicle';
@@ -120,6 +121,7 @@ export class Hud {
   private readonly rig: CameraRig;
   private readonly options: Option[];
   private readonly minimap: Minimap;
+  private readonly rally: RallyHud | null;
   private readonly gforce: CanvasRenderingContext2D;
   private readonly gforceBg: HTMLCanvasElement;
   private readonly dyno: CanvasRenderingContext2D;
@@ -539,7 +541,13 @@ export class Hud {
     this.dynoMaxTorque = Math.max(400, Math.ceil((peakTorque * 1.15) / 50) * 50);
     this.dynoMaxPower = Math.max(280, Math.ceil((peakPower * 1.25) / 50) * 50);
     this.renderStaticPlots();
+    this.rally = world.chart.route ? new RallyHud(this.root, world.chart.route, (msg, secs) => this.toast(msg, secs)) : null;
+    this.root.classList.toggle('has-rally', this.rally !== null);
     this.hint();
+  }
+
+  resetRally() {
+    this.rally?.reset();
   }
 
   /** Pre-render static axes, grid rings, and full-throttle curves once into offscreen canvases. */
@@ -843,6 +851,10 @@ export class Hud {
     if (isRed !== this.lastRed) {
       this.lastRed = isRed;
       this.elRevs.classList.toggle('red', isRed);
+    }
+    if (this.rally) {
+      this.rally.update(car, dt);
+      this.minimap.waypoint = this.rally.waypoint;
     }
     if (this.mapShown || this.minimap.large) this.minimap.draw(dt);
 

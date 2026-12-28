@@ -70,7 +70,7 @@ const STYLES: Record<string, Building['s']> = {
 const ROOFS = ['flat', 'gabled', 'hipped', 'half-hipped', 'mansard', 'skillion', 'pyramidal', 'dome', 'round'];
 const COVERS: Record<string, Roof> = { tiles: 'canal', slate: 'slate', metal: 'metal', gravel: 'gravel' };
 const BARRIERS = ['wall', 'hedge', 'fence'];
-const LARGEST = 9e6; // m²
+const LARGEST = 20e6; // m²
 
 const list = (l: string[]) => l.map((v) => `"${v}"`).join(', ');
 const isNumber = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
@@ -497,7 +497,7 @@ export function build(source: Carmap, warn: (text: string) => void = () => {}): 
   const beyond = source.horizon ? surface(source.horizon, project) : raw;
   const zero = source.relief ? raw(0, 0) : 0;
   const size = (west - east) * (north - south);
-  const step = size > 4e6 ? 4 : size > 2.5e6 ? 2.5 : 2;
+  const step = size > 10e6 ? 5 : size > 4e6 ? 4 : size > 2.5e6 ? 2.5 : 2;
   const invStep = 1 / step;
   const step2 = step * step;
   const FAR = 40;

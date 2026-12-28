@@ -292,6 +292,7 @@ export async function startGame(): Promise<void> {
     arcs.clear();
     sparks.clear();
     smoke.clear();
+    hud.resetRally();
     lighting.markShadowDirty();
   }
 
@@ -305,6 +306,7 @@ export async function startGame(): Promise<void> {
     debris.clear();
     sparks.clear();
     smoke.clear();
+    hud.resetRally();
     lighting.markShadowDirty();
   }
 
@@ -313,6 +315,7 @@ export async function startGame(): Promise<void> {
     debris.clear();
     sparks.clear();
     smoke.clear();
+    hud.resetRally();
     lighting.markShadowDirty();
     hud.toast('Car repaired');
   }

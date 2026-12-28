@@ -7,6 +7,19 @@ import type { Breakage } from './breakage';
 import type { PowerLines } from './powerLines';
 import type { Trees } from './trees';
 
+export interface ChartMarker {
+  x: number;
+  z: number;
+  label: string;
+  kind: 'start' | 'sector' | 'finish';
+}
+
+export interface ChartRoute {
+  /** Flat [x0, z0, x1, z1, ...] stage centerline in world metres */
+  points: readonly number[];
+  markers?: readonly ChartMarker[];
+}
+
 /** What the minimap shows */
 export interface Chart {
   /** x0, z0, x1, z1 */
@@ -17,6 +30,8 @@ export interface Chart {
   labels: { x: number; z: number; text: string }[];
   /** Whether +Z is north */
   north: boolean;
+  /** Optional highlighted rally stage route and sector markers */
+  route?: ChartRoute;
 }
 
 export const CHART = { land: '#2a3037', road: '#8b939c', building: '#434b55', green: '#31503c', water: '#1d3d56' };

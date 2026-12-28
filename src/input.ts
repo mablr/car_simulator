@@ -148,14 +148,14 @@ export class Driver {
     const { car, controls } = this;
     const { front, rear, steering } = car.spec;
     const local = this.localVel.copy(car.velocity).applyQuaternion(this.invQuat.copy(car.orientation).invert());
-    const onDirt = car.surfaceKind === 'dirt';
-    const awdDirt = onDirt && car.spec.drive === 'awd';
-    const v = onDirt ? Math.hypot(local.x, Math.max(local.z, 0)) : Math.max(local.z, 0);
+    const offRoad = car.surfaceKind === 'dirt' || car.surfaceKind === 'grass';
+    const awdDirt = offRoad && car.spec.drive === 'awd';
+    const v = offRoad ? Math.hypot(local.x, Math.max(local.z, 0)) : Math.max(local.z, 0);
     const wheelbase = front.z - rear.z;
-    const slipMargin = awdDirt ? 1.05 * 1.65 : onDirt ? 1.05 * 1.45 : 1.05;
+    const slipMargin = awdDirt ? 1.05 * 1.65 : offRoad ? 1.05 * 1.45 : 1.05;
     const downforceArea = -(car.spec.aero.liftAreaFront + car.spec.aero.liftAreaRear);
-    const highAero = !onDirt && downforceArea > 0.8;
-    let latG = awdDirt ? 6.2 : onDirt ? 7.0 : 9.5;
+    const highAero = !offRoad && downforceArea > 0.8;
+    let latG = awdDirt ? 6.2 : offRoad ? 7.0 : 9.5;
     if (highAero) {
       const staticLoad = car.spec.mass * 9.81;
       const downforce = 0.5 * 1.225 * downforceArea * v * v;
@@ -163,13 +163,13 @@ export class Driver {
       latG = clamp(9.81 * mu * ((staticLoad + downforce) / staticLoad), 12, 46);
     }
     const limit = Math.min(steering.maxAngle, Math.atan((wheelbase * latG) / Math.max(v * v, 1)) + front.tire.peakSlipY * slipMargin);
-    const slideCap = awdDirt ? 0.78 : onDirt ? 0.62 : 0.5;
-    const slide = onDirt
+    const slideCap = awdDirt ? 0.78 : offRoad ? 0.62 : 0.5;
+    const slide = offRoad
       ? smoothstep(2.5, 6, v) * clamp(Math.atan2(local.x, Math.max(local.z, 0.5)), -slideCap, slideCap)
       : v > 5
         ? clamp(Math.atan2(local.x, local.z), -slideCap, slideCap)
         : 0;
-    const counterGain = awdDirt ? 0.92 : onDirt ? 0.75 + 0.12 : 0.75;
+    const counterGain = awdDirt ? 0.92 : offRoad ? 0.75 + 0.12 : 0.75;
     const target = clamp((input * limit + slide * counterGain) / steering.maxAngle, -1, 1);
     if (remoteSteer) {
       const rate = 34 / (1 + v * 0.003);
@@ -181,7 +181,7 @@ export class Driver {
         ? (analog ? 7.5 : returning ? 5.2 : 3.4)
         : awdDirt
           ? (analog ? 5.2 : returning ? 4.0 : 2.35)
-          : onDirt
+          : offRoad
             ? (analog ? 5 : returning ? 3.6 : 1.85)
             : analog
               ? 5
