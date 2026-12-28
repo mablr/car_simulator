@@ -1963,7 +1963,8 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
     new THREE.Vector3(0, 0.618, 0.625),
   ]);
   const haloPylonGeo = ensureIndexed(new THREE.TubeGeometry(haloPylonCurve, 12, 0.020, 8, false));
-  haloPylonGeo.scale(0.82, 1, 1.25);
+  // Deeper than wide, about its own middle
+  haloPylonGeo.translate(0, 0, -0.575).scale(0.82, 1, 1.25).translate(0, 0, 0.575);
   stampCarbonUV(haloPylonGeo, 3.0);
   add(haloPylonGeo, carbon, 0, 0, 0, { panel: -1, cabin: true });
 

@@ -25,7 +25,10 @@ import { halfSize, type Kind, kindOf, parkedCar, parkedCarFar } from './parkedCa
 import { FAFE_SCENERY_DATA } from './fafeSceneryData';
 import { isPortugalMap, RallyScenery } from './rallyScenery';
 import { colorGeo, openBox, welded } from './shapes';
+import { Kerbs } from './kerbs';
 import { isSpaMap, SpaScenery } from './spaScenery';
+import { SPA_SCENERY_DATA } from './spaSceneryData';
+import { type Fixture, standing } from './fixtures';
 import { type Planted, Trees } from './trees';
 import { Thin } from './thin';
 import { addVillageBuilding, isVillage } from './village';
@@ -945,14 +948,16 @@ interface Fallen {
   index: number;
   obstacle: Obstacle;
   home: THREE.Matrix4;
-  /** Solid thickness, half, and weight once it is loose */
-  thin: number;
+  /** Solid size, half, and weight once it is loose */
+  half: THREE.Vector3;
   mass: number;
   /** Knocked off: what it does now, and how it stands to that */
   body?: Obstacle;
   base?: THREE.Matrix4;
 }
 
+/** Stands loose and is pushed about; `stirred` since the map was last reset */
+interface Rolling { crowd: Crowd; index: number; home: THREE.Matrix4; base: THREE.Matrix4; stirred: boolean }
 /** Things that can be knocked about, looked after only when the car is near */
 interface Reach<T> extends Extent { all: T[]; awakened?: boolean }
 interface Parked { x: number; z: number; obstacle: Obstacle; kind: Kind; /** Among those of its kind */ index: number }
@@ -1124,6 +1129,7 @@ export class City implements World {
   private readonly props: Reach<Fallen>[] = [];
   private readonly fragile: Fallen[] = [];
   private readonly falling = new Set<Fallen>();
+  private readonly rolling = new Map<Obstacle, Rolling>();
   private readonly parks: Reach<Parked>[] = [];
   private readonly streetIndex: StreetIndex;
 
@@ -1131,6 +1137,7 @@ export class City implements World {
   private readonly _mat = new THREE.Matrix4();
   private readonly _turn = new THREE.Quaternion();
   private readonly _v1 = new THREE.Vector3();
+  private readonly _one = new THREE.Vector3(1, 1, 1);
 
   static async open(file: Blob, name: string) {
     const [map] = await Promise.all([readCity(file), loadLeaves(isSpaMap(name))]);
@@ -1217,6 +1224,7 @@ export class City implements World {
       });
       if (this.rallyScenery.lines) this.lines.push(this.rallyScenery.lines);
       this.group.add(this.rallyScenery.group);
+      for (const f of this.rallyScenery.fixtures) this.fix(f);
     }
     if (this.spa) {
       const { terrain } = this.ground;
@@ -1234,11 +1242,14 @@ export class City implements World {
         kindAt: (x, z) => this.ground.kindAt(x, z),
       });
       this.group.add(this.spaScenery.group);
+      for (const f of this.spaScenery.fixtures) this.fix(f);
     }
     this.trees = this.plant();
 
     // Initialize LOD and distance culling around start pose so frame 1 is already optimal
     this.updateLOD(map.start.x, map.start.z);
+    // Everything stands on the ground beneath them
+    if (this.spa) this.ground.lay(new Kerbs(SPA_SCENERY_DATA.kerbs));
   }
 
   private surfaces(m: Mesher) {
@@ -1643,7 +1654,8 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
   private plant() {
     const { map, ground } = this;
     const spruces = this.spaScenery?.spruces ?? [];
-    if (!map.trees.length && !map.palms?.length && !spruces.length) return undefined;
+    const gorse = this.rallyScenery?.gorse ?? [];
+    if (!map.trees.length && !map.palms?.length && !spruces.length && !gorse.length) return undefined;
     const trunks = new Map(this.obstacles.items.filter((o) => !o.isBox).map((o) => [`${o.position.x}/${o.position.z}`, o]));
     const planted: Planted[] = map.trees.map(([x, y, z, height]) => ({
       x, z, y: y || KERB + ground.hump(x, z), height,
@@ -1651,6 +1663,7 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
       soil: !ground.paved(x, z),
     }));
     for (const [x, z, height] of map.palms ?? []) planted.push({ x, z, height, palm: true, y: (ground.paved(x, z) ? KERB : 0) + ground.hump(x, z), obstacle: trunks.get(`${x}/${z}`), soil: !ground.paved(x, z) });
+    for (const { x, y, z, height } of gorse) planted.push({ x, y, z, height, species: 'gorse', soil: true });
     const grown: Obstacle[] = [];
     const at = new THREE.Vector3(), way = new THREE.Vector3();
     for (const { x, y, z, height } of spruces) {
@@ -1672,6 +1685,8 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
   /** Lamps, bollards, benches, railings and hoardings — spatially chunked and frustum-culled */
   private furniture(materials: Materials) {
     const { map, ground } = this;
+    // Only the hoardings are among what the map's walls brought along
+    const hoardings = this.obstacles.items.filter((o) => o instanceof Rail);
     const iron = new THREE.MeshStandardMaterial({ color: 0x20302a, roughness: 0.5, metalness: 0.4 });
     const lantern = new THREE.MeshStandardMaterial({ color: 0xf3ecd8, roughness: 0.25, transparent: true, opacity: 0.7 });
     const propMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.65, metalness: 0.15 });
@@ -1683,25 +1698,11 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
       at: number[][],
       make: (x: number, y: number, z: number, heading: number) => Obstacle,
       bent?: PostPart[],
-      loose: [thin: number, mass: number] = [0.3, 60],
+      loose?: Fixture['loose'],
       lamps = false,
     ) => {
-      if (!at.length) return;
       const spots = at.map(([x, z, heading = 0]) => ({ x, y: ground.hump(x, z) + KERB, z, heading }));
-      const homes = spots.map(({ x, y, z, heading }) => new THREE.Matrix4().makeRotationY(heading).setPosition(x, y, z));
-      const crowd = this.crowd(levels, homes.map((home) => ({ at: home.clone() })));
-      const fragile: Fallen[] = [];
-      spots.forEach(({ x, y, z, heading }, index) => {
-        const obstacle = make(x, y, z, heading);
-        this.obstacles.items.push(obstacle);
-        const home = homes[index];
-        const show = (on: boolean) => crowd.show(index, on);
-        if (bent && obstacle instanceof Post) this.breakage.post(obstacle, bent, home, show, lamps ? index : -1);
-        else if (bent && obstacle instanceof Rail) this.breakage.rail(obstacle, bent[0].geometry, bent[0].material, home, show);
-        else fragile.push({ crowd, index, obstacle, home, thin: loose[0], mass: loose[1] });
-      });
-      this.fragile.push(...fragile);
-      this.props.push(...squares(fragile, (f) => f.obstacle.position, 2));
+      this.fix({ levels, bent, loose, lamps, homes: spots.map((s) => standing(s.x, s.y, s.z, s.heading)), obstacles: spots.map((s) => make(s.x, s.y, s.z, s.heading)) });
     };
     const box = (w: number, h: number, d: number, breakForce: number, matter: Matter) => (x: number, y: number, z: number, heading: number) =>
       new Obstacle({ kind: 'box', half: new THREE.Vector3(w / 2, h / 2, d / 2) }, new THREE.Vector3(x, y + h / 2, z), { heading, breakForce, matter });
@@ -1760,7 +1761,7 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
     const plank = (y: number, z: number, h: number, d: number) => colorGeo(openBox(1.9, h, d, 0, y, z), 0x2f4a38);
     const legs = [-0.75, 0.75].map((x) => colorGeo(openBox(0.06, 0.44, 0.45, x, 0.22, 0, 'top', 'bottom'), 0x20302a));
     const bench = welded(mergeGeometries([plank(0.45, -0.12, 0.04, 0.2), plank(0.45, 0.12, 0.04, 0.2), plank(0.78, -0.27, 0.22, 0.04), ...legs])!);
-    place([{ upTo: 450, pieces: [{ geometry: bench, material: propMat, casts: true }] }], map.benches.map((b, i) => [...b, (i * 1.7) % 3]), box(1.9, 0.85, 0.6, BREAK.bench, 'wood'), undefined, [0.95, 60]);
+    place([{ upTo: 450, pieces: [{ geometry: bench, material: propMat, casts: true }] }], map.benches.map((b, i) => [...b, (i * 1.7) % 3]), box(1.9, 0.85, 0.6, BREAK.bench, 'wood'), undefined, { half: new THREE.Vector3(0.95, 0.425, 0.3), mass: 60 });
 
     // Railings come in short panels that can be knocked down one at a time
     const panels: number[][] = [];
@@ -1784,31 +1785,40 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
     }
 
     if (map.hoardings.length) {
-      // The panel, and the concrete feet that hold it up
-      const board = mergeGeometries([new THREE.BoxGeometry(0.08, 2.1, 2.36).translate(0, 1.05, 0), ...[-0.9, 0.9].map((z) => new THREE.BoxGeometry(0.4, 0.3, 0.5).translate(0, 0.15, z))])!;
-      board.computeBoundingBox();
-      board.computeBoundingSphere();
-      this.extraGeometries.push(board);
-      const chunks = new Map<string, number[][]>();
-      for (let i = 0; i < map.hoardings.length; i++) {
-        const h = map.hoardings[i];
-        const key = `${Math.floor(h[0] * INV_PROP_CHUNK)}/${Math.floor(h[1] * INV_PROP_CHUNK)}`;
-        let list = chunks.get(key);
-        if (!list) chunks.set(key, (list = []));
-        list.push(h);
-      }
-      const m4 = new THREE.Matrix4();
-      for (const list of chunks.values()) {
-        const hoarding = new THREE.InstancedMesh(board, hoardingMat, list.length);
-        for (let i = 0; i < list.length; i++) {
-          const [x, z, heading] = list[i];
-          hoarding.setMatrixAt(i, m4.makeRotationY(heading).setPosition(x, ground.hump(x, z), z));
-        }
-        hoarding.castShadow = hoarding.receiveShadow = true;
-        finalizeInstanced(hoarding);
-        this.group.add(hoarding);
-      }
+      // The panel, and the concrete feet that hold it up. It dents, but it is where the map ends, and stays there.
+      const board = (pieces: number) => welded(mergeGeometries([new THREE.BoxGeometry(0.08, 2.1, 2.36, 1, pieces, pieces).translate(0, 1.05, 0), ...[-0.9, 0.9].map((z) => new THREE.BoxGeometry(0.4, 0.3, 0.5).translate(0, 0.15, z))])!);
+      this.fix({
+        levels: [{ upTo: 2500, pieces: [{ geometry: board(1), material: hoardingMat, casts: true }] }],
+        homes: map.hoardings.map(([x, z, heading]) => standing(x, ground.hump(x, z), z, heading)),
+        obstacles: hoardings,
+        bent: [{ geometry: board(10), material: hoardingMat }],
+      }, true);
     }
+  }
+
+  /** Put up things of one kind, and see to what becomes of them. @param solid their obstacles are on the map already */
+  private fix({ levels, homes, colors, obstacles, bent, loose, lamps }: Fixture, solid = false) {
+    if (!homes.length) return;
+    for (const { material } of [...levels.flatMap((l) => l.pieces), ...(bent ?? [])]) if (!this.extraMaterials.includes(material)) this.extraMaterials.push(material);
+    if (bent) this.extraGeometries.push(...bent.map((b) => b.geometry));
+    const crowd = this.crowd(levels, homes.map((home, i) => ({ at: home.clone(), color: colors?.[i] })));
+    const fragile: Fallen[] = [];
+    obstacles.forEach((obstacle, index) => {
+      if (!solid) this.obstacles.items.push(obstacle);
+      const home = homes[index];
+      const show = (on: boolean) => crowd.show(index, on);
+      if (bent && obstacle instanceof Post) this.breakage.post(obstacle, bent, home, show, lamps ? index : -1);
+      else if (bent && obstacle instanceof Rail) this.breakage.rail(obstacle, bent[0].geometry, bent[0].material, home, show);
+      else if (obstacle.movable) this.rolling.set(obstacle, { crowd, index, home, base: this.within(obstacle, home), stirred: false });
+      else if (loose) fragile.push({ crowd, index, obstacle, home, ...loose });
+    });
+    this.fragile.push(...fragile);
+    this.props.push(...squares(fragile, (f) => f.obstacle.position, 2));
+  }
+
+  /** How a thing is placed as seen from its obstacle */
+  private within(o: Obstacle, home: THREE.Matrix4) {
+    return new THREE.Matrix4().compose(o.position, o.rotation, this._one).invert().multiply(home);
   }
 
   private crowd(...of: ConstructorParameters<typeof Crowd>) {
@@ -1908,6 +1918,13 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
       for (const f of near.all) if (f.obstacle.broken && !f.body) this.knockOff(f);
     }
 
+    if (this.rolling.size) for (const o of this.obstacles.moving) {
+      const r = this.rolling.get(o);
+      if (!r) continue;
+      r.stirred = true;
+      r.crowd.move(r.index, this._mat.compose(o.position, o.rotation, this._one).multiply(r.base));
+    }
+
     this.breakage.update(dt);
     for (const l of this.lines) l.update(carPos, carRot, carVel, dt);
 
@@ -1923,16 +1940,15 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
   /** From now on it tumbles about, and the car, walls and other things feel it */
   private knockOff(f: Fallen) {
     const { obstacle: o } = f;
-    const half = o.extent.clone();
-    half.x = f.thin;
-    f.body = loosened(o.position, 2 * Math.atan2(o.rotation.y, o.rotation.w), half, f.mass, o.broken!, o.matter);
-    f.base = new THREE.Matrix4().makeTranslation(0, -o.hy, 0);
+    f.body = loosened(o.position, 2 * Math.atan2(o.rotation.y, o.rotation.w), f.half, f.mass, o.broken!, o.matter);
+    f.base = this.within(o, f.home);
+    this.breakage.events.push({ kind: o.matter === 'wood' ? 'wood' : 'metal', at: o.position, v: o.broken!, size: Math.min(0.8, 0.3 + f.mass / 300) });
     this.obstacles.add(f.body);
     this.falling.add(f);
   }
 
   get stirring() {
-    if (this.trees?.stirring || this.breakage.moving || this.lines.some((l) => l.stirring)) return true;
+    if (this.trees?.stirring || this.breakage.moving || (this.rolling.size > 0 && this.obstacles.moving.length > 0) || this.lines.some((l) => l.stirring)) return true;
     if (this.falling.size > 0) for (const f of this.falling) if (f.body!.awake) return true;
     return false;
   }
@@ -1999,6 +2015,11 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
       if (!f.body) continue;
       f.body = f.base = undefined;
       f.crowd.move(f.index, f.home);
+    }
+    for (const r of this.rolling.values()) {
+      if (!r.stirred) continue;
+      r.stirred = false;
+      r.crowd.move(r.index, r.home);
     }
     for (const park of this.parks) {
       for (const { kind, index } of park.all) this.cars.get(kind)!.mark(index, 0);

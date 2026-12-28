@@ -22,8 +22,8 @@ export class Rail extends Obstacle {
   private spot = 0;
   private readonly moved = new Vector3();
 
-  /** @param strength force that starts to fold it, N. @param weight kg */
-  constructor(foot: Vector3, readonly heading: number, long: number, tall: number, readonly strength: number, readonly weight: number) {
+  /** @param strength force that starts to fold it, N. @param weight kg. @param tears whether it comes off in the end, or only gets harder to push in */
+  constructor(foot: Vector3, readonly heading: number, long: number, tall: number, readonly strength: number, readonly weight: number, private readonly tears = true) {
     super({ kind: 'box', half: new Vector3(0.08, tall / 2, long / 2) }, new Vector3(foot.x, foot.y + tall / 2, foot.z), { heading, matter: 'metal' });
     this.nx = Math.cos(heading);
     this.nz = -Math.sin(heading);
@@ -67,7 +67,7 @@ export class Rail extends Obstacle {
     const { across, along, spot } = this;
     this.across = this.along = this.spot = 0;
     const force = Math.abs(across);
-    const over = force - this.strength * (1 + 0.7 * Math.abs(this.dent));
+    const over = force - this.strength * (1 + 0.7 * Math.abs(this.dent) + (this.tears ? 0 : 60 * this.dent ** 4));
     if (over > 0) {
       const more = Math.min(over / 1.2e6, 0.05 * (dt / 0.001));
       this.at += (Math.max(-this.hz, Math.min(this.hz, spot / force)) - this.at) * (more / (more + Math.abs(this.dent)));
@@ -75,6 +75,7 @@ export class Rail extends Obstacle {
       this.slack = 1.5 * Math.abs(this.dent);
       this.version++;
     }
+    if (!this.tears) return 0;
     // End on, it has little to hold it
     if (Math.abs(this.dent) < TEAR && Math.abs(along) < this.strength * 2.5) return 0;
     this.broken = by.clone();

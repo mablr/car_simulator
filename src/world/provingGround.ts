@@ -466,6 +466,7 @@ export class ProvingGround implements World {
       if (!s.body) {
         s.body = loosened(s.group.position.clone().setY(s.half.y), 0, s.half, 16, hit);
         this.obstacles.add(s.body);
+        this.breakage.events.push({ kind: 'metal', at: s.body.position, v: hit, size: 0.35 });
       }
       if (!s.body.awake) continue;
       s.group.quaternion.copy(s.body.rotation);

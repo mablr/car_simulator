@@ -40,6 +40,7 @@ describe('Circuit de Spa-Francorchamps map & scenery', () => {
     expect(isSpaMap('Rally de Portugal — Fafe')).toBe(false);
     expect(isSpaMap('Île de la Cité')).toBe(false);
     expect(isSpaMap('Test track')).toBe(false);
+    expect(isSpaMap('Spain')).toBe(false);
     expect(isSpaMap('')).toBe(false);
     expect(isSpaMap(undefined)).toBe(false);
   });

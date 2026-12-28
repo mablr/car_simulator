@@ -38,7 +38,7 @@ export interface WallLook {
 
 interface Bent { post: Post; parts: PostPart[]; home: THREE.Matrix4; show: (on: boolean) => void; group?: THREE.Group; shape: number; wobble: number; age: number; glassGone: boolean; bare?: boolean; body?: Timber; base?: THREE.Matrix4; active: boolean; lamp: number; /** Where current still jumps, for as long as somebody draws it: across the lamp, and at the foot */ head?: [THREE.Vector3, THREE.Vector3]; foot?: THREE.Vector3 }
 interface Broken { wall: Wall; look: WallLook; show: (on: boolean) => void; seen: number; mesh?: THREE.Mesh; queued: boolean }
-interface Fence { rail: Rail; geometry: THREE.BufferGeometry; material: THREE.Material; home: THREE.Matrix4; show: (on: boolean) => void; seen: number; mesh?: THREE.Mesh; body?: Obstacle; queued: boolean }
+interface Fence { rail: Rail; /** How it is stretched and slanted from the way it is modelled */ own: THREE.Matrix4; geometry: THREE.BufferGeometry; material: THREE.Material; home: THREE.Matrix4; show: (on: boolean) => void; seen: number; mesh?: THREE.Mesh; body?: Obstacle; queued: boolean }
 interface Hat { mesh: THREE.Mesh; body: Obstacle; base: THREE.Matrix4; hops: number }
 interface Chunk { body: Obstacle; shape: number; slot: number }
 
@@ -160,6 +160,7 @@ export class Breakage {
   private readonly masonry = new Masonry((on, at, normal, kJ) => this.spall(on, at, normal, kJ));
   private masonryTimer = 0;
   private feedCount = 0;
+  private sinceChips = 1;
   private readonly cost = COST[chosenQuality()];
   private readonly m = new THREE.Matrix4();
   private readonly v = new THREE.Vector3();
@@ -207,10 +208,11 @@ export class Breakage {
     };
   }
 
-  /** A panel of railings, modelled like a post, its length along z */
+  /** A panel of railings, modelled like a post, its length along z. `home` may stretch it and make it follow a slope. */
   rail(rail: Rail, geometry: THREE.BufferGeometry, material: THREE.Material, home: THREE.Matrix4, show: (on: boolean) => void) {
     late(material);
-    const entry: Fence = { rail, geometry, material, home, show, seen: 0, queued: false };
+    const foot = new THREE.Matrix4().makeRotationY(rail.heading).setPosition(rail.position.x, rail.position.y - rail.hy, rail.position.z);
+    const entry: Fence = { rail, own: foot.invert().multiply(home), geometry, material, home, show, seen: 0, queued: false };
     this.fences.push(entry);
     this.fenceByObs.set(rail, entry);
   }
@@ -218,6 +220,7 @@ export class Breakage {
   /** What the car has just done to something fixed */
   feed(b: Blow) {
     this.feedCount++;
+    this.chip(b);
     if (b.on.stone && b.push > 0) this.masonryTimer = 0.35;
     this.masonry.feed(b);
     const p = this.postByObs.get(b.on);
@@ -232,8 +235,16 @@ export class Breakage {
     }
   }
 
+  /** Planks throw splinters, and hedges leaves, whether they give way or not. Trees see to that themselves. */
+  private chip({ on, work, push, at, normal }: Blow) {
+    if ((on.matter !== 'wood' && on.matter !== 'leaf') || work < 300 || push <= 0 || this.sinceChips < 0.12) return;
+    this.sinceChips = 0;
+    this.events.push({ kind: on.matter === 'wood' ? 'wood' : 'leaves', at: at.clone().divideScalar(push), v: normal.clone().multiplyScalar(2), size: Math.min(0.8, Math.cbrt(work / 1000) / 6) });
+  }
+
   update(dt: number) {
     this.moving = false;
+    this.sinceChips += dt;
     if (this.masonryTimer > 0) {
       this.masonryTimer -= dt;
       this.masonry.update(dt);
@@ -275,7 +286,7 @@ export class Breakage {
       const body = f.body;
       if (body && body.awake) {
         this.moving = true;
-        f.mesh!.matrix.compose(body.position, body.rotation, this.size.set(1, 1, 1)).multiply(this.m.makeTranslation(-0.35 * f.rail.dent, -f.rail.hy, 0));
+        f.mesh!.matrix.compose(body.position, body.rotation, this.size.set(1, 1, 1)).multiply(this.m.makeTranslation(-0.35 * f.rail.dent, -f.rail.hy, 0)).multiply(f.own);
         f.mesh!.matrixWorldNeedsUpdate = true;
       }
     }
@@ -584,11 +595,12 @@ export class Breakage {
       f.seen = rail.version;
       const p = f.geometry.attributes.position;
       const q = f.mesh.geometry.attributes.position;
+      const long = f.own.elements[10];
       for (let i = 0; i < p.count; i++) {
         const x = p.getX(i);
         const y = p.getY(i);
         const z = p.getZ(i);
-        const s = rail.shift(z, y);
+        const s = rail.shift(z * long, y);
         // It gets no longer by folding, and bars bow a little each their own way
         const own = s * 0.12 * (hash(Math.round(z * 8), 3) - 0.5);
         const dy = (0.32 * s * s) / (y > 0.3 ? y : 0.3);

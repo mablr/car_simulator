@@ -5,6 +5,7 @@ import { photo } from '../render/photo';
 import { chosenQuality, COST } from '../render/quality';
 import { drawn, lettering, paintStraw } from '../render/texture';
 import type { Break } from './breakage';
+import { type Fixture, standing } from './fixtures';
 import { Cordon, type Ram, type Run } from './cordon';
 import { FAFE_SCENERY_DATA, type FafeSceneryData } from './fafeSceneryData';
 import { noiseTexture } from './kit';
@@ -633,12 +634,30 @@ function facetUv(rounded: THREE.BufferGeometry) {
   return g;
 }
 
-/** What the car meets of each variant at the height of its bumper, as upright cylinders [x, z, radius], and how high it stands; all for a radius of 1 */
-const BOULDER_FIT: readonly { round: readonly (readonly [number, number, number])[]; top: number }[] = [
-  { round: [[0.06, -0.02, 1.05]], top: 0.8 },
-  { round: [[0.05, 0.11, 0.98]], top: 1.0 },
-  { round: [[-0.35, 0.03, 0.93], [0.6, 0.03, 0.93]], top: 0.64 },
-];
+/** Highest point of each variant, for a radius of 1 */
+const BOULDER_TOP = [0.8, 1.0, 0.64];
+/** Slabs laid crosswise, whose ends are the twelve sides of what a car can run into */
+const SLABS = 6;
+const SLAB = Math.tan(Math.PI / (2 * SLABS));
+
+/** How far a rock scaled by (sx, sy, sz) reaches both ways along each slab, and half the width it takes there. Only what lies between two heights counts. */
+function boulderSlabs(shape: THREE.BufferAttribute | THREE.InterleavedBufferAttribute, sx: number, sy: number, sz: number, from: number, to: number) {
+  const slabs = Array.from({ length: SLABS }, (_, k) => ({ angle: (k * Math.PI) / SLABS, back: 0, front: 0, half: 0 }));
+  for (const slab of slabs) {
+    const [cos, sin] = [Math.cos(slab.angle), Math.sin(slab.angle)];
+    for (let i = 0; i < shape.count; i++) {
+      const y = shape.getY(i) * sy;
+      if (y < from || y > to) continue;
+      const [x, z] = [shape.getX(i) * sx, shape.getZ(i) * sz];
+      const along = x * sin + z * cos;
+      if (Math.abs(x * cos - z * sin) > Math.abs(along) * SLAB * 1.3) continue;
+      slab.front = Math.max(slab.front, along);
+      slab.back = Math.min(slab.back, along);
+    }
+    slab.half = ((slab.front - slab.back) / 2) * SLAB;
+  }
+  return slabs;
+}
 
 // ---------------------------------------------------------------------------
 // 3. Crisp Vintage 1980s WRC Canvas Textures (Gantries, Signs, Tape, Straw)
@@ -1063,34 +1082,6 @@ function buildUtilityPoleGeometry(): THREE.BufferGeometry {
   return safeMerge(parts);
 }
 
-/** Multi-lobed low Iberian gorse / mountain heather scrub cushion (no collision). */
-function buildGorseScrubGeometry(): THREE.BufferGeometry {
-  const lobes: readonly [number, number, number, number, number, number, number][] = [
-    [0.0, 0.25, 0.0, 0.88, 0.62, 0.84, 0xd8d6c4],
-    [0.42, 0.18, 0.24, 0.62, 0.48, 0.58, 0xede6b4], // golden flowering crown accent
-    [-0.38, 0.16, 0.22, 0.64, 0.44, 0.60, 0xc9ccb8],
-    [0.10, 0.14, -0.40, 0.66, 0.46, 0.56, 0xdfe0b8],
-  ];
-  const parts: THREE.BufferGeometry[] = [];
-  for (let li = 0; li < lobes.length; li++) {
-    const [lx, ly, lz, sx, sy, sz, col] = lobes[li];
-    const g = new THREE.IcosahedronGeometry(1.0, 0);
-    // Only places count: the flat faces come from the material
-    g.deleteAttribute('normal');
-    g.deleteAttribute('uv');
-    const pos = g.attributes.position as THREE.BufferAttribute;
-    for (let i = 0; i < pos.count; i++) {
-      const vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
-      const bump = 1.0 + 0.18 * Math.sin(vx * 5.2 + li * 2.1) * Math.cos(vz * 4.9 - vy * 3.8);
-      pos.setXYZ(i, vx * sx * bump + lx, vy * sy * bump + ly, vz * sz * bump + lz);
-    }
-    parts.push(prepGeo(g, col));
-  }
-  const g = safeMerge(parts);
-  g.computeVertexNormals();
-  return g;
-}
-
 // ---------------------------------------------------------------------------
 // Movable Barrier Tracking (Hay Bales & Stacked Rally Tyres)
 // ---------------------------------------------------------------------------
@@ -1137,6 +1128,10 @@ export class RallyScenery {
   readonly lines?: PowerLines;
   /** Whether there are bales of straw that may burst */
   bales = false;
+  /** Where gorse grows. The map plants it among its trees. */
+  readonly gorse: { x: number; y: number; z: number; height: number }[] = [];
+  /** What gives way to a car, and is put up by the map */
+  readonly fixtures: Fixture[] = [];
   private cordon?: Cordon;
   private tents?: Tents;
 
@@ -1184,7 +1179,7 @@ export class RallyScenery {
     this.buildBarriers(host, data);
     this.buildStructures(host, data);
     this.lines = this.buildUtilityPoles(host, data);
-    this.buildScrub(host, data);
+    this.placeGorse(host, data);
   }
 
   private trackGeo<T extends THREE.BufferGeometry>(g: T): T {
@@ -1311,6 +1306,7 @@ export class RallyScenery {
       0xb4b59c, // mossy olive-grey granite
     ];
 
+    const shapes = ([0, 1, 2] as const).map((v) => this.trackGeo(buildBoulderGeometry(v)));
     const buckets: { at: THREE.Matrix4[]; tints: number[] }[] = [0, 1, 2].map(() => ({ at: [], tints: [] }));
 
     for (let i = 0; i < data.boulders.length; i++) {
@@ -1332,16 +1328,18 @@ export class RallyScenery {
       buckets[v].at.push(this.pose(x, lift, z, yaw, r, sy, sz));
       buckets[v].tints.push(granitePalette[tintIdx % granitePalette.length]);
 
-      const { round, top } = BOULDER_FIT[v];
-      const high = lift + sy * top - y;
+      const high = lift + sy * BOULDER_TOP[v] - y;
       if (high < 0.35) continue;
-      const [cosY, sinY] = [Math.cos(yaw), Math.sin(yaw)];
-      for (const [ox, oz, wide] of round) {
-        const [lx, lz] = [ox * r, oz * sz];
+      // On a slope it shows further down on one side
+      const deep = 1 + r;
+      for (const { angle, back, front, half } of boulderSlabs(shapes[v].attributes.position, r, sy, sz, y - lift - 0.3, y - lift + 1.2)) {
+        const mid = (back + front) / 2;
+        if (front - back < 0.2) continue;
         host.addObstacle?.(
           new Obstacle(
-            { kind: 'cylinder', radius: (wide * (r + sz)) / 2, half: (high + 1) / 2 },
-            new THREE.Vector3(x + lx * cosY + lz * sinY, y + (high - 1) / 2, z - lx * sinY + lz * cosY),
+            { kind: 'box', half: new THREE.Vector3(half, (high + deep) / 2, (front - back) / 2) },
+            new THREE.Vector3(x + mid * Math.sin(yaw + angle), y + (high - deep) / 2, z + mid * Math.cos(yaw + angle)),
+            { heading: yaw + angle },
           ),
         );
       }
@@ -1370,7 +1368,7 @@ export class RallyScenery {
       scatter(this.group, {
         name: `fafe-boulders-${v}`,
         material: v ? fractured : smooth,
-        looks: [{ geometry: this.trackGeo(buildBoulderGeometry(v)), upTo: Infinity }],
+        looks: [{ geometry: shapes[v], upTo: Infinity }],
         side: 800,
         casts: true,
       }, at, tints);
@@ -1851,6 +1849,7 @@ export class RallyScenery {
     if (!data.structures.length) return;
     const timbers = new Patches(400, true);
     const canopies = new Patches(400, true);
+    const huts: { planks: THREE.BufferGeometry; board: THREE.BufferGeometry; home: THREE.Matrix4; half: THREE.Vector3; mass: number; obstacle: Obstacle }[] = [];
     const tents: { poles: Obstacle[]; table: Obstacle; floor: number; cloth: Corners; boards: Corners }[] = [];
 
     for (let i = 0; i < data.structures.length; i++) {
@@ -1918,8 +1917,9 @@ export class RallyScenery {
 
         host.addObstacle?.(
           new Obstacle(
-            { kind: 'box', half: new THREE.Vector3(width * 0.5, 1.4 * sc, tiers * tierD * 0.5) },
-            new THREE.Vector3(x, y + 1.4 * sc, z),
+            // Down to where its piers meet a falling slope
+            { kind: 'box', half: new THREE.Vector3(width * 0.5, 1.4 * sc + 1.5, tiers * tierD * 0.5 + 0.1) },
+            new THREE.Vector3(x, y + 1.4 * sc - 1.5, z),
             { heading: yaw, matter: 'wood' },
           ),
         );
@@ -1930,31 +1930,35 @@ export class RallyScenery {
         const darkWood = 0x614c35;
         const roof = 0x5c4b3c;
 
-        // Sunk timber platform & 4 corner posts
+        // The platform, sunk into the slope, stays; the hut on it is only nailed together
         timber.box(x, y, z, cosY, sinY, 0, -0.55, 0, w, 1.3, d, darkWood, 0.5);
+        const [planks, board] = [new MeshBuilder(true), new MeshBuilder(true)];
+        // 4 corner posts
         for (const sx of [-w * 0.46, w * 0.46]) {
           for (const sz of [-d * 0.46, d * 0.46]) {
-            timber.box(x, y, z, cosY, sinY, sx, h * 0.5, sz, 0.12 * sc, h, 0.12 * sc, darkWood);
+            planks.box(0, 0, 0, 1, 0, sx, h * 0.5, sz, 0.12 * sc, h, 0.12 * sc, darkWood);
           }
         }
         // Back wall, side walls, front half-height timing counter
-        timber.box(x, y, z, cosY, sinY, 0, h * 0.5, -d * 0.46, w, h, 0.1, wood, 0.5);
-        timber.box(x, y, z, cosY, sinY, -w * 0.46, h * 0.5, 0, 0.1, h, d, wood, 0.5);
-        timber.box(x, y, z, cosY, sinY, w * 0.46, h * 0.5, 0, 0.1, h, d, wood, 0.5);
-        timber.box(x, y, z, cosY, sinY, 0, 0.55 * sc, d * 0.46, w, 1.0 * sc, 0.12, wood, 0.5);
-        timber.box(x, y, z, cosY, sinY, 0, 1.08 * sc, d * 0.5, w * 1.04, 0.08, 0.36 * sc, darkWood, 0.5);
+        planks.box(0, 0, 0, 1, 0, 0, h * 0.5, -d * 0.46, w, h, 0.1, wood, 0.5);
+        planks.box(0, 0, 0, 1, 0, -w * 0.46, h * 0.5, 0, 0.1, h, d, wood, 0.5);
+        planks.box(0, 0, 0, 1, 0, w * 0.46, h * 0.5, 0, 0.1, h, d, wood, 0.5);
+        planks.box(0, 0, 0, 1, 0, 0, 0.55 * sc, d * 0.46, w, 1.0 * sc, 0.12, wood, 0.5);
+        planks.box(0, 0, 0, 1, 0, 0, 1.08 * sc, d * 0.5, w * 1.04, 0.08, 0.36 * sc, darkWood, 0.5);
         // Overhanging pitched timber roof
-        timber.box(x, y, z, cosY, sinY, 0, h + 0.12 * sc, 0.08 * sc, w * 1.18, 0.14 * sc, d * 1.24, roof, 0.5);
+        planks.box(0, 0, 0, 1, 0, 0, h + 0.12 * sc, 0.08 * sc, w * 1.18, 0.14 * sc, d * 1.24, roof, 0.5);
         // Vintage green/gold marshal timing board above front opening
-        canopy.box(x, y, z, cosY, sinY, 0, h - 0.18 * sc, d * 0.52, w * 0.92, 0.42 * sc, 0.06, 0x155b33);
+        board.box(0, 0, 0, 1, 0, 0, h - 0.18 * sc, d * 0.52, w * 0.92, 0.42 * sc, 0.06, 0x155b33);
 
-        host.addObstacle?.(
-          new Obstacle(
+        huts.push({
+          planks: planks.build(), board: board.build(), home: standing(x, y, z, yaw),
+          half: new THREE.Vector3(w / 2, h / 2, d / 2), mass: 420 * sc ** 3,
+          obstacle: new Obstacle(
             { kind: 'box', half: new THREE.Vector3(w * 0.5, h * 0.5, d * 0.5) },
             new THREE.Vector3(x, y + h * 0.5, z),
-            { heading: yaw, matter: 'wood' },
+            { heading: yaw, breakForce: 45000, matter: 'wood' },
           ),
-        );
+        });
       } else {
         // Classic WRC marshal / service canvas tent (kind 2 = red/white, kind 3 = yellow/blue)
         const s = 3.6 * sc;
@@ -2036,6 +2040,10 @@ export class RallyScenery {
         ),
       );
       this.addStatic('fafe-spectator-timber', wood, mat);
+      const paint = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.86, metalness: 0.04 });
+      for (const { planks, board, home, half, mass, obstacle } of huts) {
+        this.fixtures.push({ levels: [{ upTo: 1200, pieces: [{ geometry: planks, material: mat, casts: true }, { geometry: board, material: paint, casts: true }] }], homes: [home], obstacles: [obstacle], loose: { half, mass } });
+      }
     }
 
     if (cloth.length) {
@@ -2103,40 +2111,14 @@ export class RallyScenery {
     return power;
   }
 
-  // ---- 9. Iberian Gorse & Mountain Heather Scrub Cushions ----
+  // ---- 9. Iberian Gorse & Mountain Heather Scrub Cushions (grown and drawn by the same code as every other shrub) ----
 
-  private buildScrub(host: RallySceneryHost, data: FafeSceneryData): void {
-    if (!data.scrub.length) return;
-    const scrubPalette = [
-      0x998e34, // golden flowering Iberian gorse (Tojo)
-      0x586634, // deep mountain heath olive
-      0x6f753a, // sunlit Serra de Fafe scrub
-      0x83703f, // dry heather bronze-olive
-    ];
-    const at: THREE.Matrix4[] = [];
-    const tints: number[] = [];
-
-    for (let i = 0; i < data.scrub.length; i++) {
-      const [rawX, rawZ, radius, height, yaw, tintIdx] = data.scrub[i];
-      if (!isClearOfRoad(host, rawX, rawZ, Math.max(0.8, radius * 0.7))) continue;
-      const y = host.groundAt(rawX, rawZ);
-      if (!Number.isFinite(y)) continue;
-      const wide = Math.max(0.45, radius);
-      at.push(this.pose(rawX, y - 0.14, rawZ, yaw, wide, Math.max(0.35, height), wide));
-      tints.push(scrubPalette[tintIdx % scrubPalette.length]);
+  private placeGorse(host: RallySceneryHost, data: FafeSceneryData): void {
+    for (const [x, z, radius, height] of data.scrub) {
+      if (!isClearOfRoad(host, x, z, Math.max(0.8, radius * 0.7))) continue;
+      const y = host.groundAt(x, z);
+      if (Number.isFinite(y)) this.gorse.push({ x, y, z, height: Math.max(0.6, height, radius) });
     }
-    if (!at.length) return;
-
-    const geo = this.trackGeo(buildGorseScrubGeometry());
-    const mat = this.trackMat(
-      new THREE.MeshStandardMaterial({
-        vertexColors: true,
-        roughness: 0.94,
-        metalness: 0.0,
-        flatShading: true,
-      }),
-    );
-    scatter(this.group, { name: 'fafe-gorse-scrub', material: mat, looks: [{ geometry: geo, upTo: Infinity }], side: 800, casts: false }, at, tints);
   }
 
   // ---- Per-frame Zero-GC Animation & Movable Barrier Sync ----
@@ -2240,6 +2222,7 @@ export class RallyScenery {
     const { obstacle: o, yaw, half } = sign;
     sign.body = loosened(o.position, yaw, half, 16, o.broken!, o.matter);
     obstacles.add(sign.body);
+    this.host.events?.push({ kind: 'wood', at: o.position, v: o.broken!, size: 0.35 });
   }
 
   /** Draw a sign with its middle at `to`, or back in the ground */

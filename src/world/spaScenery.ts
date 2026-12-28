@@ -1,7 +1,10 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { Obstacle } from '../physics/obstacles';
+import { type Matter, Obstacle } from '../physics/obstacles';
 import { drawn, lettering } from '../render/texture';
+import type { Fixture } from './fixtures';
+import { KERB_PROFILE, kerbWidth } from './kerbs';
+import { awningPosts, booths, brakingBoards, flags, guardrails, lightPanels, type Stand, type Stretch, tecpro, tyreWalls } from './trackside';
 import {
   SPA_SCENERY_DATA,
   type SpaBarrierRun,
@@ -30,11 +33,17 @@ export interface SpaSceneryHost {
   kindAt?(x: number, z: number): number;
 }
 
+/** Steel, or concrete that shows marks up to `top`, turned like the thing it belongs to: from `low` up to `high` above its foot */
+function block(at: { x: number; y: number; z: number; heading: number }, lx: number, lz: number, hx: number, hz: number, low: number, high: number, matter: Matter = 'metal'): Obstacle {
+  const [cos, sin] = [Math.cos(at.heading), Math.sin(at.heading)];
+  const o = new Obstacle({ kind: 'box', half: new THREE.Vector3(hx, (high - low) / 2, hz) }, new THREE.Vector3(at.x + lx * cos + lz * sin, at.y + (low + high) / 2, at.z - lx * sin + lz * cos), { heading: at.heading, matter });
+  if (matter === 'stone') o.stone = at.y + high;
+  return o;
+}
+
 /** True when a map name / id refers to Circuit de Spa-Francorchamps. */
 export function isSpaMap(name?: string): boolean {
-  if (!name) return false;
-  const s = name.toLowerCase();
-  return s.includes('spa') || s.includes('francorchamps');
+  return /\bspa\b|francorchamps/i.test(name ?? '');
 }
 
 // ---------------------------------------------------------------------------
@@ -769,23 +778,6 @@ function buildFerrisGondolaGeometry(): THREE.BufferGeometry {
 }
 
 // ---------------------------------------------------------------------------
-// Animated Flag Vertex Record (Zero-GC Traveling Cloth Ripple)
-// ---------------------------------------------------------------------------
-
-interface FlagAnimationState {
-  mesh: THREE.Mesh;
-  posAttr: THREE.BufferAttribute;
-  baseX: Float32Array;
-  baseY: Float32Array;
-  baseZ: Float32Array;
-  nx: Float32Array;
-  nz: Float32Array;
-  uFrac: Float32Array;
-  phase: Float32Array;
-  count: number;
-}
-
-// ---------------------------------------------------------------------------
 // Main SpaScenery Class
 // ---------------------------------------------------------------------------
 
@@ -825,6 +817,8 @@ export class SpaScenery {
   readonly group = new THREE.Group();
   /** Where spruces grow. The map plants them among its other trees. */
   readonly spruces: { x: number; y: number; z: number; height: number }[] = [];
+  /** What gives way to a car. The map puts it up among everything else that does. */
+  readonly fixtures: Fixture[] = [];
 
   private readonly geometries: THREE.BufferGeometry[] = [];
   private readonly materials: THREE.Material[] = [];
@@ -843,8 +837,6 @@ export class SpaScenery {
   private ferrisGondolaCount = 0;
   private ferrisAngle = 0;
 
-  // Animated Belgian & checkered flag cloth state
-  private flagAnim: FlagAnimationState | null = null;
   private elapsed = 0;
 
   // Zero-GC per-frame scratch math objects
@@ -904,20 +896,20 @@ export class SpaScenery {
     // 5. Iconic Spa Fan-Zone Ferris Wheel (2 animated draw calls + shared steel A-frame + emissive hub lights)
     this.buildFerrisWheel(host, track, data.ferrisWheel, steelBuilder, emissiveBuilder, exclusions);
 
-    // 6. Trackside Safety Systems: Armco, TecPro, Tyre Walls, FIA Catch-Fencing (3 draw calls + shared steel stanchions)
+    // 6. Trackside Safety Systems: Armco, TecPro, Tyre Walls, FIA Catch-Fencing 
     this.buildBarriers(host, track, data.barriers, steelBuilder);
 
-    // 7. 150 / 100 / 50 m Braking Boards (1 draw call + shared steel stakes)
-    this.buildBrakeBoards(host, track, data.brakeBoards, steelBuilder, exclusions);
+    // 7. 150 / 100 / 50 m Braking Boards 
+    this.buildBrakeBoards(host, track, data.brakeBoards, exclusions);
 
-    // 8. Marshal Posts with Glowing Green/Yellow LED Flag Panels (shared paddock + emissives)
-    this.buildMarshalPosts(host, track, data.marshalPosts, paddockBuilder, emissiveBuilder, exclusions);
+    // 8. Marshal Posts with Glowing Green/Yellow LED Flag Panels
+    this.buildMarshalPosts(host, track, data.marshalPosts, paddockBuilder, exclusions);
 
     // 9. F1 Paddock Team Trucks & Hospitality Canopies (shared paddock)
     this.buildPaddockTrucks(host, track, data.paddockTrucks, paddockBuilder, exclusions);
 
-    // 10. Animated Belgian Tricolore & Checkered Flags (1 animated draw call + shared steel flagpoles)
-    this.buildFlags(host, track, data.flags, steelBuilder, exclusions);
+    // 10. Animated Belgian Tricolore & Checkered Flags (they fly in the wind of the trees)
+    this.buildFlags(host, track, data.flags, exclusions);
 
     // 11. Ardennes spruces: only where they stand
     this.placeSpruces(host, track, data.spruceClusters, exclusions);
@@ -1026,7 +1018,7 @@ export class SpaScenery {
       const pts = kerb.points;
       if (pts.length < 2) continue;
 
-      const width = Math.max(0.65, Math.min(2.6, kerb.width || 1.15));
+      const width = kerbWidth(kerb);
       const side = kerb.side >= 0 ? 1 : -1;
 
       // Resample kerb polyline into crisp ~1.05 m stations with smooth perpendiculars
@@ -1066,12 +1058,7 @@ export class SpaScenery {
       // Compute 4 bevelled cross-section profiles at each station:
       // [0] trackside lip (+0.038 m), [1] inner crown (+0.095 m), [2] outer crown (+0.075 m), [3] outer skirt (-0.055 m)
       const stations: { x: [number, number, number, number]; y: [number, number, number, number]; z: [number, number, number, number] }[] = [];
-      const offsets: readonly [number, number][] = [
-        [0.0, 0.038],
-        [width * 0.18, 0.095],
-        [width * 0.85, 0.075],
-        [width, -0.055],
-      ];
+      const offsets = KERB_PROFILE.map(([across, high]) => [across * width, high]);
 
       for (let i = 0; i < samples.length; i++) {
         const s = samples[i];
@@ -1325,12 +1312,9 @@ export class SpaScenery {
           const legWX = side > 0 ? lx : rx;
           const legWZ = side > 0 ? lz : rz;
           exclusions.addCircle(legWX, legWZ, 6.8);
-          host.addObstacle?.(
-            new Obstacle(
-              { kind: 'cylinder', radius: 0.56, half: 3.5 },
-              new THREE.Vector3(legWX, gySide + 3.5, legWZ),
-            ),
-          );
+          const foot = { x: legWX, y: gySide, z: legWZ, heading: sf.heading };
+          host.addObstacle?.(block(foot, 0, 0, 0.66, 0.66, -3, 0.4, 'stone'));
+          host.addObstacle?.(block(foot, 0, 0, legHalf + 0.05, legHalf + 0.05, 0.4, beamTopY - gySide));
         }
         exclusions.addObb(sf.x, sf.z, cosY, sinY, legOffset + 6.5, 6.5);
 
@@ -1486,12 +1470,9 @@ export class SpaScenery {
         const legWX = side > 0 ? lx : rx;
         const legWZ = side > 0 ? lz : rz;
         exclusions.addCircle(legWX, legWZ, 6.8);
-        host.addObstacle?.(
-          new Obstacle(
-            { kind: 'cylinder', radius: 0.78, half: 3.5 },
-            new THREE.Vector3(legWX, gySide + 3.5, legWZ),
-          ),
-        );
+        const foot = { x: legWX, y: gySide, z: legWZ, heading: br.heading };
+        host.addObstacle?.(block(foot, 0, 0, 0.825, 1.375, -3, 0.45, 'stone'));
+        host.addObstacle?.(block(foot, 0, 0, pierHalfX + 0.07, pierHalfZ + 0.07, 0.45, beamTopY - gySide));
       }
       exclusions.addObb(br.x, br.z, cosY, sinY, legOffset + 6.5, 6.8);
 
@@ -1703,14 +1684,10 @@ export class SpaScenery {
       exclusions.addObb(gx, gz, cosY, sinY, length * 0.5 + 6.5, totalD * 0.5 + 7.2);
       exclusions.addObb(gs.x, gs.z, cosY, sinY, length * 0.5 + 6.5, totalD * 0.5 + 10.0);
 
-      // Register solid off-road obstacle for grandstand footprint
-      host.addObstacle?.(
-        new Obstacle(
-          { kind: 'box', half: new THREE.Vector3(length * 0.5, Math.max(2.0, topDeckY * 0.5), totalD * 0.5) },
-          new THREE.Vector3(gx, gy + Math.max(2.0, topDeckY * 0.5), gz),
-          { heading: gs.heading },
-        ),
-      );
+      // As deep as its foundation, which shows where the ground falls away
+      const stand = block({ x: gx, y: gy, z: gz, heading: gs.heading }, 0, 0, length * 0.5, totalD * 0.5 + 0.05, baseSink, topDeckY + 1.1, 'stone');
+      stand.stone = gy + 1.6;
+      host.addObstacle?.(stand);
     }
 
     if (!struct.empty) {
@@ -1817,14 +1794,14 @@ export class SpaScenery {
 
     exclusions.addCircle(fx, fz, radius + 7.5);
 
-    // Solid obstacle on the Ferris wheel base footprint
-    host.addObstacle?.(
-      new Obstacle(
-        { kind: 'box', half: new THREE.Vector3(legSpreadX * 0.85, 3.5, frameHalfZ + 0.6) },
-        new THREE.Vector3(fx, fy + 3.5, fz),
-        { heading },
-      ),
-    );
+    // Its four feet with the legs that lean in from them, and the platform between
+    const wheelBase = { x: fx, y: fy, z: fz, heading };
+    for (const zSide of [-frameHalfZ, frameHalfZ]) for (const xSign of [-1, 1]) {
+      host.addObstacle?.(block(wheelBase, xSign * legSpreadX, zSide, 0.925, 0.825, -4, 0.4, 'stone'));
+      const leg = xSign * legSpreadX * (1 - 1.4 / hubH);
+      host.addObstacle?.(block(wheelBase, leg, zSide * 0.99, 0.4, 0.3, 0.4, 3));
+    }
+    host.addObstacle?.(block(wheelBase, 0, 0, legSpreadX * 0.7, frameHalfZ * 1.25, -0.5, 1.575));
 
     // Rotating spoked wheel mesh centered at hub
     const spokes = 18;
@@ -1924,8 +1901,7 @@ export class SpaScenery {
     steel: MeshBuilder,
   ): void {
     if (!barriers.length) return;
-    const armco = new MeshBuilder(true);
-    const tecproTyre = new MeshBuilder(true);
+    const stretches = { armco: [] as Stretch[], tecpro: [] as Stretch[], tyrewall: [] as Stretch[] };
     const catchWire = new MeshBuilder(false);
 
     for (let bi = 0; bi < barriers.length; bi++) {
@@ -1965,7 +1941,6 @@ export class SpaScenery {
         }
       }
 
-      let segIndex = 0;
       for (let ni = 1; ni < nodes.length; ni++) {
         const a = nodes[ni - 1];
         const b = nodes[ni];
@@ -1985,49 +1960,8 @@ export class SpaScenery {
         const cosY = Math.cos(heading);
         const sinY = Math.sin(heading);
 
-        if (run.kind === 'armco') {
-          // Galvanized double-wave W-beam Armco guardrail + steel I-post
-          armco.box(mx, my, mz, cosY, sinY, 0, 0.70, 0, 0.16, 0.24, len + 0.06, 0xc8cfd6);
-          armco.box(mx, my, mz, cosY, sinY, 0, 0.38, 0, 0.16, 0.24, len + 0.06, 0xa8b1ba);
-          // Vertical galvanized I-beam support post at start of segment (sunk -0.65 m)
-          armco.box(a[0], a[1], a[2], cosY, sinY, 0, 0.12, 0, 0.12, 1.54, 0.12, 0x7e868e);
-
-          host.addObstacle?.(
-            new Obstacle(
-              { kind: 'box', half: new THREE.Vector3(0.20, 0.48, len * 0.5) },
-              new THREE.Vector3(mx, my + 0.48, mz),
-              { heading },
-            ),
-          );
-        } else if (run.kind === 'tecpro') {
-          // Alternating crisp FIA crimson red & white TecPro energy-absorbing barrier blocks
-          const isRed = segIndex % 2 === 0;
-          const blockCol = isRed ? 0xd92020 : 0xf2f2ee;
-          const capCol = isRed ? 0xb41919 : 0xdadbd6;
-          tecproTyre.box(mx, my, mz, cosY, sinY, 0, 0.34, 0, 0.84, 1.32, len * 0.96, blockCol);
-          tecproTyre.box(mx, my, mz, cosY, sinY, 0, 1.03, 0, 0.72, 0.10, len * 0.92, capCol);
-
-          host.addObstacle?.(
-            new Obstacle(
-              { kind: 'box', half: new THREE.Vector3(0.42, 0.55, len * 0.5) },
-              new THREE.Vector3(mx, my + 0.55, mz),
-              { heading },
-            ),
-          );
-        } else if (run.kind === 'tyrewall') {
-          // Stacked FIA Grade 1 charcoal rubber tyre wall + crisp white conveyor belt facing
-          tecproTyre.box(mx, my, mz, cosY, sinY, 0, 0.48, 0, 0.84, 0.96, len * 0.98, 0x24262a);
-          // Crisp FIA white rubber conveyor facing strip on both faces
-          tecproTyre.box(mx, my, mz, cosY, sinY, 0.44, 0.50, 0, 0.05, 0.72, len, 0xeae8e0);
-          tecproTyre.box(mx, my, mz, cosY, sinY, -0.44, 0.50, 0, 0.05, 0.72, len, 0xeae8e0);
-
-          host.addObstacle?.(
-            new Obstacle(
-              { kind: 'box', half: new THREE.Vector3(0.44, 0.52, len * 0.5) },
-              new THREE.Vector3(mx, my + 0.52, mz),
-              { heading },
-            ),
-          );
+        if (run.kind !== 'catchfence') {
+          stretches[run.kind].push([a, b]);
         } else {
           // FIA Concrete Debris Wall Base + Tall Galvanized Catch-Fence Stanchions + Diamond Wire Mesh
           steel.box(mx, my, mz, cosY, sinY, 0, 0.25, 0, 0.44, 1.40, len + 0.04, 0x9aa0a6);
@@ -2046,53 +1980,15 @@ export class SpaScenery {
             0, 0, u1, 2.2,
           );
 
-          host.addObstacle?.(
-            new Obstacle(
-              { kind: 'box', half: new THREE.Vector3(0.24, 0.90, len * 0.5) },
-              new THREE.Vector3(mx, my + 0.90, mz),
-              { heading },
-            ),
-          );
+          const wall = block({ x: mx, y: my, z: mz, heading }, 0, 0, 0.23, len * 0.5, -0.45, 1.8, 'stone');
+          wall.stone = my + 0.95;
+          host.addObstacle?.(wall);
         }
-        segIndex++;
       }
     }
 
-    if (!armco.empty) {
-      const geo = this.trackGeo(armco.build());
-      const mat = this.trackMat(
-        new THREE.MeshStandardMaterial({
-          vertexColors: true,
-          roughness: 0.36,
-          metalness: 0.74,
-        }),
-      );
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.name = 'spa-armco-barriers';
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      mesh.matrixAutoUpdate = false;
-      mesh.updateMatrix();
-      this.group.add(mesh);
-    }
-
-    if (!tecproTyre.empty) {
-      const geo = this.trackGeo(tecproTyre.build());
-      const mat = this.trackMat(
-        new THREE.MeshStandardMaterial({
-          vertexColors: true,
-          roughness: 0.78,
-          metalness: 0.04,
-        }),
-      );
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.name = 'spa-tecpro-tyrewall';
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      mesh.matrixAutoUpdate = false;
-      mesh.updateMatrix();
-      this.group.add(mesh);
-    }
+    const up = (x: number, z: number) => new THREE.Vector3(...(host.normalAt?.(x, z) ?? [0, 1, 0]));
+    this.fixtures.push(guardrails(stretches.armco), tecpro(stretches.tecpro, up), tyreWalls(stretches.tyrewall, up));
 
     if (!catchWire.empty) {
       const tex = this.trackTex(makeCatchfenceTexture());
@@ -2116,20 +2012,16 @@ export class SpaScenery {
     }
   }
 
-  // ---- 7. 150 / 100 / 50 m Braking Boards (1 draw call + shared stakes) ----
+  // ---- 7. 150 / 100 / 50 m Braking Boards  ----
 
   private buildBrakeBoards(
     host: SpaSceneryHost,
     track: TrackLoopIndex,
     boards: readonly SpaBrakeBoard[],
-    steel: MeshBuilder,
     exclusions: SpruceExclusions,
   ): void {
     if (!boards.length) return;
-    const mb = new MeshBuilder(false);
-    const w = 1.42;
-    const h = 0.96;
-    const botY = 0.42;
+    const stands = new Map<SpaBrakeBoard['meters'], Stand[]>([[150, []], [100, []], [50, []]]);
 
     for (let i = 0; i < boards.length; i++) {
       const b = boards[i];
@@ -2139,62 +2031,13 @@ export class SpaScenery {
       const by = host.groundAt(bx, bz);
       if (!Number.isFinite(by)) continue;
       exclusions.addCircle(bx, bz, 4.5);
-
-      const cosY = Math.cos(b.heading);
-      const sinY = Math.sin(b.heading);
-
-      // Twin slim galvanized stakes sunk -0.5 m into turf
-      for (const sx of [-w * 0.34, w * 0.34]) {
-        steel.box(bx, by, bz, cosY, sinY, sx, 0.45, 0, 0.055, 1.85, 0.055, 0xa2aab2);
-      }
-
-      // 3-column UV cell: 0 = 150, 1 = 100, 2 = 50
-      const col = b.meters === 150 ? 0 : b.meters === 100 ? 1 : 2;
-      const u0 = col / 3 + 0.003;
-      const u1 = (col + 1) / 3 - 0.003;
-      const hw = w * 0.5;
-      const y0 = by + botY;
-      const y1 = y0 + h;
-      const zF = -0.04;
-      const zR = 0.04;
-      const wx = (lx: number, lz: number) => bx + lx * cosY + lz * sinY;
-      const wz = (lx: number, lz: number) => bz - lx * sinY + lz * cosY;
-
-      // Front face (facing oncoming cars travelling along +heading)
-      mb.quad(
-        wx(hw, zF), y0, wz(hw, zF),
-        wx(-hw, zF), y0, wz(-hw, zF),
-        wx(-hw, zF), y1, wz(-hw, zF),
-        wx(hw, zF), y1, wz(hw, zF),
-        u0, 0.005, u1, 0.995,
-      );
-      // Rear face (visible looking back)
-      mb.quad(
-        wx(-hw, zR), y0, wz(-hw, zR),
-        wx(hw, zR), y0, wz(hw, zR),
-        wx(hw, zR), y1, wz(hw, zR),
-        wx(-hw, zR), y1, wz(-hw, zR),
-        u0, 0.005, u1, 0.995,
-      );
+      stands.get(b.meters)!.push({ x: bx, y: by, z: bz, heading: b.heading });
     }
 
-    if (mb.empty) return;
     const tex = this.trackTex(makeBrakeBoardTexture());
-    const geo = this.trackGeo(mb.build());
-    const mat = this.trackMat(
-      new THREE.MeshStandardMaterial({
-        map: tex,
-        roughness: 0.48,
-        metalness: 0.06,
-      }),
-    );
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.name = 'spa-brake-boards';
-    mesh.castShadow = false;
-    mesh.receiveShadow = true;
-    mesh.matrixAutoUpdate = false;
-    mesh.updateMatrix();
-    this.group.add(mesh);
+    [...stands.values()].forEach((at, col) => {
+      if (at.length) this.fixtures.push(brakingBoards(at, tex, [col / 3 + 0.003, (col + 1) / 3 - 0.003]));
+    });
   }
 
   // ---- 8. FIA Marshal Posts with Glowing Green/Yellow LED Flag Panels ----
@@ -2204,9 +2047,9 @@ export class SpaScenery {
     track: TrackLoopIndex,
     posts: readonly SpaSpot[],
     paddock: MeshBuilder,
-    emissives: MeshBuilder,
     exclusions: SpruceExclusions,
   ): void {
+    const shelters: Stand[] = [], panels: [Stand[], Stand[]] = [[], []];
     for (let i = 0; i < posts.length; i++) {
       const p = posts[i];
       const spot = findSafeSpot(host, track, p.x, p.z, 1.35, 3.5, 7.6);
@@ -2219,31 +2062,16 @@ export class SpaScenery {
       const cosY = Math.cos(p.heading);
       const sinY = Math.sin(p.heading);
 
-      // Concrete protective wall + FIA orange marshal shelter booth (sunk -1.2 m)
-      paddock.box(px, py, pz, cosY, sinY, 0, -0.35, 0, 1.8, 1.7, 1.4, 0x878b90);
-      paddock.box(px, py, pz, cosY, sinY, 0, 1.15, -0.15, 1.65, 2.05, 1.15, 0xe8641c);
-      // Canopy roof + dark front observation slot
-      paddock.box(px, py, pz, cosY, sinY, 0, 2.24, -0.05, 1.95, 0.14, 1.45, 0xf0f1f4);
-      paddock.box(px, py, pz, cosY, sinY, 0, 1.55, 0.42, 1.32, 0.56, 0.08, 0x20242c);
-
-      // Tall galvanized FIA Digi-Flag LED mast beside booth
-      paddock.box(px, py, pz, cosY, sinY, 1.15, 1.75, 0.1, 0.14, 4.1, 0.14, 0xb8c0c8);
-      // Weatherproof black LED display housing facing oncoming cars (-Z & +Z)
-      paddock.box(px, py, pz, cosY, sinY, 1.15, 3.35, 0.1, 1.04, 0.78, 0.22, 0x181b20);
-
-      // Glowing FIA LED Flag Matrix Panel: vibrant green (#18f058) or caution yellow (#ffd60a)
-      const ledCol = i % 3 === 1 ? 0xffd60a : 0x18f058;
-      emissives.box(px, py, pz, cosY, sinY, 1.15, 3.35, -0.025, 0.86, 0.60, 0.03, ledCol);
-      emissives.box(px, py, pz, cosY, sinY, 1.15, 3.35, 0.225, 0.86, 0.60, 0.03, ledCol);
-
-      host.addObstacle?.(
-        new Obstacle(
-          { kind: 'box', half: new THREE.Vector3(0.95, 1.15, 0.72) },
-          new THREE.Vector3(px, py + 1.15, pz),
-          { heading: p.heading },
-        ),
-      );
+      // A block of concrete, the shelter on it, and a mast with a panel of lamps beside it
+      const low = 0.45;
+      paddock.box(px, py, pz, cosY, sinY, 0, (low - 1.2) / 2, 0, 1.8, low + 1.2, 1.4, 0x878b90);
+      host.addObstacle?.(block({ x: px, y: py, z: pz, heading: p.heading }, 0, 0, 0.9, 0.7, -1.2, low, 'stone'));
+      shelters.push({ x: px, y: py + low, z: pz, heading: p.heading });
+      const [mx, mz] = [px + 1.2 * cosY + 0.1 * sinY, pz - 1.2 * sinY + 0.1 * cosY];
+      panels[i % 3 === 1 ? 1 : 0].push({ x: mx, y: host.groundAt(mx, mz), z: mz, heading: p.heading });
     }
+    if (shelters.length) this.fixtures.push(booths(shelters));
+    panels.forEach((at, k) => { if (at.length) this.fixtures.push(lightPanels(at, k ? 0xffd60a : 0x18f058)); });
   }
 
   // ---- 9. F1 Paddock Team Trucks & Hospitality Canopies ----
@@ -2255,6 +2083,7 @@ export class SpaScenery {
     paddock: MeshBuilder,
     exclusions: SpruceExclusions,
   ): void {
+    const awnings: Stand[] = [];
     for (let i = 0; i < trucks.length; i++) {
       const tr = trucks[i];
       // Strictly keep far clear of the 13 m GP circuit centerline (15 m+) and never block pit/roads
@@ -2310,194 +2139,41 @@ export class SpaScenery {
         paddock.box(tx, ty, tz, cosY, sinY, awX, awH, -1.2, awW, 0.16, awL, 0xf4f5f6);
         paddock.box(tx, ty, tz, cosY, sinY, awX + awW * 0.5, awH - 0.18, -1.2, 0.08, 0.42, awL, bodyCol);
         for (const pz of [-5.2, -1.2, 2.8]) {
-          paddock.box(tx, ty, tz, cosY, sinY, awX + awW * 0.46, (awH - 0.8) * 0.5, pz, 0.11, awH + 0.8, 0.11, 0xc2c8ce);
+          const lx = awX + awW * 0.46;
+          awnings.push({ x: tx + lx * cosY + pz * sinY, y: ty, z: tz - lx * sinY + pz * cosY, heading: tr.heading });
         }
       }
 
-      // Only add obstacle when verified strictly clear of road/pit lane
-      if (spot) {
-        host.addObstacle?.(
-          new Obstacle(
-            { kind: 'box', half: new THREE.Vector3(1.38, 2.1, 7.8) },
-            new THREE.Vector3(tx, ty + 2.1, tz),
-            { heading: tr.heading },
-          ),
-        );
-      }
+      host.addObstacle?.(block({ x: tx, y: ty, z: tz, heading: tr.heading }, 0, -0.03, 1.36, 7.72, -0.75, 4.1));
     }
+    if (awnings.length) this.fixtures.push(awningPosts(awnings, 3.27));
   }
 
-  // ---- 10. Animated Belgian Tricolore & Checkered Flags (1 animated draw call + shared poles) ----
+  // ---- 10. Animated Belgian Tricolore & Checkered Flags  ----
 
   private buildFlags(
     host: SpaSceneryHost,
     track: TrackLoopIndex,
-    flags: readonly SpaSpot[],
-    steel: MeshBuilder,
+    poles: readonly SpaSpot[],
     exclusions: SpruceExclusions,
   ): void {
-    if (!flags.length) return;
-    const valid: { x: number; y: number; z: number; yaw: number; checkered: boolean; phase: number }[] = [];
+    if (!poles.length) return;
+    const [national, checkered]: Stand[][] = [[], []];
 
-    for (let i = 0; i < flags.length; i++) {
-      const f = flags[i];
+    for (let i = 0; i < poles.length; i++) {
+      const f = poles[i];
       const spot = findSafeSpot(host, track, f.x, f.z, 0.75, 2.5, 7.2);
       if (!spot) continue;
       const [fx, fz] = spot;
       const fy = host.groundAt(fx, fz);
       if (!Number.isFinite(fy)) continue;
       exclusions.addCircle(fx, fz, 4.2);
-      // Predominantly Belgian tricolore flags with periodic FIA checkered flags
-      valid.push({ x: fx, y: fy, z: fz, yaw: f.heading, checkered: i % 4 === 3, phase: i * 1.37 });
-
-      // Sleek white/silver tapered flagpole (7.8 m tall, sunk -1.0 m) + gold finial ball
-      steel.cylinder(fx, fy - 1.0, fy + 7.8, fz, 0.095, 0.045, 6, 0xe8ecef);
-      steel.box(fx, fy, fz, 1, 0, 0, 7.90, 0, 0.16, 0.16, 0.16, 0xf5c818);
+      // Every fourth is chequered
+      (i % 4 === 3 ? checkered : national).push({ x: fx, y: fy, z: fz, heading: f.heading });
     }
-    if (!valid.length) return;
-
-    // Build subdivided cloth ribbon mesh (5 segments along length) for real-time traveling wind waves
-    const segs = 5;
-    const flagW = 2.15;
-    const flagH = 1.28;
-    const topY = 7.65;
-    const vertsPerFlag = segs * 6;
-    const totalVerts = valid.length * vertsPerFlag;
-
-    const posArr = new Float32Array(totalVerts * 3);
-    const normArr = new Float32Array(totalVerts * 3);
-    const uvArr = new Float32Array(totalVerts * 2);
-    const baseX = new Float32Array(totalVerts);
-    const baseY = new Float32Array(totalVerts);
-    const baseZ = new Float32Array(totalVerts);
-    const nxArr = new Float32Array(totalVerts);
-    const nzArr = new Float32Array(totalVerts);
-    const uFrac = new Float32Array(totalVerts);
-    const phaseArr = new Float32Array(totalVerts);
-
-    let vi = 0;
-    const pushV = (
-      x: number, y: number, z: number,
-      nx: number, nz: number,
-      uTex: number, vTex: number,
-      uF: number, phase: number,
-    ) => {
-      const p3 = vi * 3;
-      const p2 = vi * 2;
-      posArr[p3] = x;
-      posArr[p3 + 1] = y;
-      posArr[p3 + 2] = z;
-      baseX[vi] = x;
-      baseY[vi] = y;
-      baseZ[vi] = z;
-      normArr[p3] = nx;
-      normArr[p3 + 1] = 0;
-      normArr[p3 + 2] = nz;
-      nxArr[vi] = nx;
-      nzArr[vi] = nz;
-      uvArr[p2] = uTex;
-      uvArr[p2 + 1] = vTex;
-      uFrac[vi] = uF;
-      phaseArr[vi] = phase;
-      vi++;
-    };
-
-    for (let fi = 0; fi < valid.length; fi++) {
-      const f = valid[fi];
-      // Prevailing Ardennes breeze direction with gentle per-flag variation
-      const windDir = f.yaw + 0.35;
-      const dx = Math.sin(windDir);
-      const dz = Math.cos(windDir);
-      const perpX = dz;
-      const perpZ = -dx;
-      // Top half of atlas (v = 0.52..0.98) = Belgian tricolore; bottom half (0.02..0.48) = FIA checkered
-      const v0 = f.checkered ? 0.02 : 0.52;
-      const v1 = f.checkered ? 0.48 : 0.98;
-      const yBot = f.y + topY - flagH;
-      const yTop = f.y + topY;
-
-      for (let s = 0; s < segs; s++) {
-        const u0 = s / segs;
-        const u1 = (s + 1) / segs;
-        const d0 = 0.06 + u0 * flagW;
-        const d1 = 0.06 + u1 * flagW;
-        const x0 = f.x + dx * d0, z0 = f.z + dz * d0;
-        const x1 = f.x + dx * d1, z1 = f.z + dz * d1;
-        // Slight natural cloth gravity droop toward fly end
-        const droop0 = u0 * u0 * 0.14;
-        const droop1 = u1 * u1 * 0.14;
-
-        // Tri 1
-        pushV(x0, yBot - droop0, z0, perpX, perpZ, u0, v0, u0, f.phase);
-        pushV(x1, yBot - droop1, z1, perpX, perpZ, u1, v0, u1, f.phase);
-        pushV(x1, yTop - droop1, z1, perpX, perpZ, u1, v1, u1, f.phase);
-        // Tri 2
-        pushV(x0, yBot - droop0, z0, perpX, perpZ, u0, v0, u0, f.phase);
-        pushV(x1, yTop - droop1, z1, perpX, perpZ, u1, v1, u1, f.phase);
-        pushV(x0, yTop - droop0, z0, perpX, perpZ, u0, v1, u0, f.phase);
-      }
-    }
-
-    const geo = this.trackGeo(new THREE.BufferGeometry());
-    const posAttr = new THREE.BufferAttribute(posArr, 3);
-    posAttr.setUsage(THREE.DynamicDrawUsage);
-    geo.setAttribute('position', posAttr);
-    geo.setAttribute('normal', new THREE.BufferAttribute(normArr, 3));
-    geo.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
-    geo.computeBoundingBox();
-    geo.computeBoundingSphere();
-    if (geo.boundingSphere) geo.boundingSphere.radius += 1.5;
-
     const tex = this.trackTex(makeFlagTexture());
-    const mat = this.trackMat(
-      new THREE.MeshStandardMaterial({
-        map: tex,
-        roughness: 0.72,
-        metalness: 0.02,
-        side: THREE.DoubleSide,
-      }),
-    );
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.name = 'spa-flags';
-    mesh.castShadow = false;
-    mesh.receiveShadow = true;
-    mesh.matrixAutoUpdate = false;
-    mesh.updateMatrix();
-    this.group.add(mesh);
-
-    this.flagAnim = {
-      mesh,
-      posAttr,
-      baseX,
-      baseY,
-      baseZ,
-      nx: nxArr,
-      nz: nzArr,
-      uFrac,
-      phase: phaseArr,
-      count: totalVerts,
-    };
-  }
-
-  private syncFlags(): void {
-    const fa = this.flagAnim;
-    if (!fa) return;
-    const arr = fa.posAttr.array as Float32Array;
-    const bx = fa.baseX, by = fa.baseY, bz = fa.baseZ;
-    const nx = fa.nx, nz = fa.nz, uf = fa.uFrac, ph = fa.phase;
-    const t = this.elapsed * 4.8;
-    const n = fa.count;
-
-    for (let i = 0; i < n; i++) {
-      const u = uf[i];
-      const amp = u * 0.24;
-      const wave = Math.sin(t + ph[i] - u * 4.4) * amp + Math.sin(t * 1.7 + ph[i] * 2.1 - u * 7.2) * amp * 0.25;
-      const p3 = i * 3;
-      arr[p3] = bx[i] + nx[i] * wave;
-      arr[p3 + 1] = by[i] + Math.cos(t * 0.8 + ph[i] - u * 2.5) * u * 0.04;
-      arr[p3 + 2] = bz[i] + nz[i] * wave;
-    }
-    fa.posAttr.needsUpdate = true;
+    if (national.length) this.fixtures.push(flags(national, tex, [0.52, 0.98]));
+    if (checkered.length) this.fixtures.push(flags(checkered, tex, [0.02, 0.48]));
   }
 
   // ---- 11. Ardennes Spruce Groves (grown, felled and drawn by the same code as every other tree) ----
@@ -2533,7 +2209,7 @@ export class SpaScenery {
     }
   }
 
-  // ---- Per-frame Zero-GC Animation (Ferris Wheel + Belgian Flag Flutter) ----
+  // ---- Per-frame Zero-GC Animation (Ferris Wheel) ----
 
   update(dt: number): void {
     if (!Number.isFinite(dt) || dt <= 0) return;
@@ -2543,10 +2219,6 @@ export class SpaScenery {
     if (this.ferrisWheelMesh && this.ferrisGondolaMesh) {
       this.ferrisAngle = (this.ferrisAngle + 0.11 * stepDt) % (Math.PI * 2);
       this.syncFerrisWheel();
-    }
-
-    if (this.flagAnim) {
-      this.syncFlags();
     }
   }
 
@@ -2561,7 +2233,6 @@ export class SpaScenery {
     this.ferrisWheelMesh = null;
     this.ferrisGondolaMesh = null;
     this.ferrisGondolaCount = 0;
-    this.flagAnim = null;
     this.group.clear();
   }
 }

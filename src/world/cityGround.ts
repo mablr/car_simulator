@@ -1,3 +1,5 @@
+import { Rail } from '../physics/rail';
+import type { Kerbs } from './kerbs';
 import { Vector3 } from 'three';
 import type { Ground, GroundSample } from '../physics/ground';
 import { Wall } from '../physics/wall';
@@ -135,6 +137,7 @@ const FEEL: [grip: number, drag: number, kind: GroundSample['kind'], rough: numb
   [0.76, 1.6, 'grass', 0.005],
   [0.4, 30, 'grass', 0.01],
 ];
+const KERBSTONE: (typeof FEEL)[number] = [0.93, 1.05, 'asphalt', 0];
 
 const IS_CARR = new Uint8Array([0, 1, 1, 0, 0, 1, 0, 1, 1]);
 const IS_RAISED = new Uint8Array([1, 0, 0, 1, 1, 0, 1, 0, 0]);
@@ -264,7 +267,8 @@ export class CityGround implements Ground {
   readonly decks?: Decks;
   private readonly spans: { x: number; z: number; dx: number; dz: number; length: number; half: number; rise: number; minX: number; maxX: number; minZ: number; maxZ: number }[];
   /** Highest that kerbs, roughness and bridges can stand above the hills, m */
-  private readonly mostOnTop: number;
+  private mostOnTop: number;
+  private kerbs?: Kerbs;
   private readonly bridgeMinX: number;
   private readonly bridgeMaxX: number;
   private readonly bridgeMinZ: number;
@@ -331,6 +335,12 @@ export class CityGround implements Ground {
     this.bridgeMaxX = bMaxX;
     this.bridgeMinZ = bMinZ;
     this.bridgeMaxZ = bMaxZ;
+  }
+
+  /** Let the wheels feel the kerbs of a race track, which are no part of the map */
+  lay(kerbs: Kerbs) {
+    this.kerbs = kerbs;
+    this.mostOnTop += 0.11;
   }
 
   /** Cells that fell between two polygons take the kind of a neighbour (row-bounded, pre-filled FIELD). */
@@ -416,6 +426,7 @@ export class CityGround implements Ground {
     if ((state & 4) !== 0 && this.spans.length > 0 && this.nearBridge(x, z)) {
       own += this.arch(x, z);
     }
+    if (this.kerbs !== undefined) own += this.kerbs.at(x, z);
     return own;
   }
 
@@ -682,7 +693,10 @@ export class CityGround implements Ground {
     const w = this.columns;
     const inGrid = kc >= 0 && kr >= 0 && kc < w && kr < this.lines;
     const kind = below ? 1 : inGrid ? this.kinds[kr * w + kc] : (this.terrain ? FIELD : 0);
-    const feel = FEEL[kind];
+    const kerbs = this.kerbs;
+    const ridge = kerbs !== undefined && !below ? kerbs.at(x, z) : 0;
+    // Painted concrete, whatever grows beside it
+    const feel = ridge > 0.02 ? KERBSTONE : FEEL[kind];
     const grip = feel[0], drag = feel[1], name = feel[2], rough = feel[3];
     if (kind === 0) {
       if (out) {
@@ -700,6 +714,9 @@ export class CityGround implements Ground {
     let own = 0;
     let nx = 0;
     let nz = 0;
+    // Those of a race track are rounded off, and no edge that could pinch a tyre
+    let rx = 0;
+    let rz = 0;
 
     if (!below) {
       // 1. Kerb + bridge block lookup: single O(1) Uint8Array read
@@ -731,6 +748,11 @@ export class CityGround implements Ground {
         nz += (this.arch(x, z - SAMPLE_E) - this.arch(x, z + SAMPLE_E)) * INV_2E;
       }
 
+      if (ridge > 0) {
+        rx = (kerbs!.at(x - SAMPLE_E, z) - kerbs!.at(x + SAMPLE_E, z)) * INV_2E;
+        rz = (kerbs!.at(x, z - SAMPLE_E) - kerbs!.at(x, z + SAMPLE_E)) * INV_2E;
+      }
+
       // 3. Surface micro-roughness (exact angle-addition 5-point stencil: 2.5x fewer trig calls)
       if (rough !== 0) {
         const b = this._bumpOut;
@@ -741,6 +763,12 @@ export class CityGround implements Ground {
         nz += b[2];
       }
     }
+
+    const kerbSlope = nx === 0 && nz === 0 ? 0 : Math.sqrt(nx * nx + nz * nz);
+    const edge = own;
+    own += ridge;
+    nx += rx;
+    nz += rz;
 
     const terrain = this.terrain;
     if (!terrain) {
@@ -761,7 +789,6 @@ export class CityGround implements Ground {
     const nnx = nx + tOut[1], nnz = nz + tOut[2];
     const invLen = 1 / Math.sqrt(nnx * nnx + 1 + nnz * nnz);
     const totalH = own + tOut[0];
-    const kerbSlope = nx === 0 && nz === 0 ? 0 : Math.sqrt(nx * nx + nz * nz);
     if (out) {
       out.height = totalH;
       out.normal.set(nnx * invLen, invLen, nnz * invLen);
@@ -769,16 +796,16 @@ export class CityGround implements Ground {
       out.drag = drag;
       out.kind = name;
       if (out.kerb) {
-        out.kerb.height = own;
+        out.kerb.height = edge;
         out.kerb.slope = kerbSlope;
       } else {
-        out.kerb = { height: own, slope: kerbSlope };
+        out.kerb = { height: edge, slope: kerbSlope };
       }
       return out;
     }
     return {
       height: totalH, normal: new Vector3(nnx * invLen, invLen, nnz * invLen), grip, drag, kind: name,
-      kerb: { height: own, slope: kerbSlope },
+      kerb: { height: edge, slope: kerbSlope },
     };
   }
 }
@@ -851,8 +878,9 @@ export function cityWalls(map: CityMap, ground: CityGround, garden = new Map<Bui
       const half = wallThickness(kind) / 2;
       // Down a bank, the street may be level with the roof: it is still in the way
       const roof = b.solid && b.s !== 'wall' && b.y1 - (b.y0 ?? 0) > 2;
-      const top = roof ? Math.max(b.y1, Math.max(ground.hump(...a), ground.hump(...c)) + 1.2) : b.y1;
-      items.push(solidBox((a[0] + c[0]) / 2 - d[1] * half, (a[1] + c[1]) / 2 + d[0] * half, Math.atan2(d[0], d[1]), half, l / 2, Math.min(top - low, 12), low));
+      const high = ground.terrain ? Math.max(ground.hump(...a), ground.hump(...c)) : 0;
+      const top = roof ? Math.max(b.y1, high + 1.2) : b.y1;
+      items.push(solidBox((a[0] + c[0]) / 2 - d[1] * half, (a[1] + c[1]) / 2 + d[0] * half, Math.atan2(d[0], d[1]), half, l / 2, Math.min(top - low, Math.max(12, high - low + 4)), low));
       items[items.length - 1].stone = top;
       items[items.length - 1].glazed = b.glazed ?? b.s === 'shop';
     }));
@@ -900,7 +928,13 @@ export function cityWalls(map: CityMap, ground: CityGround, garden = new Map<Bui
     }
   }
   for (const [x, z, heading] of map.hoardings) {
-    items.push(solidBox(x, z, heading, 0.2, 1.25, 2.1, ground.hump(x, z), 'metal'));
+    items.push(new Rail(new Vector3(x, ground.hump(x, z), z), heading, 2.5, 2.1, BREAK.hoarding, 120, false));
+  }
+  // Houses in the distance are plain boxes, but as solid as any
+  for (const b of map.backdrop ?? []) {
+    const o = new Obstacle({ kind: 'box', half: new Vector3(b.w / 2, (b.y1 - b.y0) / 2, b.d / 2) }, new Vector3(b.x, (b.y0 + b.y1) / 2, b.z), { heading: b.a });
+    o.stone = b.y1;
+    items.push(o);
   }
   for (const t of map.trees) {
     const o = treeTrunk(t, ground);
@@ -911,4 +945,4 @@ export function cityWalls(map: CityMap, ground: CityGround, garden = new Map<Bui
 }
 
 /** Impact force that snaps each kind of street furniture, N */
-export const BREAK = { lamp: 45000, bench: 12000, bollard: 30000, fence: 38000 };
+export const BREAK = { lamp: 45000, bench: 12000, bollard: 30000, fence: 38000, hoarding: 60000 };
