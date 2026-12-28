@@ -487,6 +487,10 @@ export class RallyHud {
     return this.nav.state.nextWaypoint;
   }
 
+  remove(): void {
+    this.el.remove();
+  }
+
   reset(): void {
     this.nav.reset();
     this.lastMode = '';

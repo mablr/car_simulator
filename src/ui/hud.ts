@@ -33,7 +33,7 @@ function context(canvas: HTMLCanvasElement, w: number, h: number) {
 }
 
 /** Settings that belong together in the menu */
-const GROUPS = { aids: 'Driving aids', extras: 'Sound and display' };
+const GROUPS = { race: 'Clock and pace notes', aids: 'Driving aids', extras: 'Sound and display' };
 
 /** A setting: a switch in the menu, and a key */
 export interface Option {
@@ -121,7 +121,7 @@ export class Hud {
   private readonly rig: CameraRig;
   private readonly options: Option[];
   private readonly minimap: Minimap;
-  private readonly rally: RallyHud | null;
+  private rally: RallyHud | null = null;
   private readonly gforce: CanvasRenderingContext2D;
   private readonly gforceBg: HTMLCanvasElement;
   private readonly dyno: CanvasRenderingContext2D;
@@ -296,7 +296,7 @@ export class Hud {
           <div class="choice" id="cars">${CARS.map(({ id, name }) => `<button type="button" data-car="${id}" aria-pressed="${id === carId}">${name}</button>`).join('')}</div>
           <h2>Camera ${key('KeyC')}</h2>
           <div class="choice" id="views">${Object.entries(VIEWS).map(([v, label]) => `<button type="button" data-view="${v}">${label}</button>`).join('')}</div>
-          ${Object.entries(GROUPS).map(([group, title]) => `<h2>${title}</h2>${options.map((o, i) => (o.group === group ? `<button type="button" role="switch" class="option" data-option="${i}"><span>${o.label}</span>${o.key ? key(o.key) : ''}<i></i></button>` : '')).join('')}`).join('')}
+          ${Object.entries(GROUPS).filter(([group]) => options.some((o) => o.group === group)).map(([group, title]) => `<h2>${title}</h2>${options.map((o, i) => (o.group === group ? `<button type="button" role="switch" class="option" data-option="${i}"><span>${o.label}</span>${o.key ? key(o.key) : ''}<i></i></button>` : '')).join('')}`).join('')}
         </section>
         <section>
           <h2>Driving</h2>
@@ -541,9 +541,17 @@ export class Hud {
     this.dynoMaxTorque = Math.max(400, Math.ceil((peakTorque * 1.15) / 50) * 50);
     this.dynoMaxPower = Math.max(280, Math.ceil((peakPower * 1.25) / 50) * 50);
     this.renderStaticPlots();
-    this.rally = world.chart.route ? new RallyHud(this.root, world.chart.route, (msg, secs) => this.toast(msg, secs)) : null;
-    this.root.classList.toggle('has-rally', this.rally !== null);
     this.hint();
+  }
+
+  /** Clock, pace notes and course of the map's rally stage: only for those who want them */
+  setRally(on: boolean) {
+    const { route } = this.world.chart;
+    if (!route || on === (this.rally !== null)) return;
+    this.rally?.remove();
+    this.rally = on ? new RallyHud(this.root, route, (msg, secs) => this.toast(msg, secs)) : null;
+    this.root.classList.toggle('has-rally', on);
+    this.minimap.showRoute(on);
   }
 
   resetRally() {
@@ -919,7 +927,7 @@ export class Hud {
       }
       for (let i = 0; i < this.menuOptBtns.length; i++) {
         const b = this.menuOptBtns[i];
-        const v = this.options[i].get() ? 'true' : 'false';
+        const v = this.options[Number(b.dataset.option)].get() ? 'true' : 'false';
         if (b.getAttribute('aria-checked') !== v) b.setAttribute('aria-checked', v);
       }
       for (let i = 0; i < this.menuViewBtns.length; i++) {

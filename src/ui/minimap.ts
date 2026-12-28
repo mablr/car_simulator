@@ -58,6 +58,7 @@ export class Minimap {
   pin: { x: number; z: number } | null = null;
   /** Live next stage waypoint (e.g. ~110 m ahead on rally stage) */
   waypoint: { x: number; z: number } | null = null;
+  private route = false;
 
   constructor(private readonly canvas: HTMLCanvasElement, private readonly chart: Chart, private readonly car: Vehicle) {
     this.ctx = canvas.getContext('2d', { alpha: false })!;
@@ -65,15 +66,7 @@ export class Minimap {
     const px = (this.pxPerM = Math.min(2, LARGEST / Math.max(x1 - x0, z1 - z0)));
     this.picture.width = Math.ceil((x1 - x0) * px);
     this.picture.height = Math.ceil((z1 - z0) * px);
-    const p = this.picture.getContext('2d', { alpha: false })!;
-    p.fillStyle = chart.background;
-    p.fillRect(0, 0, this.picture.width, this.picture.height);
-    // Seen from above, +X points left and +Z up
-    p.setTransform(-px, 0, 0, -px, x1 * px, z1 * px);
-    chart.paint(p);
-    if (chart.route && chart.route.points.length >= 4) {
-      this.paintRoute(p, chart.route, px);
-    }
+    this.paint();
 
     // Pre-measure and pre-rasterize every label once into an offscreen sprite atlas so draw()
     // never invokes font parsing, glyph shaping, strokeText, or fillText per frame.
@@ -180,6 +173,29 @@ export class Minimap {
       }).observe(canvas);
     }
     this.resize();
+  }
+
+  /** Everything that stands still, once */
+  private paint() {
+    const { chart, pxPerM: px } = this;
+    const p = this.picture.getContext('2d', { alpha: false })!;
+    p.resetTransform();
+    p.fillStyle = chart.background;
+    p.fillRect(0, 0, this.picture.width, this.picture.height);
+    // Seen from above, +X points left and +Z up
+    p.setTransform(-px, 0, 0, -px, chart.bounds[2] * px, chart.bounds[3] * px);
+    chart.paint(p);
+    if (this.route && chart.route && chart.route.points.length >= 4) this.paintRoute(p, chart.route, px);
+  }
+
+  /** Whether the course of the stage is drawn onto the map */
+  showRoute(on: boolean) {
+    if (on === this.route) return;
+    this.route = on;
+    if (!on) this.waypoint = null;
+    this.paint();
+    this.largeCacheW = 0;
+    this.dirty = true;
   }
 
   /** Bake glowing WRC stage route, arrowheads & start/sector/finish pins onto static map canvas. */
@@ -519,7 +535,7 @@ export class Minimap {
         lCtx.scale(ratio, ratio);
         lCtx.drawImage(pic, -picCx, -picCy);
         lCtx.restore();
-        if (chart.route && chart.route.points.length >= 4) {
+        if (this.route && chart.route && chart.route.points.length >= 4) {
           this.drawLargeRoute(lCtx, chart.route, cx, cy, mx, mz, scale);
         }
         this.drawLabels(lCtx, w, h, cx, cy, mx, mz, scale, 1, 0, true);

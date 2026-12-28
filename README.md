@@ -35,6 +35,7 @@ Three cars: the Alpine A110, the Audi Sport Quattro S1 and the Red Bull RB19 For
 | <kbd>C</kbd> | Change camera |
 | <kbd>J</kbd> <kbd>K</kbd> | Time of day, weather |
 | <kbd>P</kbd> <kbd>R</kbd> | Repair, restart |
+| <kbd>O</kbd> | Rally stage mode: clock and pace notes (Fafe) |
 | <kbd>H</kbd> | Menu, with everything else |
 
 On a phone, use the buttons, slide a thumb or tilt. Gamepads work too, and your phone can be the steering wheel of the game on your computer.
