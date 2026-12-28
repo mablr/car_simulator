@@ -329,6 +329,8 @@ export class LampGlow {
   private readonly shine: THREE.InstancedBufferAttribute;
   private readonly at: THREE.InstancedBufferAttribute;
   private readonly home: Float32Array;
+  /** Lanterns on their way down that still flicker: the light goes with them */
+  private readonly falling = new Map<number, THREE.Vector3>();
 
   constructor(lamps: readonly (readonly [x: number, z: number])[], heightAt: (x: number, z: number) => number, tall: number) {
     const geometry = new THREE.InstancedBufferGeometry();
@@ -387,12 +389,22 @@ void main() {
   dim(lamp: number, shine: number, at?: THREE.Vector3) {
     this.shine.setX(lamp, shine);
     this.shine.needsUpdate = true;
-    if (at) this.at.setXYZ(lamp, at.x, at.y, at.z);
-    else this.at.setXYZ(lamp, this.home[lamp * 3], this.home[lamp * 3 + 1], this.home[lamp * 3 + 2]);
+    if (at) {
+      this.at.setXYZ(lamp, at.x, at.y, at.z);
+      if (shine > 0) this.falling.set(lamp, at);
+      else this.falling.delete(lamp);
+      return void (this.at.needsUpdate = true);
+    }
+    this.falling.delete(lamp);
+    this.at.setXYZ(lamp, this.home[lamp * 3], this.home[lamp * 3 + 1], this.home[lamp * 3 + 2]);
     this.at.needsUpdate = true;
   }
 
   update() {
+    for (const [lamp, at] of this.falling) {
+      this.at.setXYZ(lamp, at.x, at.y, at.z);
+      this.at.needsUpdate = true;
+    }
     this.mesh.visible = CLIMATE.uNight.value > 0.02 && this.mesh.geometry.instanceCount > 0;
   }
 }

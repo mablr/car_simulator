@@ -9,7 +9,7 @@ import { Arcs } from '../src/render/arcs';
 import { CLIMATE } from '../src/render/climate';
 import { Sparks } from '../src/render/debris';
 import { Straw } from '../src/render/straw';
-import { LampMap } from '../src/render/weathered';
+import { LampGlow, LampMap } from '../src/render/weathered';
 import { type Break, Breakage } from '../src/world/breakage';
 import type { FafeSceneryData } from '../src/world/fafeSceneryData';
 import { RallyScenery } from '../src/world/rallyScenery';
@@ -183,6 +183,20 @@ describe('street lamps and arcs', () => {
     map.dim(0, 1);
     map.dim(1, 1);
     expect(data.every((v, i) => Math.abs(v - before[i]) <= 1)).toBe(true);
+  });
+
+  it('the glow of a falling lamp stays with its lantern, and goes home with it', () => {
+    const glow = new LampGlow([[0, 0], [25, 5]], () => 0, 4);
+    const at = glow.mesh.geometry.attributes.aLamp;
+    const lantern = new THREE.Vector3(0.5, 3.5, 0);
+    glow.dim(0, 0.5, lantern);
+    lantern.set(2, 1, 0.5);
+    glow.update();
+    expect([at.getX(0), at.getY(0), at.getZ(0)]).toEqual([2, 1, 0.5]);
+    expect([at.getX(1), at.getY(1), at.getZ(1)]).toEqual([25, 4, 5]);
+    glow.dim(0, 1);
+    glow.update();
+    expect([at.getX(0), at.getY(0), at.getZ(0)]).toEqual([0, 4, 0]);
   });
 
   it('arcs light up the place, die by themselves and leave nothing on', () => {
