@@ -87,7 +87,7 @@ describe('RED_BULL_RB19 specification and registry', () => {
     expect(bw.profile).toBe('rb19');
     expect(bw.maxZ).toBeCloseTo(2.82, 2);
     expect(bw.minZ).toBeCloseTo(-2.55, 2);
-    expect(bw.maxX).toBeCloseTo(0.98, 2);
+    expect(bw.maxX).toBeCloseTo(1.007, 2); // outer face of the rear tyres
     expect(bw.minY + RED_BULL_RB19.cgHeight).toBeCloseTo(0.06, 2);
     expect(bw.undersideNodes.length).toBe(4);
     expect(bw.noseNodes.length).toBeGreaterThan(4);
@@ -95,7 +95,7 @@ describe('RED_BULL_RB19 specification and registry', () => {
 
     const rbPanels = panelsFor('rb19');
     expect(rbPanels).toBe(RB19_PANELS);
-    expect(rbPanels.map((p) => p.name)).toEqual(PANELS.map((p) => p.name));
+    expect(rbPanels.slice(0, PANELS.length).map((p) => p.name)).toEqual(PANELS.map((p) => p.name));
   });
 });
 

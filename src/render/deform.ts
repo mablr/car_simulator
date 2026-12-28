@@ -103,8 +103,11 @@ export function lining(skin: THREE.BufferGeometry, depth: number) {
   return g;
 }
 
-/** `computeVertexNormals` of three.js, without its detour through objects: this runs in every picture of a crash */
-function smooth(at: Float32Array, normal: Float32Array, index: ArrayLike<number>) {
+/**
+ * `computeVertexNormals` of three.js, without its detour through objects: this runs in every picture of a crash.
+ * Whatever has not moved keeps the normals it was made with, and nothing is turned inside out.
+ */
+function smooth(at: Float32Array, normal: Float32Array, index: ArrayLike<number>, rest: Float32Array, normals: Float32Array) {
   normal.fill(0);
   for (let t = 0; t < index.length; t += 3) {
     const a = index[t] * 3, b = index[t + 1] * 3, c = index[t + 2] * 3;
@@ -118,7 +121,15 @@ function smooth(at: Float32Array, normal: Float32Array, index: ArrayLike<number>
     normal[c] += x; normal[c + 1] += y; normal[c + 2] += z;
   }
   for (let i = 0; i < normal.length; i += 3) {
-    const l = Math.sqrt(normal[i] ** 2 + normal[i + 1] ** 2 + normal[i + 2] ** 2) || 1;
+    const x = normals[i], y = normals[i + 1], z = normals[i + 2];
+    let l = Math.sqrt(normal[i] ** 2 + normal[i + 1] ** 2 + normal[i + 2] ** 2);
+    if (l < 1e-10 || (at[i] === rest[i] && at[i + 1] === rest[i + 1] && at[i + 2] === rest[i + 2])) {
+      normal[i] = x;
+      normal[i + 1] = y;
+      normal[i + 2] = z;
+      continue;
+    }
+    if (normal[i] * x + normal[i + 1] * y + normal[i + 2] * z < 0) l = -l;
     normal[i] /= l;
     normal[i + 1] /= l;
     normal[i + 2] /= l;
@@ -142,7 +153,8 @@ export class Deformer {
   private seen = 0;
   private wasIntact = true;
 
-  constructor(private readonly body: Bodywork, cgHeight: number) {
+  /** @param brittle carbon: it does not fold, and flies to pieces where it is pushed in too far */
+  constructor(private readonly body: Bodywork, cgHeight: number, private readonly brittle = false) {
     const all = body.nodes;
     this.nodeOffsets = new Float32Array(all.length * 3);
     this.stirred = new Uint8Array(all.length);
@@ -255,7 +267,10 @@ export class Deformer {
       if (intact) {
         position.array.set(s.rest);
         normal.array.set(s.normals);
-      } else if (this.press(s, position.array as Float32Array)) smooth(position.array as Float32Array, normal.array as Float32Array, s.geometry.index!.array);
+      } else if (this.press(s, position.array as Float32Array)) {
+        if (this.brittle) this.shatter(s, position.array as Float32Array);
+        smooth(position.array as Float32Array, normal.array as Float32Array, s.geometry.index!.array, s.rest, s.normals);
+      }
       else continue;
       position.needsUpdate = normal.needsUpdate = true;
     }
@@ -311,13 +326,30 @@ export class Deformer {
         dz += offsets[n + 2] * w;
       }
       // Buckling: folds across the panel, growing with the crush
-      const wave = Math.min(Math.sqrt(dx * dx + dy * dy + dz * dz) * 0.13, 0.04) * folds[i];
+      const wave = this.brittle ? 0 : Math.min(Math.sqrt(dx * dx + dy * dy + dz * dz) * 0.13, 0.04) * folds[i];
       const at = i * 3;
       out[at] = rest[at] + dx + normals[at] * wave;
       out[at + 1] = rest[at + 1] + dy + normals[at + 1] * wave;
       out[at + 2] = rest[at + 2] + dz + normals[at + 2] * wave;
     }
     return any;
+  }
+
+  /** Leave out the triangles that have been pushed further than they can stand, each a little more or less than the next */
+  private shatter({ geometry, rest, folds }: Skin, at: Float32Array) {
+    const index = geometry.index!;
+    const list = index.array;
+    let any = false;
+    for (let t = 0; t < list.length; t += 3) {
+      const v = list[t];
+      if (v === list[t + 1]) continue;
+      const i = v * 3;
+      const far = (at[i] - rest[i]) ** 2 + (at[i + 1] - rest[i + 1]) ** 2 + (at[i + 2] - rest[i + 2]) ** 2;
+      if (far < 0.0081 || far < (0.15 + 0.06 * folds[v] + 0.02 * ((t / 3) % 3)) ** 2) continue;
+      list[t] = list[t + 1] = list[t + 2] = 0;
+      any = true;
+    }
+    if (any) index.needsUpdate = true;
   }
 
   /**
@@ -342,7 +374,7 @@ export class Deformer {
       const moved = new Map<number, number>();
       const faces: number[] = [];
       for (let t = 0; t < owners.length; t++) {
-        if (owners[t] !== panel) continue;
+        if (owners[t] !== panel || index.getX(t * 3) === index.getX(t * 3 + 1)) continue;
         for (let k = t * 3; k < t * 3 + 3; k++) {
           const v = index.getX(k);
           if (!moved.has(v)) moved.set(v, moved.size);
@@ -351,6 +383,7 @@ export class Deformer {
         }
       }
       index.needsUpdate = true;
+      if (!faces.length) continue;
       const piece = new THREE.BufferGeometry();
       for (const [name, from] of Object.entries(geometry.attributes) as [string, THREE.BufferAttribute][]) {
         const to = new Float32Array(moved.size * from.itemSize);

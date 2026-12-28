@@ -425,7 +425,7 @@ export const RED_BULL_RB19: CarSpec = {
   inertia: { x: 520, y: 690, z: 165 },
   front: {
     z: 1.96,
-    halfTrack: 0.815,
+    halfTrack: 0.845,
     unsprungMass: 21,
     wheelInertia: 0.72,
     suspension: {

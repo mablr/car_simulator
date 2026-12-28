@@ -1,14 +1,15 @@
 import * as THREE from 'three';
-import { PANELS } from '../physics/parts';
+import { RB19_PANELS } from '../physics/parts';
 import type { TireSpec } from '../physics/carSpec';
 import type { Vehicle } from '../physics/vehicle';
 import { smoothstep } from '../physics/util';
 import type { Shell } from './interior';
 import { mirrorStreet } from './reflections';
 import { enhanceCarPaint } from './shaders';
+import type { Arm } from './suspensionArms';
 import { curve, loft, type Point, range } from './surface';
 
-const PANEL = Object.fromEntries(PANELS.map((p, i) => [p.name, i]));
+const PANEL = Object.fromEntries(RB19_PANELS.map((p, i) => [p.name, i]));
 
 /** Open-cockpit wind-deflector / coaming outlines for `makeInteriorShell()`. */
 const RB19_SCREEN: Point[] = [
@@ -41,14 +42,18 @@ export function rb19Encloses(x: number, y: number, z: number): boolean {
 export function rb19PanelAt(x: number, y: number, z: number): number {
   const side = x >= 0 ? 'left' : 'right';
   const wide = Math.abs(x);
-  if (z > 2.2) return PANEL['front bumper']; // 4-element Front Wing assembly
-  if (z < -1.85) return PANEL['rear bumper']; // Swan-neck Rear Wing, beam wing & diffuser
-  if (z > 0.7 && wide < 0.38) return PANEL.bonnet; // Drooping monocoque nosecone
+  if (z > NOSE_OFF) return PANEL.bonnet; // The nose, bolted to the bulkhead of the survival cell
+  if (z < -1.85) return y > 0.34 ? PANEL['engine lid'] : -1; // Gearbox casing stays, its cover goes
   if (z < -0.55 && wide < 0.42 && y > 0.34) return PANEL['engine lid']; // Engine cover & dorsal shark fin
   if (y < 0.24 && wide > 0.40 && z >= -1.85 && z <= 1.35) return PANEL[`${side} wing`]; // Venturi floor edges & bargeboards
   if (wide > 0.34 && y >= 0.20 && y < 0.68 && z >= -1.55 && z <= 0.68) return PANEL[`${side} door`]; // Deeply undercut downwash sidepods
   return -1; // Carbon monocoque safety cell, Halo & roll-hoop structure
 }
+
+/** Where the nose ends and the survival cell begins, just ahead of the front axle */
+const NOSE_OFF = 2.03;
+/** Outer ends of the front wing break off by themselves */
+const wingPanelAt = (x: number) => (Math.abs(x) < 0.46 ? PANEL['front bumper'] : PANEL[x > 0 ? 'left tip' : 'right tip']);
 
 export interface Rb19ExteriorParams {
   car: Vehicle;
@@ -68,6 +73,9 @@ export interface Rb19WheelMaterials {
 
 export interface Rb19ExteriorResult {
   makeInteriorShell: () => Shell;
+  /** Everything that holds the wheels */
+  arms: Arm[];
+  armMaterial: THREE.Material;
   wheelMaterials: Rb19WheelMaterials;
   buildWheel: (
     spin: THREE.Group,
@@ -1190,7 +1198,7 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
     x = 0,
     y = 0,
     z = 0,
-    opts?: { panel?: number | 'skin'; cabin?: boolean; castShadow?: boolean },
+    opts?: { panel?: number | 'skin' | ((x: number) => number); cabin?: boolean; castShadow?: boolean },
   ): THREE.Mesh | null => {
     ensureIndexed(geo);
     if (!geo.attributes.position || geo.attributes.position.count === 0 || !geo.index || geo.index.count === 0) {
@@ -1363,6 +1371,35 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
   const fuselageGeo = projectAtlasUVs(rawFuselage);
   add(fuselageGeo, paint, 0, 0, 0, { panel: 'skin', cabin: false });
 
+  // --- What only a crash lays bare ---
+  // Bulkhead at the end of the survival cell, with the four studs of the nose, dampers and brake cylinders
+  const ahead = fuselageSection(NOSE_OFF - 0.035).map(([x, y]) => new THREE.Vector2(x * 0.985, y));
+  const face = new THREE.Shape([...ahead, ...[...ahead].reverse().slice(1).map((p) => new THREE.Vector2(-p.x, p.y))]);
+  add(new THREE.ExtrudeGeometry(face, { depth: 0.02, bevelEnabled: false }), darkCarbon, 0, 0, NOSE_OFF - 0.045, { panel: -1, cabin: false });
+  const plate = NOSE_OFF - 0.02;
+  for (const s of [-1, 1] as const) {
+    for (const y of [0.3, 0.41]) add(new THREE.CylinderGeometry(0.011, 0.011, 0.045, 8).rotateX(Math.PI / 2), titanium, s * 0.115, y, plate, { panel: -1, cabin: false });
+    add(new THREE.CylinderGeometry(0.02, 0.02, 0.05, 12).rotateX(Math.PI / 2), titanium, s * 0.045, 0.36, plate, { panel: -1, cabin: false });
+    add(new THREE.CylinderGeometry(0.014, 0.014, 0.13, 10).rotateZ(Math.PI / 2 + s * 0.25), titanium, s * 0.05, 0.305, plate, { panel: -1, cabin: false });
+    // Radiator at a slant in each sidepod, the tubes that take a hit from the side, and a coolant pipe
+    add(new THREE.BoxGeometry(0.035, 0.25, 0.66).rotateZ(-s * 0.4), titanium, s * 0.4, 0.37, 0.02, { panel: -1, cabin: false });
+    for (let k = 0; k < 9; k++) add(new THREE.BoxGeometry(0.012, 0.235, 0.01).rotateZ(-s * 0.4), darkCarbon, s * 0.42, 0.367, -0.28 + k * 0.075, { panel: -1, cabin: false, castShadow: false });
+    for (const y of [0.2, 0.47]) add(new THREE.CylinderGeometry(0.035, 0.045, 0.26, 10).rotateZ(-s * Math.PI / 2), darkCarbon, s * 0.4, y, 0.43, { panel: -1, cabin: false });
+    add(new THREE.CylinderGeometry(0.018, 0.018, 0.62, 8).rotateX(Math.PI / 2 - 0.12), titanium, s * 0.37, 0.4, -0.62, { panel: -1, cabin: false });
+    // Cylinder bank, and exhaust pipes that come together towards the turbocharger
+    add(new THREE.BoxGeometry(0.1, 0.13, 0.42).rotateZ(-s * 0.7), titanium, s * 0.135, 0.5, -0.92, { panel: -1, cabin: false });
+    for (let k = 0; k < 3; k++) {
+      const pipe = new THREE.CatmullRomCurve3([new THREE.Vector3(s * 0.19, 0.47, -0.79 - k * 0.13), new THREE.Vector3(s * 0.225, 0.42, -0.86 - k * 0.12), new THREE.Vector3(s * 0.16, 0.46, -1.2), new THREE.Vector3(s * 0.05, 0.55, -1.27)]);
+      add(new THREE.TubeGeometry(pipe, 10, 0.017, 6), titanium, 0, 0, 0, { panel: -1, cabin: false });
+    }
+  }
+  // Fuel cell wall, engine block, plenum, turbocharger and gearbox
+  add(new THREE.BoxGeometry(0.42, 0.4, 0.05), darkCarbon, 0, 0.45, -0.6, { panel: -1, cabin: false });
+  add(new THREE.BoxGeometry(0.24, 0.26, 0.5), darkCarbon, 0, 0.32, -0.92, { panel: -1, cabin: false });
+  add(new THREE.CylinderGeometry(0.07, 0.085, 0.4, 14).rotateX(Math.PI / 2), darkCarbon, 0, 0.625, -0.9, { panel: -1, cabin: false });
+  add(new THREE.TorusGeometry(0.06, 0.032, 8, 16), titanium, 0, 0.56, -1.3, { panel: -1, cabin: false });
+  add(new THREE.CylinderGeometry(0.1, 0.13, 0.72, 10).rotateX(Math.PI / 2), darkCarbon, 0, 0.33, -1.55, { panel: -1, cabin: false });
+
   // Matte dark carbon cockpit tub floor & inner walls (so exterior views see a clean deep dark cockpit!)
   add(new THREE.BoxGeometry(0.36, 0.14, 0.72), darkCarbon, 0, 0.34, 0.08, { panel: -1, cabin: false });
   // Padded black FIA headrest foam surround (tagged cabin: true so Cockpit cam uses Rb19Interior's headrest!)
@@ -1431,8 +1468,8 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
   }
 
   // --- Forward Nose Pitot Tube Sensor Array ---
-  add(new THREE.BoxGeometry(0.006, 0.058, 0.014), titanium, 0, 0.495, 1.98, { panel: PANEL.bonnet, cabin: false });
-  add(new THREE.CylinderGeometry(0.003, 0.003, 0.095, 8).rotateX(Math.PI / 2), titanium, 0, 0.522, 2.02, { panel: PANEL.bonnet, cabin: false });
+  add(new THREE.BoxGeometry(0.006, 0.058, 0.014), titanium, 0, 0.495, 1.98, { panel: -1, cabin: false });
+  add(new THREE.CylinderGeometry(0.003, 0.003, 0.095, 8).rotateX(Math.PI / 2), titanium, 0, 0.522, 2.02, { panel: -1, cabin: false });
 
   // =========================================================================
   // 2. SIGNATURE ADRIAN NEWEY DEEPLY UNDERCUT DOWNWASH SIDEPODS
@@ -1466,6 +1503,51 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
     [0.54, 0.595],
     [0.58, 0.578],
   ]);
+  // Beneath the sidepods the survival cell is bare carbon, cut along a clean line a little below their top
+  {
+    const names = ['position', 'normal', 'uv'] as const;
+    const data = names.map((n) => Array.from(fuselageGeo.attributes[n].array as Float32Array));
+    const above = (v: number) => {
+      const [, y, z] = data[0].slice(v * 3, v * 3 + 3);
+      return Math.max(y - spTopY(z) + 0.05, z - 0.55, -1.5 - z);
+    };
+    const cuts = new Map<string, number>();
+    const cut = (a: number, b: number) => {
+      const key = a < b ? `${a},${b}` : `${b},${a}`;
+      let v = cuts.get(key);
+      if (v === undefined) {
+        v = data[0].length / 3;
+        cuts.set(key, v);
+        const t = above(a) / (above(a) - above(b));
+        for (const list of data) {
+          const size = list === data[2] ? 2 : 3;
+          for (let c = 0; c < size; c++) list.push(list[a * size + c] + (list[b * size + c] - list[a * size + c]) * t);
+        }
+      }
+      return v;
+    };
+    const painted: number[] = [];
+    const bare: number[] = [];
+    const { array } = fuselageGeo.index!;
+    for (let t = 0; t < array.length; t += 3) {
+      for (const [side, list] of [[1, painted], [-1, bare]] as const) {
+        const shape: number[] = [];
+        for (let k = 0; k < 3; k++) {
+          const [a, b] = [array[t + k], array[t + ((k + 1) % 3)]];
+          const [inA, inB] = [above(a) >= 0, above(b) >= 0].map((up) => up === side > 0);
+          if (inA) shape.push(a);
+          if (inA !== inB) shape.push(cut(a, b));
+        }
+        for (let k = 2; k < shape.length; k++) list.push(shape[0], shape[k - 1], shape[k]);
+      }
+    }
+    names.forEach((n, k) => fuselageGeo.setAttribute(n, new THREE.Float32BufferAttribute(data[k], k === 2 ? 2 : 3)));
+    const flank = fuselageGeo.clone();
+    flank.setIndex(bare);
+    fuselageGeo.setIndex(painted);
+    add(flank, darkCarbon, 0, 0, 0, { panel: 'skin', cabin: false });
+  }
+
 
   // Deep undercut inner waist X along Z (carved sharply inward underneath the high inlet shoulder!)
   const spUndercutX = curve([
@@ -1634,7 +1716,6 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
   // =========================================================================
   // 4. SWEEPING 4-ELEMENT 2023 GROUND-EFFECT FRONT WING (z = +2.38..+2.82)
   // =========================================================================
-  const fwPanel = PANEL['front bumper'];
   const fwSpan = 0.975; // 1.95 m full F1 wing span (+ endplates = 1.99 m!)
   const fwXs = range(-fwSpan, fwSpan, 24);
 
@@ -1667,7 +1748,7 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
     });
     const geo = buildSweptAirfoil(samples, uvRect);
     if (mat === carbon) stampCarbonUV(geo, 2.0);
-    add(geo, mat, 0, 0, 0, { panel: fwPanel, cabin: false });
+    add(geo, mat, 0, 0, 0, { panel: wingPanelAt, cabin: false });
   };
 
   // Element 1: Mainplane (sweeping low central spoon up to outer endplate foot!)
@@ -1689,7 +1770,7 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
   });
   const el3Geo = buildSweptAirfoil(el3Samples);
   stampSwatchUV(el3Geo, SWATCH.navy);
-  add(el3Geo, paint, 0, 0, 0, { panel: fwPanel, cabin: false });
+  add(el3Geo, paint, 0, 0, 0, { panel: wingPanelAt, cabin: false });
 
   // Element 4: Upper trailing flap carrying bold ORACLE wing graphics + crimson/yellow edge stripe!
   buildFrontElement(2.495, 0.15, 0.206, 0.258, 0.105, 0.088, 28, 0.013, 0.006, wingDecalMat, [0.06, 0.52, 0.94, 0.98]);
@@ -1698,11 +1779,11 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
   for (const s of [-1, 1] as const) {
     const pylon = baked(new THREE.BoxGeometry(0.016, 0.095, 0.22), s * 0.072, 0.145, 2.61, 0.08, 0, 0);
     stampCarbonUV(pylon);
-    add(pylon, carbon, 0, 0, 0, { panel: fwPanel, cabin: false });
+    add(pylon, carbon, 0, 0, 0, { panel: wingPanelAt, cabin: false });
 
     // Slot-gap separator brackets across the 4 elements
     for (const sx of [0.28, 0.54, 0.78]) {
-      add(new THREE.BoxGeometry(0.007, 0.085, 0.018), titanium, s * sx, 0.195, 2.53 - sx * 0.17, { panel: fwPanel, cabin: false });
+      add(new THREE.BoxGeometry(0.007, 0.085, 0.018), titanium, s * sx, 0.195, 2.53 - sx * 0.17, { panel: wingPanelAt, cabin: false });
     }
 
     // 2023 Regulation Curved Blended Front Wing Endplates + Outer Aero Diveplanes
@@ -1722,15 +1803,15 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
     epGeo.rotateZ(s * 0.09);
     epGeo.translate(s * fwSpan, 0.10, 0);
     stampCarbonUV(epGeo);
-    add(epGeo, carbon, 0, 0, 0, { panel: fwPanel, cabin: false });
+    add(epGeo, carbon, 0, 0, 0, { panel: wingPanelAt, cabin: false });
 
     // Outer front wing endplate diveplane / outwash canard + red/yellow accent flash
     const diveplane = baked(new THREE.BoxGeometry(0.048, 0.012, 0.22), s * (fwSpan + 0.022), 0.185, 2.40, 0.22, 0, s * 0.12);
     stampCarbonUV(diveplane);
-    add(diveplane, carbon, 0, 0, 0, { panel: fwPanel, cabin: false });
+    add(diveplane, carbon, 0, 0, 0, { panel: wingPanelAt, cabin: false });
     const fwFlash = baked(new THREE.BoxGeometry(0.008, 0.042, 0.16), s * (fwSpan + 0.016), 0.268, 2.38, -0.12, 0, s * 0.09);
     stampSwatchUV(fwFlash, SWATCH.crimson);
-    add(fwFlash, paint, 0, 0, 0, { panel: fwPanel, cabin: false });
+    add(fwFlash, paint, 0, 0, 0, { panel: wingPanelAt, cabin: false });
   }
 
   // =========================================================================
@@ -1876,10 +1957,10 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
   // Rear Carbon Impact Structure Box + Glowing Red FIA Rear Rain Light (`brakeLights[0]`)!
   const crashBox = baked(new THREE.BoxGeometry(0.115, 0.125, 0.24), 0, 0.295, -2.31);
   stampCarbonUV(crashBox);
-  add(crashBox, carbon, 0, 0, 0, { panel: rwPanel, cabin: false });
+  add(crashBox, carbon, 0, 0, 0, { panel: -1, cabin: false });
   // FIA central vertical LED matrix rain light (brightens dramatically under braking / ERS harvest!)
   add(new THREE.BoxGeometry(0.056, 0.084, 0.018), rainLightMain, 0, 0.295, -2.435, {
-    panel: rwPanel,
+    panel: -1,
     cabin: false,
     castShadow: false,
   });
@@ -1887,10 +1968,14 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
   // =========================================================================
   // 6. EXPOSED CARBON DOUBLE-WISHBONE SUSPENSION, PULLRODS/PUSHRODS & BROWS
   // =========================================================================
+  const arms: Arm[] = [];
   const addCarbonRod = (a: [number, number, number], b: [number, number, number], h = 0.015, c = 0.036) => {
-    const geo = aeroRod(a, b, h, c);
-    stampCarbonUV(geo, 3.0);
-    add(geo, carbon, 0, 0, 0, { panel: -1, cabin: false });
+    // The end nearer the middle of the car is the one on the chassis
+    const [inner, outer] = Math.abs(a[0]) < Math.abs(b[0]) ? [a, b] : [b, a];
+    const front = outer[2] > 0;
+    const left = outer[0] > 0;
+    const hub = new THREE.Vector3((left ? 1 : -1) * (front ? spec.front : spec.rear).halfTrack, front ? frontAxleY : rearAxleY, front ? frontZ : rearZ);
+    arms.push({ wheel: (front ? 0 : 2) + (left ? 0 : 1), inner: new THREE.Vector3(...inner), outer: new THREE.Vector3(...outer).sub(hub), height: h, chord: c });
   };
 
   for (const s of [-1, 1] as const) {
@@ -1909,18 +1994,6 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
     addCarbonRod([s * (frontInX - 0.015), frontAxleY + 0.085, frontZ - 0.02], [s * 0.165, 0.235, frontZ - 0.24], 0.013, 0.026);
     // Steering track rod
     addCarbonRod([s * 0.155, 0.335, frontZ - 0.08], fStrOut, 0.012, 0.028);
-
-    // 2023 Ground-Effect Regulation Front Wheel Wake Deflector ("Wheel Brow") curving cleanly over inner tyre shoulder
-    const browCurve = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(s * (frontInX + 0.015), frontAxleY + 0.08, frontZ + 0.32),
-      new THREE.Vector3(s * (frontInX + 0.028), frontAxleY + 0.28, frontZ + 0.24),
-      new THREE.Vector3(s * (frontInX + 0.025), frontAxleY + 0.375, frontZ + 0.04),
-      new THREE.Vector3(s * (frontInX + 0.010), frontAxleY + 0.365, frontZ - 0.12),
-    ]);
-    const browGeo = ensureIndexed(new THREE.TubeGeometry(browCurve, 18, 0.018, 6, false));
-    browGeo.scale(1, 1, 1);
-    stampCarbonUV(browGeo, 2.5);
-    add(browGeo, carbon, 0, 0, 0, { panel: -1, cabin: false });
 
     // --- REAR DOUBLE-WISHBONE + RB19 SIGNATURE PUSHROD + DRIVESHAFT SHROUD ---
     const rUpOut: [number, number, number] = [s * rearInX, rearAxleY + 0.105, rearZ];
@@ -2176,8 +2249,22 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
     const brakeDuct = baked(new THREE.BoxGeometry(0.042, 0.165, 0.195), -side * (h * 0.86), 0.01, 0.055);
     addPart(brakeDuct, darkCarbon, hub);
 
+    // 6. Upright, with the ends of the arms in it, and at the front the winglet over the tyre that turns with it
+    addPart(baked(new THREE.BoxGeometry(0.05, 0.27, 0.085), -side * (h * 0.94), -0.005, 0), titanium, hub);
+    if (width < 0.35) {
+      const x = side * (frontInX - spec.front.halfTrack);
+      const brow = new THREE.TubeGeometry(new THREE.CatmullRomCurve3([
+        new THREE.Vector3(x + side * 0.015, 0.08, 0.32),
+        new THREE.Vector3(x + side * 0.028, 0.28, 0.24),
+        new THREE.Vector3(x + side * 0.025, 0.375, 0.04),
+        new THREE.Vector3(x + side * 0.010, 0.365, -0.12),
+      ]), 18, 0.018, 6, false);
+      stampCarbonUV(ensureIndexed(brow), 2.5);
+      addPart(brow, alloy, hub);
+    }
+
     return rubber;
   };
 
-  return { makeInteriorShell, wheelMaterials, buildWheel };
+  return { makeInteriorShell, wheelMaterials, buildWheel, arms, armMaterial: carbon };
 }

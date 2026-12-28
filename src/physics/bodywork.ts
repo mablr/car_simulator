@@ -16,6 +16,8 @@ export interface CrushNode {
   readonly underside: boolean;
   /** Hidden rigid structure (engine block, cabin floor): stops obstacles, does not shape the panels */
   readonly core: boolean;
+  /** Which wheel it is on, for a car whose wheels stand clear of its body: they move as one, and nothing with them */
+  readonly wheel?: number;
 }
 
 /** Nodes around a place, and how much each counts */
@@ -30,6 +32,8 @@ export const CONTACT_STIFFNESS = 500_000;
 export const CORE_STIFFNESS = 4_000_000;
 /** A node always gives way before sinking this far, or it could come out the back of a thin pole */
 const MAX_DEPTH = 0.15;
+/** From this strength on something is no crumple zone but what that protects, and hardly follows when its surroundings are pushed in, N */
+const CELL = 15000;
 
 /**
  * Crushable body shell: a cloud of nodes over the car's surface.
@@ -48,6 +52,8 @@ export class Bodywork {
   readonly undersideNodes: CrushNode[] = [];
   readonly noseNodes: CrushNode[] = [];
   readonly tailNodes: CrushNode[] = [];
+  /** Those on each wheel, if it stands clear of the body */
+  readonly wheelNodes: CrushNode[][] = [];
   /** Where every node is now, x, y and z in turn: the car goes through all of them a thousand times a second */
   readonly spots: Float64Array;
   /** Set for each node that moves; whoever cares clears it first */
@@ -66,8 +72,8 @@ export class Bodywork {
 
   constructor(cgHeight: number, profile: 'a110' | 'quattro' | 'rb19' = 'a110') {
     this.profile = profile;
-    const add = (x: number, y: number, z: number, strength: number, hardening: number, solidAt: number, underside = false, core = false) => {
-      const node: CrushNode = { index: this.nodes.length, rest: new Vector3(x, y - cgHeight, z), offset: new Vector3(), strength, hardening, solidAt, underside, core };
+    const add = (x: number, y: number, z: number, strength: number, hardening: number, solidAt: number, underside = false, core = false, wheel?: number) => {
+      const node: CrushNode = { index: this.nodes.length, rest: new Vector3(x, y - cgHeight, z), offset: new Vector3(), strength, hardening, solidAt, underside, core, wheel };
       this.nodes.push(node);
       if (underside) this.undersideNodes.push(node);
       if (!core) {
@@ -89,20 +95,31 @@ export class Bodywork {
           add(x, y, z, isNose ? 3200 : 2100, (isNose ? 38000 : 22000) * share, isNose ? 0.55 : 0.42);
         }
       }
-      // Narrow carbon nosecone leading from front wing back into monocoque bulkhead
-      for (const [z, hx, yLo, yHi] of [
-        [2.52, 0.15, 0.18, 0.36],
-        [2.16, 0.2, 0.2, 0.44],
-        [1.78, 0.25, 0.2, 0.51],
-        [1.4, 0.29, 0.2, 0.56],
-        [1.02, 0.33, 0.2, 0.59],
+      // The nose crumples, back to the bulkhead at the end of the survival cell, which does not
+      for (const [z, hx, yLo, yHi, k] of [
+        [2.52, 0.15, 0.18, 0.36, 1],
+        [2.16, 0.2, 0.2, 0.44, 1.6],
+        [1.78, 0.25, 0.2, 0.51, 9],
+        [1.4, 0.29, 0.2, 0.56, 9],
+        [1.02, 0.33, 0.2, 0.59, 9],
       ]) {
+        const solid = k > 2 ? 0.08 : 0.32;
         for (const s of [1, -1]) {
-          add(s * hx, yLo, z, 3600, 44000, 0.32);
-          add(s * hx, yHi, z, 3200, 40000, 0.32);
+          add(s * hx, yLo, z, 3600 * k, 44000 * k, solid);
+          add(s * hx, yHi, z, 3200 * k, 40000 * k, solid);
         }
-        add(0, yHi + 0.03, z, 3000, 38000, 0.32);
+        add(0, yHi + 0.03, z, 3000 * k, 38000 * k, solid);
       }
+      // Tyres: outer face, and round the tread as far as something could get at it
+      [[1, 1.96, 0.845, 0.152], [-1, 1.96, 0.845, 0.152], [1, -1.64, 0.805, 0.202], [-1, -1.64, 0.805, 0.202]].forEach(([s, z, x, half], wheel) => {
+        const tyre = (across: number, y: number, along: number) => add(s * (x + across * half), y, z + along, 11000, 60000, 0.3, false, true, wheel);
+        for (const [y, along] of [[0.36, 0], [0.36, 0.3], [0.36, -0.3], [0.62, 0], [0.55, 0.22], [0.55, -0.22], [0.14, 0.2], [0.14, -0.2]]) tyre(1, y, along);
+        for (const across of [-1, 0, 1]) for (const [y, along] of [[0.2, 0.32], [0.38, 0.36], [0.54, 0.31]]) {
+          tyre(across, y, along);
+          tyre(across, y, -along);
+        }
+        this.wheelNodes[wheel] = this.nodes.filter((n) => n.wheel === wheel);
+      });
       // Four low 0.06 m underside plank / floor corners for upright ground-contact checks
       for (const s of [1, -1]) {
         add(s * 0.72, 0.06, 1.45, 8000, 90000, 0.14, true);
@@ -339,6 +356,15 @@ export class Bodywork {
 
   /** Push a node in permanently and drag its surroundings along. */
   dent(node: CrushNode, dir: Vector3, distance: number) {
+    if (node.wheel !== undefined) {
+      // Several of them are pushed at once
+      for (const n of this.wheelNodes[node.wheel]) {
+        n.offset.addScaledVector(dir, distance * 0.3);
+        this.place(n);
+      }
+      this.version++;
+      return;
+    }
     const dirX = dir.x;
     const dirY = dir.y;
     const dirZ = dir.z;
@@ -370,7 +396,7 @@ export class Bodywork {
       if (absAlong >= reach) continue;
       const acrossSq = dx * dx + dy * dy + dz * dz - along * along;
       const across = acrossSq > 0 ? Math.sqrt(acrossSq) : 0;
-      const target = depth * (1 - (absAlong + 2 * across) * invReach);
+      const target = depth * (1 - (absAlong + 2 * across) * invReach) * (other.strength >= CELL ? 0.2 : 1);
       if (target <= 0) continue;
       const oo = other.offset;
       const lacking = target - (oo.x * dirX + oo.y * dirY + oo.z * dirZ);
@@ -381,6 +407,20 @@ export class Bodywork {
         this.place(other);
       }
     }
+  }
+
+  /** How far a wheel that stands clear of the body has been pushed out of place */
+  wheelShift(wheel: number): Vector3 | undefined {
+    return this.wheelNodes[wheel]?.[0].offset;
+  }
+
+  /** That wheel is gone: nothing can touch it any more */
+  dropWheel(wheel: number) {
+    for (const n of this.wheelNodes[wheel] ?? []) {
+      n.offset.copy(n.rest).negate(); // inside the car
+      this.place(n);
+    }
+    this.version++;
   }
 
   /** The nodes within `range` of a point (car axes). Worth keeping where the same place is looked at over and over. */

@@ -70,12 +70,15 @@ export class Damage {
   private readonly frames: Patch[];
   private readonly corners: Patch[];
   private readonly arches: Patch[];
+  /** Radiators beside the driver instead of in the nose */
+  private readonly sides?: Patch[];
 
   constructor(private readonly body: Bodywork, private readonly hubs: Vector3[], private readonly cgHeight = 0) {
     const around = ([x, y, z]: number[], range: number) => body.patch(new Vector3(x, y - cgHeight, z), range);
     this.frames = PANES.map((p) => around(p, 0.6));
     this.corners = CORNERS.map((c) => around(c, 0.5));
     this.arches = hubs.map((h) => body.patch(h, 0.5));
+    if (body.profile === 'rb19') this.sides = [around([0.7, 0.38, 0.2], 0.55), around([-0.7, 0.38, 0.2], 0.55)];
     this.wheels = hubs.map(() => ({ offset: new Vector3(), toe: 0, camber: 0, punctured: false, carcass: 1, sag: 0, rub: 0, lost: false }));
   }
 
@@ -155,8 +158,8 @@ export class Damage {
   }
 
   private inspect() {
-    const nose = this.body.maxNoseCrush();
-    const leak = smoothstep(0.14, 0.45, nose);
+    const nose = this.sides ? Math.max(...this.sides.map((s) => this.body.offsetOf(s, this._moved).length())) : this.body.maxNoseCrush();
+    const leak = this.sides ? smoothstep(0.08, 0.26, nose) : smoothstep(0.14, 0.45, nose);
     if (leak > this.leak) this.leak = leak;
     // The engine sits just ahead of the rear axle: only a hard hit from behind reaches it.
     const tail = this.body.maxTailCrush();
@@ -192,6 +195,19 @@ export class Damage {
       const w = wheels[i];
       const hub = hubs[i];
       const side = hub.x > 0 ? 1 : hub.x < 0 ? -1 : 0;
+      const shift = this.body.wheelShift(i);
+      if (shift) {
+        if (w.lost) continue;
+        // Slender arms out in the open: they bend under any harder knock, and turn the wheel as they do
+        w.offset.copy(shift).clampLength(0, 0.2);
+        w.offset.y = clamp(w.offset.y, -0.02, 0.05);
+        const inward = -side * shift.x;
+        w.toe = clamp(-side * shift.z * 3.4 + side * inward * 2.6, -0.6, 0.6);
+        w.camber = clamp(-inward * 2.4 - Math.abs(shift.z) * 1.1, -0.45, 0.1);
+        if (shift.length() > 0.19) w.punctured = true;
+        w.rub = 1200 * smoothstep(0.08, 0.16, shift.length());
+        continue;
+      }
       this.body.offsetOf(this.arches[i], moved);
       w.offset.set(clamp(moved.x * 0.6, -0.16, 0.16), 0, clamp(moved.z * 0.6, -0.22, 0.22));
       const inward = -side * w.offset.x;

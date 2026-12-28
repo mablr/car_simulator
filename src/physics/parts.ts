@@ -59,21 +59,28 @@ export const QUATTRO_PANELS: readonly PartSpec[] = [
   }),
 ];
 
-/** Panels of the 2023 Red Bull RB19 (F1). Same panel names & order as PANELS so CarModel maps cleanly. */
+/** Panels of the 2023 Red Bull RB19 (F1). The first are named and ordered as PANELS, so CarModel maps cleanly. Carbon: it hardly bends, and breaks. */
 export const RB19_PANELS: readonly PartSpec[] = [
-  panel('front bumper', [0, 0.16, 2.74], [0.98, 0.1, 0.24], 5, 0.28, 120, 0.03, 0.65),
-  panel('rear bumper', [0, 0.78, -2.42], [0.5, 0.16, 0.22], 6, 0.3, 220, 0.03, 0.65),
-  panel('bonnet', [0, 0.44, 2.15], [0.24, 0.12, 0.56], 5, 0.32, 160, 0.03),
-  panel('engine lid', [0, 0.72, -1.25], [0.3, 0.22, 0.76], 6, 0.3, 240, 0.025),
+  panel('front bumper', [0, 0.16, 2.68], [0.44, 0.1, 0.2], 5, 0.17, 105, 0.012, 0.9), // middle of the front wing
+  panel('rear bumper', [0, 0.7, -2.38], [0.5, 0.24, 0.2], 9, 0.2, 170, 0.012, 0.9), // rear wing
+  panel('bonnet', [0, 0.3, 2.38], [0.15, 0.14, 0.36], 7, 0.3, 175, 0.015, 0.6), // nose
+  panel('engine lid', [0, 0.72, -1.25], [0.3, 0.22, 0.76], 6, 0.2, 190, 0.012, 0.8),
   ...[1, -1].flatMap((s) => {
     const side = s > 0 ? 'left' : 'right';
     return [
-      panel(`${side} door`, [s * 0.64, 0.36, -0.35], [0.22, 0.22, 0.88], 8, 0.26, 280, 0.04),
-      panel(`${side} wing`, [s * 0.74, 0.11, -0.25], [0.16, 0.05, 1.15], 5, 0.28, 210, 0.025, 0.55),
+      panel(`${side} door`, [s * 0.64, 0.36, -0.35], [0.22, 0.22, 0.88], 8, 0.2, 210, 0.015, 0.7), // sidepod
+      panel(`${side} wing`, [s * 0.74, 0.11, -0.25], [0.16, 0.05, 1.15], 5, 0.15, 150, 0.012, 0.8), // edge of the floor
       panel(`${side} mirror`, [s * 0.48, 0.68, 0.42], [0.09, 0.05, 0.07], 0.7, 0.12, 100),
     ];
   }),
+  ...[1, -1].map((s) => panel(`${s > 0 ? 'left' : 'right'} tip`, [s * 0.72, 0.18, 2.5], [0.26, 0.12, 0.22], 3, 0.1, 130, 0.012, 0.9)), // outer end of the front wing
 ];
+/** Share of the downforce that goes with each, front and rear */
+const DOWNFORCE: Record<string, readonly [number, number]> = {
+  'front bumper': [0.4, 0], 'left tip': [0.15, 0], 'right tip': [0.15, 0], 'rear bumper': [0, 0.45], 'left wing': [0.1, 0.12], 'right wing': [0.1, 0.12],
+};
+/** What hangs on another panel of the RB19, and goes when that does */
+const HANGS_ON: Record<string, string> = { 'front bumper': 'bonnet' };
 
 export function panelsFor(profile: BodyProfile = 'a110'): readonly PartSpec[] {
   return profile === 'rb19' ? RB19_PANELS : profile === 'quattro' ? QUATTRO_PANELS : PANELS;
@@ -81,6 +88,13 @@ export function panelsFor(profile: BodyProfile = 'a110'): readonly PartSpec[] {
 /** A wheel takes its upright and broken links along */
 const WHEEL_CRUSH = 0.42;
 const WHEEL_G = 500;
+/** The same for one on slender arms out in the open */
+const ARMS_CRUSH = 0.15;
+const ARMS_G = 260;
+/** Such a wheel stays tied to the chassis: how far it gets, m, what jolt the ropes still stand, g, and how hard they may be jerked, m/s */
+const TETHER = 0.86;
+const TETHER_G = 170;
+const TETHER_JERK = 26;
 
 const _lwAxle = new Vector3();
 const _lwDown = new Vector3();
@@ -94,6 +108,9 @@ const _axisX = new Vector3(1, 0, 0);
 const _relOut = new Vector3();
 const _relAxis = new Vector3();
 const _idQuat = new Quaternion();
+const _tieFrom = new Vector3();
+const _tieAlong = new Vector3();
+const _tieV = new Vector3();
 
 /** A wheel on the loose: rests on its tread, so it rolls. Its axle is x. */
 class LooseWheel extends Obstacle {
@@ -142,6 +159,8 @@ export interface LoosePart {
   readonly centre: Vector3;
   readonly body: Obstacle;
   others: Obstacle[];
+  /** Where on the car it is still tied, car axes from the CG */
+  tether?: Vector3;
 }
 
 /** Loose parts are light and out of the driver's hands: a coarser step will do. */
@@ -160,6 +179,8 @@ export class Parts {
   private tick = 0;
   private sinceSearch = 0;
   private panelLooseMask = 0;
+  /** What the wings and the floor still press down, front and rear, 1 = all of it */
+  readonly downforce = [1, 1];
   /** The bodywork around each wheel and each panel, which holds them */
   private readonly arches: Patch[];
   private readonly mounts: Patch[];
@@ -194,10 +215,43 @@ export class Parts {
       const part = this.loose[i];
       const { body } = part;
       this.keepOutOfCar(body);
+      if (part.tether && this.car.speed > 0.3) body.awake = true;
       if (!body.awake) continue;
       if (search) obstacles.nearInto(body.position.x, body.position.z, body.reach + 3, part.others);
       body.step(ground, part.others, subDt);
+      if (part.tether) this.hold(part, pulse);
     }
+  }
+
+  /** Ropes keep a wheel that has come off close to the car, and the car pays for dragging it along. */
+  private hold(part: LoosePart, pulse: number) {
+    const { car } = this;
+    const { body } = part;
+    // Two of them on their ropes end up in the same spot sooner or later
+    for (const other of this.loose) {
+      if (other === part || !other.tether) continue;
+      const apart = _tieAlong.subVectors(body.position, other.body.position);
+      const d = apart.length();
+      if (d < 0.62 && d > 1e-3) {
+        apart.divideScalar(d);
+        const closing = _tieV.subVectors(body.velocity, other.body.velocity).dot(apart);
+        body.velocity.addScaledVector(apart, Math.max(0, -closing) * 0.5 + (0.62 - d) * 4);
+      }
+    }
+    const from = _tieFrom.copy(part.tether!).applyQuaternion(car.orientation);
+    const along = _tieAlong.copy(from).add(car.position).sub(body.position);
+    const far = along.length();
+    if (far <= TETHER) return;
+    along.divideScalar(far);
+    const pull = _tieV.copy(car.angularVelocity).cross(part.tether!).applyQuaternion(car.orientation).add(car.velocity).sub(body.velocity).dot(along);
+    if (pull > TETHER_JERK || pulse > TETHER_G) {
+      part.tether = undefined;
+      return;
+    }
+    const change = Math.max(0, pull) + Math.min(4, (far - TETHER) * 12);
+    body.velocity.addScaledVector(along, change);
+    body.spin.multiplyScalar(0.985);
+    if (pull > 0) car.velocity.addScaledVector(along, (-pull * body.mass) / car.spec.mass);
   }
 
   /** Break whatever the crash has overloaded. */
@@ -208,21 +262,29 @@ export class Parts {
       const harm = damage.wheels[i];
       if (harm.lost) continue;
       const wheel = wheels[i];
-      bodywork.offsetOf(this.arches[i], _strainOffset);
-      if (_strainOffset.length() / WHEEL_CRUSH + pulse / WHEEL_G < 1) continue;
+      const shift = bodywork.wheelShift(i);
+      if (shift) {
+        if (shift.length() / ARMS_CRUSH + pulse / ARMS_G < 1) continue;
+      } else {
+        bodywork.offsetOf(this.arches[i], _strainOffset);
+        if (_strainOffset.length() / WHEEL_CRUSH + pulse / WHEEL_G < 1) continue;
+      }
       const { radius, width } = wheel.axle.tire;
       const turn = new Quaternion().setFromAxisAngle(_axisY, wheel.steerAngle);
       turn.multiply(new Quaternion().setFromAxisAngle(_axisX, wheel.spinAngle));
       const body = new LooseWheel({ kind: 'box', half: new Vector3(width / 2, radius, radius) }, new Vector3(), { mass: wheel.axle.unsprungMass });
-      this.release({ kind: 'wheel', index: i, centre: car.hubPosition(wheel), body, others: [] }, pulse, turn, car.wheelSpeed(i));
+      const tether = shift && pulse < TETHER_G ? new Vector3(wheel.side * 0.2, wheel.hubY, wheel.axle.z) : undefined;
+      this.release({ kind: 'wheel', index: i, centre: car.hubPosition(wheel), body, others: [], tether }, pulse, turn, car.wheelSpeed(i) * (shift ? 0.3 : 1));
       harm.lost = true;
+      if (shift) bodywork.dropWheel(i);
     }
     const panels = this.panels;
     for (let index = 0; index < panels.length; index++) {
       if ((this.panelLooseMask & (1 << index)) !== 0) continue;
       const p = panels[index];
       bodywork.offsetOf(this.mounts[index], _strainOffset);
-      if (_strainOffset.length() / p.crush + pulse / p.g < 1) continue;
+      const carrier = this.profile === 'rb19' ? HANGS_ON[p.name] : undefined;
+      if (_strainOffset.length() / p.crush + pulse / p.g < 1 && !(carrier && this.isLoose('panel', panels.findIndex((q) => q.name === carrier)))) continue;
       const body = new Obstacle({ kind: 'box', half: p.half }, new Vector3(), { mass: p.mass });
       // Tumbling, it shows the wind about half of its largest face
       const hx = p.half.x;
@@ -233,6 +295,11 @@ export class Parts {
       body.airDrag = (0.5 * 1.2 * 2 * area) / p.mass;
       const centre = new Vector3(p.at.x + _strainOffset.x, p.at.y - spec.cgHeight + _strainOffset.y, p.at.z + _strainOffset.z);
       this.panelLooseMask |= 1 << index;
+      if (this.profile === 'rb19') {
+        const [front, rear] = DOWNFORCE[p.name] ?? [0, 0];
+        this.downforce[0] = Math.max(0.1, this.downforce[0] - front);
+        this.downforce[1] = Math.max(0.1, this.downforce[1] - rear);
+      }
       this.release({ kind: 'panel', index, centre, body, others: [] }, pulse, _idQuat, 0);
     }
   }
@@ -271,7 +338,9 @@ export class Parts {
     const long = _keepP.z > 0
       ? (isRb19 ? 2.82 : isQuattro ? 2.08 : 2.15) - car.bodywork.maxNoseCrush()
       : (isRb19 ? 2.55 : isQuattro ? 2.02 : 1.9) - car.bodywork.maxTailCrush();
-    const dx = (isRb19 ? 0.98 : isQuattro ? 0.89 : 0.85) - Math.abs(_keepP.x);
+    // Between the wheels of an open car there is only its slender middle
+    const waist = _keepP.z > 1.1 ? 0.5 : _keepP.z < -1.1 ? 0.56 : 0.9;
+    const dx = (isRb19 ? waist : isQuattro ? 0.89 : 0.85) - Math.abs(_keepP.x);
     const dy = (isRb19 ? 0.48 : isQuattro ? 0.62 : 0.5) - Math.abs(_keepP.y);
     const dz = long - Math.abs(_keepP.z);
     let depth = dx;
@@ -298,5 +367,6 @@ export class Parts {
   repair() {
     this.loose.length = 0;
     this.panelLooseMask = 0;
+    this.downforce.fill(1);
   }
 }

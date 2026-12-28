@@ -239,7 +239,7 @@ const breaks = (paint: THREE.Color) => ({ nose: [paint, BLACK, paint, BLACK, CLE
 const BREAKS = {
   a110: breaks(BLUE),
   quattro: breaks(WHITE),
-  rb19: { nose: [NAVY, BLACK, YELLOW, CRIMSON, BLACK], tail: [NAVY, BLACK, RED, BLACK], flank: [NAVY, BLACK, CRIMSON, YELLOW] },
+  rb19: { nose: [BLACK, NAVY, BLACK, YELLOW, BLACK, CRIMSON], tail: [BLACK, NAVY, BLACK], flank: [BLACK, NAVY, BLACK, NAVY, CRIMSON] },
 };
 /** Portuguese golden-ochre gravel clods and Minho granite stones */
 const GRAVEL_COLORS = [0xc9a068, 0xb68b54, 0x8c683d, 0xa29c90, 0x706a60].map((c) => new THREE.Color(c));
@@ -579,6 +579,13 @@ export class Debris {
       vel.set(about(3), 0.6 + Math.random() * 1.8, about(3)).multiplyScalar(hard).addScaledVector(car.velocity, 0.3 + 0.4 * Math.random());
       const size = 0.08 + 0.2 * Math.random() ** 1.5;
       this.shards[n % this.shards.length].launch(pos, vel, 26, size, colors[Math.floor(Math.random() * colors.length)]);
+      // Carbon does not bend, it splits into slivers
+      if (car.spec.bodyProfile === 'rb19') {
+        for (let k = 0; k < 2; k++) {
+          this.vel.multiplyScalar(0.8 + 0.5 * Math.random());
+          this.splinters.launch(pos, this.vel, 26, 0.05 + 0.16 * Math.random() ** 2, this.grit.setHex(0x15171b).multiplyScalar(0.7 + 0.8 * Math.random()));
+        }
+      }
       this.moving = true;
     }
   }

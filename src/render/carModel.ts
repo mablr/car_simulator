@@ -13,6 +13,7 @@ import { buildQuattroExterior, quattroEncloses, quattroPanelAt } from './quattro
 import { CAR_LAYER } from './nearShadow';
 import { clearCabin, cutOpenings } from './openings';
 import { RB19_EYE, Rb19Interior } from './rb19Interior';
+import { SuspensionArms } from './suspensionArms';
 import { buildRb19Exterior, rb19Encloses, rb19PanelAt } from './rb19Model';
 import { mirrorStreet } from './reflections';
 import { enhanceCarPaint } from './shaders';
@@ -79,11 +80,12 @@ function panelAt(x: number, y: number, z: number) {
 /** Whole details go with the panel they sit on; the skin itself is divided triangle by triangle. */
 function owners(mesh: THREE.Mesh, panelAtFn: (x: number, y: number, z: number) => number) {
   const { index, attributes: { position } } = mesh.geometry;
-  const { panel } = mesh.userData as { panel?: number | 'skin' };
+  const { panel } = mesh.userData as { panel?: number | 'skin' | typeof panelAtFn };
   const list = new Int8Array(index!.count / 3);
-  if (panel !== 'skin') return list.fill(panel ?? -1);
+  if (typeof panel === 'number' || !panel) return list.fill(panel ?? -1);
+  const find = panel === 'skin' ? panelAtFn : panel;
   const middle = (t: number, get: (i: number) => number) => (get(index!.getX(t * 3)) + get(index!.getX(t * 3 + 1)) + get(index!.getX(t * 3 + 2))) / 3;
-  return list.map((_, t) => panelAtFn(middle(t, (i) => position.getX(i)), middle(t, (i) => position.getY(i)), middle(t, (i) => position.getZ(i))));
+  return list.map((_, t) => find(middle(t, (i) => position.getX(i)), middle(t, (i) => position.getY(i)), middle(t, (i) => position.getZ(i))));
 }
 
 /** Join meshes that look the same: one draw call for each material instead of one for each detail */
@@ -148,7 +150,8 @@ export class CarModel {
   /** Parts torn off, in world axes */
   readonly loose = new THREE.Group();
   private readonly shown = new Map<LoosePart, THREE.Object3D>();
-  private readonly wheels: { hub: THREE.Group; spin: THREE.Group; tyre: THREE.Mesh; whole: THREE.BufferGeometry; torn?: THREE.BufferGeometry }[] = [];
+  private readonly wheels: { hub: THREE.Group; spin: THREE.Group; tyre: THREE.Mesh; whole: THREE.BufferGeometry; torn?: THREE.BufferGeometry; upright?: THREE.Group }[] = [];
+  private readonly arms?: SuspensionArms;
   private readonly deformer: Deformer;
   /** Right, left */
   private readonly brakeLights: THREE.MeshStandardMaterial[];
@@ -222,7 +225,7 @@ export class CarModel {
       const r = new Rb19Interior(rb19.makeInteriorShell());
       this.interior = { group: r.group, frame: r.frame, update: (now, close) => { if (close) r.update(car, now, car.damage.glass[0] > 0); } };
 
-      this.deformer = new Deformer(car.bodywork, spec.cgHeight);
+      this.deformer = new Deformer(car.bodywork, spec.cgHeight, true);
       for (const part of merged(shell.children as THREE.Mesh[], rb19PanelAt, rb19Encloses)) {
         part.matrixAutoUpdate = false;
         part.updateMatrix();
@@ -241,6 +244,8 @@ export class CarModel {
       rb19.wheelMaterials.steel.emissive.setHex(0xff5212);
       rb19.wheelMaterials.steel.emissiveIntensity = 0;
       this.wheelMaterials = rb19.wheelMaterials;
+      const arms = this.arms = new SuspensionArms(rb19.arms, rb19.armMaterial, spec.cgHeight);
+      this.body.add(arms.mesh);
       for (const w of car.wheels) {
         const hub = new THREE.Group();
         const spin = new THREE.Group();
@@ -256,7 +261,10 @@ export class CarModel {
         }
         this.body.add(hub);
         const tyre = spin.children.find((c) => (c as THREE.Mesh).material === rubber) as THREE.Mesh;
-        this.wheels.push({ hub, spin, tyre, whole: tyre.geometry });
+        // The upright and what is on it leave with the wheel
+        const upright = new THREE.Group().add(...hub.children.filter((c) => c !== spin), arms.stumps[w.index]);
+        hub.add(upright);
+        this.wheels.push({ hub, spin, tyre, whole: tyre.geometry, upright });
       }
       aboard(this.root, true);
       return;
@@ -692,6 +700,7 @@ export class CarModel {
       car.hubPosition(w, hub.position);
       hub.rotation.set(0, w.steerAngle, -w.side * w.camber, 'YXZ');
       if (!dw.lost) spin.rotation.set(w.spinAngle, 0, 0);
+      this.arms?.follow(i, hub, dw.lost);
     }
     if (this.deformer.update()) this.breakParts();
     this.showLoose();
@@ -724,8 +733,12 @@ export class CarModel {
     if (loose.length < this.shown.size) {
       this.shown.forEach((object, part) => {
         if (part.kind === 'wheel') {
-          const { hub, spin } = this.wheels[part.index];
+          const { hub, spin, upright } = this.wheels[part.index];
           hub.add(spin);
+          if (upright) {
+            hub.add(upright);
+            upright.rotation.x = 0;
+          }
           aboard(spin, true);
           spin.position.set(0, 0, 0);
         } else {
@@ -742,13 +755,19 @@ export class CarModel {
       let object = this.shown.get(part);
       if (!object) {
         if (part.kind === 'wheel') {
-          object = this.wheels[part.index].spin;
+          const { spin, upright } = this.wheels[part.index];
+          object = spin;
+          if (upright) {
+            upright.rotation.x = -this.car.wheels[part.index].spinAngle;
+            object.add(upright);
+          }
           aboard(object, false);
         } else {
           const { cgHeight } = this.car.spec;
           const { at, thick, spring } = panels[part.index];
           const centre = part.centre.clone().setY(part.centre.y + cgHeight);
-          object = new THREE.Group().add(...this.deformer.cut(part.index, centre, centre.clone().sub(at), thick, spring));
+          object = new THREE.Group();
+          for (const piece of this.deformer.cut(part.index, centre, centre.clone().sub(at), thick, spring)) object.add(piece);
         }
         this.loose.add(object);
         this.shown.set(part, object);

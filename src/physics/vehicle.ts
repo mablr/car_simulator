@@ -691,8 +691,8 @@ export class Vehicle {
     torqueX += aeroY * dfz;
     torqueZ -= aeroY * dfx;
     const dynamic = 0.5 * AIR_DENSITY * vbz * vbz;
-    const liftF = dynamic * spec.aero.liftAreaFront;
-    const liftR = dynamic * spec.aero.liftAreaRear;
+    const liftF = dynamic * spec.aero.liftAreaFront * this.parts.downforce[0];
+    const liftR = dynamic * spec.aero.liftAreaRear * this.parts.downforce[1];
     forceY += liftF + liftR;
     torqueX -= spec.front.z * liftF + spec.rear.z * liftR;
 
@@ -834,6 +834,10 @@ export class Vehicle {
     this._pack[9] = FIXED_DT;
     this._pack[11] = SURFACE_ASPHALT;
     wheel.tire.stepPacked(this._pack);
+    if (this.bodywork.wheelNodes.length) {
+      this.slideOnFloor(wheel);
+      return;
+    }
     const off = this.damage.wheels[wheel.index].offset;
     const ux = this._ux;
     const uy = this._uy;
@@ -882,6 +886,20 @@ export class Vehicle {
     wheel.groundKind = g.kind;
     const drag = (-0.45 * push) / (scrape > 0.1 ? scrape : 0.1);
     this.applyForce(nx * push + svx * drag, ny * push + svy * drag, nz * push + svz * drag, atX, atY, atZ);
+  }
+
+  /** Without its arms a corner of an open car has nothing to stand on but the floor, which bears it like the rest of the body: only sparks are left to do */
+  private slideOnFloor(wheel: Wheel) {
+    const corner = this.bodywork.undersideNodes[wheel.index];
+    if (!corner) return;
+    const at = this._hub.copy(corner.rest).add(corner.offset);
+    wheel.contact.copy(at).applyQuaternion(this.orientation).add(this.position);
+    const g = this.ground.sample(wheel.contact.x, wheel.contact.z, this._groundSample);
+    if (wheel.contact.y > g.height + 0.03) return;
+    wheel.contact.y = g.height;
+    wheel.normal.copy(g.normal);
+    wheel.surface = wheel.groundKind = g.kind;
+    wheel.scrape = this.speed;
   }
 
   // Scratch fields for zero-boxing touchNode()
@@ -949,7 +967,7 @@ export class Vehicle {
     }
     // Light objects get a softer contact, or they would be flung by the integrator.
     const mass = obstacle ? obstacle.heft : Infinity;
-    const baseStiff = node.core ? CORE_STIFFNESS : CONTACT_STIFFNESS;
+    const baseStiff = node.core && node.wheel === undefined ? CORE_STIFFNESS : CONTACT_STIFFNESS;
     const massStiff = mass * 4000;
     const stiffness = baseStiff < massStiff ? baseStiff : massStiff;
     const vn = rvx * nbx + rvy * nby + rvz * nbz;
