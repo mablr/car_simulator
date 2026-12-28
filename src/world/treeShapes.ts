@@ -30,8 +30,8 @@ const PLANS: Plan[] = [
   { height: 9, spread: 2.9, clear: 2.1, trunk: 0.15, limbs: 11, twigs: 400, clumps: 48, twig: 0.8, seed: 23 },
   { height: 2.4, spread: 1.3, clear: 0.1, trunk: 0.035, limbs: 9, twigs: 190, clumps: 26, twig: 0.48, seed: 41 },
 ];
-export type TreeSpecies = 'broadleaf' | 'palm' | 'pine' | 'eucalyptus' | 'gorse';
-export const TALL = 0, SMALL = 1, SHRUB = 2, PALM = 3, PINE = 4, EUCALYPTUS = 5, GORSE = 6;
+export type TreeSpecies = 'broadleaf' | 'palm' | 'pine' | 'eucalyptus' | 'gorse' | 'spruce';
+export const TALL = 0, SMALL = 1, SHRUB = 2, PALM = 3, PINE = 4, EUCALYPTUS = 5, GORSE = 6, SPRUCE = 7;
 /** Number of the trunk among the parts of a tree; limbs come before it */
 export const TRUNK = 15;
 /** Columns of the picture with the foliage */
@@ -649,7 +649,125 @@ function gorse(): TreeShape {
   };
 }
 
-export const treeShapes = () => [...PLANS.map(grow), palm(), pine(), eucalyptus(), gorse()];
+/**
+ * Norway spruce (Picea abies), the tree of the Ardennes: one straight stem to the very tip, whorls of boughs from near
+ * the ground up. The old ones low down hang and turn up at their ends, the young ones at the top reach for the sky,
+ * and side sprays droop from them like curtains.
+ */
+function spruce(): TreeShape {
+  const random = randomFrom(151);
+  const [height, spread, low, trunkR, top] = [18, 3.3, 1.3, 0.22, 17.5];
+  const lean = random() * 6.3;
+  const stem = (y: number) => new THREE.Vector3(Math.cos(lean + y * 0.3), 0, Math.sin(lean + y * 0.3)).multiplyScalar(0.007 * Math.max(0, y)).setY(y);
+  const trunk: Limb = { path: Array.from({ length: 11 }, (_, i) => stem(i ? (top * i) / 10 : -0.35)), r0: trunkR, r1: 0.014, phase: 0, flex: [0, 0.1], level: 0, part: TRUNK };
+
+  // What breaks off is a fifth of the height and a third of the way round
+  const [TIERS, SIDES] = [5, 3];
+  interface Bough extends Limb { a: number; u: number; long: number; out: THREE.Vector3 }
+  const boughs: Bough[] = [];
+  for (let y = low, whorl = 0; y < height - 0.75; whorl++) {
+    const u = (y - low) / (height - low);
+    const count = u > 0.86 ? 4 : 5;
+    for (let k = 0; k < count; k++) {
+      const a = whorl * 0.72 + (k / count) * Math.PI * 2 + (random() - 0.5) * 0.4;
+      const long = (0.24 + (spread - 0.24) * (1 - u) ** 0.88 * Math.min(1, 0.84 + u * 1.6)) * (0.84 + random() * 0.26);
+      const from = stem(y + (random() - 0.5) * 0.3);
+      // Steep at the top, level half way down, hanging below
+      const rise = 0.78 * u ** 1.4 - 0.36 * (1 - u) + (random() - 0.5) * 0.12;
+      const out = new THREE.Vector3(Math.cos(a), 0, Math.sin(a));
+      const path = [0, 0.4, 0.75, 1].map((s) => from.clone().addScaledVector(out, long * s).setY(from.y + long * (rise * s - 0.2 * Math.sin(s * Math.PI) * (1 - u) + 0.12 * s * s)));
+      const part = Math.min(TIERS - 1, Math.floor(u * TIERS)) * SIDES + Math.floor((((a / (Math.PI * 2)) % 1) + 1) % 1 * SIDES);
+      boughs.push({ path, r0: 0.014 + 0.011 * long, r1: 0.005, phase: random(), flex: [0.03, 0.16 + 0.12 * long], level: 1, part, a, u, long, out });
+    }
+    y += 0.92 - 0.42 * u;
+  }
+
+  const [bark, barkLight, leaves, leavesLight, leavesFar] = Array.from({ length: 5 }, () => new Sheet());
+  const trunkShade = (t: number, a: number) => (0.8 - 0.25 * t) * (1 + 0.06 * Math.sin(a * 3 + t * 11));
+  tube(bark, trunk, 10, 0.5, trunkShade);
+  tube(barkLight, { ...trunk, path: trunk.path.filter((_, i) => i % 2 === 0) }, 6, 0.46, trunkShade);
+  for (const b of boughs) tube(bark, { ...b, path: [b.path[0], b.path[2], b.path[3]] }, 3, 0, (t) => 0.5 + 0.2 * t, true);
+
+  const DOWN = new THREE.Vector3(0, -1, 0);
+  /** Lit as the cone it is part of, and each bough from above */
+  const light = (b: Bough) => (p: THREE.Vector3) => {
+    const f = Math.min(1, Math.hypot(p.x, p.z) / b.long);
+    return new THREE.Vector3(p.x, 0, p.z).normalize().multiplyScalar(0.35 + 0.55 * f).setY(0.62 + 0.3 * b.u).normalize();
+  };
+  /** Little light finds its way in to the stem, and less the more boughs there are above */
+  const open = (b: Bough, f: number) => (0.36 + 0.68 * Math.min(1, f) ** 1.2) * (0.8 + 0.26 * b.u);
+  const along = (b: Bough, f: number) => {
+    const i = f < 0.4 ? 0 : f < 0.75 ? 1 : 2, [f0, f1] = [[0, 0.4], [0.4, 0.75], [0.75, 1]][i];
+    return b.path[i].clone().lerp(b.path[i + 1], (f - f0) / (f1 - f0));
+  };
+  const face = new THREE.Vector3(), out = new THREE.Vector3();
+  boughs.forEach((b, i) => {
+    const across = new THREE.Vector3(-b.out.z, 0, b.out.x);
+    const [foot, tip] = [b.path[0], b.path[3]];
+    const way = tip.clone().sub(foot).normalize();
+    const lit = light(b);
+    // Close by: sprays to both sides, one over the other, and one at the end
+    const pairs = Math.max(1, Math.round(b.long / 0.62));
+    for (let k = 0; k < pairs; k++) for (const side of [-1, 1]) {
+      const f = 0.16 + (0.72 * (k + 0.25 + random() * 0.5)) / pairs;
+      const size = Math.min(1.25, (0.24 + b.long * 0.42) * (1.15 - 0.5 * f)) * (0.88 + random() * 0.26);
+      out.copy(way).multiplyScalar(0.62).addScaledVector(across, side * 0.8).addScaledVector(DOWN, (0.5 - 0.42 * b.u) * (0.7 + random() * 0.6)).normalize();
+      face.set((random() - 0.5) * 0.4, 1, (random() - 0.5) * 0.4).addScaledVector(across, side * 0.35).addScaledVector(b.out, 0.3).normalize();
+      card(leaves, along(b, f), out, face, size, TWIG, lit, [b.phase, b.flex[1] * (0.6 + f), open(b, f + 0.12), b.part], random() < 0.5, false, 0, 0.86, 0.2 * (1 - b.u));
+    }
+    const end = Math.min(1.1, 0.3 + b.long * 0.34);
+    out.copy(way).addScaledVector(DOWN, -0.1).normalize();
+    face.set(b.out.x * -0.2, 1, b.out.z * -0.2).normalize();
+    card(leaves, along(b, 0.8).addScaledVector(out, -end * 0.2), out, face, end, TWIG, lit, [b.phase, b.flex[1] * 1.3, open(b, 1), b.part], i % 2 > 0, false, 0, 0.8, 0.1);
+    // The mass of it hangs down on both sides like a roof. This is all there is of a bough further off.
+    const roof = (sheet: Sheet, size: number, wide: number, dim: number, sides: number[]) => {
+      for (const side of sides) {
+        out.copy(way).addScaledVector(DOWN, 0.16 * (1 - b.u)).normalize();
+        face.copy(across).multiplyScalar(side * 0.85).addScaledVector(b.out, 0.25).setY(0.62).normalize();
+        const at = foot.clone().addScaledVector(b.out, b.long * 0.04).addScaledVector(across, side * size * wide * 0.2).addScaledVector(DOWN, size * wide * 0.16);
+        card(sheet, at, out, face, size, CLUMP, lit, [b.phase, b.flex[1], open(b, 0.55) * dim, b.part], random() < 0.5, true, 0, wide);
+      }
+    };
+    roof(leaves, b.long * 0.84, Math.min(1.5, 0.72 + 0.2 / b.long), 0.72, [i % 2 ? 1 : -1]);
+    roof(leavesLight, b.long * 0.92, Math.min(1.5, 0.7 + 0.2 / b.long), 1.06, [i % 2 ? 1 : -1]);
+    // A single spray beyond it keeps the outline ragged
+    const past = 0.35 + b.long * 0.62;
+    out.copy(way).addScaledVector(DOWN, 0.12 * (1 - b.u)).normalize();
+    face.copy(across).multiplyScalar(i % 2 ? -0.75 : 0.75).setY(0.7).normalize();
+    card(leavesLight, along(b, 0.86).addScaledVector(out, -past * 0.62), out, face, past, TWIG, lit, [b.phase, b.flex[1], open(b, 0.95) * 1.06, b.part], i % 4 > 1, true, 0, 1.05, 0.12);
+  });
+  // The leader, with the few sprays round it
+  const crown: Bough = { ...boughs[boughs.length - 1], long: 0.4, u: 1 };
+  for (const [sheet, count] of [[leaves, 5], [leavesLight, 2]] as const) for (let k = 0; k < count; k++) {
+    const a = k * (sheet === leaves ? 1.256 : 1.571);
+    out.set(Math.cos(a) * (k ? 0.16 : 0), 1, Math.sin(a) * (k ? 0.16 : 0)).normalize();
+    card(sheet, stem(height - 1.15 - (k % 2) * 0.3), out, face.set(-Math.sin(a), 0.1, Math.cos(a)), 1.2, TWIG, light(crown), [0.5, 0.2, 1, TRUNK], k % 2 > 0, true, 0, 0.34, 0);
+  }
+  // On the horizon: skirts hung on the stem, narrower towards the top, so that it stays a cone however few are drawn
+  const [LEVELS, SKIRTS] = [11, 34];
+  for (let i = 0; i < SKIRTS; i++) {
+    const level = i % LEVELS, u = level / LEVELS, a = Math.floor(i / 3) * 1.047 + (i % 3) * 2.094;
+    const deep = ((height - low) / LEVELS) * (1.6 + random() * 0.5);
+    const at = stem(Math.min(height, low + (u + 1 / LEVELS) * (height - low) + deep * 0.42));
+    const wide = (1.8 + random() * 0.65) * (0.2 + (spread - 0.2) * (1 - u) ** 0.88);
+    card(leavesFar, at, DOWN, face.set(Math.cos(a), 0.2, Math.sin(a)).normalize(), deep, CLUMP, (p) => new THREE.Vector3(p.x, 0, p.z).multiplyScalar(0.9 / wide).setY(0.4).normalize(), [random(), 0.1, 0.5 + 0.3 * u, 0], i % 2 > 0, true, 0, wide / deep);
+  }
+
+  // One bough of each group carries the rest. The lowest are whips that bend out of a car's way.
+  const limbs: TreeShape['limbs'] = Array.from({ length: TIERS * SIDES }, (_, part) => {
+    const own = boughs.filter((b) => b.part === part && b.path[0].y > 2.6).sort((a, b) => b.long - a.long);
+    const [main, ...rest] = own;
+    return { from: main.path[0], to: main.path[3], r: main.r0 * 1.35, spread: 0.35 + main.long * 0.42, twigs: rest.slice(0, 3).map((b) => [b.path[0], b.path[3]] as [THREE.Vector3, THREE.Vector3]) };
+  });
+  return {
+    height, spread,
+    bark: bark.build(), leaves: leaves.build(),
+    barkLight: barkLight.build(), leavesLight: leavesLight.build(), leavesFar: leavesFar.build(),
+    limbs, trunk: { path: trunk.path, r0: trunk.r0, r1: trunk.r1 },
+  };
+}
+
+export const treeShapes = () => [...PLANS.map(grow), palm(), pine(), eucalyptus(), gorse(), spruce()];
 
 /** Anything thinner than this would slip through between the points at which the body of a car feels what it touches, m */
 export const SLENDER = 0.12;
@@ -659,6 +777,7 @@ export const trunkRadius = (height: number, kind: boolean | TreeSpecies = false)
   if (kind === true || kind === 'palm') return 0.11 + 0.004 * height;
   if (kind === 'pine') return Math.min(0.03 + 0.0135 * height, 0.38);
   if (kind === 'eucalyptus') return Math.min(0.025 + 0.0115 * height, 0.34);
+  if (kind === 'spruce') return Math.min(0.03 + 0.0115 * height, 0.36);
   if (kind === 'gorse') return Math.min(0.015 + 0.01 * height, 0.06);
   return Math.min(0.02 + 0.014 * height, 0.42);
 };
@@ -668,6 +787,6 @@ export const trunkRadius = (height: number, kind: boolean | TreeSpecies = false)
  * pushes half a metre above the ground: it takes a real crash to snap a garden tree, and an old plane never does.
  */
 export const treeStrength = (height: number, kind: boolean | TreeSpecies = false) => {
-  const wood = kind === 'pine' ? 0.85 : kind === 'eucalyptus' ? 1.12 : 1;
+  const wood = kind === 'pine' ? 0.85 : kind === 'eucalyptus' ? 1.12 : kind === 'spruce' ? 0.82 : 1;
   return 125e6 * wood * trunkRadius(height, kind) ** 3;
 };

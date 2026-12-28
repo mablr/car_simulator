@@ -8,7 +8,7 @@ import { type Limb, Timber, type Wood } from '../physics/timber';
 import { barkMaterial, leafMaterial, piecesDepth, TREE_FOCUS, WIND_TIME } from '../render/foliage';
 import { chosenQuality, COST } from '../render/quality';
 import { noiseTexture } from './kit';
-import { EUCALYPTUS, GORSE, PALM, PINE, SHRUB, SMALL, TALL, TRUNK, treeShapes, trunkRadius, type TreeShape, type TreeSpecies } from './treeShapes';
+import { EUCALYPTUS, GORSE, PALM, PINE, SHRUB, SMALL, SPRUCE, TALL, TRUNK, treeShapes, trunkRadius, type TreeShape, type TreeSpecies } from './treeShapes';
 
 export type { TreeSpecies };
 export type TreeBiome = 'default' | 'portugal';
@@ -95,12 +95,12 @@ const ALL_PARTS = 0xffff;
 const UP = new THREE.Vector3(0, 1, 0);
 const NOWHERE = new THREE.Matrix4().makeScale(0, 0, 0);
 
-/** Horizon silhouettes: broadleaf/shrubs share TALL, palms use PALM, high-crown pines & eucalyptus share PINE */
-const FAR_SHAPES = [TALL, PALM, PINE] as const;
+/** Horizon silhouettes: broadleaf/shrubs share TALL, palms use PALM, high-crown pines & eucalyptus share PINE, spruces are cones */
+const FAR_SHAPES = [TALL, PALM, PINE, SPRUCE] as const;
 const farGroupOf = (shape: number) =>
-  shape === PALM ? 1 : shape === PINE || shape === EUCALYPTUS ? 2 : 0;
+  shape === PALM ? 1 : shape === PINE || shape === EUCALYPTUS ? 2 : shape === SPRUCE ? 3 : 0;
 const speciesOf = (shape: number): TreeSpecies =>
-  shape === PALM ? 'palm' : shape === PINE ? 'pine' : shape === EUCALYPTUS ? 'eucalyptus' : shape === GORSE ? 'gorse' : 'broadleaf';
+  shape === PALM ? 'palm' : shape === PINE ? 'pine' : shape === EUCALYPTUS ? 'eucalyptus' : shape === GORSE ? 'gorse' : shape === SPRUCE ? 'spruce' : 'broadleaf';
 
 const hash = (x: number, z: number, k: number) => {
   const s = Math.sin(x * 12.9898 + z * 78.233 + k * 37.719) * 43758.5453;
@@ -113,6 +113,7 @@ function pickShape(p: Planted, luck: (k: number) => number, biome: TreeBiome) {
   if (p.species === 'pine') return PINE;
   if (p.species === 'eucalyptus') return EUCALYPTUS;
   if (p.species === 'gorse') return GORSE;
+  if (p.species === 'spruce') return SPRUCE;
   if (p.species === 'broadleaf' || biome !== 'portugal') {
     return height < 3.4 ? SHRUB : height > 11.5 + luck(0) * 2 ? TALL : SMALL;
   }
@@ -303,6 +304,10 @@ export class Trees {
     const leaf = { full: leafMaterial('full'), light: leafMaterial('light'), far: leafMaterial('far'), felled: leafMaterial('felled') };
     const bark = { full: barkMaterial('full', this.bark), light: barkMaterial('light', this.bark), felled: barkMaterial('felled', this.bark) };
     const depth = { bark: piecesDepth(false), leaves: piecesDepth(true) };
+    // Needles have a picture of their own
+    const needles = planted.some((p) => p.species === 'spruce') ? { full: leafMaterial('full', true), light: leafMaterial('light', true), far: leafMaterial('far', true), felled: leafMaterial('felled', true) } : leaf;
+    const foliage = (shape: number) => (shape === SPRUCE ? needles : leaf);
+    if (needles !== leaf) this.materials.push(...Object.values(needles));
     this.materials.push(...Object.values(leaf), ...Object.values(bark), ...Object.values(depth));
     for (const s of this.shapes) for (const g of [s.bark, s.leaves, s.barkLight, s.leavesLight, s.leavesFar]) keep(g);
 
@@ -321,6 +326,8 @@ export class Trees {
           ? Math.min(height * 0.29, widest * 0.95) * (0.86 + luck(1) * 0.28)
           : shape === EUCALYPTUS
             ? Math.min(height * 0.2, widest * 0.78) * (0.86 + luck(1) * 0.28)
+            : shape === SPRUCE
+              ? Math.min(height * 0.185, 4.2) * (0.86 + luck(1) * 0.3)
             : shape === GORSE
               ? Math.min(height * 0.92, 2.2) * (0.84 + luck(1) * 0.34)
               : Math.min(height * (shape === SHRUB ? 0.5 : 0.32), shape === SHRUB ? 1.5 : widest) * (0.88 + luck(1) * 0.26);
@@ -329,6 +336,8 @@ export class Trees {
       // Neighbours tend to be of one kind; pines, eucalyptus & gorse use col 3 (plus col 4 needle/shoot cards via UV offset)
       const kind = shape === PALM
         ? 4
+        : shape === SPRUCE
+          ? 0
         : shape === PINE || shape === EUCALYPTUS || shape === GORSE
           ? 3
           : biome === 'portugal' && shape !== SHRUB
@@ -350,6 +359,12 @@ export class Trees {
         // Silvery blue-green eucalyptus foliage & pale grey-tan peeling bark
         leafColor = new THREE.Color(tone * (0.86 + glaucous * 0.14), tone * (1.08 + glaucous * 0.14), tone * (2.35 + glaucous * 0.55));
         barkColor = new THREE.Color(1.46, 1.44, 1.36).multiplyScalar(0.88 + luck(7) * 0.22);
+      } else if (shape === SPRUCE) {
+        const tone = 0.86 + luck(5) * 0.36;
+        const blue = luck(6);
+        // From yellowish young green to the blue-black of old ones, on scaly red-brown bark
+        leafColor = new THREE.Color(tone * (1.12 - blue * 0.3), tone * (1.06 - blue * 0.1), tone * (0.86 + blue * 0.34));
+        barkColor = new THREE.Color(0.8, 0.7, 0.62).multiplyScalar(0.82 + luck(7) * 0.26);
       } else if (shape === GORSE) {
         const tone = 0.88 + luck(5) * 0.26;
         const warm = luck(6);
@@ -390,9 +405,9 @@ export class Trees {
       (farGroups.get(farKey) ?? farGroups.set(farKey, []).get(farKey)!).push(tree);
     });
 
-    const outlines = (g: THREE.BufferGeometry, trees: Tree[]) => {
+    const outlines = (g: THREE.BufferGeometry, trees: Tree[], shape: number) => {
       const kinds = new THREE.InstancedBufferAttribute(Float32Array.from(trees, (t) => t.kind), 1);
-      const mesh = new THREE.InstancedMesh(keep(withRoom(g, { aKind: kinds })), leaf.far, trees.length);
+      const mesh = new THREE.InstancedMesh(keep(withRoom(g, { aKind: kinds })), foliage(shape).far, trees.length);
       for (let i = 0; i < trees.length; i++) {
         const t = trees[i];
         mesh.setMatrixAt(i, this.farPose(t));
@@ -440,7 +455,7 @@ export class Trees {
         const own = list.filter((t) => farGroupOf(t.shape) === groupIndex);
         if (!own.length) { cell.far.push(undefined); cell.forms.push(undefined!); return; }
         for (let i = 0; i < own.length; i++) own[i].farIndex = i;
-        const far = outlines(this.shapes[farShape].leavesFar, own);
+        const far = outlines(this.shapes[farShape].leavesFar, own, farShape);
         cell.far.push(far);
         const kinds = far.geometry.attributes.aKind as THREE.InstancedBufferAttribute;
         cell.forms.push([far.geometry, farShape === PALM ? far.geometry : keep(withRoom(sparse[groupIndex], { aKind: kinds }))]);
@@ -469,14 +484,14 @@ export class Trees {
       if (!count) { for (const list of [this.full, this.light, this.fallen, ...this.shade]) list.push(undefined); return; }
       const cap = Math.min(this.budget.most, count);
       const push = room(cap, 3), kind = room(cap, 1), lightKind = room(count, 1);
-      this.full.push(share({ push, kind, shown: [], bark: pool(s.bark, bark.full, cap, { aPush: push }), leaves: pool(s.leaves, leaf.full, cap, { aPush: push, aKind: kind }) }, cap));
-      this.light.push(share({ kind: lightKind, bark: pool(s.barkLight, bark.light, count, {}), leaves: pool(s.leavesLight, leaf.light, count, { aKind: lightKind }) }, count));
+      this.full.push(share({ push, kind, shown: [], bark: pool(s.bark, bark.full, cap, { aPush: push }), leaves: pool(s.leaves, foliage(i).full, cap, { aPush: push, aKind: kind }) }, cap));
+      this.light.push(share({ kind: lightKind, bark: pool(s.barkLight, bark.light, count, {}), leaves: pool(s.leavesLight, foliage(i).light, count, { aKind: lightKind }) }, count));
       // Low scrub throws none worth the work
-      this.shade.forEach((list, lamp) => list.push(i === SHRUB || i === GORSE ? undefined : this.caster(share({ bark: pool(s.barkLight, bark.light, count, {}), leaves: pool(s.leavesLight, leaf.light, count, {}) }, count), i, lamp)));
+      this.shade.forEach((list, lamp) => list.push(i === SHRUB || i === GORSE ? undefined : this.caster(share({ bark: pool(s.barkLight, bark.light, count, {}), leaves: pool(s.leavesLight, foliage(i).light, count, {}) }, count), i, lamp)));
       if (!breakable[i]) { this.fallen.push(undefined); return; }
       const size = this.cost.trees * 2 + this.cost.limbs;
       const [p2, k2, cut, parts] = [room(size, 3), room(size, 1), room(size, 1), room(size, 1)];
-      const down = { push: p2, kind: k2, cut, parts, taken: new Array<boolean>(size).fill(false), bark: pool(s.bark, bark.felled, size, { aPush: p2, aCut: cut, aParts: parts }), leaves: pool(s.leaves, leaf.felled, size, { aPush: p2, aKind: k2, aParts: parts }) };
+      const down = { push: p2, kind: k2, cut, parts, taken: new Array<boolean>(size).fill(false), bark: pool(s.bark, bark.felled, size, { aPush: p2, aCut: cut, aParts: parts }), leaves: pool(s.leaves, foliage(i).felled, size, { aPush: p2, aKind: k2, aParts: parts }) };
       down.bark.castShadow = down.leaves.castShadow = true;
       down.bark.customDepthMaterial = depth.bark;
       down.leaves.customDepthMaterial = depth.leaves;
@@ -938,7 +953,7 @@ export class Trees {
     this.show(t);
     const s = this.shapes[t.shape];
     const isPalm = t.shape === PALM;
-    const uprootChance = isPalm ? 0.35 : t.shape === PINE ? 0.48 : t.shape === EUCALYPTUS ? 0.56 : 0.65;
+    const uprootChance = isPalm ? 0.35 : t.shape === PINE ? 0.48 : t.shape === EUCALYPTUS ? 0.56 : t.shape === SPRUCE ? 0.72 : 0.65;
     const uprooted = t.soil && hash(t.x, t.z, 11) < uprootChance;
     const [wide, tall] = [t.radius / s.spread, t.height / s.height];
     const at = (p: THREE.Vector3) => p.clone().applyMatrix4(t.matrix);
@@ -1109,6 +1124,7 @@ export class Trees {
   private shed(t: Tree, count: number, f?: Timber) {
     if (t.shape === PALM) count = Math.round(count * 0.15);
     else if (t.shape === PINE) count = Math.round(count * 0.55);
+    const needles = t.shape === SPRUCE;
     for (let i = 0; i < count; i++) {
       const slot = this.nextBit;
       const b = this.bits[slot];
@@ -1124,7 +1140,7 @@ export class Trees {
       b.spin.set(Math.random() * 6 - 3, Math.random() * 6 - 3, Math.random() * 6 - 3);
       b.turn.set(Math.random() * 6, Math.random() * 6, 0);
       b.life = 14 + Math.random() * 8;
-      b.size = 0.75 + Math.random() * 0.6;
+      b.size = (0.75 + Math.random() * 0.6) * (needles ? 0.5 : 1);
       b.floor = this.ground(b.at.x, b.at.z) + 0.015;
     }
     if (count > 0) {

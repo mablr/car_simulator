@@ -681,7 +681,7 @@ function makeCatchfenceTexture(): THREE.Texture {
 }
 
 // ---------------------------------------------------------------------------
-// Instanced Prop Geometries (Spectators, Ferris Wheel & Gondolas, Ardennes Spruces)
+// Instanced Prop Geometries (Spectators, Ferris Wheel & Gondolas)
 // ---------------------------------------------------------------------------
 
 /** Seated spectator torso + legs + cap (36 tris; white base so `setColorAt` tints team jersey cleanly). */
@@ -768,65 +768,6 @@ function buildFerrisGondolaGeometry(): THREE.BufferGeometry {
   return safeMerge(parts);
 }
 
-/** Tapered dark reddish-brown Ardennes Norway spruce trunk (sunk -1.8 m below ground so slopes never expose roots). */
-function buildSpruceTrunkGeometry(): THREE.BufferGeometry {
-  const parts: THREE.BufferGeometry[] = [];
-  parts.push(prepGeo(new THREE.CylinderGeometry(0.10, 0.34, 10.6, 6).translate(0, 3.5, 0), 0x4b3526));
-  return safeMerge(parts);
-}
-
-/**
- * Multi-tier dark-green Ardennes Norway spruce crown (4 overlapping fluted conical whorls
- * from y = 2.4 m up to y = 14.2 m, 48 tris/tree, shaded vertex colors for per-instance forest tinting).
- */
-function buildSpruceFoliageGeometry(): THREE.BufferGeometry {
-  const tiers: readonly [yBase: number, height: number, radius: number, shade: number][] = [
-    [2.4, 4.1, 2.95, 0.72],
-    [5.0, 3.8, 2.38, 0.82],
-    [7.6, 3.5, 1.78, 0.91],
-    [10.2, 3.4, 1.15, 1.00],
-  ];
-
-  const parts: THREE.BufferGeometry[] = [];
-  for (let ti = 0; ti < tiers.length; ti++) {
-    const [yBase, h, r, shade] = tiers[ti];
-    const cone = new THREE.ConeGeometry(r, h, 6, 1, false);
-    const pos = cone.attributes.position as THREE.BufferAttribute;
-    const rotOff = ti * 0.52;
-    for (let i = 0; i < pos.count; i++) {
-      let vx = pos.getX(i);
-      let vy = pos.getY(i);
-      let vz = pos.getZ(i);
-      const rad = Math.hypot(vx, vz);
-      if (rad > 0.05) {
-        const ang = Math.atan2(vz, vx) + rotOff;
-        const flute = 1.0 + 0.12 * Math.cos(ang * 3.0);
-        const droop = vy < 0 ? -0.22 * (rad / r) : 0;
-        vx = Math.cos(ang) * rad * flute;
-        vz = Math.sin(ang) * rad * flute;
-        vy += droop;
-      }
-      pos.setXYZ(i, vx, vy + yBase + h * 0.5, vz);
-    }
-    cone.computeVertexNormals();
-    const g = prepGeo(cone);
-    const p = g.attributes.position as THREE.BufferAttribute;
-    const cols = new Uint8Array(p.count * 3);
-    for (let i = 0; i < p.count; i++) {
-      const py = p.getY(i);
-      const frac = Math.max(0, Math.min(1, (py - yBase) / h));
-      const v = Math.round(Math.min(1, shade * (0.76 + 0.28 * frac)) * 255);
-      const o = i * 3;
-      cols[o] = v;
-      cols[o + 1] = v;
-      cols[o + 2] = v;
-    }
-    g.setAttribute('color', new THREE.BufferAttribute(cols, 3, true));
-    parts.push(g);
-  }
-  return safeMerge(parts);
-}
-
 // ---------------------------------------------------------------------------
 // Animated Flag Vertex Record (Zero-GC Traveling Cloth Ripple)
 // ---------------------------------------------------------------------------
@@ -882,6 +823,8 @@ class SpruceExclusions {
 
 export class SpaScenery {
   readonly group = new THREE.Group();
+  /** Where spruces grow. The map plants them among its other trees. */
+  readonly spruces: { x: number; y: number; z: number; height: number }[] = [];
 
   private readonly geometries: THREE.BufferGeometry[] = [];
   private readonly materials: THREE.Material[] = [];
@@ -976,8 +919,8 @@ export class SpaScenery {
     // 10. Animated Belgian Tricolore & Checkered Flags (1 animated draw call + shared steel flagpoles)
     this.buildFlags(host, track, data.flags, steelBuilder, exclusions);
 
-    // 11. Multi-Tier Dark-Green Ardennes Spruce / Pine Clusters (2 instanced draw calls)
-    this.buildSpruceClusters(host, track, data.spruceClusters, exclusions);
+    // 11. Ardennes spruces: only where they stand
+    this.placeSpruces(host, track, data.spruceClusters, exclusions);
 
     // Flush shared batched meshes
     if (!steelBuilder.empty) {
@@ -2557,122 +2500,37 @@ export class SpaScenery {
     fa.posAttr.needsUpdate = true;
   }
 
-  // ---- 11. Multi-Tier Dark-Green Ardennes Spruce / Pine Clusters (2 instanced draw calls) ----
+  // ---- 11. Ardennes Spruce Groves (grown, felled and drawn by the same code as every other tree) ----
 
-  private buildSpruceClusters(
+  private placeSpruces(
     host: SpaSceneryHost,
     track: TrackLoopIndex,
     clusters: readonly [number, number, number][],
     exclusions: SpruceExclusions,
   ): void {
-    if (!clusters.length) return;
     const rng = makeRng(0x4a7de911);
-    const sprucePalette = [
-      0x1d3a21, // deep Belgian Ardennes Norway spruce
-      0x244628, // sunlit conifer pine green
-      0x172f1b, // shadow spruce needle green
-      0x2a4e2c, // fresh mountain fir
-      0x1f3d24, // cool dark evergreen
-      0x1a341e, // dense forest canopy spruce
-    ];
-
-    const trees: { x: number; y: number; z: number; sx: number; sy: number; yaw: number; tint: number }[] = [];
-
+    const stand = (x: number, z: number, height: number) => {
+      if (exclusions.hits(x, z) || !isClearOfRoad(host, track, x, z, 2.2, 10.5)) return;
+      const y = host.groundAt(x, z);
+      if (Number.isFinite(y)) this.spruces.push({ x, y, z, height });
+    };
     // Expand [cx, cz, radiusM] cluster centers into staggered Ardennes spruce groves
     const treatAsClusters = clusters.length <= 600;
-
-    for (let ci = 0; ci < clusters.length; ci++) {
-      const [cx, cz, third] = clusters[ci];
+    for (const [cx, cz, third] of clusters) {
       if (!Number.isFinite(cx) || !Number.isFinite(cz)) continue;
-
       if (treatAsClusters && third >= 3.5) {
-        // Expand each Ardennes spruce cluster into 3..6 natural staggered tall conifer trees
         const rad = Math.min(32, third);
         const count = Math.max(3, Math.min(6, Math.round(rad * 0.28)));
         for (let k = 0; k < count; k++) {
           const ang = rng() * Math.PI * 2;
           const dist = Math.sqrt(rng()) * rad;
-          const tx = cx + Math.cos(ang) * dist;
-          const tz = cz + Math.sin(ang) * dist;
-          if (exclusions.hits(tx, tz)) continue;
-          if (!isClearOfRoad(host, track, tx, tz, 2.2, 10.5)) continue;
-          const ty = host.groundAt(tx, tz);
-          if (!Number.isFinite(ty)) continue;
-          const hScale = 0.78 + rng() * 0.68;
-          const wScale = hScale * (0.86 + rng() * 0.28);
-          trees.push({
-            x: tx,
-            y: ty,
-            z: tz,
-            sx: wScale,
-            sy: hScale,
-            yaw: rng() * Math.PI * 2,
-            tint: sprucePalette[Math.floor(rng() * sprucePalette.length)],
-          });
+          stand(cx + Math.cos(ang) * dist, cz + Math.sin(ang) * dist, 10.5 + rng() * 11);
         }
       } else {
         // Individual spruce entry [x, z, heightOrScale]
-        if (exclusions.hits(cx, cz)) continue;
-        if (!isClearOfRoad(host, track, cx, cz, 2.2, 10.5)) continue;
-        const ty = host.groundAt(cx, cz);
-        if (!Number.isFinite(ty)) continue;
-        const hScale = third > 3.5 ? Math.max(0.6, Math.min(2.2, third / 14.0)) : Math.max(0.65, Math.min(1.9, third || 1.0));
-        const wScale = hScale * (0.88 + rng() * 0.24);
-        trees.push({
-          x: cx,
-          y: ty,
-          z: cz,
-          sx: wScale,
-          sy: hScale,
-          yaw: rng() * Math.PI * 2,
-          tint: sprucePalette[Math.floor(rng() * sprucePalette.length)],
-        });
+        stand(cx, cz, 14 * (third > 3.5 ? Math.max(0.6, Math.min(1.6, third / 14)) : Math.max(0.65, Math.min(1.6, third || 1))));
       }
     }
-
-    if (!trees.length) return;
-    const n = trees.length;
-    const trunkGeo = this.trackGeo(buildSpruceTrunkGeometry());
-    const foliageGeo = this.trackGeo(buildSpruceFoliageGeometry());
-
-    const trunkMat = this.trackMat(
-      new THREE.MeshStandardMaterial({
-        vertexColors: true,
-        roughness: 0.94,
-        metalness: 0.0,
-      }),
-    );
-    const foliageMat = this.trackMat(
-      new THREE.MeshStandardMaterial({
-        vertexColors: true,
-        roughness: 0.88,
-        metalness: 0.02,
-      }),
-    );
-
-    const trunkMesh = new THREE.InstancedMesh(trunkGeo, trunkMat, n);
-    const foliageMesh = new THREE.InstancedMesh(foliageGeo, foliageMat, n);
-    trunkMesh.name = 'spa-spruce-trunks';
-    foliageMesh.name = 'spa-spruce-foliage';
-    trunkMesh.castShadow = false;
-    trunkMesh.receiveShadow = true;
-    foliageMesh.castShadow = true;
-    foliageMesh.receiveShadow = true;
-
-    const col = new THREE.Color();
-    for (let i = 0; i < n; i++) {
-      const t = trees[i];
-      this._qYaw.setFromAxisAngle(this._axisY, t.yaw);
-      this._pos.set(t.x, t.y, t.z);
-      this._scale.set(t.sx, t.sy, t.sx);
-      this._mat.compose(this._pos, this._qYaw, this._scale);
-      trunkMesh.setMatrixAt(i, this._mat);
-      foliageMesh.setMatrixAt(i, this._mat);
-      foliageMesh.setColorAt(i, col.setHex(t.tint));
-    }
-    finalizeInstanced(trunkMesh, 3);
-    finalizeInstanced(foliageMesh, 5);
-    this.group.add(trunkMesh, foliageMesh);
   }
 
   // ---- Per-frame Zero-GC Animation (Ferris Wheel + Belgian Flag Flutter) ----

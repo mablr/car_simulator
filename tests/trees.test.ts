@@ -5,7 +5,7 @@ import { FLAT } from '../src/physics/ground';
 import { Obstacle, ObstacleSet } from '../src/physics/obstacles';
 import { Vehicle } from '../src/physics/vehicle';
 import { type Planted, type TreeBiome, Trees } from '../src/world/trees';
-import { EUCALYPTUS, GORSE, PALM, PINE, SHRUB, SMALL, TALL, TRUNK, type TreeSpecies, treeShapes, treeStrength, trunkRadius } from '../src/world/treeShapes';
+import { EUCALYPTUS, GORSE, PALM, PINE, SHRUB, SMALL, SPRUCE, TALL, TRUNK, type TreeSpecies, treeShapes, treeStrength, trunkRadius } from '../src/world/treeShapes';
 
 // No canvas in node, and nothing here looks at the pictures
 vi.mock('../src/render/texture', async (original) => ({ ...(await original<object>()), drawn: () => new THREE.Texture() }));
@@ -149,10 +149,10 @@ describe('trees', () => {
     expect((r.trees as any).full.some((f: any) => f?.shown.includes((r.trees as any).trees[0]))).toBe(true);
   });
 
-  it('provide all 7 species shapes with authentic proportions and valid limb bitmask indices', () => {
+  it('provide all 8 species shapes with authentic proportions and valid limb bitmask indices', () => {
     const shapes = treeShapes();
-    expect(shapes).toHaveLength(7);
-    expect([TALL, SMALL, SHRUB, PALM, PINE, EUCALYPTUS, GORSE]).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    expect(shapes).toHaveLength(8);
+    expect([TALL, SMALL, SHRUB, PALM, PINE, EUCALYPTUS, GORSE, SPRUCE]).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
 
     // Maritime Pine: tall bare trunk clear up to ~55% height, tiered umbrella crown, realistic limbs
     const sPine = shapes[PINE];
@@ -166,6 +166,21 @@ describe('trees', () => {
     expect(sEuc.leaves.boundingBox!.min.y).toBeGreaterThan(sEuc.height * 0.38);
     expect(sEuc.limbs.length).toBeGreaterThanOrEqual(8);
     expect(sEuc.limbs.length).toBeLessThanOrEqual(TRUNK);
+
+    // Norway spruce: a cone, boughs from near the ground to the tip, in every way of drawing it
+    const sSpruce = shapes[SPRUCE];
+    expect(sSpruce.spread / sSpruce.height).toBeLessThan(0.25);
+    expect(sSpruce.limbs).toHaveLength(TRUNK);
+    for (const g of [sSpruce.leaves, sSpruce.leavesLight, sSpruce.leavesFar]) {
+      expect(g.boundingBox!.min.y).toBeLessThan(sSpruce.height * 0.12);
+      const p = g.attributes.position;
+      const widest = (from: number, to: number) => {
+        let w = 0;
+        for (let i = 0; i < p.count; i++) if (p.getY(i) >= from && p.getY(i) < to) w = Math.max(w, Math.hypot(p.getX(i), p.getZ(i)));
+        return w;
+      };
+      expect(widest(12, 18)).toBeLessThan(widest(2, 7) * 0.72);
+    }
 
     // Iberian Gorse: low wide sprawling hillside shrub
     const sGorse = shapes[GORSE];
@@ -290,6 +305,8 @@ describe('trees', () => {
       [12, 135, 'pine'],
       [9, 95, 'eucalyptus'],
       [12, 135, 'eucalyptus'],
+      [11, 100, 'spruce'],
+      [15, 150, 'spruce'],
     ] as [number, number, TreeSpecies][]) {
       const r = hit(height, kmh, { species, x: 0.2, biome: 'portugal' });
       expect(r.felled, `${species} ${height} m at ${kmh}`).toBeDefined();

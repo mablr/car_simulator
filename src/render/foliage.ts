@@ -9,11 +9,14 @@ export const WIND_TIME = { value: 0 };
 /** Seen from this spot (x, z), trees are drawn in full up to z metres, and as a mere outline beyond w metres */
 export const TREE_FOCUS = { value: new THREE.Vector4(0, 0, 0, 200) };
 
-let pictures: { map: THREE.Texture; relief?: THREE.Texture } | undefined;
+interface Pictures { map: THREE.Texture; relief?: THREE.Texture }
+let pictures: Pictures | undefined;
+/** Sprays of spruce, which only some maps have */
+let needlePictures: Pictures | undefined;
 
 /** Foliage made of photographed leaves. Without it (no network, old browser) leaves are drawn. */
-export async function loadLeaves() {
-  if (pictures) return;
+export async function loadLeaves(needles = false) {
+  if (pictures && (needlePictures || !needles)) return;
   const size = COST[chosenQuality()].photos;
   const fetchOne = async (file: string, colour: boolean) => {
     const image = new Image();
@@ -26,8 +29,17 @@ export async function loadLeaves() {
     return t;
   };
   try {
-    const [map, relief] = await Promise.all([fetchOne('leaves', true), fetchOne('leaves.nr', false)]);
-    pictures = { map, relief };
+    const pair = async (file: string) => {
+      const [map, relief] = await Promise.all([fetchOne(file, true), fetchOne(`${file}.nr`, false)]);
+      return { map, relief };
+    };
+    const [leaves, sprays] = await Promise.all([pictures ?? pair('leaves'), needles ? pair('needles') : undefined]);
+    pictures = leaves;
+    if (sprays) {
+      // One kind, not five side by side
+      for (const t of [sprays.map, sprays.relief]) { t.wrapS = THREE.RepeatWrapping; t.repeat.x = 5; }
+      needlePictures = sprays;
+    }
   } catch { /* drawn when first needed */ }
 }
 
@@ -191,9 +203,8 @@ normal = normalize( vNormal );
   });
 }
 
-export function leafMaterial(part: Part) {
-  const map = pictures?.map ?? (pictures = { map: drawnLeaves() }).map;
-  const relief = pictures!.relief;
+export function leafMaterial(part: Part, needles = false) {
+  const { map, relief } = (needles && needlePictures) || (pictures ??= { map: drawnLeaves() });
   const mat = new THREE.MeshStandardMaterial({ map, alphaTest: 0.42, roughness: 0.85, side: THREE.DoubleSide, envMapIntensity: 0.3 });
   if (relief) mat.alphaMap = relief;
   return sway(translucent(mat), part, true);

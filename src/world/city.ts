@@ -11,7 +11,7 @@ import { chainOnBeforeCompile, enhanceBackdropMaterial } from '../render/shaders
 import { loadLeaves } from '../render/foliage';
 import { Breakage, type PostPart } from './breakage';
 import { readCity } from './cityFile';
-import { type BackdropBox, BREAK, type Bridge, type Building, CityGround, type CityMap, cityWalls, isShrub, KERB, pairs, PARAPET, solidBox } from './cityGround';
+import { type BackdropBox, BREAK, type Bridge, type Building, CityGround, type CityMap, cityWalls, isShrub, KERB, pairs, PARAPET, solidBox, treeTrunk } from './cityGround';
 import { BAY, cityMaterials, type CityMaterial, FLOOR, GROUND_FLOOR, LANCET, type Materials, PAINT, VARIANTS, WEST_FRONT } from './cityMaterials';
 import { CHART, type Chart, type WaterBody, type World } from './kit';
 import { digSea } from './sea';
@@ -1133,7 +1133,7 @@ export class City implements World {
   private readonly _v1 = new THREE.Vector3();
 
   static async open(file: Blob, name: string) {
-    const [map] = await Promise.all([readCity(file), loadLeaves()]);
+    const [map] = await Promise.all([readCity(file), loadLeaves(isSpaMap(name))]);
     return new City(map, map.name || name);
   }
 
@@ -1205,7 +1205,6 @@ export class City implements World {
       const t = traced.get(b)!;
       this.breakage.wall(wall, { skin: materials(b.f ? `render:${b.f}` : 'rubble'), tint: new THREE.Color(b.c ?? '#ffffff') }, (on) => t.show(on));
     }
-    this.trees = this.plant();
     this.furniture(materials);
     this.parked();
     if (this.portugal) {
@@ -1236,6 +1235,7 @@ export class City implements World {
       });
       this.group.add(this.spaScenery.group);
     }
+    this.trees = this.plant();
 
     // Initialize LOD and distance culling around start pose so frame 1 is already optimal
     this.updateLOD(map.start.x, map.start.z);
@@ -1642,7 +1642,8 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
 
   private plant() {
     const { map, ground } = this;
-    if (!map.trees.length && !map.palms?.length) return undefined;
+    const spruces = this.spaScenery?.spruces ?? [];
+    if (!map.trees.length && !map.palms?.length && !spruces.length) return undefined;
     const trunks = new Map(this.obstacles.items.filter((o) => !o.isBox).map((o) => [`${o.position.x}/${o.position.z}`, o]));
     const planted: Planted[] = map.trees.map(([x, y, z, height]) => ({
       x, z, y: y || KERB + ground.hump(x, z), height,
@@ -1650,6 +1651,19 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
       soil: !ground.paved(x, z),
     }));
     for (const [x, z, height] of map.palms ?? []) planted.push({ x, z, height, palm: true, y: (ground.paved(x, z) ? KERB : 0) + ground.hump(x, z), obstacle: trunks.get(`${x}/${z}`), soil: !ground.paved(x, z) });
+    const grown: Obstacle[] = [];
+    const at = new THREE.Vector3(), way = new THREE.Vector3();
+    for (const { x, y, z, height } of spruces) {
+      // Not up against a wall, nor through another tree
+      if ([0, 1, 2, 3, 4].some((k) => {
+        at.set(x + (k ? 1.6 * Math.cos(k * 1.571) : 0), y + 1, z + (k ? 1.6 * Math.sin(k * 1.571) : 0));
+        return this.obstacles.near(at, 0.8).some((o) => o.probe(at, way) > 0);
+      }) || grown.some((o) => (o.position.x - x) ** 2 + (o.position.z - z) ** 2 < 2.6 ** 2)) continue;
+      const obstacle = treeTrunk([x, 0, z, height], ground, 'spruce')!;
+      grown.push(obstacle);
+      planted.push({ x, y, z, height, species: 'spruce', obstacle, soil: !ground.paved(x, z) });
+    }
+    this.obstacles.items.push(...grown);
     const trees = new Trees(planted, this.obstacles, (x, z) => ground.hump(x, z), map.relief ? 5.2 : 3.8, this.portugal ? 'portugal' : 'default');
     this.group.add(trees.group);
     return trees;
