@@ -692,7 +692,7 @@ export class Hud {
   }
 
   /** Update the iPhone steering wheel pairing panel inside the Menu pane. */
-  setPhoneWheelStatus(status: WheelHostStatus, qrSvgHtml?: string) {
+  setPhoneWheelStatus(status: WheelHostStatus, qrSvgHtml?: string, reconnecting = false) {
     if (status.state === 'closed') {
       this.phoneWheelUrl = '';
       this.elPhoneBox.hidden = true;
@@ -713,14 +713,14 @@ export class Hud {
     if (status.state === 'connecting') {
       this.elPhoneQr.hidden = true;
       this.elPhoneCopy.hidden = true;
-      this.elPhoneStatus.textContent = 'Connecting…';
+      this.elPhoneStatus.textContent = reconnecting ? 'Reconnecting iPhone…' : 'Connecting…';
       this.elPhoneStatus.dataset.state = 'waiting';
     } else if (status.state === 'waiting') {
       this.phoneWheelUrl = status.url;
       if (qrSvgHtml) this.elPhoneQr.innerHTML = qrSvgHtml;
       this.elPhoneQr.hidden = false;
       this.elPhoneCopy.hidden = false;
-      this.elPhoneStatus.textContent = 'Scan with iPhone Camera to steer';
+      this.elPhoneStatus.textContent = reconnecting ? 'Reconnecting to iPhone… (or scan QR)' : 'Scan with iPhone Camera to steer';
       this.elPhoneStatus.dataset.state = 'waiting';
     } else if (status.state === 'connected') {
       this.elPhoneQr.hidden = true;

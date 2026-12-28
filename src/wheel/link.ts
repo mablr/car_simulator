@@ -29,9 +29,67 @@ export type WheelHostStatus =
 
 export type WheelPhoneStatus =
   | { state: 'connecting' }
-  | { state: 'waiting' }
+  | { state: 'waiting'; reason?: string }
   | { state: 'connected'; mode: 'relay' | 'direct'; rttMs: number }
   | { state: 'disconnected'; reason?: string };
+
+export const WHEEL_SESSION_KEY = 'car-simulator-wheel-session';
+
+export interface SavedWheelSession {
+  room: string;
+  brokerIdx: number;
+  paired: boolean;
+}
+
+export function saveWheelSession(session: SavedWheelSession): void {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(WHEEL_SESSION_KEY, JSON.stringify(session));
+    }
+  } catch {
+    /* private window or storage disabled */
+  }
+}
+
+export function loadWheelSession(): SavedWheelSession | null {
+  try {
+    if (typeof sessionStorage === 'undefined') return null;
+    const raw = sessionStorage.getItem(WHEEL_SESSION_KEY);
+    if (!raw) return null;
+    const obj = JSON.parse(raw) as Partial<SavedWheelSession> | null;
+    if (
+      !obj ||
+      typeof obj !== 'object' ||
+      typeof obj.room !== 'string' ||
+      !/^[a-z0-9]{4,16}$/i.test(obj.room) ||
+      typeof obj.brokerIdx !== 'number' ||
+      !Number.isInteger(obj.brokerIdx) ||
+      obj.brokerIdx < 0 ||
+      typeof obj.paired !== 'boolean'
+    ) {
+      return null;
+    }
+    return { room: obj.room, brokerIdx: obj.brokerIdx, paired: obj.paired };
+  } catch {
+    return null;
+  }
+}
+
+export function clearWheelSession(): void {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(WHEEL_SESSION_KEY);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+export type BrokerConnector = (
+  preferredIdx?: number,
+) => Promise<{ client: Pick<MqttClient, 'onMessage' | 'onClose' | 'connected' | 'bufferedAmount' | 'subscribe' | 'publish' | 'close'>; brokerIdx: number }>;
+
+type SignalingClient = Pick<MqttClient, 'onMessage' | 'onClose' | 'connected' | 'bufferedAmount' | 'subscribe' | 'publish' | 'close'>;
 
 export interface ControlMsg {
   t: 'c';
@@ -71,6 +129,8 @@ export interface TelemetryMsg {
 type SignalMsg =
   | { t: 'hello'; sid: string }
   | { t: 'ack'; sid: string }
+  | { t: 'host_ready' }
+  | { t: 'pause'; sid: string }
   | { t: 'offer'; sid: string; sdp: string }
   | { t: 'answer'; sid: string; sdp: string }
   | { t: 'ice'; sid: string; cand: RTCIceCandidateInit }
@@ -162,13 +222,20 @@ export interface WheelHostCallbacks {
  * immediately accepts relay control frames on phone hello, and upgrades seamlessly to
  * low-latency unreliable WebRTC UDP DataChannel when P2P succeeds.
  */
+export interface WheelHostStartOptions {
+  baseHref?: string;
+  room?: string;
+  brokerIdx?: number;
+  connect?: BrokerConnector;
+}
+
 export class WheelHost {
   readonly input: WheelInput = { steer: 0, gas: 0, brake: 0, handbrake: 0, active: false };
   room = '';
   brokerIdx = 0;
   url = '';
 
-  private mqtt: MqttClient | null = null;
+  private mqtt: SignalingClient | null = null;
   private pc: RTCPeerConnection | null = null;
   private dc: RTCDataChannel | null = null;
   private pendingIce: RTCIceCandidateInit[] = [];
@@ -181,6 +248,7 @@ export class WheelHost {
   private mode: 'none' | 'relay' | 'direct' = 'none';
   private lastPacketAt = 0;
   private lastPollAt = 0;
+  private lastReadyAnnounceAt = 0;
   private stallGraced = false;
   private targetSteer = 0;
   private pktIntervalMs = 20;
@@ -201,20 +269,22 @@ export class WheelHost {
     return this.targetSteer;
   }
 
-  async start(baseHref?: string): Promise<{ url: string; room: string; brokerIdx: number }> {
+  async start(opts?: string | WheelHostStartOptions): Promise<{ url: string; room: string; brokerIdx: number }> {
+    const resolved: WheelHostStartOptions = typeof opts === 'string' ? { baseHref: opts } : (opts ?? {});
     this.closed = false;
-    this.room = randomRoomCode(8);
+    this.room = resolved.room && /^[a-z0-9]{4,16}$/i.test(resolved.room) ? resolved.room : randomRoomCode(8);
     this.emitStatus({ state: 'connecting' });
 
     try {
-      const { client, brokerIdx } = await connectAnyBroker();
+      const connector: BrokerConnector = resolved.connect ?? ((idx) => connectAnyBroker(idx));
+      const { client, brokerIdx } = await connector(resolved.brokerIdx);
       if (this.closed) {
         client.close();
         throw new Error('Closed');
       }
       this.mqtt = client;
       this.brokerIdx = brokerIdx;
-      this.url = buildWheelUrl(this.room, brokerIdx, baseHref);
+      this.url = buildWheelUrl(this.room, brokerIdx, resolved.baseHref);
 
       client.onMessage = (_topic, payload) => {
         const msg = safeParse(payload);
@@ -227,6 +297,13 @@ export class WheelHost {
       };
 
       await client.subscribe(hostTopic(this.room));
+      if (this.closed) {
+        client.close();
+        throw new Error('Closed');
+      }
+      // Announce readiness immediately so an already-paired phone reconnects in <100 ms
+      this.lastReadyAnnounceAt = performance.now();
+      client.publish(phoneTopic(this.room), JSON.stringify({ t: 'host_ready' }));
       this.emitStatus({ state: 'waiting', url: this.url, room: this.room, brokerIdx });
       return { url: this.url, room: this.room, brokerIdx };
     } catch (e) {
@@ -296,6 +373,13 @@ export class WheelHost {
     this.input.active = true;
     this.lastPacketAt = now;
     this.stallGraced = false;
+
+    // If a phone kept streaming relay packets across a fast page reload before hearing host_ready,
+    // accept its steering immediately and ask it to re-handshake for WebRTC Direct P2P upgrade.
+    if (via === 'relay' && !this.sessionId && this.mqtt && this.room && now - this.lastReadyAnnounceAt >= 1200) {
+      this.lastReadyAnnounceAt = now;
+      this.mqtt.publish(phoneTopic(this.room), JSON.stringify({ t: 'host_ready' }));
+    }
 
     if (via === 'direct') {
       if (this.mode !== 'direct') {
@@ -372,21 +456,34 @@ export class WheelHost {
     }
   }
 
+  /** Explicit disconnect by the user: tells the phone to end the session. */
   close(): void {
+    this.teardown('bye');
+  }
+
+  /**
+   * Graceful suspend during a desktop page reload (map/car/quality switch or main menu).
+   * Tells the phone to stay open and wait for the reloaded desktop to rejoin the same room.
+   */
+  suspend(): void {
+    this.teardown('pause');
+  }
+
+  private teardown(signal: 'bye' | 'pause'): void {
     if (this.closed) return;
     this.closed = true;
     this.zeroInput();
     if (this.sessionId) {
-      const bye = JSON.stringify({ t: 'bye', sid: this.sessionId });
+      const msg = JSON.stringify({ t: signal, sid: this.sessionId });
       if (this.dc && this.dc.readyState === 'open') {
         try {
-          this.dc.send(bye);
+          this.dc.send(msg);
         } catch {
           /* ignore */
         }
       }
       if (this.mqtt && this.room) {
-        this.mqtt.publish(phoneTopic(this.room), bye);
+        this.mqtt.publish(phoneTopic(this.room), msg);
       }
     }
     this.closeRtc();
@@ -627,14 +724,22 @@ export interface WheelControllerCallbacks {
   onTelemetry?: (t: WheelTelemetry) => void;
 }
 
+const CONTROLLER_RECONNECT_MAX = 5;
+const CONTROLLER_RECONNECT_MS = 1500;
+
+export interface WheelControllerOptions {
+  connect?: BrokerConnector;
+}
+
 /**
  * Phone side (runs on the iPhone/mobile steering wheel cockpit).
  * Connects to the matching WSS broker, sends hello, accepts relay control immediately,
- * and upgrades to 60 Hz WebRTC UDP DataChannel when P2P opens.
+ * upgrades to 60 Hz WebRTC UDP DataChannel when P2P opens, and automatically survives
+ * desktop page reloads (map/car/quality changes) without requiring re-pairing.
  */
 export class WheelController {
-  private readonly sid = randomRoomCode(6);
-  private mqtt: MqttClient | null = null;
+  private sid = randomRoomCode(6);
+  private mqtt: SignalingClient | null = null;
   private pc: RTCPeerConnection | null = null;
   private dc: RTCDataChannel | null = null;
   private pendingIce: RTCIceCandidateInit[] = [];
@@ -643,6 +748,8 @@ export class WheelController {
   private remoteDescSet = false;
   private helloTimer: ReturnType<typeof setInterval> | null = null;
   private sendTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
   private mode: 'waiting' | 'relay' | 'direct' = 'waiting';
   private seq = 0;
   private u = 0;
@@ -662,52 +769,125 @@ export class WheelController {
   private rttMs = 0;
   private lastStatusEmit = 0;
   private closed = false;
+  private readonly connectBroker: BrokerConnector;
 
   constructor(
     private readonly room: string,
     private readonly brokerIdx: number | undefined,
     private readonly cb: WheelControllerCallbacks = {},
-  ) {}
+    opts: WheelControllerOptions = {},
+  ) {
+    this.connectBroker = opts.connect ?? ((idx) => connectAnyBroker(idx));
+  }
 
   async start(): Promise<void> {
     this.closed = false;
+    this.reconnectAttempts = 0;
     this.emitStatus({ state: 'connecting' });
+    await this.openMqtt(false);
+  }
+
+  private async openMqtt(isReconnect: boolean): Promise<void> {
     try {
-      const { client } = await connectAnyBroker(this.brokerIdx);
+      const { client } = await this.connectBroker(this.brokerIdx);
       if (this.closed) {
         client.close();
         return;
       }
       this.mqtt = client;
+      this.reconnectAttempts = 0;
       client.onMessage = (_topic, payload) => {
         const msg = safeParse(payload);
         if (msg) this.handleMessage(msg, 'relay');
       };
       client.onClose = () => {
-        if (!this.closed && this.mode !== 'direct') {
-          this.emitStatus({ state: 'disconnected', reason: 'Connection lost' });
+        if (this.closed || this.mqtt !== client) return;
+        this.mqtt = null;
+        if (this.mode !== 'direct') {
+          this.scheduleMqttReconnect();
         }
       };
 
       await client.subscribe(phoneTopic(this.room));
-      this.mode = 'waiting';
-      this.emitStatus({ state: 'waiting' });
+      if (this.closed || this.mqtt !== client) {
+        client.close();
+        return;
+      }
 
-      const sendHello = () => {
-        if (this.closed || this.mode !== 'waiting') return;
-        this.mqtt?.publish(hostTopic(this.room), JSON.stringify({ t: 'hello', sid: this.sid }));
-      };
-      sendHello();
-      this.helloTimer = setInterval(sendHello, 1200);
-
-      // Fast 12 ms scheduler: pushes changes immediately (and at 60-70 Hz Direct / 40 Hz Relay),
-      // while idling at 120 ms keepalive when unchanged to eliminate TCP bufferbloat.
-      this.sendTimer = setInterval(() => this.sendTick(), 12);
+      if (this.sendTimer === null) {
+        // Fast 12 ms scheduler: pushes changes immediately (and at 60-70 Hz Direct / 40 Hz Relay),
+        // while idling at 120 ms keepalive when unchanged to eliminate TCP bufferbloat.
+        this.sendTimer = setInterval(() => this.sendTick(), 12);
+      }
+      this.beginHandshake(isReconnect ? 'Reconnecting…' : undefined);
     } catch (e) {
-      if (!this.closed) {
+      if (this.closed) return;
+      if (isReconnect) {
+        this.scheduleMqttReconnect();
+      } else {
         this.emitStatus({ state: 'disconnected', reason: e instanceof Error ? e.message : 'Unable to connect' });
       }
     }
+  }
+
+  private scheduleMqttReconnect(): void {
+    if (this.closed || this.reconnectTimer !== null) return;
+    if (this.reconnectAttempts >= CONTROLLER_RECONNECT_MAX) {
+      this.emitStatus({ state: 'disconnected', reason: 'Connection lost' });
+      return;
+    }
+    this.reconnectAttempts++;
+    this.closeRtc();
+    this.mode = 'waiting';
+    if (this.helloTimer !== null) {
+      clearInterval(this.helloTimer);
+      this.helloTimer = null;
+    }
+    this.emitStatus({ state: 'waiting', reason: 'Reconnecting…' });
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.closed) void this.openMqtt(true);
+    }, CONTROLLER_RECONNECT_MS);
+  }
+
+  private beginHandshake(reason?: string): void {
+    if (this.closed) return;
+    this.closeRtc();
+    this.rttMs = 0;
+    this.lastPingAt = 0;
+    this.mode = 'waiting';
+    this.sid = randomRoomCode(6);
+    this.emitStatus(reason ? { state: 'waiting', reason } : { state: 'waiting' });
+
+    const sendHello = () => {
+      if (this.closed || this.mode !== 'waiting') return;
+      this.mqtt?.publish(hostTopic(this.room), JSON.stringify({ t: 'hello', sid: this.sid }));
+    };
+    if (this.helloTimer !== null) clearInterval(this.helloTimer);
+    sendHello();
+    this.helloTimer = setInterval(sendHello, 1000);
+  }
+
+  private closeRtc(): void {
+    if (this.outIceTimer !== null) {
+      clearTimeout(this.outIceTimer);
+      this.outIceTimer = null;
+    }
+    this.outIce = [];
+    try {
+      this.dc?.close();
+    } catch {
+      /* ignore */
+    }
+    try {
+      this.pc?.close();
+    } catch {
+      /* ignore */
+    }
+    this.dc = null;
+    this.pc = null;
+    this.remoteDescSet = false;
+    this.pendingIce = [];
   }
 
   setControls(steer: number, gas: number, brake: number, handbrake: boolean): void {
@@ -760,11 +940,10 @@ export class WheelController {
     this.closed = true;
     if (this.helloTimer !== null) clearInterval(this.helloTimer);
     if (this.sendTimer !== null) clearInterval(this.sendTimer);
-    if (this.outIceTimer !== null) clearTimeout(this.outIceTimer);
+    if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
     this.helloTimer = null;
     this.sendTimer = null;
-    this.outIceTimer = null;
-    this.outIce = [];
+    this.reconnectTimer = null;
     const bye = JSON.stringify({ t: 'bye', sid: this.sid });
     if (this.dc && this.dc.readyState === 'open') {
       try {
@@ -776,18 +955,7 @@ export class WheelController {
     if (this.mqtt && this.room) {
       this.mqtt.publish(hostTopic(this.room), bye);
     }
-    try {
-      this.dc?.close();
-    } catch {
-      /* ignore */
-    }
-    try {
-      this.pc?.close();
-    } catch {
-      /* ignore */
-    }
-    this.dc = null;
-    this.pc = null;
+    this.closeRtc();
     this.mqtt?.close();
     this.mqtt = null;
     this.emitStatus({ state: 'disconnected' });
@@ -921,6 +1089,14 @@ export class WheelController {
         });
         break;
       }
+      case 'pause':
+        if (msg.sid === this.sid) {
+          this.beginHandshake('Desktop reloading…');
+        }
+        break;
+      case 'host_ready':
+        this.beginHandshake('Reconnecting…');
+        break;
       case 'bye':
         if (msg.sid === this.sid) {
           this.emitStatus({ state: 'disconnected', reason: 'Desktop closed the session' });
@@ -992,7 +1168,7 @@ export class WheelController {
           if (m) this.handleMessage(m, 'direct');
         };
         dc.onclose = () => {
-          if (this.closed) return;
+          if (this.closed || this.dc !== dc) return;
           if (this.mode === 'direct') {
             this.rttMs = 0;
             this.lastPingAt = 0;
@@ -1000,7 +1176,7 @@ export class WheelController {
               this.mode = 'relay';
               this.emitStatus({ state: 'connected', mode: 'relay', rttMs: 0 });
             } else {
-              this.emitStatus({ state: 'disconnected', reason: 'Direct link closed' });
+              this.scheduleMqttReconnect();
             }
           }
         };

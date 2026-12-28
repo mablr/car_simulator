@@ -171,34 +171,69 @@ export async function startGame(): Promise<void> {
 
   let wheelHost: WheelHost | null = null;
   let wheelStarting = false;
+  const WHEEL_SESSION_KEY = 'car-simulator-wheel-session';
 
-  async function startPhoneWheel() {
-    if (wheelStarting) return;
-    stopPhoneWheel();
-    wheelStarting = true;
-    hud.setPhoneWheelStatus({ state: 'connecting' });
+  function readSavedWheel(): { room: string; brokerIdx: number; paired: boolean } | null {
     try {
-      const [{ WheelHost }, { qrSvg }] = await Promise.all([
+      const raw = sessionStorage.getItem(WHEEL_SESSION_KEY);
+      if (!raw) return null;
+      const obj = JSON.parse(raw) as { room?: unknown; brokerIdx?: unknown; paired?: unknown } | null;
+      if (
+        !obj ||
+        typeof obj.room !== 'string' ||
+        !/^[a-z0-9]{4,16}$/i.test(obj.room) ||
+        typeof obj.brokerIdx !== 'number' ||
+        !Number.isInteger(obj.brokerIdx) ||
+        obj.brokerIdx < 0 ||
+        typeof obj.paired !== 'boolean'
+      ) {
+        return null;
+      }
+      return { room: obj.room, brokerIdx: obj.brokerIdx, paired: obj.paired };
+    } catch {
+      return null;
+    }
+  }
+
+  async function startPhoneWheel(resume?: { room: string; brokerIdx: number }) {
+    if (wheelStarting) return;
+    stopPhoneWheel(!resume);
+    wheelStarting = true;
+    const isResume = !!resume;
+    let connected = false;
+    hud.setPhoneWheelStatus({ state: 'connecting' }, undefined, isResume);
+    try {
+      const [{ WheelHost, saveWheelSession }, { qrSvg }] = await Promise.all([
         import('./wheel/link'),
         import('./wheel/qr'),
       ]);
       const host = new WheelHost({
         onStatus: (st) => {
           const svg = st.state === 'waiting' ? qrSvg(st.url) : undefined;
-          hud.setPhoneWheelStatus(st, svg);
+          hud.setPhoneWheelStatus(st, svg, isResume);
         },
         onShift: (step) => driver.shift(step),
         onCamera: () => hud.nextCamera(),
         onRestart: () => restart(),
         onConnect: (mode) => {
+          connected = true;
+          saveWheelSession({ room: host.room, brokerIdx: host.brokerIdx, paired: true });
           audio.start();
-          hud.closeMenu();
-          hud.toast(mode === 'direct' ? 'Phone wheel connected (Direct)' : 'Phone wheel connected', 2.4);
+          if (!isResume) hud.closeMenu();
+          const label = isResume
+            ? mode === 'direct'
+              ? 'Phone wheel reconnected (Direct)'
+              : 'Phone wheel reconnected'
+            : mode === 'direct'
+              ? 'Phone wheel connected (Direct)'
+              : 'Phone wheel connected';
+          hud.toast(label, 2.4);
         },
       });
       wheelHost = host;
       driver.remote = host.input;
-      await host.start();
+      const started = await host.start(resume ? { room: resume.room, brokerIdx: resume.brokerIdx } : undefined);
+      saveWheelSession({ room: started.room, brokerIdx: started.brokerIdx, paired: isResume || connected });
     } catch {
       /* Error status already emitted by WheelHost */
     } finally {
@@ -206,7 +241,12 @@ export async function startGame(): Promise<void> {
     }
   }
 
-  function stopPhoneWheel() {
+  function stopPhoneWheel(clearSaved = true) {
+    if (clearSaved) {
+      try {
+        sessionStorage.removeItem(WHEEL_SESSION_KEY);
+      } catch { /* ignore */ }
+    }
     if (wheelHost) {
       wheelHost.close();
       wheelHost = null;
@@ -215,7 +255,10 @@ export async function startGame(): Promise<void> {
     hud.setPhoneWheelStatus({ state: 'closed' });
   }
 
-  addEventListener('beforeunload', () => wheelHost?.close());
+  // Suspend gracefully on map/car/quality reload (keeps pairing alive for instant auto-reconnect)
+  const suspendWheel = () => wheelHost?.suspend();
+  addEventListener('pagehide', suspendWheel);
+  addEventListener('beforeunload', suspendWheel);
 
   const driver = new Driver(car, touch, (code) => {
     audio.start();
@@ -252,10 +295,19 @@ export async function startGame(): Promise<void> {
     onRepair: repair,
     onRestart: restart,
     onGo: go,
-    onPhoneWheel: () => void startPhoneWheel(),
-    onPhoneWheelStop: stopPhoneWheel,
+    onPhoneWheel: () => {
+      const saved = readSavedWheel();
+      void startPhoneWheel(saved?.paired ? { room: saved.room, brokerIdx: saved.brokerIdx } : undefined);
+    },
+    onPhoneWheelStop: () => stopPhoneWheel(true),
   });
   rig.snap(car);
+
+  // Auto-resume an already-paired iPhone steering wheel seamlessly after map/car/quality reloads
+  const savedWheel = readSavedWheel();
+  if (savedWheel?.paired) {
+    void startPhoneWheel({ room: savedWheel.room, brokerIdx: savedWheel.brokerIdx });
+  }
 
   /** The picture is set up once, at the start: open the page again, at the same spot */
   const SPOT = 'car-simulator-spot';
