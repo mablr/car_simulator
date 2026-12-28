@@ -62,7 +62,7 @@ export class CarAudio {
 
   start() {
     if (this.ctx) {
-      if (this.ctx.state !== 'running') void this.ctx.resume();
+      if (this.ctx.state !== 'running') this.resume();
       return;
     }
     const ctx = (this.ctx = new AudioContext());
@@ -104,8 +104,16 @@ export class CarAudio {
       if (jobs.length) setTimeout(next, 30);
     };
     next();
-    document.addEventListener('visibilitychange', () => (document.hidden ? ctx.suspend() : ctx.resume()));
+    document.addEventListener('visibilitychange', () => (document.hidden ? this.suspend() : this.resume()));
     void this.load(ctx);
+  }
+
+  suspend(): void {
+    void this.ctx?.suspend().catch(() => {});
+  }
+
+  resume(): void {
+    if (!this.muted) void this.ctx?.resume().catch(() => {});
   }
 
   private async load(ctx: AudioContext) {
@@ -179,7 +187,10 @@ export class CarAudio {
 
   toggle() {
     this.muted = !this.muted;
-    if (this.ctx) this.master.gain.setTargetAtTime(this.muted ? 0 : VOLUME, this.ctx.currentTime, 0.02);
+    if (this.ctx) {
+      this.master.gain.setTargetAtTime(this.muted ? 0 : VOLUME, this.ctx.currentTime, 0.02);
+      if (!this.muted && this.ctx.state !== 'running') this.resume();
+    }
   }
 
   /** The place itself */

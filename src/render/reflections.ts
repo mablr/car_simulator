@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { chosenQuality, consumeGpuBusyForReflection, COST } from './quality';
+import { consumeGpuBusyForReflection, effectiveCost } from './quality';
 import { chainOnBeforeCompile } from './shaders';
 
 /**
@@ -67,7 +67,7 @@ export class StreetMirror {
     this.camera = new THREE.CubeCamera(0.4, far, this.target);
     this.camera.coordinateSystem = renderer.coordinateSystem;
     this.camera.updateCoordinateSystem();
-    this.interval = COST[chosenQuality()].reflectionInterval;
+    this.interval = effectiveCost().reflectionInterval;
     STREET_UNIFORMS.uStreetMips.value = Math.log2(size);
   }
 

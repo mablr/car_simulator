@@ -25,6 +25,10 @@ export class CameraRig {
   private held = false;
   /** Mouse or fingers on the picture, and where they were last */
   private readonly pointers = new Map<number, [x: number, y: number]>();
+  /** True once a second pointer joins so multi-touch pinches or stray fingers never whip orbit */
+  private multiTouch = false;
+  private tapDown?: { id: number; x: number; y: number; at: number };
+  private lastTap = { x: 0, y: 0, at: 0 };
   private released = 0;
   private returning = false;
   private zoom = 1;
@@ -61,8 +65,14 @@ export class CameraRig {
     this.camera.layers.enable(CAR_LAYER);
     canvas.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
-      canvas.setPointerCapture(e.pointerId);
+      try { canvas.setPointerCapture(e.pointerId); } catch { /* synthetic or already ended */ }
       this.pointers.set(e.pointerId, [e.clientX, e.clientY]);
+      if (this.pointers.size > 1) {
+        this.multiTouch = true;
+        this.tapDown = undefined;
+      } else if (e.pointerType === 'touch') {
+        this.tapDown = { id: e.pointerId, x: e.clientX, y: e.clientY, at: performance.now() };
+      }
       this.hold(true);
     });
     canvas.addEventListener('pointermove', (e) => {
@@ -73,13 +83,43 @@ export class CameraRig {
       const dy = e.clientY - from[1];
       from[0] = e.clientX;
       from[1] = e.clientY;
-      if (before) this.scale(before / (this.spread() || before)); // two fingers pinch
-      else this.drag(dx, dy);
+      if (this.tapDown && this.tapDown.id === e.pointerId && Math.hypot(e.clientX - this.tapDown.x, e.clientY - this.tapDown.y) > 18) {
+        this.tapDown = undefined;
+      }
+      if (this.pointers.size > 1) {
+        // Ignore multi-touch pointers for orbit; allow smooth 2-finger pinch zoom only
+        if (before > 0) {
+          const after = this.spread();
+          if (after > 0) this.scale(THREE.MathUtils.clamp(before / after, 0.8, 1.25));
+        }
+        return;
+      }
+      if (this.multiTouch) return;
+      this.drag(dx, dy);
     });
-    for (const type of ['pointerup', 'pointercancel'] as const) {
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture'] as const) {
       canvas.addEventListener(type, (e) => {
-        this.pointers.delete(e.pointerId);
-        this.hold(this.pointers.size > 0);
+        if (!this.pointers.delete(e.pointerId)) return;
+        if (type === 'pointerup' && this.tapDown && this.tapDown.id === e.pointerId && !this.multiTouch) {
+          const now = performance.now();
+          const moved = Math.hypot(e.clientX - this.tapDown.x, e.clientY - this.tapDown.y);
+          if (moved <= 18 && now - this.tapDown.at < 260) {
+            if (now - this.lastTap.at < 320 && Math.hypot(e.clientX - this.lastTap.x, e.clientY - this.lastTap.y) < 48) {
+              this.lastTap.at = 0;
+              this.tapDown = undefined;
+              this.recentre();
+              return;
+            }
+            this.lastTap = { x: e.clientX, y: e.clientY, at: now };
+          }
+        }
+        if (this.tapDown?.id === e.pointerId) this.tapDown = undefined;
+        if (this.pointers.size === 0) {
+          this.multiTouch = false;
+          this.hold(false);
+        } else {
+          this.hold(true);
+        }
       });
     }
     canvas.addEventListener('dblclick', () => this.recentre());
@@ -121,6 +161,14 @@ export class CameraRig {
   recentre() {
     this.held = false;
     this.returning = true;
+  }
+
+  /** Clear active touch/mouse drag state (e.g. when the tab goes into the background). */
+  release() {
+    this.pointers.clear();
+    this.multiTouch = false;
+    this.tapDown = undefined;
+    this.hold(false);
   }
 
   next() {

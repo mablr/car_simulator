@@ -89,9 +89,9 @@ export class Driver {
     }
 
     const { state: finger } = this.touch;
-    gas = Math.max(gas, finger.gas);
-    brake = Math.max(brake, finger.brake);
-    handbrake = Math.max(handbrake, finger.handbrake);
+    gas = Math.max(gas, clamp(finger.gas, 0, 1));
+    brake = Math.max(brake, clamp(finger.brake, 0, 1));
+    handbrake = Math.max(handbrake, clamp(finger.handbrake, 0, 1));
     if (!steer) {
       steer = finger.steer;
       analog = finger.analog;
@@ -127,11 +127,12 @@ export class Driver {
     }
 
     // A foot takes a moment to travel; releasing is quicker.
-    // Remote phone pedals are already progressive analog inputs, so track them near-instantly.
+    // Remote wheel and progressive touch pedals are analog inputs, so track them crisply.
     const remotePedals = !!remote?.active;
-    const throttleRate = remotePedals ? (gas > c.throttle ? 30 : 45) : (gas > c.throttle ? 4 : 8);
-    const brakeRate = remotePedals ? (brake > c.brake ? 32 : 48) : (brake > c.brake ? 5 : 10);
-    const hbRate = remotePedals ? 40 : 10;
+    const touchPedals = !remotePedals && (!!this.touch.shown || finger.gas > 0 || finger.brake > 0) && !keys.has('ArrowUp') && !keys.has('ArrowDown');
+    const throttleRate = remotePedals ? (gas > c.throttle ? 30 : 45) : touchPedals ? (gas > c.throttle ? 16 : 26) : (gas > c.throttle ? 4 : 8);
+    const brakeRate = remotePedals ? (brake > c.brake ? 32 : 48) : touchPedals ? (brake > c.brake ? 18 : 28) : (brake > c.brake ? 5 : 10);
+    const hbRate = remotePedals ? 40 : touchPedals ? 24 : 10;
     c.throttle = approach(c.throttle, gas, throttleRate * dt);
     c.brake = approach(c.brake, brake, brakeRate * dt);
     c.handbrake = approach(c.handbrake, handbrake, hbRate * dt);

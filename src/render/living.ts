@@ -7,7 +7,7 @@ import { createGroundSample } from '../physics/ground';
 import type { World } from '../world/kit';
 import type { CarModel } from './carModel';
 import { CLIMATE, type Climate } from './climate';
-import type { COST } from './quality';
+import { type Cost, isHandheld } from './quality';
 import { atSea, Boats, berthsAlong } from '../world/boats';
 import { Birds } from './birds';
 import { Grass } from './grass';
@@ -59,7 +59,7 @@ export class Living {
 
   constructor(
     renderer: THREE.WebGLRenderer, private readonly scene: THREE.Scene, private readonly world: World, private readonly car: Vehicle, private readonly model: CarModel,
-    private readonly climate: Climate, private readonly smoke: Smoke, heightAt: (x: number, z: number) => number, cost: (typeof COST)['high'],
+    private readonly climate: Climate, private readonly smoke: Smoke, heightAt: (x: number, z: number) => number, cost: Cost,
   ) {
     const lamps = world.lamps;
     this.lampMap = new LampMap(lamps?.at ?? [], heightAt, cost.lampMap, lamps?.tall);
@@ -85,23 +85,25 @@ export class Living {
         bed: (x, z) => world.ground.sample(x, z, sample).height,
       });
     }
-    if (world.turf) {
-      this.grass = new Grass(cost.tufts, world.turf, cost.fineSurroundings, cost.tufts > 5000 ? 0.42 : 0.56);
+    if (world.turf && cost.tufts > 0) {
+      this.grass = new Grass(cost.tufts, world.turf, cost.fineSurroundings, cost.tufts > 5000 ? 0.42 : cost.tufts <= 900 ? 0.68 : 0.56);
       scene.add(this.grass.mesh);
       this.unmirrored.push(this.grass.mesh);
     }
-    if (world.square) {
+    if (world.square && cost.birds > 0) {
       this.birds = new Birds(cost.birds, { heightAt, square: (x, z) => world.square!(x, z), sea: world.water?.kind === 'sea', country: !world.busy });
       scene.add(this.birds.mesh);
       this.unmirrored.push(this.birds.mesh);
     }
+    const handheld = isHandheld();
     this.puddles = new Puddles(renderer, world.ground, cost.puddles);
     this.rain = new Rain(cost.drops);
-    this.spray = new Spray(Math.max(1000, Math.round(cost.drops * 0.8)));
+    this.spray = new Spray(Math.max(handheld ? 256 : 1000, Math.round(cost.drops * 0.8)));
     scene.add(this.rain.mesh, this.spray.points);
     this.unmirrored.push(this.rain.mesh, this.spray.points);
     this.screen = new WetScreen(model.glazing.panes[0]);
     const mirrors = cost.reflections > 0;
+    const puddlesOn = cost.puddles > 0;
     let yields = false;
     exposeAll(world.group, (mat): Exposed | undefined => {
       const standard = mat as THREE.MeshStandardMaterial;
@@ -109,10 +111,10 @@ export class Living {
       const soft = cost.mud ? (mat.userData.soft as Exposed['soft']) : undefined;
       yields ||= !!soft;
       // Earth mirrors nothing, and has enough pictures to look at as it is
-      return { soaks: !DRY.has(mat.type), leaf, soft, puddles: !leaf && !mat.transparent, mirrors: mirrors && !leaf && !soft };
+      return { soaks: !DRY.has(mat.type), leaf, soft, puddles: puddlesOn && !leaf && !mat.transparent, mirrors: mirrors && !leaf && !soft };
     });
     // A phone has less memory: it remembers half as far
-    if (yields) this.mud = new Mud(renderer, matchMedia('(pointer: coarse)').matches ? Math.min(cost.mud, 1024) : cost.mud);
+    if (yields) this.mud = new Mud(renderer, handheld ? Math.min(cost.mud, 1024) : cost.mud);
     exposeAll(model.root, () => ({}));
   }
 

@@ -16,7 +16,7 @@ import { takeLate } from './render/late';
 import { Lens } from './render/lens';
 import { Living } from './render/living';
 import { CAR_SHADE, loadPhotos, reglaze, shatter } from './render/photo';
-import { chosenQuality, COST, type Quality, saveQuality, Sharpness, Thrift } from './render/quality';
+import { chosenQuality, effectiveCost, isHandheld, type Quality, saveQuality, Sharpness, Thrift } from './render/quality';
 import { StreetMirror } from './render/reflections';
 import { SkidMarks } from './render/skidMarks';
 import { CHAFF, DUST, Smoke } from './render/smoke';
@@ -44,26 +44,71 @@ function readBlur() {
 export async function startGame(): Promise<void> {
   const canvas = document.getElementById('view') as HTMLCanvasElement;
   // Phones and tablets have dense screens but less power to fill them
-  const handheld = matchMedia('(pointer: coarse)').matches;
-  const cost = COST[chosenQuality()];
+  const handheld = isHandheld();
+  const cost = effectiveCost(chosenQuality(), handheld);
   const renderer = new THREE.WebGLRenderer({
     canvas,
-    // The lens smooths edges on a sheet of its own. A phone may have to do without it, and then needs this.
-    antialias: !cost.air || handheld,
+    // The lens smooths edges on a sheet of its own. On high-DPI mobile screens, skip WebGL MSAA to cut GPU fill cost.
+    antialias: !handheld && !cost.air,
     powerPreference: 'high-performance',
     stencil: false,
   });
   const maxDpr = Math.min(devicePixelRatio || 1, handheld ? 1.5 : 2);
-  const minDpr = handheld ? 0.85 : 1;
-  const thrift = new Thrift();
+  const minDpr = handheld ? 0.7 : 1;
+  const thrift = new Thrift(handheld);
   // A phone begins a little below its best, and gets there once it has shown that it can
-  const startDpr = handheld ? Math.min(maxDpr, 1.25) : maxDpr;
-  const sharpness = new Sharpness(startDpr, minDpr, maxDpr);
+  const startDpr = handheld ? Math.min(maxDpr, 1.15) : maxDpr;
+  const sharpness = new Sharpness(startDpr, minDpr, maxDpr, handheld);
   renderer.setPixelRatio(sharpness.ratio);
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.autoUpdate = false;
   // Near things first, whatever they are made of: what they hide is not painted at all
   renderer.setOpaqueSort((a: RenderItem, b: RenderItem) => a.groupOrder - b.groupOrder || a.renderOrder - b.renderOrder || a.z - b.z || a.id - b.id);
+
+  // Guard WebGL context loss early so preventDefault() always fires even during map load
+  let contextLost = false;
+  let onContextLostHook: (() => void) | undefined;
+  let onContextRestoredHook: (() => void) | undefined;
+  canvas.addEventListener('webglcontextlost', (e) => {
+    e.preventDefault();
+    contextLost = true;
+    onContextLostHook?.();
+  });
+  canvas.addEventListener('webglcontextrestored', () => {
+    contextLost = false;
+    onContextRestoredHook?.();
+  });
+
+  // Screen Wake Lock on handheld touch devices to prevent auto-dimming mid-drive
+  let wakeLock: WakeLockSentinel | null = null;
+  let wakeLockRequesting = false;
+  async function acquireWakeLock() {
+    if (!handheld || document.hidden || wakeLock || wakeLockRequesting) return;
+    const api = navigator.wakeLock as { request(type: 'screen'): Promise<WakeLockSentinel> } | undefined;
+    if (!api) return;
+    wakeLockRequesting = true;
+    try {
+      const sentinel = await api.request('screen');
+      if (document.hidden) {
+        await sentinel.release().catch(() => {});
+        return;
+      }
+      wakeLock = sentinel;
+      sentinel.addEventListener('release', () => {
+        if (wakeLock === sentinel) wakeLock = null;
+      });
+    } catch {
+      /* unsupported, low battery, or denied */
+    } finally {
+      wakeLockRequesting = false;
+    }
+  }
+  function releaseWakeLock() {
+    const current = wakeLock;
+    wakeLock = null;
+    void current?.release().catch(() => {});
+  }
+  if (handheld) addEventListener('pagehide', releaseWakeLock);
 
   const scene = new THREE.Scene();
 
@@ -130,8 +175,14 @@ export async function startGame(): Promise<void> {
   const rig = new CameraRig(canvas, model.eye);
   const audio = new CarAudio();
   const touch = new Touch();
-  // Phones allow sound only once a tap has ended
-  for (const type of ['pointerup', 'touchend', 'click']) addEventListener(type, () => audio.start());
+  // Unlock Web Audio & request Screen Wake Lock on the very first touch/gesture (iOS Safari & Android Chrome)
+  const unlockGesture = () => {
+    audio.start();
+    if (handheld) void acquireWakeLock();
+  };
+  for (const type of ['touchstart', 'pointerdown', 'pointerup', 'touchend', 'click']) {
+    addEventListener(type, unlockGesture, { passive: true });
+  }
 
   const options: Option[] = [
     { group: 'aids', label: 'Automatic gearbox', key: 'KeyX', get: () => driver.automatic, set: (on) => { driver.automatic = on; } },
@@ -301,6 +352,8 @@ export async function startGame(): Promise<void> {
     },
     onPhoneWheelStop: () => stopPhoneWheel(true),
   });
+  touch.onCamera = () => hud.nextCamera();
+  touch.onRestart = () => restart();
   rig.snap(car);
 
   // Auto-resume an already-paired iPhone steering wheel seamlessly after map/car/quality reloads
@@ -370,6 +423,7 @@ export async function startGame(): Promise<void> {
   }
 
   function resize() {
+    if (contextLost) return;
     renderer.setPixelRatio(sharpness.ratio);
     renderer.setSize(innerWidth, innerHeight, false);
     rig.camera.aspect = innerWidth / innerHeight;
@@ -563,21 +617,78 @@ export async function startGame(): Promise<void> {
   const backstage = takeLate();
   scene.add(backstage);
   living.settle();
-  renderer.compile(scene, rig.camera);
-  // Shadows have programs of their own, made at the first drawing
-  renderer.shadowMap.needsUpdate = true;
-  renderer.render(scene, rig.camera);
+  if (!contextLost) {
+    renderer.compile(scene, rig.camera);
+    // Shadows have programs of their own, made at the first drawing
+    renderer.shadowMap.needsUpdate = true;
+    renderer.render(scene, rig.camera);
+  }
   scene.remove(backstage);
   for (let i = 0; i < hiddenDuringCompile.length; i++) hiddenDuringCompile[i].visible = false;
 
-
   let last = performance.now();
+  let paused = document.hidden;
+  let resetClock = false;
+  let started = false;
+  let rafId = 0;
+
+  function scheduleFrame() {
+    if (!rafId && !paused && !contextLost) {
+      rafId = requestAnimationFrame(frame);
+    }
+  }
+
+  onContextLostHook = () => {
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    resetClock = true;
+    touch.release();
+    rig.release();
+    hud.toast('Graphics paused — recovering…', 4);
+  };
+  onContextRestoredHook = () => {
+    resetClock = true;
+    last = performance.now();
+    resize();
+    lighting.markShadowDirty();
+    renderer.shadowMap.needsUpdate = true;
+    hud.toast('Graphics restored', 2.4);
+    if (started && !paused) scheduleFrame();
+  };
+
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) last = performance.now();
+    if (document.hidden) {
+      paused = true;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      resetClock = true;
+      last = performance.now();
+      touch.release();
+      rig.release();
+      audio.suspend();
+      releaseWakeLock();
+    } else {
+      paused = false;
+      resetClock = true;
+      last = performance.now();
+      audio.resume();
+      if (handheld) void acquireWakeLock();
+      if (started && !contextLost) scheduleFrame();
+    }
   });
 
   function frame(now: number) {
-    const rawMs = now - last;
+    rafId = 0;
+    if (paused || contextLost) return;
+    if (resetClock) {
+      last = now;
+      resetClock = false;
+    }
+    const rawMs = Math.max(0, now - last);
     last = now;
     // Cap simulation step at 50 ms (50 substeps max) to prevent spiral-of-death lag spikes after hiccups
     const dt = rawMs > 0 ? Math.min(rawMs * 0.001, 0.05) : 0;
@@ -617,14 +728,15 @@ export async function startGame(): Promise<void> {
     if (lens) lens.render(scene, rig.camera, car, lighting.climate.light, rig.view, dt);
     else renderer.render(scene, rig.camera);
     if (thrift.level < 2) mirror?.update(car.position, unseen, lighting.sky);
-    requestAnimationFrame(frame);
+    scheduleFrame();
   }
   // Whoever looks, be it the driver, the mirror or a reflection, gets the trees in view
   const lamps = [lighting.sun, scene.children.find((o): o is THREE.DirectionalLight => o instanceof THREE.DirectionalLight && o !== lighting.sun)];
   scene.onBeforeRender = (_renderer, _scene, camera) => world.trees?.view(camera, lamps);
   requestAnimationFrame((now) => {
+    started = true;
     last = now;
-    frame(now);
+    if (!paused && !contextLost) frame(now);
     // The first picture takes longest. Once it is there, the loading screen fades.
     loading.classList.add('done');
     setTimeout(() => loading.remove(), 600);

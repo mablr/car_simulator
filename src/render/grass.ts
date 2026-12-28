@@ -32,17 +32,20 @@ export class Grass {
   private cj = NaN;
   private readonly turf: Turf = { y: 0, r: 0, g: 0, b: 0, tall: 0 };
   private readonly radius: number;
-  private first = Infinity;
-  private last = -1;
+  private firstAt = Infinity;
+  private lastAt = -1;
+  private firstLook = Infinity;
+  private lastLook = -1;
   private grown = 0;
 
   constructor(count: number, private readonly turfAt: TurfAt, shadows: boolean, private readonly cell = 0.46) {
-    this.n = Math.floor(Math.sqrt(count));
+    this.n = Math.max(0, Math.floor(Math.sqrt(count)));
     this.radius = (this.n * cell) / 2;
+    const blades = count <= 900 ? 3 : BLADES;
     const geometry = new THREE.InstancedBufferGeometry();
-    const corners = new Float32Array(BLADES * 9);
-    for (let b = 0; b < BLADES; b++) {
-      const a = (b / BLADES) * 6.283 + luck(b, 1, 0), out = 0.05 + 0.16 * luck(b, 2, 0), wide = 0.007 + 0.007 * luck(b, 3, 0);
+    const corners = new Float32Array(blades * 9);
+    for (let b = 0; b < blades; b++) {
+      const a = (b / blades) * 6.283 + luck(b, 1, 0), out = 0.05 + 0.16 * luck(b, 2, 0), wide = 0.007 + 0.007 * luck(b, 3, 0);
       const [x, z] = [Math.sin(a) * out, Math.cos(a) * out];
       const [sx, sz] = [Math.cos(a * 2.3) * wide, Math.sin(a * 2.3) * wide];
       const lean = 0.05 + 0.13 * luck(b, 4, 0), tall = 0.62 + 0.38 * luck(b, 5, 0);
@@ -127,19 +130,27 @@ vec3 transformed = vec3( 0.0 );
       this.grown++;
     } else at[k + 3] = 0;
     look[k + 3] = 0;
-    this.touch(k);
+    this.touchAt(k);
+    this.touchLook(k);
   }
 
-  private touch(k: number) {
-    if (k < this.first) this.first = k;
-    if (k > this.last) this.last = k;
+  private touchAt(k: number) {
+    if (k < this.firstAt) this.firstAt = k;
+    if (k > this.lastAt) this.lastAt = k;
+  }
+
+  private touchLook(k: number) {
+    if (k < this.firstLook) this.firstLook = k;
+    if (k > this.lastLook) this.lastLook = k;
   }
 
   /** @param wind 1 is a breeze */
   update(car: Vehicle, camera: THREE.Vector3, wind: number) {
     const { n, cell } = this;
+    if (n === 0) return;
     this.gust.value = Math.min(2.2, 0.35 + 0.65 * wind);
-    const [i, j] = [Math.round(camera.x / cell), Math.round(camera.z / cell)];
+    const i = Math.round(camera.x / cell);
+    const j = Math.round(camera.z / cell);
     const h = n >> 1;
     if (!(Math.abs(i - this.ci) < n && Math.abs(j - this.cj) < n)) {
       for (let b = 0; b < n; b++) for (let a = 0; a < n; a++) this.sow(i - h + a, j - h + b);
@@ -160,13 +171,18 @@ vec3 transformed = vec3( 0.0 );
     }
     this.mesh.visible = this.grown > 0;
     if (this.grown > 0 && car.speed > 0.2) this.press(car);
-    if (this.last < 0) return;
-    for (const a of [this.at, this.look]) {
-      a.addUpdateRange(this.first, this.last - this.first + 4);
-      a.needsUpdate = true;
+    if (this.lastAt >= 0) {
+      this.at.addUpdateRange(this.firstAt, this.lastAt - this.firstAt + 4);
+      this.at.needsUpdate = true;
+      this.firstAt = Infinity;
+      this.lastAt = -1;
     }
-    this.first = Infinity;
-    this.last = -1;
+    if (this.lastLook >= 0) {
+      this.look.addUpdateRange(this.firstLook, this.lastLook - this.firstLook + 4);
+      this.look.needsUpdate = true;
+      this.firstLook = Infinity;
+      this.lastLook = -1;
+    }
   }
 
   private press(car: Vehicle) {
@@ -177,13 +193,14 @@ vec3 transformed = vec3( 0.0 );
       const wheel = car.wheels[w];
       if (!wheel.onGround) continue;
       const { x, z } = wheel.contact;
-      const [a, b] = [Math.floor(x / cell), Math.floor(z / cell)];
+      const a = Math.floor(x / cell);
+      const b = Math.floor(z / cell);
       for (let j = b - 1; j <= b + 1; j++) for (let i = a - 1; i <= a + 1; i++) {
         if (i < ci - h || j < cj - h || i >= ci - h + n || j >= cj - h + n) continue;
         const k = ((((j % n) + n) % n) * n + (((i % n) + n) % n)) * 4;
         if (at[k + 3] <= 0 || look[k + 3] > 0.8 || (at[k] - x) ** 2 + (at[k + 2] - z) ** 2 > 0.075) continue;
         look[k + 3] = 0.82 + 0.15 * luck(i, j, 6);
-        this.touch(k);
+        this.touchLook(k);
       }
     }
   }

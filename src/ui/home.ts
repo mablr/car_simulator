@@ -27,19 +27,27 @@ export function showHome() {
       <div><h2>Car</h2><div class="cards">${CARS.map((c) => card('car', c.id, c.name)).join('')}</div></div>
       <div>
         <h2>Graphics</h2>
-        <div class="choice">${Object.entries(QUALITIES).map(([q, label]) => `<button type="button" data-quality="${q}">${label}</button>`).join('')}</div>
-        <button type="button" id="play" class="solid">Drive</button>
+        <div class="choice" id="home-graphics">${Object.entries(QUALITIES).map(([q, label]) => `<button type="button" data-quality="${q}">${label}</button>`).join('')}</div>
+        <p class="home-quality-note" id="home-quality-note"></p>
+        <div id="home-playbar"><button type="button" id="play" class="solid">Drive</button></div>
       </div>
     </section>`;
 
   const addButton = home.querySelector<HTMLElement>('#home-add')!;
   const problem = home.querySelector<HTMLElement>('#home-problem')!;
+  const qualityNote = home.querySelector<HTMLElement>('#home-quality-note')!;
+  const qualityNotes: Record<Quality, string> = {
+    low: 'Recommended on phones for smooth 60 FPS.',
+    high: 'Sharper textures and shadows; best on newer devices.',
+  };
 
   const mark = () => {
+    const quality = chosenQuality();
     for (const b of home.querySelectorAll<HTMLElement>('[data-map], [data-car], [data-quality]')) {
       const { map: m, car: c, quality: q } = b.dataset;
-      b.setAttribute('aria-pressed', String(m ? m === map : c ? c === car : q === chosenQuality()));
+      b.setAttribute('aria-pressed', String(m ? m === map : c ? c === car : q === quality));
     }
+    qualityNote.textContent = qualityNotes[quality];
   };
   home.addEventListener('click', (e) => {
     const b = (e.target as Element).closest<HTMLElement>('button');

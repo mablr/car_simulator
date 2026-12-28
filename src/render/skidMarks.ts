@@ -98,7 +98,7 @@ export class SkidMarks {
     geo.setAttribute('position', new THREE.InterleavedBufferAttribute(this.buffer, 3, 0));
     geo.setAttribute('normal', new THREE.InterleavedBufferAttribute(this.buffer, 3, 3));
     geo.setAttribute('mark', new THREE.InterleavedBufferAttribute(this.buffer, 4, 6));
-    const index = new Uint32Array(max * 6);
+    const index = max * 4 <= 65535 ? new Uint16Array(max * 6) : new Uint32Array(max * 6);
     for (let i = 0; i < max; i++) {
       const v = i * 4;
       const o = i * 6;

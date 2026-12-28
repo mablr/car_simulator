@@ -2,7 +2,8 @@ import type { Vehicle } from '../physics/vehicle';
 import { clamp, lerp } from '../physics/util';
 import type { Chart } from '../world/kit';
 
-const LARGEST = 4096; // px, more than that is too much for phones
+const LARGEST_DESKTOP = 4096; // px, more than that is too much for phones
+const LARGEST_HANDHELD = 2048;
 const FONT = '"Helvetica Neue", Helvetica, Arial, sans-serif';
 const FONT_SMALL = `500 10.5px ${FONT}`;
 const FONT_LARGE = `500 12px ${FONT}`;
@@ -12,15 +13,18 @@ const LABEL_H_SMALL = 18;
 const LABEL_H_LARGE = 20;
 const NORTH_SIZE = 22;
 const ATLAS_SCALE = 2;
-/** Cap smooth-cruising minimap repaints to ~30 Hz (zero-latency repaint on dirty/resize/toggle/pin). */
-const MIN_DRAW_INTERVAL = 1 / 30;
+/** Cap smooth-cruising minimap repaints to ~30 Hz on desktop and ~18 Hz on handheld (zero-latency repaint on dirty/resize/toggle/pin). */
+const MIN_DRAW_INTERVAL_DESKTOP = 1 / 30;
+const MIN_DRAW_INTERVAL_HANDHELD = 1 / 18;
 const TWO_PI = Math.PI * 2;
+const isCoarsePointer = () => typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
 
 /** Small map that turns with the car; opened up, the whole area with north at the top. */
 export class Minimap {
   private readonly picture = document.createElement('canvas');
   private readonly ctx: CanvasRenderingContext2D;
   private readonly pxPerM: number;
+  private readonly minDrawInterval: number;
   private readonly labelHalfSmall: Float32Array;
   private readonly labelHalfLarge: Float32Array;
   private readonly labelAtlas: HTMLCanvasElement | null = null;
@@ -59,8 +63,11 @@ export class Minimap {
 
   constructor(private readonly canvas: HTMLCanvasElement, private readonly chart: Chart, private readonly car: Vehicle) {
     this.ctx = canvas.getContext('2d', { alpha: false })!;
+    const handheld = isCoarsePointer();
+    const largest = handheld ? LARGEST_HANDHELD : LARGEST_DESKTOP;
+    this.minDrawInterval = handheld ? MIN_DRAW_INTERVAL_HANDHELD : MIN_DRAW_INTERVAL_DESKTOP;
     const [x0, z0, x1, z1] = chart.bounds;
-    const px = (this.pxPerM = Math.min(2, LARGEST / Math.max(x1 - x0, z1 - z0)));
+    const px = (this.pxPerM = Math.min(2, largest / Math.max(x1 - x0, z1 - z0)));
     this.picture.width = Math.ceil((x1 - x0) * px);
     this.picture.height = Math.ceil((z1 - z0) * px);
     this.paint();
@@ -351,7 +358,7 @@ export class Minimap {
       if (turnDiff > Math.PI) turnDiff = Math.abs(turnDiff - TWO_PI);
       const scaleDiff = Math.abs(scale - this.lastScale);
       if (movePxSq < 0.0625 && turnDiff < 0.003 && scaleDiff < 0.001) return;
-      if (this.elapsed < MIN_DRAW_INTERVAL) return;
+      if (this.elapsed < this.minDrawInterval) return;
     }
     this.dirty = false;
     this.elapsed = 0;

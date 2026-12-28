@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { chosenQuality, COST, isHeavyShadowFrame, markPhotoUpload } from './quality';
+import { chosenQuality, effectiveCost, isHandheld, isHeavyShadowFrame, markPhotoUpload } from './quality';
 import { chainOnBeforeCompile } from './shaders';
 import { CLIMATE } from './climate';
 import { STREET, STREET_RADIANCE, STREET_UNIFORMS } from './reflections';
@@ -70,9 +70,14 @@ export interface PhotoOptions {
 
 /** `tile` in metres is what one repeat of the drawn texture covers */
 export function photo<T extends THREE.MeshStandardMaterial>(mat: T, name: Photo, options: PhotoOptions = {}): T {
-  const cost = COST[chosenQuality()];
+  const handheld = isHandheld();
+  const cost = effectiveCost(chosenQuality(), handheld);
   if (!mat.map) return mat;
-  const { replace = false, loose = false, ground = false, bay } = options;
+  const mobileLow = handheld && !cost.fineSurroundings;
+  const { replace = false, ground = false, bay } = options;
+  // On handheld Low, skip optional double-sampled noise & 9-tap Voronoi road-crack loops for crisp 60 FPS fillrate.
+  const loose = !mobileLow && (options.loose ?? false);
+  const road = !mobileLow && !!options.road;
   const s = shot(name);
   const dark = options.shade && shot(options.shade);
   const tile: [number, number] = mat.map.userData.tile ?? [1 / mat.map.repeat.x, 1 / mat.map.repeat.y];
@@ -86,7 +91,7 @@ export function photo<T extends THREE.MeshStandardMaterial>(mat: T, name: Photo,
   };
   if (replace && mat.bumpMap) waiting.set(name, [...(waiting.get(name) ?? []), () => { mat.bumpScale = 0; }]);
 
-  const flags = [replace && 'PHOTO_REPLACE', loose && 'PHOTO_LOOSE', ground && 'PHOTO_GROUND', options.road && 'PHOTO_ROAD', options.wall && 'PHOTO_WALL', options.shade && 'PHOTO_SHADE', rooms && 'PHOTO_ROOMS', bay && !rooms && 'PHOTO_BAYS'].filter(Boolean) as string[];
+  const flags = [replace && 'PHOTO_REPLACE', loose && 'PHOTO_LOOSE', ground && 'PHOTO_GROUND', road && 'PHOTO_ROAD', options.wall && 'PHOTO_WALL', options.shade && 'PHOTO_SHADE', rooms && 'PHOTO_ROOMS', bay && !rooms && 'PHOTO_BAYS'].filter(Boolean) as string[];
   return chainOnBeforeCompile<T>(mat, `photo-${flags.join('-')}`, (shader) => {
     Object.assign(shader.uniforms, own, { uPhoto: s.map, uPhotoNr: s.relief, uPhotoMean: s.mean, uPhotoOn: s.on, uPhotoDice: { value: photoDice() }, uCarShade: CAR_SHADE, uShattered: SHATTERED }, dark && { uShade: dark.map, uShadeNr: dark.relief, uShadeMean: dark.mean, uShadeSpan: { value: SPAN[name] / SPAN[options.shade!] } }, bay && { uDusk: CLIMATE.uNight }, rooms ? STREET_UNIFORMS : {});
     shader.vertexShader = shader.vertexShader
@@ -420,27 +425,42 @@ function driveFades(): Promise<void> {
   return fadeLoop;
 }
 
-/** What is left of a pair of pictures once it is shrunk to a single dot. Worked out once, it saves every pixel from looking it up. */
-async function average(renderer: THREE.WebGLRenderer, map: THREE.Texture, relief: THREE.Texture) {
+/** Reusable 1x1 render pass for computing average photo colour/shine without allocating 20+ FBOs during startup. */
+function createAverager(renderer: THREE.WebGLRenderer) {
   const target = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false });
   const material = new THREE.ShaderMaterial({
-    uniforms: { map: { value: map }, relief: { value: relief } },
+    uniforms: { map: { value: null as THREE.Texture | null }, relief: { value: null as THREE.Texture | null } },
     vertexShader: 'void main() { gl_Position = vec4( position.xy * 2.0, 0.0, 1.0 ); }',
     fragmentShader: 'uniform sampler2D map, relief; void main() { gl_FragColor = vec4( textureLod( map, vec2( 0.5 ), 12.0 ).rgb, textureLod( relief, vec2( 0.5 ), 12.0 ).b ); }',
     depthTest: false,
   });
   const quad = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), material);
   quad.frustumCulled = false;
-  const before = renderer.getRenderTarget();
-  renderer.setRenderTarget(target);
-  renderer.render(quad, new THREE.Camera());
-  renderer.setRenderTarget(before);
+  const camera = new THREE.Camera();
   const out = new Uint16Array(4);
-  await renderer.readRenderTargetPixelsAsync(target, 0, 0, 1, 1, out);
-  target.dispose();
-  material.dispose();
-  quad.geometry.dispose();
-  return new THREE.Vector4(...Array.from(out, (v) => THREE.DataUtils.fromHalfFloat(v)));
+
+  return {
+    async measure(map: THREE.Texture, relief: THREE.Texture, dst: THREE.Vector4) {
+      material.uniforms.map.value = map;
+      material.uniforms.relief.value = relief;
+      const before = renderer.getRenderTarget();
+      renderer.setRenderTarget(target);
+      renderer.render(quad, camera);
+      renderer.setRenderTarget(before);
+      await renderer.readRenderTargetPixelsAsync(target, 0, 0, 1, 1, out);
+      dst.set(
+        THREE.DataUtils.fromHalfFloat(out[0]),
+        THREE.DataUtils.fromHalfFloat(out[1]),
+        THREE.DataUtils.fromHalfFloat(out[2]),
+        THREE.DataUtils.fromHalfFloat(out[3]),
+      );
+    },
+    dispose() {
+      target.dispose();
+      material.dispose();
+      quad.geometry.dispose();
+    },
+  };
 }
 
 /**
@@ -450,9 +470,11 @@ async function average(renderer: THREE.WebGLRenderer, map: THREE.Texture, relief
  * - Fades all uploaded materials smoothly in parallel via one shared rAF loop
  */
 export async function loadPhotos(renderer: THREE.WebGLRenderer) {
-  const cost = COST[chosenQuality()];
+  const handheld = isHandheld();
+  const cost = effectiveCost(chosenQuality(), handheld);
   const size = cost.photos;
-  const sharp = Math.min(renderer.capabilities.getMaxAnisotropy(), size > 512 ? 8 : 4);
+  const sharp = Math.min(renderer.capabilities.getMaxAnisotropy(), handheld ? 2 : size > 512 ? 8 : 4);
+  const uploadBudget = handheld ? 1.5 : UPLOAD_BUDGET_MS;
   const maxPerFrame = 1;
 
   const fetchOne = async (file: string, colour: boolean) => {
@@ -492,7 +514,7 @@ export async function loadPhotos(renderer: THREE.WebGLRenderer) {
     let idx = 0;
     while (idx < textures.length) {
       await nextFrame();
-      // Never stack a 1024² texture upload onto the same frame as a wide shadow map rebuild
+      // Never stack a texture upload onto the same frame as a wide shadow map rebuild
       if (isHeavyShadowFrame()) await nextFrame();
       const t0 = performance.now();
       let count = 0;
@@ -500,38 +522,43 @@ export async function loadPhotos(renderer: THREE.WebGLRenderer) {
         renderer.initTexture(textures[idx++]);
         markPhotoUpload();
         count++;
-        if (performance.now() - t0 >= UPLOAD_BUDGET_MS) break;
+        if (performance.now() - t0 >= uploadBudget) break;
       }
       // If a slow GPU/software rasterizer took > 3 ms, give the compositor a clean breath frame
-      if (performance.now() - t0 > 3 && idx < textures.length) await nextFrame();
+      if (performance.now() - t0 > (handheld ? 2 : 3) && idx < textures.length) await nextFrame();
     }
   };
 
-  // Pipeline 1 pair ahead: while pair i uploads to GPU, pair i+1 fetches & decodes off-thread
-  let nextDecoded: Promise<[THREE.Texture, THREE.Texture] | null> | null = decodePair(pending[0][0]);
-  for (let i = 0; i < pending.length; i++) {
-    const [name, s] = pending[i];
-    const current = nextDecoded;
-    nextDecoded = i + 1 < pending.length ? decodePair(pending[i + 1][0]) : null;
-    const pair = await current;
-    if (!pair) continue;
+  const averager = createAverager(renderer);
+  try {
+    // Pipeline 1 pair ahead: while pair i uploads to GPU, pair i+1 fetches & decodes off-thread
+    let nextDecoded: Promise<[THREE.Texture, THREE.Texture] | null> | null = decodePair(pending[0][0]);
+    for (let i = 0; i < pending.length; i++) {
+      const [name, s] = pending[i];
+      const current = nextDecoded;
+      nextDecoded = i + 1 < pending.length ? decodePair(pending[i + 1][0]) : null;
+      const pair = await current;
+      if (!pair) continue;
 
-    const [map, relief] = pair;
-    await uploadBudgeted(pair);
-    s.mean.value.copy(await average(renderer, map, relief));
-    s.map.value.dispose();
-    s.relief.value.dispose();
-    s.map.value = map;
-    s.relief.value = relief;
-    loadedShots.add(name);
+      const [map, relief] = pair;
+      await uploadBudgeted(pair);
+      await averager.measure(map, relief, s.mean.value);
+      s.map.value.dispose();
+      s.relief.value.dispose();
+      s.map.value = map;
+      s.relief.value = relief;
+      loadedShots.add(name);
 
-    const hooks = waiting.get(name);
-    if (hooks) {
-      for (let h = 0; h < hooks.length; h++) hooks[h]();
-      waiting.delete(name);
+      const hooks = waiting.get(name);
+      if (hooks) {
+        for (let h = 0; h < hooks.length; h++) hooks[h]();
+        waiting.delete(name);
+      }
+      fading.push({ shot: s, began: performance.now() });
+      void driveFades();
     }
-    fading.push({ shot: s, began: performance.now() });
-    void driveFades();
+  } finally {
+    averager.dispose();
   }
   if (fadeLoop) await fadeLoop;
 }

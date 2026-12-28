@@ -516,6 +516,7 @@ export class Hud {
       if (e.detail) (document.activeElement as HTMLElement | null)?.blur();
     });
     addEventListener('resize', () => this.sizeMap());
+    window.visualViewport?.addEventListener('resize', () => this.sizeMap());
     this.nameKeys();
 
     try {
@@ -671,7 +672,10 @@ export class Hud {
   toggle(pane: Pane) {
     this.pane = this.pane === pane ? null : pane;
     if (this.pane === 'maps') void this.listMaps();
-    if (this.pane) this.minimap.large = false;
+    if (this.pane) {
+      this.minimap.large = false;
+      this.paneEls[this.pane].scrollTop = 0;
+    }
     this.show();
   }
 
@@ -797,7 +801,22 @@ export class Hud {
     const n = this.elMap;
     const { large } = this.minimap;
     n.classList.toggle('large', large);
-    const [w, h] = large ? this.minimap.fit(innerWidth - 48, innerHeight - (this.touch.shown ? 110 : 220)) : [0, 0];
+    let w = 0;
+    let h = 0;
+    if (large) {
+      if (this.touch.shown) {
+        const barRect = this.el<HTMLElement>('bar').getBoundingClientRect();
+        const viewW = window.visualViewport?.width ?? innerWidth;
+        const viewH = window.visualViewport?.height ?? innerHeight;
+        const side = Math.max(12, viewW - barRect.right);
+        const barBottom = barRect.bottom || 60;
+        const availW = Math.max(180, viewW - side * 2 - 16);
+        const availH = Math.max(160, viewH - barBottom - 40);
+        [w, h] = this.minimap.fit(availW, availH);
+      } else {
+        [w, h] = this.minimap.fit(innerWidth - 48, innerHeight - 220);
+      }
+    }
     n.style.width = large ? `${w}px` : '';
     n.style.height = large ? `${h}px` : '';
     this.elMapSize.setAttribute('aria-label', large ? 'Close the map' : 'Enlarge the map');

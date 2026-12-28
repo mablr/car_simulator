@@ -4,6 +4,24 @@ export type Quality = keyof typeof QUALITIES;
 
 const STORE = 'car-simulator-graphics';
 
+/** Detects mobile phones and tablets cleanly. SSR/Node-safe (returns `false` when browser globals are absent). */
+export function isHandheld(): boolean {
+  try {
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      if (window.matchMedia('(pointer: coarse)').matches) return true;
+    } else if (typeof matchMedia === 'function') {
+      if (matchMedia('(pointer: coarse)').matches) return true;
+    }
+  } catch { /* unsupported media query */ }
+  try {
+    const scr = typeof screen !== 'undefined' ? screen : (typeof window !== 'undefined' ? window.screen : undefined);
+    if (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0 && scr && Math.min(scr.width, scr.height) <= 900) {
+      return true;
+    }
+  } catch { /* restricted environment */ }
+  return false;
+}
+
 export function chosenQuality(): Quality {
   try {
     const saved = localStorage.getItem(STORE);
@@ -11,6 +29,7 @@ export function chosenQuality(): Quality {
     // There used to be a step in between
     if (saved === 'medium') return 'low';
   } catch { /* private window */ }
+  if (isHandheld()) return 'low';
   // Few phones tell how much memory they have. Those that do and have little are the slow ones.
   const memory = typeof navigator === 'undefined' ? undefined : (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
   return memory !== undefined && memory <= 3 ? 'low' : 'high';
@@ -21,7 +40,7 @@ export function saveQuality(quality: Quality) {
 }
 
 /** What each mode pays for. High is everything there is; Low has lighter textures, and crashes that leave less behind. */
-interface Cost {
+export interface Cost {
   /** Width of the photographed surfaces, px */
   photos: 512 | 1024;
   /** Rooms seen through the windows of buildings */
@@ -88,6 +107,33 @@ export const COST: Record<Quality, Cost> = {
   },
 };
 
+const HANDHELD_COST: Record<Quality, Cost> = {
+  low: {
+    photos: 512, rooms: false, cracks: 256,
+    nearShadow: 0, fineSurroundings: false, farShadow: 1024, farShadowStep: 0.16, reflections: 0, reflectionInterval: 6,
+    lampMap: 256, drops: 320, tufts: 600, waves: 64, puddles: 64, mud: 0, air: 0, blur: 0, birds: 10,
+    smoke: 80, debris: 6, rubble: 10, dice: 80, marks: 2500,
+    trees: 4, limbs: 6, poles: 4, posts: 4, stakes: 8, straw: 240, arcs: 2, railings: 12, gashes: 6, leaves: 30,
+  },
+  high: {
+    ...COST.high,
+    photos: 512,
+    mud: 0,
+    air: 6,
+    blur: 4,
+    tufts: 2400,
+    farShadow: 1024,
+    nearShadow: 512,
+    reflections: 0,
+    marks: 5000,
+  },
+};
+
+/** Returns the effective GPU/scene budget for the given quality and device class (desktop unchanged). */
+export function effectiveCost(quality: Quality = chosenQuality(), handheld: boolean = isHandheld()): Cost {
+  return handheld ? HANDHELD_COST[quality] : COST[quality];
+}
+
 /**
  * Lightweight same-frame GPU pacing flags shared across lighting, reflections and progressive
  * texture streaming so wide shadow rebuilds, cubemap faces and texture uploads never stack on
@@ -137,7 +183,12 @@ export class Sharpness {
   private retry = RETRY;
   private tried = false;
 
-  constructor(public ratio: number, private readonly least: number, private readonly most: number) {}
+  constructor(
+    public ratio: number,
+    private readonly least: number,
+    private readonly most: number,
+    private readonly handheld = false,
+  ) {}
 
   /** Whether the picture cannot get any coarser */
   get spent() { return this.ratio <= this.least; }
@@ -148,7 +199,8 @@ export class Sharpness {
     this.average += (ms - this.average) * 0.1;
     this.since += ms / 1000;
     const crawling = this.average > FAR_TOO_SLOW;
-    if (this.since < (crawling ? PAUSE / 2 : PAUSE)) return false;
+    const pause = this.handheld ? 1 : PAUSE;
+    if (this.since < (crawling ? pause / 2 : pause)) return false;
     if (this.average > TOO_SLOW) {
       if (this.ratio <= this.least) return false;
       // The last try was too much
@@ -178,12 +230,14 @@ export class Thrift {
   private average = 1000 / 60;
   private slow = 0;
 
+  constructor(private readonly handheld = false) {}
+
   /** @param ms since the frame before. @param coarse whether the picture cannot get any coarser. @returns whether `level` has changed */
   frame(ms: number, coarse: boolean) {
     if (ms <= 0 || ms >= 250 || this.level >= 3) return false;
     this.average += (ms - this.average) * 0.05;
     this.slow = coarse && this.average > 21 ? this.slow + ms / 1000 : 0;
-    if (this.slow < 4) return false;
+    if (this.slow < (this.handheld ? 2 : 4)) return false;
     this.slow = 0;
     this.level++;
     return true;

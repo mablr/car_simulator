@@ -15,6 +15,9 @@ const REACH = 64;
 /** Tilt for full lock, and how far off level still counts as straight, degrees */
 const [FULL_TILT, LEVEL] = [28, 1.5];
 const RAD = Math.PI / 180;
+/** Minimum progressive pedal output at the bottom edge, and lower fraction that modulates to full. */
+const PEDAL_MIN = 0.28;
+const PEDAL_MOD_RANGE = 0.7;
 
 /**
  * How far the screen is turned clockwise like a steering wheel, degrees. Works from the direction
@@ -30,20 +33,73 @@ export function wheelAngle(beta: number, gamma: number, screenAngle: number) {
 /** Left is positive, like the car's steering. Gentle around the middle. */
 export function tiltSteer(angle: number) {
   const amount = clamp((Math.abs(angle) - LEVEL) / (FULL_TILT - LEVEL), 0, 1);
-  return -Math.sign(angle) * amount ** 1.25;
+  return amount === 0 ? 0 : -Math.sign(angle) * amount ** 1.25;
 }
 
 /** Steering from a thumb at `x`. The middle is dragged along past full lock, so turning back acts at once. */
 export function slideSteer(x: number, middle: number) {
   const centre = clamp(middle, x - REACH, x + REACH);
   const offset = (x - centre) / REACH;
-  return { centre, steer: -Math.sign(offset) * Math.abs(offset) ** 1.4 };
+  return { centre, steer: offset === 0 ? 0 : -Math.sign(offset) * Math.abs(offset) ** 1.4 };
+}
+
+/**
+ * Progressive analog pedal level from vertical touch position inside a pedal pad.
+ * Bottom maps to 0.28, the lower 70% smoothly modulates 0.28..1.0, and the top 30% gives instant 1.0.
+ */
+export function touchPedalLevel(rectTop: number, rectHeight: number, clientY: number): number {
+  if (!(rectHeight > 0) || !Number.isFinite(rectTop) || !Number.isFinite(clientY)) return 1;
+  const fromBottom = (rectTop + rectHeight - clientY) / rectHeight;
+  const frac = clamp(fromBottom / PEDAL_MOD_RANGE, 0, 1);
+  return PEDAL_MIN + frac * (1 - PEDAL_MIN);
+}
+
+function smoothingFactor(dt: number, cutoffHz: number): number {
+  const r = 2 * Math.PI * cutoffHz * dt;
+  return r / (r + 1);
+}
+
+/**
+ * 1 Euro Filter (Casiez et al., CHI 2012): adaptive low-pass filter that suppresses
+ * hand tremor during steady tilt while opening cutoff frequency on rapid turns.
+ */
+export class OneEuroFilter {
+  private x: number | null = null;
+  private dx = 0;
+
+  constructor(
+    private readonly minCutoff = 2.4,
+    private readonly beta = 4.0,
+    private readonly dCutoff = 1.0,
+  ) {}
+
+  reset(value?: number): void {
+    this.x = value ?? null;
+    this.dx = 0;
+  }
+
+  filter(raw: number, dtSec: number): number {
+    if (this.x === null || !(dtSec > 0)) {
+      this.x = raw;
+      this.dx = 0;
+      return raw;
+    }
+    const dt = clamp(dtSec, 1 / 240, 0.1);
+    const alphaD = smoothingFactor(dt, this.dCutoff);
+    const dRaw = (raw - this.x) / dt;
+    this.dx += (dRaw - this.dx) * alphaD;
+    const cutoff = this.minCutoff + this.beta * Math.abs(this.dx);
+    const alpha = smoothingFactor(dt, cutoff);
+    this.x += (raw - this.x) * alpha;
+    return this.x;
+  }
 }
 
 interface Finger {
   on: 'steer' | 'pedals' | 'handbrake';
   x: number;
   y: number;
+  pedal?: 'gas' | 'brake';
 }
 
 /** On-screen controls. They appear with the first touch and make way for a keyboard. */
@@ -52,26 +108,39 @@ export class Touch {
   steering: Steering = 'buttons';
   shown = false;
   onShift = (_step: number) => {};
+  onCamera = () => {};
+  onRestart = () => {};
   onChange = () => {};
   onProblem = (_text: string) => {};
   private readonly root = document.createElement('div');
   private readonly fingers = new Map<number, Finger>();
   private readonly nodes: Record<string, HTMLElement> = {};
+  private readonly tiltFilter = new OneEuroFilter(2.4, 4.0, 1.0);
   private middle = 0;
   private tilted = 0;
+  private tiltZeroDeg = 0;
+  private lastRawTiltDeg = 0;
+  private lastTiltAt = 0;
   private listening = false;
   private sensed = false;
   private check?: ReturnType<typeof setTimeout>;
   private steerMidX = 0;
   private gasMidX = 0;
+  private gasTop = 0;
+  private gasHeight = 0;
   private brakeMidX = 0;
+  private brakeTop = 0;
+  private brakeHeight = 0;
   private rectsDirty = true;
   private lastGasOn = false;
   private lastBrakeOn = false;
+  private lastGasLvl = NaN;
+  private lastBrakeLvl = NaN;
   private lastHbOn = false;
   private lastWay = '';
   private lastThumb = false;
   private lastMiddle = NaN;
+  private lastY = NaN;
   private lastTurn = NaN;
 
   constructor() {
@@ -80,19 +149,37 @@ export class Touch {
     this.root.innerHTML = `
       <div id="t-steer" data-on="steer"><div class="slide"><i></i></div><b class="left">${arrow('m15 5-7 7 7 7')}</b><b class="right">${arrow('m9 5 7 7-7 7')}</b></div>
       <div id="t-gears"><b data-shift="-1">−</b><b data-shift="1">+</b></div>
+      <div id="t-actions"><b id="t-cam" data-action="camera" aria-label="Change camera">Cam</b><b id="t-reset" data-action="restart" aria-label="Restart">↺</b><b id="t-center" data-action="center" aria-label="Center tilt">◎</b></div>
       <b id="t-handbrake" data-on="handbrake">Hand&shy;brake</b>
-      <b id="t-brake" data-on="pedals" aria-label="Brake and reverse">${arrow('m5 9 7 7 7-7')}</b>
-      <b id="t-gas" data-on="pedals" aria-label="Accelerate">${arrow('m5 15 7-7 7 7')}</b>`;
+      <b id="t-brake" data-on="pedals" aria-label="Brake and reverse"><span class="t-fill" aria-hidden="true"></span>${arrow('m5 9 7 7 7-7')}</b>
+      <b id="t-gas" data-on="pedals" aria-label="Accelerate"><span class="t-fill" aria-hidden="true"></span>${arrow('m5 15 7-7 7 7')}</b>`;
     document.getElementById('hud')!.before(this.root);
     for (const n of this.root.querySelectorAll<HTMLElement>('[id]')) this.nodes[n.id.slice(2)] = n;
 
+    // Prevent iOS Safari rubber-banding, double-tap zoom, and gesture hijacking across multi-touch pads
+    const preventTouch = (e: Event) => e.preventDefault();
+    this.root.addEventListener('touchstart', preventTouch, { passive: false });
+    this.root.addEventListener('touchmove', preventTouch, { passive: false });
+
     this.root.addEventListener('pointerdown', (e) => {
-      const n = (e.target as Element).closest<HTMLElement>('[data-on], [data-shift]');
+      const n = (e.target as Element).closest<HTMLElement>('[data-on], [data-shift], [data-action]');
       if (!n) return;
-      if (n.dataset.shift) return this.onShift(Number(n.dataset.shift));
+      const action = n.dataset.action;
+      if (action) {
+        globalThis.navigator?.vibrate?.(8);
+        if (action === 'camera') this.onCamera();
+        else if (action === 'restart') this.onRestart();
+        else if (action === 'center') this.recenterTilt();
+        return;
+      }
+      if (n.dataset.shift) {
+        globalThis.navigator?.vibrate?.(8);
+        return this.onShift(Number(n.dataset.shift));
+      }
       const on = n.dataset.on as Finger['on'];
       if (on === 'steer') this.middle = e.clientX;
-      this.fingers.set(e.pointerId, { on, x: e.clientX, y: e.clientY });
+      const pedal = on === 'pedals' ? (n.id === 't-gas' ? 'gas' : 'brake') : undefined;
+      this.fingers.set(e.pointerId, { on, x: e.clientX, y: e.clientY, pedal });
       this.read();
     });
     // Listening on the window: a thumb that wanders off its control still counts
@@ -107,8 +194,16 @@ export class Touch {
         if (this.fingers.delete((e as PointerEvent).pointerId)) this.read();
       });
     }
-    addEventListener('blur', () => this.release());
-    addEventListener('resize', () => { this.rectsDirty = true; });
+    const releaseAll = () => this.release();
+    addEventListener('blur', releaseAll);
+    addEventListener('pagehide', releaseAll);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) this.release();
+    });
+    const markDirty = () => { this.rectsDirty = true; };
+    addEventListener('resize', markDirty);
+    addEventListener('orientationchange', markDirty);
+    globalThis.visualViewport?.addEventListener('resize', markDirty);
     this.root.addEventListener('contextmenu', (e) => e.preventDefault());
 
     addEventListener('pointerdown', (e) => e.pointerType === 'touch' && this.show(true), { capture: true });
@@ -147,9 +242,20 @@ export class Touch {
     } catch { /* private window */ }
   }
 
+  /** Recalibrate the current physical tilt angle as straight ahead. */
+  recenterTilt() {
+    this.tiltZeroDeg = this.lastRawTiltDeg;
+    this.tilted = 0;
+    this.tiltFilter.reset(0);
+    this.lastTiltAt = 0;
+    if (this.steering === 'tilt') this.read();
+  }
+
   private apply() {
     this.root.dataset.steering = this.steering;
     this.rectsDirty = true;
+    this.tiltFilter.reset();
+    this.lastTiltAt = 0;
     this.release();
     this.onChange();
   }
@@ -169,8 +275,23 @@ export class Touch {
     }
     addEventListener('deviceorientation', (e) => {
       if (e.beta === null || e.gamma === null) return;
+      const screenAngle =
+        globalThis.screen?.orientation?.angle ??
+        (globalThis.window as (Window & { orientation?: number }) | undefined)?.orientation ??
+        0;
+      const raw = wheelAngle(e.beta, e.gamma, screenAngle);
+      if (!Number.isFinite(raw)) return;
       this.sensed = true;
-      this.tilted = tiltSteer(wheelAngle(e.beta, e.gamma, window.orientation ?? screen.orientation?.angle ?? 0));
+      this.lastRawTiltDeg = raw;
+      const now = performance.now();
+      const dtSec = this.lastTiltAt > 0 && now > this.lastTiltAt ? (now - this.lastTiltAt) * 0.001 : 1 / 60;
+      this.lastTiltAt = now;
+      const target = tiltSteer(raw - this.tiltZeroDeg);
+      this.tilted = this.tiltFilter.filter(target, dtSec);
+      if (target === 0 && Math.abs(this.tilted) < 0.0015) {
+        this.tilted = 0;
+        this.tiltFilter.reset(0);
+      }
       if (this.steering === 'tilt') this.read();
     });
     this.checkSensor();
@@ -200,8 +321,12 @@ export class Touch {
     const brake = this.nodes.brake.getBoundingClientRect();
     this.steerMidX = steer.left + steer.width * 0.5;
     this.gasMidX = gas.left + gas.width * 0.5;
+    this.gasTop = gas.top;
+    this.gasHeight = gas.height;
     this.brakeMidX = brake.left + brake.width * 0.5;
-    this.rectsDirty = false;
+    this.brakeTop = brake.top;
+    this.brakeHeight = brake.height;
+    this.rectsDirty = gas.height === 0 && brake.height === 0;
   }
 
   private read() {
@@ -224,12 +349,22 @@ export class Touch {
           this.middle = centre;
           state.steer = steer;
           state.analog = true;
-          nodes.steer.style.setProperty('--y', `${f.y}px`);
+          if (f.y !== this.lastY) {
+            this.lastY = f.y;
+            nodes.steer.style.setProperty('--y', `${f.y}px`);
+          }
         }
       } else {
-        // The thumb may roll from one button to the other without lifting
-        if (Math.abs(f.x - this.gasMidX) < Math.abs(f.x - this.brakeMidX)) state.gas = 1;
-        else state.brake = 1;
+        // The thumb may roll smoothly between gas and brake without lifting
+        const isGas =
+          this.gasMidX !== this.brakeMidX
+            ? Math.abs(f.x - this.gasMidX) < Math.abs(f.x - this.brakeMidX)
+            : f.pedal === 'gas';
+        if (isGas) {
+          state.gas = Math.max(state.gas, touchPedalLevel(this.gasTop, this.gasHeight, f.y));
+        } else {
+          state.brake = Math.max(state.brake, touchPedalLevel(this.brakeTop, this.brakeHeight, f.y));
+        }
       }
     }
     if (this.steering === 'tilt' && this.shown) {
@@ -241,6 +376,10 @@ export class Touch {
     if (gasOn !== this.lastGasOn) { this.lastGasOn = gasOn; nodes.gas.classList.toggle('on', gasOn); }
     const brakeOn = state.brake > 0;
     if (brakeOn !== this.lastBrakeOn) { this.lastBrakeOn = brakeOn; nodes.brake.classList.toggle('on', brakeOn); }
+    const gasLvl = Math.round(state.gas * 1000) / 1000;
+    if (gasLvl !== this.lastGasLvl) { this.lastGasLvl = gasLvl; nodes.gas.style.setProperty('--lvl', String(gasLvl)); }
+    const brakeLvl = Math.round(state.brake * 1000) / 1000;
+    if (brakeLvl !== this.lastBrakeLvl) { this.lastBrakeLvl = brakeLvl; nodes.brake.style.setProperty('--lvl', String(brakeLvl)); }
     const hbOn = state.handbrake > 0;
     if (hbOn !== this.lastHbOn) { this.lastHbOn = hbOn; nodes.handbrake.classList.toggle('on', hbOn); }
     const way = state.steer > 0 ? 'left' : state.steer < 0 ? 'right' : '';

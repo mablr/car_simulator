@@ -6,6 +6,7 @@ import { Wall } from '../physics/wall';
 import { type Matter, Obstacle } from '../physics/obstacles';
 import { clamp, lerp } from '../physics/util';
 import { wallThickness } from './cityFile';
+import { isHandheld } from '../render/quality';
 import { type Deck, Decks, outline } from './decks';
 import { type Relief, Terrain } from './relief';
 import { SLENDER, treeStrength, trunkRadius, type TreeSpecies } from './treeShapes';
@@ -280,7 +281,8 @@ export class CityGround implements Ground {
     const [x0, z0, x1, z1] = map.bounds;
     this.x0 = x0;
     this.z0 = z0;
-    const cell = (this.cell = (x1 - x0) * (z1 - z0) > 9e6 ? CELL_LARGE : CELL_FINE);
+    const areaLimit = isHandheld() ? 4e6 : 9e6;
+    const cell = (this.cell = (x1 - x0) * (z1 - z0) > areaLimit ? CELL_LARGE : CELL_FINE);
     const invCell = (this.invCell = 1 / cell);
     const w = (this.columns = Math.ceil((x1 - x0) * invCell));
     const h = (this.lines = Math.ceil((z1 - z0) * invCell));

@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { CLIMATE, Climate } from './climate';
 import { installGrade } from './grade';
 import { installNearShadow, NearShadow } from './nearShadow';
-import { beginGpuFrame, chosenQuality, COST, markHeavyShadowFrame } from './quality';
+import { beginGpuFrame, chosenQuality, effectiveCost, isHandheld, markHeavyShadowFrame } from './quality';
 import { drawClouds, SkyDome } from './sky';
 import {
   type AerialPerspectiveUniforms,
@@ -178,7 +178,7 @@ export function setupLighting(
 
   const shadowReach = opts.shadowReach ?? 110;
   const haze = opts.haze ?? ([1500, 7500] as const);
-  const handheld = opts.handheld ?? false;
+  const handheld = opts.handheld ?? isHandheld();
   const skyScale = opts.skyScale ?? DEFAULT_SKY_SCALE;
   const fogColor = opts.fogColor ?? DEFAULT_HAZE_COLOR;
   const sunScatterColor = opts.sunScatterColor ?? DEFAULT_SUN_SCATTER_COLOR;
@@ -187,6 +187,7 @@ export function setupLighting(
   // --- Tone mapping & shadow renderer setup
   installGrade(renderer, opts.exposure ?? DEFAULT_EXPOSURE);
   renderer.shadowMap.enabled = true;
+  if (handheld) renderer.shadowMap.type = THREE.PCFShadowMap;
 
   // --- Sun direction (shared singleton updated in-place for zero-config shader alignment)
   const climate = opts.climate ?? new Climate();
@@ -239,7 +240,7 @@ export function setupLighting(
   scene.add(hemi);
 
   // --- Single shadow-casting directional sun key light
-  const qualityCost = COST[chosenQuality()];
+  const qualityCost = effectiveCost(chosenQuality(), handheld);
   // Drawn anew only every few metres, so a phone can afford it as well
   const sunShadowRes = qualityCost.farShadow;
   const sun = opts.sun ?? new THREE.DirectionalLight();
@@ -263,12 +264,13 @@ export function setupLighting(
     updateFogUniforms(SHARED_FOG_UNIFORMS, [fog.near, fog.far], fog.color, CLIMATE.uSkySun.value, heightFalloff);
   };
   relight();
+  const nearShadowRes = opts.nearShadow ?? 0;
   let near: NearShadow | undefined;
-  if (opts.nearShadow) {
+  if (nearShadowRes > 0) {
     // Houses and trees stand still, so on a phone, or with Low graphics, the wide map does for them
     const carOnly = handheld || !qualityCost.fineSurroundings;
     installNearShadow(carOnly);
-    near = new NearShadow(sun, sunDirection, sunDistance, opts.nearShadow, carOnly);
+    near = new NearShadow(sun, sunDirection, sunDistance, nearShadowRes, carOnly);
     near.light.shadow.autoUpdate = false;
     scene.add(near.light, near.light.target);
   }
@@ -291,11 +293,13 @@ export function setupLighting(
   const prevShadowCarPos = new THREE.Vector3(NaN, NaN, NaN);
   const prevShadowCarRot = new THREE.Quaternion(NaN, NaN, NaN, NaN);
   // When NearShadow covers the car & immediate ±15 m at 60 FPS, the wide 220 m far shadow map
-  // only contains static buildings/terrain/trees and only needs to re-center after moving ~10-14%
+  // only contains static buildings/terrain/trees and only needs to re-center after moving ~10-16%
   // of shadowReach (cutting wide shadow-pass geometry/fillrate by ~20-30x while driving!).
-  const farMoveThresh = near && wide ? Math.max(sunTexel * 2, shadowReach * Math.max(0.08, qualityCost.farShadowStep)) : 0;
+  const farMoveThresh = wide ? Math.max(sunTexel * 2, shadowReach * Math.max(0.08, qualityCost.farShadowStep)) : 0;
   const farMoveThreshSq = farMoveThresh * farMoveThresh;
+  const carMoveDeadzoneSq = handheld ? Math.max(4e-4, (sunTexel * 0.4) ** 2) : 4e-4;
   let dynamicFarTick = 0;
+  let singleShadowTick = 0;
   let farWasActive = false;
   let shadowDirty = true;
 
@@ -333,7 +337,7 @@ export function setupLighting(
         relight();
         aim();
         shadowDirty = true;
-        if (sinceSky > 0.3 || !climate.changing) {
+        if (sinceSky > (handheld ? 0.6 : 0.3) || !climate.changing) {
           mirrorSky();
           sinceSky = 0;
         }
@@ -371,6 +375,7 @@ export function setupLighting(
 
     const rotChanged = carRot ? Math.abs(carRot.dot(prevShadowCarRot)) < 0.99996 : false;
     let farUpdated = false;
+    let farRecenter = false;
     let nearUpdated = false;
 
     if (near) {
@@ -401,14 +406,36 @@ export function setupLighting(
         sun.shadow.map === null ||
         !(farDistSq <= farMoveThreshSq) ||
         farDynamicDue;
+      farRecenter = farUpdated;
 
       if (nearUpdated) {
         near.light.shadow.needsUpdate = true;
         prevShadowCarPos.copy(carPos);
         if (carRot) prevShadowCarRot.copy(carRot);
       }
+    } else if (handheld) {
+      // Single shadow map on handheld (nearShadow === 0): keep frustum texel-locked until
+      // drifting >= farMoveThresh and pace dynamic car shadow refreshes to 30 Hz (2x savings).
+      const farDistSq = desiredFar.distanceToSquared(prevFarTarget);
+      const mustRefresh = shadowDirty || sun.shadow.map === null || !(farDistSq <= farMoveThreshSq);
+      const carDirty =
+        carPos.distanceToSquared(prevShadowCarPos) > carMoveDeadzoneSq ||
+        rotChanged ||
+        dynamicCastersActive;
+      if (mustRefresh) {
+        farUpdated = true;
+        farRecenter = true;
+        singleShadowTick = 0;
+      } else if (carDirty) {
+        singleShadowTick ^= 1;
+        farUpdated = singleShadowTick === 1;
+      }
+      if (farUpdated) {
+        prevShadowCarPos.copy(carPos);
+        if (carRot) prevShadowCarRot.copy(carRot);
+      }
     } else {
-      // Single shadow map (Low quality): must track the car itself.
+      // Single shadow map (desktop Low): must track the car itself.
       const farDistSq = desiredFar.distanceToSquared(prevFarTarget);
       farUpdated =
         shadowDirty ||
@@ -417,6 +444,7 @@ export function setupLighting(
         carPos.distanceToSquared(prevShadowCarPos) > 4e-4 || // 2 cm deadzone on Low
         rotChanged ||
         dynamicCastersActive;
+      farRecenter = farUpdated;
       if (farUpdated) {
         prevShadowCarPos.copy(carPos);
         if (carRot) prevShadowCarRot.copy(carRot);
@@ -424,9 +452,11 @@ export function setupLighting(
     }
 
     if (farUpdated) {
-      sun.target.position.copy(desiredFar);
-      sun.position.copy(desiredFar).addScaledVector(sunDirection, sunDistance);
-      prevFarTarget.copy(desiredFar);
+      if (farRecenter) {
+        sun.target.position.copy(desiredFar);
+        sun.position.copy(desiredFar).addScaledVector(sunDirection, sunDistance);
+        prevFarTarget.copy(desiredFar);
+      }
       sun.shadow.needsUpdate = true;
       if (wide) markHeavyShadowFrame();
     }

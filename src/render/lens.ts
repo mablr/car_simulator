@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { Vehicle } from '../physics/vehicle';
 import { CLIMATE, type Daylight } from './climate';
 import { Pass } from './pass';
+import { isHandheld } from './quality';
 
 const FULL = 'varying vec2 vAt; void main() { vAt = uv; gl_Position = vec4( position.xy * 2.0, 0.0, 1.0 ); }';
 /** How long the shutter stays open, s */
@@ -43,7 +44,9 @@ export class Lens {
 
   /** @param coarse how many dots of the screen share one of the air, a side. @param steps along each line of sight */
   constructor(private readonly renderer: THREE.WebGLRenderer, private readonly sun: THREE.DirectionalLight, private readonly coarse: number, steps: number, taps: number) {
-    this.sheet = new THREE.WebGLRenderTarget(1, 1, { samples: 4, depthTexture: new THREE.DepthTexture(1, 1, THREE.UnsignedIntType), internalFormat: 'RGBA8', colorSpace: THREE.SRGBColorSpace, generateMipmaps: false });
+    // On handheld GPUs, offscreen 4x MSAA render targets eat tile memory/VRAM and risk Safari OOM;
+    // the main canvas already runs with hardware antialias on handheld.
+    this.sheet = new THREE.WebGLRenderTarget(1, 1, { samples: isHandheld() ? 0 : 4, depthTexture: new THREE.DepthTexture(1, 1, THREE.UnsignedIntType), internalFormat: 'RGBA8', colorSpace: THREE.SRGBColorSpace, generateMipmaps: false });
     // Tells three.js to finish colours as it does for the screen. The headsets' pictures work the same way.
     (this.sheet as THREE.WebGLRenderTarget & { isXRRenderTarget?: boolean }).isXRRenderTarget = true;
     const small = () => new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false });
@@ -218,40 +221,46 @@ void main() {
   /** @param view name of the camera: a cut from one to another is no movement */
   render(scene: THREE.Scene, camera: THREE.PerspectiveCamera, car: Vehicle, light: Daylight, view: string, dt: number) {
     const { renderer, sheet, size, sun, coarse } = this;
+    if (this.plain) {
+      renderer.setRenderTarget(null);
+      renderer.render(scene, camera);
+      return;
+    }
     renderer.getDrawingBufferSize(size);
     if (sheet.width !== size.x || sheet.height !== size.y) {
       sheet.setSize(size.x, size.y);
-      for (const t of [this.air, this.soft]) t.setSize(Math.ceil(size.x / coarse), Math.ceil(size.y / coarse));
+      const airW = Math.ceil(size.x / coarse);
+      const airH = Math.ceil(size.y / coarse);
+      this.air.setSize(airW, airH);
+      this.soft.setSize(airW, airH);
     }
     renderer.setRenderTarget(sheet);
     renderer.render(scene, camera);
     renderer.setRenderTarget(null);
 
     const show = this.show.material.uniforms;
-    show.uPlain.value = this.plain;
-    if (!this.plain) {
-      this.follow(camera, car, view, dt);
-      show.uAspect.value = size.x / size.y;
-      show.uTall.value = size.y;
-      const u = this.gather.material.uniforms;
-      (u.uRange.value as THREE.Vector2).set(camera.near, camera.far);
-      u.uShade.value = sun.shadow.map?.depthTexture ?? null;
-      u.uToShade.value.copy(sun.shadow.matrix);
-      u.uEye.value.setFromMatrixPosition(camera.matrixWorld);
-      u.uUnview.value.copy(this.unview);
-      camera.getWorldDirection(u.uForward.value);
-      u.uToLight.value.copy(light.toLight);
-      u.uLight.value.copy(light.sun).multiplyScalar(light.power);
-      u.uThick.value = airThickness(light.far);
-      u.uGround.value = car.position.y;
-      u.uExposure.value = light.exposure;
-      // Under dark clouds by day there is nothing to see in the air, so nobody looks
-      const glow = !!u.uShade.value && (CLIMATE.uNight.value > 0.02 || light.power * u.uThick.value > 0.004);
-      show.uGlow.value = glow;
-      if (glow) {
-        this.gather.run(renderer, this.air);
-        this.smooth.run(renderer, this.soft);
-      }
+    show.uPlain.value = false;
+    this.follow(camera, car, view, dt);
+    show.uAspect.value = size.x / size.y;
+    show.uTall.value = size.y;
+    const u = this.gather.material.uniforms;
+    (u.uRange.value as THREE.Vector2).set(camera.near, camera.far);
+    u.uShade.value = sun.shadow.map?.depthTexture ?? null;
+    u.uToShade.value.copy(sun.shadow.matrix);
+    u.uEye.value.setFromMatrixPosition(camera.matrixWorld);
+    u.uUnview.value.copy(this.unview);
+    camera.getWorldDirection(u.uForward.value);
+    u.uToLight.value.copy(light.toLight);
+    u.uLight.value.copy(light.sun).multiplyScalar(light.power);
+    u.uThick.value = airThickness(light.far);
+    u.uGround.value = car.position.y;
+    u.uExposure.value = light.exposure;
+    // Under dark clouds by day there is nothing to see in the air, so nobody looks
+    const glow = !!u.uShade.value && (CLIMATE.uNight.value > 0.02 || light.power * u.uThick.value > 0.004);
+    show.uGlow.value = glow;
+    if (glow) {
+      this.gather.run(renderer, this.air);
+      this.smooth.run(renderer, this.soft);
     }
     this.show.run(renderer, null);
   }

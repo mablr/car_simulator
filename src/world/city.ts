@@ -6,6 +6,7 @@ import { Post } from '../physics/post';
 import { Rail } from '../physics/rail';
 import type { Wall } from '../physics/wall';
 import { smashable } from '../render/glazing';
+import { isHandheld } from '../render/quality';
 import { mirrorStreet } from '../render/reflections';
 import { chainOnBeforeCompile, enhanceBackdropMaterial } from '../render/shaders';
 import { loadLeaves } from '../render/foliage';
@@ -932,8 +933,10 @@ const ROCK = new THREE.Color(0xc4b49a);
 
 /** The furthest a building can stand and still throw its shadow into the shaded area: 170 m, and the length of a high-rise's shadow */
 const CAST_SQ = 290 * 290;
+const HANDHELD_CAST_SQ = 180 * 180;
 /** Beyond this a moulding or the edge of a verge is thinner than a dot on the screen */
 const TRIM_SQ = 500 * 500;
+const HANDHELD_TRIM_SQ = 260 * 260;
 /** Things further away than this cannot have been hit */
 const HIT_SQ = 90 * 90;
 
@@ -1108,6 +1111,7 @@ export class City implements World {
   readonly haze: World['haze'];
   readonly credit: string;
   readonly chart: Chart;
+  private readonly handheld = isHandheld();
   private readonly portugal: boolean;
   private readonly spa: boolean;
   private readonly rallyScenery?: RallyScenery;
@@ -1157,7 +1161,9 @@ export class City implements World {
     this.ground = new CityGround(map);
     this.blades = (map.relief?.palette ?? []).map((c) => new THREE.Color(c).toArray());
     this.start = map.start;
-    this.haze = this.spa ? [1800, 7800] : map.horizon ? [1500, 7500] : [180, 1250];
+    this.haze = this.handheld
+      ? (this.spa ? [1100, 4200] : map.horizon ? [900, 3800] : [140, 850])
+      : (this.spa ? [1800, 7800] : map.horizon ? [1500, 7500] : [180, 1250]);
     this.chart = cityChart(map);
     this.streetIndex = new StreetIndex(map.streets);
     this.materials = cityMaterials();
@@ -1703,11 +1709,12 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
     const cap = lathe([[0.24, 3.95], [0.26, 3.98], [0.12, 4.12], [0.03, 4.25], [0, 4.32]], 6);
     const panes = (sides: number) => lathe([[0.14, 3.42], [0.23, 3.95]], sides, true);
     const plain = (post: number[][], hat: number[][], sides: number) => welded(mergeGeometries([lathe(post, sides), lathe(hat, sides)])!);
+    const h = this.handheld;
     place([
-      { upTo: 45, pieces: [{ geometry: welded(mergeGeometries([lathe(column, 8), cap.clone()])!), material: iron, casts: true }, { geometry: panes(6), material: lantern }] },
+      { upTo: h ? 30 : 45, pieces: [{ geometry: welded(mergeGeometries([lathe(column, 8), cap.clone()])!), material: iron, casts: true }, { geometry: panes(6), material: lantern }] },
       // From here a bend in the outline is less than a dot
-      { upTo: 200, pieces: [{ geometry: plain([[0.2, 0], [0.13, 0.35], [0.12, 0.93], [0.055, 1.05], [0.05, 3.25], [0.14, 3.42]], [[0.24, 3.95], [0.12, 4.12], [0, 4.32]], 6), material: iron, casts: true }, { geometry: panes(6), material: lantern }] },
-      { upTo: 900, pieces: [{ geometry: plain([[0.13, 0], [0.12, 0.93], [0.055, 1.05], [0.05, 3.3]], [[0.26, 3.95], [0, 4.32]], 4), material: iron, casts: true }, { geometry: panes(4), material: lantern }] },
+      { upTo: h ? 130 : 200, pieces: [{ geometry: plain([[0.2, 0], [0.13, 0.35], [0.12, 0.93], [0.055, 1.05], [0.05, 3.25], [0.14, 3.42]], [[0.24, 3.95], [0.12, 4.12], [0, 4.32]], 6), material: iron, casts: true }, { geometry: panes(6), material: lantern }] },
+      { upTo: h ? 480 : 900, pieces: [{ geometry: plain([[0.13, 0], [0.12, 0.93], [0.055, 1.05], [0.05, 3.3]], [[0.26, 3.95], [0, 4.32]], 4), material: iron, casts: true }, { geometry: panes(4), material: lantern }] },
     ], map.lamps, metal(0.16, 4.3, BREAK.lamp, 110), [
       { geometry: finer(lathe(refined(column), 12)), material: iron },
       { geometry: finer(cap.clone()), material: iron, hat: true },
@@ -1739,8 +1746,8 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
     const knob = colorGeo(lathe([[0.03, 0.94], [0.06, 0.98], [0.06, 1.02], [0, 1.07]], 8), 0xe9e7df);
     const stub = [colorGeo(lathe([[0.07, 0], [0.045, 0.14], [0.042, 0.93]], 6), 0x20302a), colorGeo(lathe([[0.03, 0.94], [0.06, 1], [0, 1.07]], 6), 0xe9e7df)];
     place([
-      { upTo: 45, pieces: [{ geometry: welded(mergeGeometries([post2, knob])!), material: propMat }] },
-      { upTo: 420, pieces: [{ geometry: welded(mergeGeometries(stub)!), material: propMat }] },
+      { upTo: h ? 30 : 45, pieces: [{ geometry: welded(mergeGeometries([post2, knob])!), material: propMat }] },
+      { upTo: h ? 240 : 420, pieces: [{ geometry: welded(mergeGeometries(stub)!), material: propMat }] },
     ], map.bollards, metal(0.12, 1.05, BREAK.bollard, 16), [
       { geometry: finer(mergeGeometries([colorGeo(lathe(refined(stake), 10), 0x20302a), knob.clone()])!), material: propMat },
     ]);
@@ -1749,7 +1756,7 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
     const plank = (y: number, z: number, h: number, d: number) => colorGeo(openBox(1.9, h, d, 0, y, z), 0x2f4a38);
     const legs = [-0.75, 0.75].map((x) => colorGeo(openBox(0.06, 0.44, 0.45, x, 0.22, 0, 'top', 'bottom'), 0x20302a));
     const bench = welded(mergeGeometries([plank(0.45, -0.12, 0.04, 0.2), plank(0.45, 0.12, 0.04, 0.2), plank(0.78, -0.27, 0.22, 0.04), ...legs])!);
-    place([{ upTo: 450, pieces: [{ geometry: bench, material: propMat, casts: true }] }], map.benches.map((b, i) => [...b, (i * 1.7) % 3]), box(1.9, 0.85, 0.6, BREAK.bench, 'wood'), undefined, { half: new THREE.Vector3(0.95, 0.425, 0.3), mass: 60 });
+    place([{ upTo: h ? 260 : 450, pieces: [{ geometry: bench, material: propMat, casts: true }] }], map.benches.map((b, i) => [...b, (i * 1.7) % 3]), box(1.9, 0.85, 0.6, BREAK.bench, 'wood'), undefined, { half: new THREE.Vector3(0.95, 0.425, 0.3), mass: 60 });
 
     // Railings come in short panels that can be knocked down one at a time
     const panels: number[][] = [];
@@ -1766,9 +1773,9 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
       const panel = new THREE.PlaneGeometry(size, 1.1).rotateY(Math.PI / 2).translate(0, 0.55, 0);
       panel.setAttribute('uv', new THREE.Float32BufferAttribute([0, 1, size, 1, 0, 0, size, 0], 2));
       place([
-        { upTo: 30, pieces: [{ geometry: railing(size), material: iron, casts: true }] },
-        { upTo: 90, pieces: [{ geometry: railingFar(size), material: iron, casts: true }] },
-        { upTo: 450, pieces: [{ geometry: panel, material: materials('fence') }] },
+        { upTo: h ? 20 : 30, pieces: [{ geometry: railing(size), material: iron, casts: true }] },
+        { upTo: h ? 60 : 90, pieces: [{ geometry: railingFar(size), material: iron, casts: true }] },
+        { upTo: h ? 260 : 450, pieces: [{ geometry: panel, material: materials('fence') }] },
       ], panels, (x, y, z, heading) => new Rail(new THREE.Vector3(x, y, z), heading, size, 1.1, BREAK.fence, 35), [{ geometry: railing(size, true), material: iron }]);
     }
 
@@ -1853,7 +1860,8 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
       const color = colors[kind === 'van' && chance(i, 2) < 0.7 ? 0 : Math.floor(chance(i, 3) * colors.length)];
       return { x, z, obstacle, kind, index: same.push({ at: this.carAt(obstacle).clone(), color }) - 1 };
     });
-    for (const [kind, same] of members) this.cars.set(kind, this.crowd([level(kind, 2, 24), level(kind, 1, 70), { upTo: 560, pieces: [{ geometry: parkedCarFar(kind), material: whole, casts: true, tinted: true }] }], same));
+    const h = this.handheld;
+    for (const [kind, same] of members) this.cars.set(kind, this.crowd([level(kind, 2, h ? 16 : 24), level(kind, 1, h ? 48 : 70), { upTo: h ? 340 : 560, pieces: [{ geometry: parkedCarFar(kind), material: whole, casts: true, tinted: true }] }], same));
     this.parks.push(...squares(cars, (c) => c, 2.5));
   }
 
@@ -1864,11 +1872,13 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
 
   private updateLOD(px: number, pz: number) {
     this.sorted.set(px, pz);
+    const castSq = this.handheld ? HANDHELD_CAST_SQ : CAST_SQ;
+    const trimSq = this.handheld ? HANDHELD_TRIM_SQ : TRIM_SQ;
     for (let i = 0; i < this.casters.length; i++) {
       const c = this.casters[i];
-      c.mesh.castShadow = distanceSq(px, pz, c) < CAST_SQ;
+      c.mesh.castShadow = distanceSq(px, pz, c) < castSq;
     }
-    for (const t of this.trims) t.mesh.visible = distanceSq(px, pz, t) < TRIM_SQ;
+    for (const t of this.trims) t.mesh.visible = distanceSq(px, pz, t) < trimSq;
     this.thin.look(px, pz);
     for (const crowd of this.crowds) crowd.look(px, pz);
   }
