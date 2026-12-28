@@ -233,10 +233,14 @@ function sweep(body: Obstacle, car: Vehicle) {
   }
 }
 
-const [BLUE, WHITE, BLACK, CLEAR, RED] = [0x0053a6, 0xf2f1ec, 0x1b1d20, 0xc9d3da, 0x9a1010].map((c) => new THREE.Color(c));
+const [BLUE, WHITE, BLACK, CLEAR, RED, NAVY, YELLOW, CRIMSON] = [0x0053a6, 0xf2f1ec, 0x1b1d20, 0xc9d3da, 0x9a1010, 0x0c1630, 0xfcd700, 0xdc143c].map((c) => new THREE.Color(c));
 /** What breaks off at the nose, the tail and the flanks of a car of this colour */
 const breaks = (paint: THREE.Color) => ({ nose: [paint, BLACK, paint, BLACK, CLEAR], tail: [paint, BLACK, paint, RED], flank: [paint, BLACK, paint] });
-const BREAKS = { a110: breaks(BLUE), quattro: breaks(WHITE) };
+const BREAKS = {
+  a110: breaks(BLUE),
+  quattro: breaks(WHITE),
+  rb19: { nose: [NAVY, BLACK, YELLOW, CRIMSON, BLACK], tail: [NAVY, BLACK, RED, BLACK], flank: [NAVY, BLACK, CRIMSON, YELLOW] },
+};
 /** Portuguese golden-ochre gravel clods and Minho granite stones */
 const GRAVEL_COLORS = [0xc9a068, 0xb68b54, 0x8c683d, 0xa29c90, 0x706a60].map((c) => new THREE.Color(c));
 

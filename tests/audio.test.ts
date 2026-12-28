@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { CarAudio } from '../src/audio/carAudio';
 import { arc, crash, dicePour, laminatedCrack, leaves, metalClang, rip, rubble, shatter, straw, temperedBurst, treeFall, wireSnap, woodCrack, woodKnock } from '../src/audio/shots';
 import { CarVoice, SILENT, type SoundState } from '../src/audio/voice';
-import { ALPINE_A110, AUDI_QUATTRO } from '../src/physics/carSpec';
+import { ALPINE_A110, AUDI_QUATTRO, RED_BULL_RB19 } from '../src/physics/carSpec';
 import { FLAT, type Ground, type GroundSample } from '../src/physics/ground';
 import { Vehicle, type Controls } from '../src/physics/vehicle';
 
@@ -472,6 +472,219 @@ describe('Audi Sport Quattro S1 inline-5 turbo sound (engineProfile = 1)', () =>
           expect(Math.abs(block[k])).toBeLessThanOrEqual(1.5);
         }
       }
+    } finally {
+      rand.mockRestore();
+    }
+  });
+});
+
+describe('Red Bull RB19 1.6L V6 Turbo-Hybrid F1 sound (engineProfile = 2)', () => {
+  it('is silent when nothing moves', () => {
+    expect(loudness(listen({ engineProfile: 2 }))).toBeLessThan(1e-4);
+  });
+
+  it('produces unmistakable 3x crank V6 firing harmonic peak at 12,000 RPM (600 Hz fundamental + upper titanium harmonics)', () => {
+    const rand = seededRandom(2023);
+    try {
+      const x12k = listen({ engineProfile: 2, rpm: 12000, load: 1, boost: 1 });
+      const order12k = (k: number) => tone(x12k, (12000 / 60) * k);
+
+      // 3x crank fundamental (600 Hz) strongly dominates non-V6 orders (2x=400 Hz, 2.5x=500 Hz, 4x=800 Hz)
+      expect(order12k(3)).toBeGreaterThan(order12k(2) * 4);
+      expect(order12k(3)).toBeGreaterThan(order12k(2.5) * 4);
+      expect(order12k(3)).toBeGreaterThan(order12k(4) * 4);
+
+      // Screaming titanium single-exit exhaust harmonics: 6x (1200), 9x (1800), 12x (2400), 18x (3600 Hz)
+      const upperHarmonics = order12k(6) + order12k(9) + order12k(12) + order12k(18);
+      expect(upperHarmonics).toBeGreaterThan(0.12);
+      expect(order12k(6)).toBeGreaterThan(order12k(4) * 3);
+      expect(order12k(9)).toBeGreaterThan(order12k(5) * 2.5);
+
+      // Also verify 12,500 RPM (625 / 1250 / 1875 / 2500 / 3750 Hz) and idle 4,200 RPM (210 Hz)
+      for (const rpm of [4200, 9000, 12500]) {
+        const x = listen({ engineProfile: 2, rpm, load: 1, boost: 1 });
+        const order = (k: number) => tone(x, (rpm / 60) * k);
+        expect(order(3)).toBeGreaterThan(order(2) * 3);
+        expect(order(3)).toBeGreaterThan(order(2.5) * 3);
+      }
+
+      // Throttle load increases loudness
+      const light = listen({ engineProfile: 2, rpm: 11000, load: 0.15, boost: 0.1 });
+      const wot = listen({ engineProfile: 2, rpm: 11000, load: 1, boost: 1 });
+      expect(loudness(wot)).toBeGreaterThan(loudness(light) * 1.4);
+    } finally {
+      rand.mockRestore();
+    }
+  });
+
+  it('produces rising high-frequency MGU-H turbine whistle (5,500 -> 13,500 Hz) and MGU-K electric whine (1,800 -> 5,200 Hz)', () => {
+    const rand = seededRandom(1933);
+    try {
+      // 1) MGU-H turbine whistle scales upward in frequency and energy with RPM & boost
+      const noBoost = listen({ engineProfile: 2, rpm: 7000, load: 0.35, boost: 0 });
+      const midBoost = listen({ engineProfile: 2, rpm: 8500, load: 0.7, boost: 0.5 });
+      const fullBoost = listen({ engineProfile: 2, rpm: 12800, load: 1, boost: 1 });
+
+      const midTurbineBand = [8200, 8800, 9400, 10000, 10600];
+      const highTurbineBand = [11600, 12200, 12600, 13000, 13400];
+
+      expect(bandEnergy(midBoost, midTurbineBand)).toBeGreaterThan(bandEnergy(noBoost, midTurbineBand) * 3.0);
+      expect(bandEnergy(fullBoost, highTurbineBand)).toBeGreaterThan(bandEnergy(noBoost, highTurbineBand) * 6.0);
+      expect(bandEnergy(fullBoost, highTurbineBand)).toBeGreaterThan(bandEnergy(midBoost, highTurbineBand) * 3.0);
+
+      // 2) MGU-K electric motor whine (1,800 -> 5,200 Hz) audible under both WOT deployment & off-throttle regen
+      // At 10,000 RPM: 1800 + (5200 - 1800) * (10000 - 4200) / 9600 = 3854.17 Hz
+      const f10k = 1800 + 3400 * ((10000 - 4200) / 9600);
+      const neutral10k = listen({ engineProfile: 2, rpm: 10000, load: 0.35, boost: 0.2 });
+      const deploy10k = listen({ engineProfile: 2, rpm: 10000, load: 1, boost: 0.8 });
+      const regen10k = listen({ engineProfile: 2, rpm: 10000, load: 0.02, boost: 0.1 });
+
+      expect(tone(deploy10k, f10k)).toBeGreaterThan(tone(neutral10k, f10k) * 3.0);
+      expect(tone(regen10k, f10k)).toBeGreaterThan(tone(neutral10k, f10k) * 3.0);
+
+      // MGU-K pitch tracks RPM cleanly from 6,000 RPM (2437.5 Hz) up to 12,000 RPM (4562.5 Hz)
+      const f6k = 1800 + 3400 * ((6000 - 4200) / 9600);
+      const f12k = 1800 + 3400 * ((12000 - 4200) / 9600);
+      const regen6k = listen({ engineProfile: 2, rpm: 6000, load: 0.02, boost: 0.05 });
+      const regen12k = listen({ engineProfile: 2, rpm: 12000, load: 0.02, boost: 0.05 });
+
+      expect(tone(regen6k, f6k)).toBeGreaterThan(tone(regen6k, f12k) * 2.5);
+      expect(tone(regen12k, f12k)).toBeGreaterThan(tone(regen12k, f6k) * 2.5);
+    } finally {
+      rand.mockRestore();
+    }
+  });
+
+  it('triggers an ultra-crisp 25 ms seamless F1 upshift crack and sharp high-RPM exhaust overrun rasp', () => {
+    const rand = seededRandom(331);
+    try {
+      // 1) Seamless 25 ms upshift crack under load
+      const vShift = new CarVoice(RATE);
+      const vBase = new CarVoice(RATE);
+      const warm = new Float32Array(128);
+      for (let i = 0; i < 300; i++) {
+        vShift.render(warm, { ...SILENT, engineProfile: 2, rpm: 12400, load: 1, boost: 1, shifts: 0 });
+        vBase.render(warm, { ...SILENT, engineProfile: 2, rpm: 12400, load: 1, boost: 1, shifts: 0 });
+      }
+
+      const len = Math.round(RATE * 0.12);
+      const shiftRec = new Float32Array(len);
+      const baseRec = new Float32Array(len);
+      for (let i = 0; i < len; i += 128) {
+        const n = Math.min(128, len - i);
+        vShift.render(shiftRec.subarray(i, i + n), { ...SILENT, engineProfile: 2, rpm: 11200, load: 1, boost: 1, shifts: 1 });
+        vBase.render(baseRec.subarray(i, i + n), { ...SILENT, engineProfile: 2, rpm: 11200, load: 1, boost: 1, shifts: 0 });
+      }
+
+      const win25 = Math.round(RATE * 0.025);
+      const winLateStart = Math.round(RATE * 0.055);
+      const shiftEarly = shiftRec.subarray(0, win25);
+      const baseEarly = baseRec.subarray(0, win25);
+      const shiftLate = shiftRec.subarray(winLateStart, winLateStart + win25);
+
+      const crackBand = [1450, 1950, 2900, 4100];
+      expect(bandEnergy(shiftEarly, crackBand)).toBeGreaterThan(bandEnergy(baseEarly, crackBand) * 1.45);
+      // Ultra-crisp: transient decays back toward steady-state well after 25 ms
+      expect(bandEnergy(shiftEarly, crackBand)).toBeGreaterThan(bandEnergy(shiftLate, crackBand) * 1.35);
+
+      // 2) Sharp high-RPM lift-off exhaust overrun rasp
+      const vLift = new CarVoice(RATE);
+      for (let i = 0; i < 250; i++) {
+        vLift.render(warm, { ...SILENT, engineProfile: 2, rpm: 12200, load: 1, boost: 0.9 });
+      }
+      const liftOverrun = new Float32Array(Math.round(RATE * 0.4));
+      for (let i = 0; i < liftOverrun.length; i += 128) {
+        const n = Math.min(128, liftOverrun.length - i);
+        vLift.render(liftOverrun.subarray(i, i + n), { ...SILENT, engineProfile: 2, rpm: 11000, load: 0.02, boost: 0.08 });
+      }
+      const idleCoast = listen({ engineProfile: 2, rpm: 4200, load: 0.02, boost: 0.05 }).subarray(0, liftOverrun.length);
+      const raspBand = [1500, 2100, 2700, 3200];
+      expect(bandEnergy(liftOverrun, raspBand)).toBeGreaterThan(bandEnergy(idleCoast, raspBand) * 3.0);
+    } finally {
+      rand.mockRestore();
+    }
+  });
+
+  it('stays strictly bounded (|s| <= 1.5), finite, and DC-free across 4,200..13,800 RPM and live profile switches', () => {
+    const rand = seededRandom(13800);
+    try {
+      const rpms = [4200, 6500, 9000, 11500, 12500, 13800];
+      for (const rpm of rpms) {
+        const steady = listen({ engineProfile: 2, rpm, load: 1, boost: 1, speed: 85 });
+        let peak = 0;
+        let sum = 0;
+        for (let i = 0; i < steady.length; i++) {
+          const v = steady[i];
+          expect(Number.isFinite(v)).toBe(true);
+          const a = Math.abs(v);
+          if (a > peak) peak = a;
+          sum += v;
+        }
+        expect(peak).toBeLessThanOrEqual(1.5);
+        expect(peak).toBeGreaterThan(0.2);
+        expect(Math.abs(sum / steady.length)).toBeLessThan(0.01);
+      }
+
+      // Extreme stress sweep: idle -> redline -> upshift cracks -> lift-off overrun + road/skid/gravel
+      const voice = new CarVoice(RATE);
+      const block = new Float32Array(128);
+      let maxPeak = 0;
+      for (let i = 0; i < 400; i++) {
+        const phase = i % 80;
+        const rpm = phase < 20 ? 4200 : phase < 50 ? 13800 : 11200;
+        const load = phase < 20 ? 0.08 : phase < 50 ? 1 : 0.01;
+        voice.render(block, {
+          ...SILENT,
+          engineProfile: 2,
+          rpm,
+          load,
+          boost: phase < 20 ? 0.05 : 1,
+          shifts: i >> 4,
+          speed: 95,
+          skid: phase < 50 ? 0.9 : 0.4,
+          slide: 18,
+          rough: 0.8,
+          dirtIntensity: 0.6,
+          gravelSpray: 0.7,
+        });
+        for (let k = 0; k < block.length; k++) {
+          const v = block[k];
+          expect(Number.isFinite(v)).toBe(true);
+          const a = Math.abs(v);
+          if (a > maxPeak) maxPeak = a;
+        }
+      }
+      expect(maxPeak).toBeLessThanOrEqual(1.5);
+
+      // Live profile switching across all three profiles (0 <-> 1 <-> 2)
+      const switcher = new CarVoice(RATE);
+      for (let i = 0; i < 180; i++) {
+        const p = Math.floor(i / 20) % 3;
+        switcher.render(block, {
+          ...SILENT,
+          engineProfile: p,
+          rpm: p === 2 ? 12500 : p === 1 ? 7200 : 6200,
+          load: i % 10 < 6 ? 1 : 0.02,
+          boost: 0.95,
+          shifts: i >> 4,
+          speed: 70,
+        });
+        for (let k = 0; k < block.length; k++) {
+          expect(Number.isFinite(block[k])).toBe(true);
+          expect(Math.abs(block[k])).toBeLessThanOrEqual(1.5);
+        }
+      }
+
+      // CarAudio maps RED_BULL_RB19 (engineSound === 'f1-v6') -> engineProfile = 2
+      const car = new Vehicle(RED_BULL_RB19, FLAT);
+      car.reset(0, 0, 0);
+      const audio = new CarAudio();
+      let sent: SoundState = { ...SILENT };
+      (audio as unknown as { car: { port: { postMessage(m: SoundState): void } } }).car = {
+        port: { postMessage(m: SoundState) { sent = { ...m }; } },
+      };
+      audio.update(car);
+      expect(sent.engineProfile).toBe(2);
     } finally {
       rand.mockRestore();
     }

@@ -5,6 +5,7 @@ export const MAPS: { id: string; name: string; place: string; defaultCar?: CarId
   { id: 'cite', name: 'Île de la Cité', place: 'Paris' },
   { id: 'copacabana', name: 'Copacabana, Rio de Janeiro', place: 'Rio de Janeiro' },
   { id: 'portugal', name: 'Rally de Portugal — Fafe', place: 'Gravel stage, Fafe', defaultCar: 'quattro' },
+  { id: 'spa', name: 'Circuit de Spa-Francorchamps', place: 'Ardennes, Belgium', defaultCar: 'rb19' },
   { id: 'test', name: 'Test track', place: 'Room to crash' },
 ];
 

@@ -20,7 +20,7 @@ export interface SoundState {
   gravelSpray?: number;
   /** Bodywork dragged along stone, 0..1 */
   scrape?: number;
-  /** Engine acoustic profile: 0 = Alpine A110 inline-4 (default), 1 = Audi Sport Quattro S1 inline-5 turbo */
+  /** Engine acoustic profile: 0 = Alpine A110 inline-4 (default), 1 = Audi Sport Quattro S1 inline-5 turbo, 2 = Red Bull RB19 1.6L V6 Turbo-Hybrid F1 */
   engineProfile?: number;
 }
 
@@ -752,6 +752,415 @@ class QuattroEngineVoice {
   }
 }
 
+/**
+ * 2023 Red Bull RB19 Honda RBPTH001 1.6L 90-degree V6 Turbo-Hybrid (firing order 1-4-2-5-3-6).
+ * Alternating left/right banks merge into a single-exit titanium collector, giving a screaming
+ * 3x crank firing order with subtle 1.5x bank-to-bank pulse modulation.
+ */
+const V6_CYLINDERS = [
+  [1.04, 0.00028], // Cyl 1 - Bank A
+  [0.94, 0.00044], // Cyl 4 - Bank B
+  [1.02, 0.00033], // Cyl 2 - Bank A
+  [0.97, 0.00049], // Cyl 5 - Bank B
+  [1.05, 0.00030], // Cyl 3 - Bank A
+  [0.95, 0.00041], // Cyl 6 - Bank B
+] as const;
+const THREE_TWO_PI = TWO_PI * 3;
+
+/**
+ * 2023 Formula 1 1.6L V6 Turbo-Hybrid (Honda RBPTH001) voice (zero per-sample allocations,
+ * AudioWorklet safe).
+ * - 3x crank V6 firing order (625 Hz @ 12,500 RPM) + titanium single-exit collector harmonics
+ *   (3x, 6x, 9x, 12x, 18x crank) with uneven left/right bank pulse modulation (1.5x).
+ * - MGU-H high-frequency turbine whistle (5,500 -> 13,500 Hz metallic sheen scaling with boost & rpm).
+ * - MGU-K electric motor whine (1,800 -> 5,200 Hz under full-throttle deployment & off-throttle regen).
+ * - Ultra-crisp 25 ms seamless F1 upshift crack & sharp high-RPM exhaust overrun rasp on lift-off.
+ */
+class F1V6Voice {
+  private cycle = 0; // 720-degree 4-stroke cycle (0.5x crank order)
+  private rpm = 0;
+  private load = 0;
+  private heat = 0;
+  private recentLoad = 0;
+  private spool = 0;
+  private mguHPhase = 0;
+  private mguKPhase = 0;
+  private overrunPhase = 0;
+  private liftRaspEnv = 0;
+
+  // Seamless 25 ms F1 upshift crack state
+  private shifts = 0;
+  private shiftCrackActive = false;
+  private shiftCrackAge = 0;
+  private shiftCrackPhase = 0;
+  private shiftCrackAmp = 0;
+
+  // Output DC blocker state
+  private dcPrevIn = 0;
+  private dcPrevOut = 0;
+
+  private readonly strength = new Float64Array([1, 1, 1, 1, 1, 1]);
+  private readonly cylGain = new Float64Array(6);
+  private readonly cylDelay = new Int32Array(6);
+  private readonly collector = new Float32Array(256);
+  private at = 0;
+
+  private readonly invRate: number;
+  private readonly inv120Rate: number;
+  private readonly maxSafeFreq: number;
+  private readonly rpmAlpha: number;
+  private readonly loadAlpha: number;
+  private readonly dcCoeff: number;
+
+  private readonly exhaust: Pipe;
+  private readonly megaphone: Pipe;
+  private readonly intake: Pipe;
+  private readonly bodyFilters: Filter[];
+  private readonly bodyLevels: Float64Array;
+  private readonly screamEdge: Filter;
+  private readonly titaniumOut: Filter;
+  private readonly intakeRes0: Filter;
+  private readonly intakeRes1: Filter;
+  private readonly mguHWhine: Filter;
+  private readonly mguKFilter: Filter;
+  private readonly shiftCrackMid: Filter;
+  private readonly shiftCrackHi: Filter;
+  private readonly overrunRasp: Filter;
+  private readonly rumble: Filter;
+
+  constructor(rate: number) {
+    this.invRate = 1 / rate;
+    this.inv120Rate = 1 / (120 * rate);
+    this.maxSafeFreq = rate * 0.42;
+    this.rpmAlpha = 75 / rate;
+    this.loadAlpha = 85 / rate;
+    this.dcCoeff = Math.max(0.9, 1 - (TWO_PI * 18) / rate);
+
+    for (let i = 0; i < 6; i++) {
+      this.cylGain[i] = V6_CYLINDERS[i][0];
+      const d = Math.round(V6_CYLINDERS[i][1] * rate);
+      this.cylDelay[i] = d < 254 ? d : 254;
+    }
+
+    // Short, bright thin-wall Inconel/titanium single-exit F1 exhaust + carbon airbox intake
+    this.exhaust = new Pipe(rate, 0.0042, -0.38, 0.48);
+    this.megaphone = new Pipe(rate, 0.0019, 0.34, 0.58);
+    this.intake = new Pipe(rate, 0.0016, -0.44, 0.45);
+
+    // Titanium collector formants spanning the screaming 625 / 1250 / 1875 / 2500 / 3750 Hz bands
+    const bodySpecs = [
+      [320, 1.3, 0.48],
+      [625, 1.6, 1.25],
+      [1250, 1.7, 1.16],
+      [1875, 1.6, 1.00],
+      [2550, 1.5, 0.84],
+      [3750, 1.4, 0.66],
+    ] as const;
+    this.bodyFilters = bodySpecs.map(([f, q]) => new Filter(rate, f, q));
+    this.bodyLevels = Float64Array.from(bodySpecs, (s) => s[2]);
+
+    this.screamEdge = new Filter(rate, 2100, 1.35);
+    this.titaniumOut = new Filter(rate, 4800, 0.72);
+    this.intakeRes0 = new Filter(rate, 520, 2.0);
+    this.intakeRes1 = new Filter(rate, 1180, 1.9);
+    this.mguHWhine = new Filter(rate, Math.min(8000, this.maxSafeFreq), 14.0);
+    this.mguKFilter = new Filter(rate, 2800, 16.0);
+    this.shiftCrackMid = new Filter(rate, 1750, 1.45);
+    this.shiftCrackHi = new Filter(rate, 4100, 1.2);
+    this.overrunRasp = new Filter(rate, 2100, 1.65);
+    this.rumble = new Filter(rate, 38, 0.7);
+  }
+
+  /** Reset transient state cleanly when switching engine profiles (zero allocations) */
+  onSwitch(s: SoundState) {
+    this.shifts = s.shifts;
+    this.shiftCrackActive = false;
+    this.shiftCrackAge = 0;
+    this.shiftCrackPhase = 0;
+    this.shiftCrackAmp = 0;
+    this.liftRaspEnv = 0;
+    this.recentLoad = 0;
+    this.dcPrevIn = 0;
+    this.dcPrevOut = 0;
+    this.collector.fill(0);
+    this.at = 0;
+  }
+
+  /** Slow-moving controls and filter retuning, once per audio block */
+  prepare(s: SoundState, dt: number) {
+    const safeRpm = Number.isFinite(s.rpm) && s.rpm > 0 ? Math.min(s.rpm, 20000) : 0;
+    const safeLoad = Number.isFinite(s.load) ? limit(s.load) : 0;
+    const safeBoost = Number.isFinite(s.boost) ? limit(s.boost) : 0;
+
+    // Exhaust thermal energy for high-RPM lift-off overrun rasp
+    this.heat += (safeLoad - this.heat) * (1 - Math.exp(-dt / (safeLoad > this.heat ? 0.35 : 1.2)));
+
+    if (safeLoad > this.recentLoad) {
+      this.recentLoad = safeLoad;
+    } else {
+      this.recentLoad *= Math.exp(-dt / 0.16);
+    }
+
+    // MGU-H electrically assisted turbocharger shaft spool (fast F1 transient response)
+    const rpmNorm = limit((safeRpm - 3500) / 10300);
+    const targetSpool = safeRpm > 600
+      ? limit(safeBoost * (0.48 + 0.52 * rpmNorm) + 0.14 * rpmNorm * safeLoad)
+      : 0;
+    const spoolTau = targetSpool > this.spool ? 0.08 : 0.18;
+    this.spool += (targetSpool - this.spool) * (1 - Math.exp(-dt / spoolTau));
+
+    // Ultra-crisp 25 ms seamless F1 upshift crack on gear increment under load
+    if (s.shifts !== this.shifts) {
+      this.shifts = s.shifts;
+      if (safeLoad > 0.35 && safeRpm > 3000) {
+        this.shiftCrackActive = true;
+        this.shiftCrackAge = 0;
+        this.shiftCrackPhase = 0;
+        this.shiftCrackAmp = 0.8 + 0.2 * safeLoad;
+      }
+    }
+
+    // Sharp lift-off exhaust overrun bark at high RPM
+    if (this.recentLoad - safeLoad > 0.35 && safeLoad < 0.15 && safeRpm > 5800) {
+      const liftLvl = limit((safeRpm - 5000) / 7000);
+      if (liftLvl > this.liftRaspEnv) this.liftRaspEnv = liftLvl;
+    }
+    this.liftRaspEnv *= Math.exp(-dt / 0.18);
+
+    // Dynamic titanium exhaust, MGU-H (5,500 -> 13,500 Hz), and MGU-K (1,800 -> 5,200 Hz) filter tuning
+    const revFrac = limit(safeRpm / 13800);
+    this.screamEdge.tune(mix(1400, 3400, limit(revFrac * 0.72 + safeLoad * 0.28)), 1.35);
+    this.titaniumOut.tune(Math.min(mix(2800, 6200, revFrac) + 3200 * this.load, this.maxSafeFreq), 0.72);
+
+    const mguHCurve = limit(this.spool * 0.72 + rpmNorm * 0.28);
+    const mguHFreq = Math.min(mix(5500, 13500, mguHCurve), this.maxSafeFreq);
+    this.mguHWhine.tune(mguHFreq, 14.0);
+
+    const mguKFreq = Math.min(mix(1800, 5200, limit((safeRpm - 4200) / 9600)), this.maxSafeFreq);
+    this.mguKFilter.tune(mguKFreq, 16.0);
+
+    this.overrunRasp.tune(mix(1200, 3100, limit((safeRpm - 5000) / 8800)), 1.65);
+  }
+
+  fill(out: Float32Array, s: SoundState) {
+    const {
+      collector, cylGain, cylDelay, strength, bodyFilters, bodyLevels,
+      invRate, inv120Rate, maxSafeFreq, rpmAlpha, loadAlpha, dcCoeff,
+    } = this;
+    const targetRpm = Number.isFinite(s.rpm) && s.rpm > 0 ? Math.min(s.rpm, 20000) : 0;
+    const targetLoad = Number.isFinite(s.load) ? limit(s.load) : 0;
+    const heat = this.heat;
+    const spool = this.spool;
+    const liftRaspEnv = this.liftRaspEnv;
+
+    const exhaust = this.exhaust;
+    const megaphone = this.megaphone;
+    const intake = this.intake;
+    const rumble = this.rumble;
+    const screamEdge = this.screamEdge;
+    const titaniumOut = this.titaniumOut;
+    const intakeRes0 = this.intakeRes0;
+    const intakeRes1 = this.intakeRes1;
+    const mguHWhine = this.mguHWhine;
+    const mguKFilter = this.mguKFilter;
+    const shiftCrackMid = this.shiftCrackMid;
+    const shiftCrackHi = this.shiftCrackHi;
+    const overrunRasp = this.overrunRasp;
+
+    const b0 = bodyFilters[0], b1 = bodyFilters[1], b2 = bodyFilters[2];
+    const b3 = bodyFilters[3], b4 = bodyFilters[4], b5 = bodyFilters[5];
+    const l0 = bodyLevels[0], l1 = bodyLevels[1], l2 = bodyLevels[2];
+    const l3 = bodyLevels[3], l4 = bodyLevels[4], l5 = bodyLevels[5];
+
+    let rpm = this.rpm;
+    let load = this.load;
+    let cycle = this.cycle;
+    let at = this.at;
+    let mguHPhase = this.mguHPhase;
+    let mguKPhase = this.mguKPhase;
+    let overrunPhase = this.overrunPhase;
+    let shiftCrackActive = this.shiftCrackActive;
+    let shiftCrackAge = this.shiftCrackAge;
+    let shiftCrackPhase = this.shiftCrackPhase;
+    const shiftCrackAmp = this.shiftCrackAmp;
+    let dcPrevIn = this.dcPrevIn;
+    let dcPrevOut = this.dcPrevOut;
+
+    for (let k = 0; k < out.length; k++) {
+      rpm += (targetRpm - rpm) * rpmAlpha;
+      load += (targetLoad - load) * loadAlpha;
+      const rpmGate = limit(rpm / 500);
+
+      let hotSound = 0;
+      let coldSound = 0;
+      let s3 = 0;
+      let s6 = 0;
+
+      // Seamless 25 ms F1 upshift ignition-cut & supersonic titanium crack
+      let ignitionCut = 1;
+      if (shiftCrackActive) {
+        shiftCrackAge += invRate;
+        if (shiftCrackAge >= 0.036) {
+          shiftCrackActive = false;
+        } else {
+          if (shiftCrackAge < 0.015) {
+            ignitionCut = 0.22 + 0.78 * (shiftCrackAge / 0.015);
+          }
+          const attack = shiftCrackAge < 0.0006 ? shiftCrackAge / 0.0006 : 1;
+          const decay = shiftCrackAge < 0.025
+            ? Math.exp(-shiftCrackAge / 0.0085)
+            : Math.exp(-0.025 / 0.0085) * Math.exp(-(shiftCrackAge - 0.025) / 0.0028);
+          const crackEnv = attack * decay * shiftCrackAmp;
+          const crackFreq = mix(420, 145, limit(shiftCrackAge / 0.025));
+          shiftCrackPhase += crackFreq * invRate;
+          if (shiftCrackPhase >= 1) shiftCrackPhase -= Math.floor(shiftCrackPhase);
+          const crackNoise = noise();
+          const crackPunch = Math.sin(shiftCrackPhase * TWO_PI) * 0.55;
+          const crackBite = shiftCrackMid.run(crackNoise) * 2.5 + shiftCrackHi.run(crackNoise) * 2.1;
+          hotSound += (crackPunch + crackBite) * crackEnv * 0.90;
+        }
+      }
+
+      if (rpmGate > 1e-5) {
+        const cycleStep = rpm * inv120Rate;
+        cycle += cycleStep;
+        if (cycle >= 1) cycle -= Math.floor(cycle);
+
+        // Phase-locked V6 harmonic family via Chebyshev angle doubling from 1.5x bank order:
+        // 1.5x (bank modulation), 3x (primary firing: 625 Hz @ 12.5k), 6x, 9x, 12x, 18x crank
+        const a15 = cycle * THREE_TWO_PI;
+        const s15 = Math.sin(a15);
+        const c15 = Math.cos(a15);
+        s3 = 2 * s15 * c15;
+        const c3 = 2 * c15 * c15 - 1;
+        s6 = 2 * s3 * c3;
+        const c6 = 2 * c3 * c3 - 1;
+        const s9 = s6 * c3 + c6 * s3;
+        const c9 = c6 * c3 - s6 * s3;
+        const s12 = 2 * s6 * c6;
+        const s18 = 2 * s9 * c9;
+
+        // 6-cylinder V6 combustion pulses (alternating Bank A / Bank B runner delays)
+        const width = Math.min((mix(0.00055, 0.00018, load) * rpm) / 120, 0.024);
+        const invWidth = width > 0 ? 1 / width : Infinity;
+        let push = 0;
+        for (let i = 0; i < 6; i++) {
+          let age = cycle + i * 0.16666666666666666;
+          if (age >= 1) age -= 1;
+          if (age < cycleStep) {
+            const jitter = 1 + noise() * mix(0.11, 0.03, limit((rpm - 3500) / 8000));
+            // Subtle bank-to-bank pulse unbalance
+            const bankScale = (i & 1) === 0 ? 1 + 0.05 * s15 : 1 - 0.05 * s15;
+            strength[i] = cylGain[i] * jitter * bankScale;
+          }
+          const x = age * invWidth;
+          if (!(x < 14)) continue;
+          const pulse = x * Math.exp(1 - x) * strength[i];
+          push += pulse;
+          collector[(at + cylDelay[i]) & 255] += pulse;
+        }
+        const gas = collector[at];
+        collector[at] = 0;
+        at = (at + 1) & 255;
+
+        const rpmNorm = limit((rpm - 3500) / 10300);
+        const bankMod = 1 + 0.08 * s15;
+        const headerWave = (
+          s3 * (0.64 + 0.34 * load) +
+          s6 * (0.38 + 0.34 * load + 0.16 * rpmNorm) +
+          s9 * (0.24 + 0.28 * load + 0.18 * rpmNorm) +
+          s12 * (0.14 + 0.22 * load * (0.4 + 0.6 * rpmNorm)) +
+          s18 * (0.08 + 0.16 * load * rpmNorm)
+        ) * bankMod;
+
+        const force = (0.18 + 0.92 * load) * ignitionCut / (1 + 0.38 * rpmNorm);
+        const gasNoise = noise();
+        const torn = gasNoise * gas * (0.08 + 0.42 * load);
+        const exhaustIn =
+          (gas * force + headerWave * (0.07 + 0.16 * load) * ignitionCut) * (1 + 0.04 * gasNoise * load) +
+          torn * 0.24;
+        let x = megaphone.run(exhaust.run(exhaustIn));
+        rumble.run(x);
+        x -= rumble.low;
+
+        const body =
+          b0.run(x) * l0 + b1.run(x) * l1 + b2.run(x) * l2 +
+          b3.run(x) * l3 + b4.run(x) * l4 + b5.run(x) * l5;
+        const edgeDrive = Math.tanh(x * (1.25 + 1.45 * load));
+        const edge = screamEdge.run(edgeDrive) * (0.08 + 0.44 * load);
+        titaniumOut.run(body + edge);
+        let engineSound = titaniumOut.low;
+
+        // Overhead carbon airbox induction howl
+        const breath = intake.run((push - 0.48) * (0.04 + 0.78 * load) + noise() * push * 0.18 * load);
+        engineSound += (intakeRes0.run(breath) * 0.38 + intakeRes1.run(breath) * 0.46) * (0.24 + 0.76 * rpmNorm);
+
+        hotSound += engineSound * rpmGate;
+
+        // Sharp high-RPM Honda F1 exhaust overrun rasp (metallic cylinder-cut chatter on lift-off)
+        if (rpm > 5200 && load < 0.15) {
+          const overrunLevel =
+            limit((rpm - 5200) / 5500) *
+            limit((0.15 - load) / 0.15) *
+            (0.55 + 0.55 * heat + 0.65 * liftRaspEnv);
+          overrunPhase += mix(38, 74, rpmNorm) * invRate;
+          if (overrunPhase >= 1) overrunPhase -= Math.floor(overrunPhase);
+          const chop = overrunPhase < 0.44 ? 1 : 0.14;
+          const raspSrc = (noise() * 0.9 + s3 * 0.45 + s6 * 0.40) * chop;
+          hotSound += overrunRasp.run(Math.tanh(raspSrc * 2.8)) * overrunLevel * 1.55;
+        }
+
+        // MGU-H high-frequency turbine whistle (5,500 -> 13,500 Hz metallic sheen)
+        const white = noise();
+        if (spool > 0.01) {
+          const mguHCurve = limit(spool * 0.72 + rpmNorm * 0.28);
+          const mguHFreq = Math.min(mix(5500, 13500, mguHCurve), maxSafeFreq);
+          mguHPhase += mguHFreq * (1 + 0.004 * white) * invRate;
+          if (mguHPhase >= 1) mguHPhase -= Math.floor(mguHPhase);
+          const spoolAmt = spool * (0.30 + 0.70 * spool);
+          const mguHTone = Math.sin(mguHPhase * TWO_PI) * 0.062 * spoolAmt;
+          const mguHAir = mguHWhine.run(white) * 0.36 * spoolAmt;
+          coldSound += (mguHTone + mguHAir) * rpmGate;
+        }
+
+        // MGU-K electric motor whine (1,800 -> 5,200 Hz under full-throttle deployment & off-throttle regen)
+        const deploy = limit((load - 0.5) / 0.5) * limit((rpm - 4000) / 5000);
+        const regen = limit((0.24 - load) / 0.24) * limit((rpm - 4600) / 5200);
+        const mguKLevel = deploy > regen * 1.15 ? deploy : regen * 1.15;
+        if (mguKLevel > 0.01) {
+          const mguKFreq = Math.min(mix(1800, 5200, limit((rpm - 4200) / 9600)), maxSafeFreq);
+          mguKPhase += mguKFreq * invRate;
+          if (mguKPhase >= 1) mguKPhase -= Math.floor(mguKPhase);
+          const elecMain = Math.sin(mguKPhase * TWO_PI) * 0.088;
+          const elecHarm = Math.sin(mguKPhase * 2 * TWO_PI) * (0.022 + 0.024 * regen);
+          const elecRes = mguKFilter.run(white) * 0.18;
+          coldSound += (elecMain + elecHarm + elecRes) * mguKLevel * rpmGate;
+        }
+      }
+
+      const saturatedHot = Math.tanh(hotSound * 0.76) * 0.80;
+      const mixed = saturatedHot + coldSound;
+      const dcOut = mixed - dcPrevIn + dcCoeff * dcPrevOut;
+      dcPrevIn = mixed;
+      dcPrevOut = dcOut;
+      out[k] = Math.tanh(dcOut) * 0.90;
+    }
+
+    this.rpm = rpm;
+    this.load = load;
+    this.cycle = cycle;
+    this.at = at;
+    this.mguHPhase = mguHPhase;
+    this.mguKPhase = mguKPhase;
+    this.overrunPhase = overrunPhase;
+    this.shiftCrackActive = shiftCrackActive;
+    this.shiftCrackAge = shiftCrackAge;
+    this.shiftCrackPhase = shiftCrackPhase;
+    this.dcPrevIn = dcPrevIn;
+    this.dcPrevOut = dcPrevOut;
+  }
+}
+
 /** Tyres on the road, and air over the body */
 class RoadVoice {
   private skid = 0;
@@ -987,6 +1396,7 @@ class GravelVoice {
 export class CarVoice {
   private readonly engine: EngineVoice;
   private readonly quattro: QuattroEngineVoice;
+  private readonly f1v6: F1V6Voice;
   private readonly road: RoadVoice;
   private readonly gravel: GravelVoice;
   private activeProfile = 0;
@@ -994,25 +1404,31 @@ export class CarVoice {
   constructor(private readonly rate: number) {
     this.engine = new EngineVoice(rate);
     this.quattro = new QuattroEngineVoice(rate);
+    this.f1v6 = new F1V6Voice(rate);
     this.road = new RoadVoice(rate);
     this.gravel = new GravelVoice(rate);
   }
 
   render(out: Float32Array, state: SoundState) {
     const dt = out.length / this.rate;
-    const profile = state.engineProfile === 1 ? 1 : 0;
+    const profile = state.engineProfile === 2 ? 2 : state.engineProfile === 1 ? 1 : 0;
     if (profile !== this.activeProfile) {
       this.activeProfile = profile;
       if (profile === 1) this.quattro.onSwitch(state);
+      else if (profile === 2) this.f1v6.onSwitch(state);
     }
-    if (profile === 1) {
+    if (profile === 2) {
+      this.f1v6.prepare(state, dt);
+    } else if (profile === 1) {
       this.quattro.prepare(state, dt);
     } else {
       this.engine.prepare(state, dt);
     }
     this.road.prepare(state, dt);
     this.gravel.prepare(state, dt);
-    if (profile === 1) {
+    if (profile === 2) {
+      this.f1v6.fill(out, state);
+    } else if (profile === 1) {
       this.quattro.fill(out, state);
     } else {
       this.engine.fill(out, state);

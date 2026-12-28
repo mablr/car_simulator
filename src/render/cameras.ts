@@ -143,7 +143,7 @@ export class CameraRig {
     this.heading = Math.atan2(f.x, f.z);
     this.turnRate = this.lag = this.jolt = 0;
     this.height = car.position.y;
-    this.distance = 5.5;
+    this.distance = car.spec.id === 'rb19' ? 5.15 : 5.5;
     this.look.yaw = this.look.pitch = 0;
   }
 
@@ -230,6 +230,7 @@ export class CameraRig {
     const cam = this.camera;
     const { look } = this;
     const speed = car.speed;
+    const isRb19 = car.spec.id === 'rb19';
     let fov = 58;
     cam.up.set(0, 1, 0);
     this.settleLook(car, dt);
@@ -247,16 +248,18 @@ export class CameraRig {
       const y = ey - car.spec.cgHeight;
       const z = ez + head.z;
       const yaw = clamp(look.yaw + head.turn, -2.2, 2.2);
-      const pitch = clamp(-0.1 - look.pitch, -0.9, 0.5);
+      const pitch = clamp((isRb19 ? -0.09 : -0.1) - look.pitch, -0.9, 0.5);
       cam.position.copy(this.toWorld(car, x, y, z, this.tmpPos));
       cam.up.applyQuaternion(car.orientation);
       cam.lookAt(this.toWorld(car, x + Math.sin(yaw) * Math.cos(pitch), y + Math.sin(pitch), z + Math.cos(yaw) * Math.cos(pitch), this.tmpLook));
-      fov = 62;
+      fov = isRb19 ? 66 : 62;
     } else if (this.view === 'hood') {
-      cam.position.copy(this.toWorld(car, 0, 0.66, 0.9, this.tmpPos));
+      const hy = isRb19 ? 1.12 - car.spec.cgHeight : 0.66;
+      const hz = isRb19 ? -0.22 : 0.9;
+      cam.position.copy(this.toWorld(car, 0, hy, hz, this.tmpPos));
       cam.up.applyQuaternion(car.orientation);
-      const tilt = -0.02 - look.pitch * 0.6;
-      cam.lookAt(this.toWorld(car, Math.sin(look.yaw) * 12, 0.66 + Math.tan(tilt) * 12, 0.9 + Math.cos(look.yaw) * 12, this.tmpLook));
+      const tilt = (isRb19 ? -0.045 : -0.02) - look.pitch * 0.6;
+      cam.lookAt(this.toWorld(car, Math.sin(look.yaw) * 12, hy + Math.tan(tilt) * 12, hz + Math.cos(look.yaw) * 12, this.tmpLook));
       fov = 66;
     } else if (this.view === 'wheel') {
       // Suspension watching: fixed to the body beside the front wheel
@@ -267,11 +270,11 @@ export class CameraRig {
     } else {
       this.lag += (THREE.MathUtils.clamp(car.acceleration.z * 0.045, -0.5, 0.5) - this.lag) * (1 - Math.exp(-4 * dt));
       const angle = this.heading + look.yaw;
-      const lift = THREE.MathUtils.clamp(0.24 + look.pitch, 0.02, 1.4);
+      const lift = THREE.MathUtils.clamp((isRb19 ? 0.2 : 0.24) + look.pitch, 0.02, 1.4);
       const cosLift = Math.cos(lift);
-      const focus = this.focus.set(car.position.x, this.height + 0.1, car.position.z);
+      const focus = this.focus.set(car.position.x, this.height + (isRb19 ? 0.22 : 0.1), car.position.z);
       const away = this.awayVec.set(-Math.sin(angle) * cosLift, Math.sin(lift), -Math.cos(angle) * cosLift);
-      const wanted = (5.5 + this.lag + speed * 0.008) * this.zoom;
+      const wanted = ((isRb19 ? 5.15 : 5.5) + this.lag + speed * 0.008) * this.zoom;
       const clear = this.clearance(car, focus, away, wanted);
       // Come in at once when a wall is in the way, ease back out
       this.distance = clear < wanted && clear < this.distance ? clear : this.distance + (clear - this.distance) * (1 - Math.exp(-5 * dt));
@@ -283,7 +286,7 @@ export class CameraRig {
       if (cam.position.y < groundH + 0.3) cam.position.y = groundH + 0.3;
       // Look past the nose from behind, but at the car itself from the side or above
       const ahead = 3 * Math.max(0, Math.cos(look.yaw)) * (1 - THREE.MathUtils.smoothstep(lift, 0.4, 1));
-      cam.lookAt(focus.x + Math.sin(this.heading) * ahead, focus.y + 0.35, focus.z + Math.cos(this.heading) * ahead);
+      cam.lookAt(focus.x + Math.sin(this.heading) * ahead, focus.y + (isRb19 ? 0.26 : 0.35), focus.z + Math.cos(this.heading) * ahead);
       fov = 58 + Math.min(speed * 0.2, 14);
     }
     this.shake(dt);

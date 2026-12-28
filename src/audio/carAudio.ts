@@ -225,7 +225,7 @@ export class CarAudio {
     m.gravelSpray = clamp(car.gravelSpray, 0, 1);
     m.scrape = this.rubbing > 0.03 ? this.rubbing : 0;
     this.rubbing *= 0.8;
-    m.engineProfile = car.spec.engineSound === 'i5-turbo' ? 1 : 0;
+    m.engineProfile = car.spec.engineSound === 'f1-v6' ? 2 : car.spec.engineSound === 'i5-turbo' ? 1 : 0;
     this.car.port.postMessage(m);
   }
 }

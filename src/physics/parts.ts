@@ -25,7 +25,7 @@ const panel = (name: string, [x, y, z]: number[], [hx, hy, hz]: number[], mass: 
   name, at: new Vector3(x, y, z), half: new Vector3(hx, hy, hz), mass, crush, g, thick, spring,
 });
 
-export type BodyProfile = 'a110' | 'quattro';
+export type BodyProfile = 'a110' | 'quattro' | 'rb19';
 
 /** Panels of the A110 that can come off. Mostly aluminium, so light. */
 export const PANELS: readonly PartSpec[] = [
@@ -59,8 +59,24 @@ export const QUATTRO_PANELS: readonly PartSpec[] = [
   }),
 ];
 
+/** Panels of the 2023 Red Bull RB19 (F1). Same panel names & order as PANELS so CarModel maps cleanly. */
+export const RB19_PANELS: readonly PartSpec[] = [
+  panel('front bumper', [0, 0.16, 2.74], [0.98, 0.1, 0.24], 5, 0.28, 120, 0.03, 0.65),
+  panel('rear bumper', [0, 0.78, -2.42], [0.5, 0.16, 0.22], 6, 0.3, 220, 0.03, 0.65),
+  panel('bonnet', [0, 0.44, 2.15], [0.24, 0.12, 0.56], 5, 0.32, 160, 0.03),
+  panel('engine lid', [0, 0.72, -1.25], [0.3, 0.22, 0.76], 6, 0.3, 240, 0.025),
+  ...[1, -1].flatMap((s) => {
+    const side = s > 0 ? 'left' : 'right';
+    return [
+      panel(`${side} door`, [s * 0.64, 0.36, -0.35], [0.22, 0.22, 0.88], 8, 0.26, 280, 0.04),
+      panel(`${side} wing`, [s * 0.74, 0.11, -0.25], [0.16, 0.05, 1.15], 5, 0.28, 210, 0.025, 0.55),
+      panel(`${side} mirror`, [s * 0.48, 0.68, 0.42], [0.09, 0.05, 0.07], 0.7, 0.12, 100),
+    ];
+  }),
+];
+
 export function panelsFor(profile: BodyProfile = 'a110'): readonly PartSpec[] {
-  return profile === 'quattro' ? QUATTRO_PANELS : PANELS;
+  return profile === 'rb19' ? RB19_PANELS : profile === 'quattro' ? QUATTRO_PANELS : PANELS;
 }
 /** A wheel takes its upright and broken links along */
 const WHEEL_CRUSH = 0.42;
@@ -247,15 +263,16 @@ export class Parts {
   /** The car sweeps loose parts aside, through whichever side is nearest. */
   private keepOutOfCar(body: Obstacle) {
     const { car } = this;
-    if (body.position.distanceToSquared(car.position) > 7) return;
+    const isRb19 = this.profile === 'rb19';
+    if (body.position.distanceToSquared(car.position) > (isRb19 ? 10 : 7)) return;
     _keepInvQ.copy(car.orientation).conjugate();
     _keepP.subVectors(body.position, car.position).applyQuaternion(_keepInvQ);
     const isQuattro = this.profile === 'quattro';
     const long = _keepP.z > 0
-      ? (isQuattro ? 2.08 : 2.15) - car.bodywork.maxNoseCrush()
-      : (isQuattro ? 2.02 : 1.9) - car.bodywork.maxTailCrush();
-    const dx = (isQuattro ? 0.89 : 0.85) - Math.abs(_keepP.x);
-    const dy = (isQuattro ? 0.62 : 0.5) - Math.abs(_keepP.y);
+      ? (isRb19 ? 2.82 : isQuattro ? 2.08 : 2.15) - car.bodywork.maxNoseCrush()
+      : (isRb19 ? 2.55 : isQuattro ? 2.02 : 1.9) - car.bodywork.maxTailCrush();
+    const dx = (isRb19 ? 0.98 : isQuattro ? 0.89 : 0.85) - Math.abs(_keepP.x);
+    const dy = (isRb19 ? 0.48 : isQuattro ? 0.62 : 0.5) - Math.abs(_keepP.y);
     const dz = long - Math.abs(_keepP.z);
     let depth = dx;
     let axis = 0;

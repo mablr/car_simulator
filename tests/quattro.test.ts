@@ -46,7 +46,7 @@ describe('AUDI_QUATTRO specification and registry', () => {
   it('exports CAR_SPECS, CARS, and authentic Group B geometry & engine power', () => {
     expect(CAR_SPECS.a110).toBe(ALPINE_A110);
     expect(CAR_SPECS.quattro).toBe(AUDI_QUATTRO);
-    expect(CARS.map((c) => c.id)).toEqual(['a110', 'quattro']);
+    expect(CARS.map((c) => c.id)).toEqual(['a110', 'quattro', 'rb19']);
     expect(ALPINE_A110.id).toBe('a110');
     expect(ALPINE_A110.drive).toBe('rwd');
     expect(ALPINE_A110.engineSound).toBe('i4');

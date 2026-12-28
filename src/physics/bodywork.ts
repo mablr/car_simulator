@@ -39,7 +39,7 @@ const MAX_DEPTH = 0.15;
  * with depth, which is how real crash-test cars behave.
  */
 export class Bodywork {
-  readonly profile: 'a110' | 'quattro';
+  readonly profile: 'a110' | 'quattro' | 'rb19';
   readonly nodes: CrushNode[] = [];
   /** Pre-filtered subsets for hot paths (no per-step filtering or closures) */
   readonly shellNodes: CrushNode[] = [];
@@ -64,7 +64,7 @@ export class Bodywork {
   maxZ = 0;
   private boundsVersion = -1;
 
-  constructor(cgHeight: number, profile: 'a110' | 'quattro' = 'a110') {
+  constructor(cgHeight: number, profile: 'a110' | 'quattro' | 'rb19' = 'a110') {
     this.profile = profile;
     const add = (x: number, y: number, z: number, strength: number, hardening: number, solidAt: number, underside = false, core = false) => {
       const node: CrushNode = { index: this.nodes.length, rest: new Vector3(x, y - cgHeight, z), offset: new Vector3(), strength, hardening, solidAt, underside, core };
@@ -76,6 +76,93 @@ export class Bodywork {
         if (z < -1.6 && Math.abs(x) < 0.45) this.tailNodes.push(node);
       }
     };
+
+    if (profile === 'rb19') {
+      // 2023 Red Bull RB19 (F1): long narrow carbon monocoque, wide front wing (z ~ +2.82),
+      // rear wing & crash attenuator (z ~ -2.55), low 0.06 m underside plank, and rigid FIA survival cell.
+      for (let i = -4; i <= 4; i++) {
+        const x = i * 0.245; // ±0.98 m front wing span
+        const k = Math.abs(i) / 4;
+        const z = 2.82 - 0.18 * k ** 1.6;
+        const isNose = Math.abs(i) <= 1;
+        for (const [y, share] of [[0.09, 1.3], [0.24, 0.9]]) {
+          add(x, y, z, isNose ? 3200 : 2100, (isNose ? 38000 : 22000) * share, isNose ? 0.55 : 0.42);
+        }
+      }
+      // Narrow carbon nosecone leading from front wing back into monocoque bulkhead
+      for (const [z, hx, yLo, yHi] of [
+        [2.52, 0.15, 0.18, 0.36],
+        [2.16, 0.2, 0.2, 0.44],
+        [1.78, 0.25, 0.2, 0.51],
+        [1.4, 0.29, 0.2, 0.56],
+        [1.02, 0.33, 0.2, 0.59],
+      ]) {
+        for (const s of [1, -1]) {
+          add(s * hx, yLo, z, 3600, 44000, 0.32);
+          add(s * hx, yHi, z, 3200, 40000, 0.32);
+        }
+        add(0, yHi + 0.03, z, 3000, 38000, 0.32);
+      }
+      // Four low 0.06 m underside plank / floor corners for upright ground-contact checks
+      for (const s of [1, -1]) {
+        add(s * 0.72, 0.06, 1.45, 8000, 90000, 0.14, true);
+        add(s * 0.72, 0.06, -1.65, 8000, 90000, 0.14, true);
+      }
+      // Sidepods, ground-effect floor edges, and narrow cockpit monocoque flanks
+      for (const s of [1, -1]) {
+        for (let z = -1.55; z <= 1.06; z += 0.29) {
+          add(s * 0.8, 0.1, z, 3600, 38000, 0.26);
+        }
+        for (const [z, sx] of [[0.55, 0.72], [0.2, 0.76], [-0.15, 0.75], [-0.5, 0.71], [-0.85, 0.65], [-1.2, 0.56], [-1.52, 0.45]]) {
+          add(s * sx, 0.28, z, 4800, 48000, 0.28);
+          add(s * (sx - 0.04), 0.5, z, 3800, 42000, 0.28);
+        }
+        for (const z of [0.82, 0.48, 0.14, -0.2]) {
+          add(s * 0.38, 0.64, z, 9500, 95000, 0.2);
+        }
+      }
+      // FIA Titanium Halo, roll hoop / airbox crown & tapered engine cover spine
+      for (const [z, y, hx] of [
+        [0.58, 0.82, 0.12],
+        [0.25, 0.89, 0.24],
+        [-0.08, 0.9, 0.24],
+        [-0.42, 0.96, 0.18],
+      ]) {
+        add(0, y, z, 18000, 180000, 0.15);
+        add(hx, y - 0.03, z, 16000, 165000, 0.16);
+        add(-hx, y - 0.03, z, 16000, 165000, 0.16);
+      }
+      for (const [z, y, hx] of [[-0.82, 0.86, 0.24], [-1.22, 0.76, 0.22], [-1.62, 0.64, 0.2], [-2.02, 0.52, 0.18]]) {
+        add(0, y, z, 4200, 46000, 0.24);
+        add(hx, y - 0.12, z, 3800, 42000, 0.24);
+        add(-hx, y - 0.12, z, 3800, 42000, 0.24);
+      }
+      // Rear wing (span ±0.50 m) & FIA rear crash attenuator (z = -2.55)
+      for (let i = -2; i <= 2; i++) {
+        const x = i * 0.25;
+        add(x, 0.74, -2.5, 2800, 30000, 0.42);
+        add(x, 0.92, -2.52, 2400, 26000, 0.42);
+      }
+      for (const x of [-0.24, 0, 0.24]) {
+        add(x, 0.22, -2.55, 3800, 42000, 0.5);
+        add(x, 0.42, -2.55, 3400, 38000, 0.5);
+      }
+      // Rigid FIA carbon survival cell + engine/gearbox structural core
+      const core = (x: number, z: number, y = 0.24) => add(x, y, z, 120000, 1900000, 0.1, false, true);
+      for (let x = -0.36; x <= 0.37; x += 0.12) {
+        for (const z of [1.15, 0.8, 0.45, 0.1, -0.25, -0.6, -0.95, -1.3, -1.65]) core(x, z);
+      }
+      for (let z = -1.5; z < 1.1; z += 0.16) {
+        core(-0.36, z);
+        core(0.36, z);
+      }
+      for (const s of [1, -1]) {
+        for (const z of [0.45, 0.1, -0.25, -0.5]) add(s * 0.32, 0.72, z, 110000, 1750000, 0.1, false, true);
+      }
+      [this.spots, this.moved, this.shellRests] = this.buffers();
+      this.settle();
+      return;
+    }
 
     if (profile === 'quattro') {
       // 1985 Audi Sport Quattro S1 (Group B): shortened boxy coupe with Kevlar wide arches,

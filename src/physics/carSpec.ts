@@ -65,7 +65,7 @@ export interface AxleSpec {
   handbrakeTorque: number;
 }
 
-export type CarId = 'a110' | 'quattro';
+export type CarId = 'a110' | 'quattro' | 'rb19';
 
 export interface CarSpec {
   id?: CarId;
@@ -77,8 +77,8 @@ export interface CarSpec {
   centerDiffPreload?: number;
   /** Center differential lock ratio per Nm of total driveline torque */
   centerDiffRamp?: number;
-  engineSound?: 'i4' | 'i5-turbo';
-  bodyProfile?: 'a110' | 'quattro';
+  engineSound?: 'i4' | 'i5-turbo' | 'f1-v6';
+  bodyProfile?: 'a110' | 'quattro' | 'rb19';
   /** Kerb mass plus driver */
   mass: number;
   cgHeight: number;
@@ -406,12 +406,148 @@ export const AUDI_QUATTRO: CarSpec = {
   },
 };
 
+/**
+ * Oracle Red Bull Racing RB19 (2023 Formula 1), ~1000 hp / 735 kW combined Honda RBPT 1.6L V6
+ * Turbo-Hybrid + 120 kW MGU-K ERS, with driver (FIA minimum 798 kg).
+ *
+ * Published / Spa-spec: 798 kg mass, 3.60 m wheelbase, 18-inch Pirelli P Zero Soft slicks,
+ * high-efficiency Venturi ground-effect floor & Spa-spec wings, 8-speed seamless gearbox,
+ * carbon-ceramic brakes.
+ */
+export const RED_BULL_RB19: CarSpec = {
+  id: 'rb19',
+  name: 'Red Bull RB19 (F1)',
+  drive: 'rwd',
+  engineSound: 'f1-v6',
+  bodyProfile: 'rb19',
+  mass: 798,
+  cgHeight: 0.29,
+  inertia: { x: 520, y: 690, z: 165 },
+  front: {
+    z: 1.96,
+    halfTrack: 0.815,
+    unsprungMass: 21,
+    wheelInertia: 0.72,
+    suspension: {
+      springRate: 145000,
+      bumpSlow: 5800,
+      bumpFast: 3400,
+      reboundSlow: 7400,
+      reboundFast: 4400,
+      kneeVelocity: 0.14,
+      antiRollRate: 48000,
+      bumpTravel: 0.065,
+      droopTravel: 0.055,
+      rollCentreHeight: 0.03,
+      antiPitch: 0.09,
+      camber: -3.0 * deg,
+      camberGain: -0.35,
+    },
+    tire: {
+      radius: 0.36,
+      rimRadius: 0.229,
+      width: 0.305,
+      verticalStiffness: 340000,
+      verticalDamping: 720,
+      muX: 1.72,
+      muY: 1.78,
+      nominalLoad: 3200,
+      loadSensitivity: 0.06,
+      peakSlipX: 0.09,
+      peakSlipY: 0.115,
+      shape: 1.48,
+      relaxationX: 0.14,
+      relaxationY: 0.26,
+      rollingResistance: 0.011,
+      pneumaticTrail: 0.028,
+    },
+    brakeTorque: 3600,
+    handbrakeTorque: 0,
+  },
+  rear: {
+    z: -1.64,
+    halfTrack: 0.805,
+    unsprungMass: 23,
+    wheelInertia: 0.88,
+    suspension: {
+      springRate: 175000,
+      bumpSlow: 5800,
+      bumpFast: 3400,
+      reboundSlow: 7400,
+      reboundFast: 4400,
+      kneeVelocity: 0.14,
+      antiRollRate: 42000,
+      bumpTravel: 0.065,
+      droopTravel: 0.055,
+      rollCentreHeight: 0.03,
+      antiPitch: -0.09,
+      camber: -1.8 * deg,
+      camberGain: -0.35,
+    },
+    tire: {
+      radius: 0.36,
+      rimRadius: 0.229,
+      width: 0.405,
+      verticalStiffness: 340000,
+      verticalDamping: 720,
+      muX: 1.72,
+      muY: 1.84,
+      nominalLoad: 3800,
+      loadSensitivity: 0.06,
+      peakSlipX: 0.09,
+      peakSlipY: 0.115,
+      shape: 1.48,
+      relaxationX: 0.14,
+      relaxationY: 0.26,
+      rollingResistance: 0.011,
+      pneumaticTrail: 0.028,
+    },
+    brakeTorque: 2400,
+    handbrakeTorque: 2400,
+  },
+  steering: { maxAngle: 23 * deg },
+  topSpeed: 355 / 3.6,
+  aero: { dragArea: 1.18, liftAreaFront: -1.55, liftAreaRear: -2.05, height: 0.36 },
+  engine: {
+    // Honda RBPT 1.6L V6 Turbo-Hybrid + 120 kW MGU-K ERS:
+    // ~640 Nm mid-range torque peak, ~540-580 Nm at 11,500-13,000 rpm (~735 kW / 1000 hp).
+    torqueCurve: [
+      [0, 120], [3000, 310], [4200, 410], [5500, 520], [7000, 600], [8500, 640],
+      [9500, 635], [10500, 615], [11500, 585], [12000, 580], [12500, 562],
+      [13000, 540], [13500, 495], [14200, 380],
+    ],
+    idleRpm: 4200,
+    redlineRpm: 13200,
+    limiterRpm: 13800,
+    inertia: 0.085,
+    frictionBase: 20,
+    frictionPerRpm: 0.004,
+    response: 0.025,
+    turbo: { offBoost: 0.78, lag: 0.08 },
+    transverse: false,
+  },
+  drivetrain: {
+    gears: [3.2, 2.5, 2.02, 1.66, 1.39, 1.19, 1.03, 0.9],
+    reverse: -3.2,
+    finalDrive: 5.3,
+    efficiency: 0.94,
+    clutchCapacity: 980,
+    shiftTime: 0.025,
+    dualClutch: true,
+    lsdPreload: 110,
+    lsdRampPower: 0.55,
+    lsdRampCoast: 0.35,
+  },
+};
+
 export const CAR_SPECS: Record<CarId, CarSpec> = {
   a110: ALPINE_A110,
   quattro: AUDI_QUATTRO,
+  rb19: RED_BULL_RB19,
 };
 
 export const CARS: readonly { id: CarId; name: string }[] = [
   { id: 'a110', name: 'Alpine A110' },
   { id: 'quattro', name: 'Audi Sport Quattro S1' },
+  { id: 'rb19', name: 'Red Bull RB19 (F1)' },
 ];
