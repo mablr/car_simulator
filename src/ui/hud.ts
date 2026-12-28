@@ -8,7 +8,6 @@ import { addMap, forget, localMaps, pickFile } from '../world/localMaps';
 import { localId, MAPS } from '../world/catalog';
 import { landing, type Pose } from '../world/landing';
 import { Minimap } from './minimap';
-import { RallyHud } from './rallyHud';
 import { HINTS, STEERING, type Steering, type Touch } from './touch';
 import { CARS, type CarId } from '../physics/carSpec';
 import type { Vehicle } from '../physics/vehicle';
@@ -33,7 +32,7 @@ function context(canvas: HTMLCanvasElement, w: number, h: number) {
 }
 
 /** Settings that belong together in the menu */
-const GROUPS = { race: 'Clock and pace notes', aids: 'Driving aids', extras: 'Sound and display' };
+const GROUPS = { aids: 'Driving aids', extras: 'Sound and display' };
 
 /** A setting: a switch in the menu, and a key */
 export interface Option {
@@ -121,7 +120,6 @@ export class Hud {
   private readonly rig: CameraRig;
   private readonly options: Option[];
   private readonly minimap: Minimap;
-  private rally: RallyHud | null = null;
   private readonly gforce: CanvasRenderingContext2D;
   private readonly gforceBg: HTMLCanvasElement;
   private readonly dyno: CanvasRenderingContext2D;
@@ -544,20 +542,6 @@ export class Hud {
     this.hint();
   }
 
-  /** Clock, pace notes and course of the map's rally stage: only for those who want them */
-  setRally(on: boolean) {
-    const { route } = this.world.chart;
-    if (!route || on === (this.rally !== null)) return;
-    this.rally?.remove();
-    this.rally = on ? new RallyHud(this.root, route, (msg, secs) => this.toast(msg, secs)) : null;
-    this.root.classList.toggle('has-rally', on);
-    this.minimap.showRoute(on);
-  }
-
-  resetRally() {
-    this.rally?.reset();
-  }
-
   /** Pre-render static axes, grid rings, and full-throttle curves once into offscreen canvases. */
   private renderStaticPlots() {
     const gCtx = context(this.gforceBg, 96, 96);
@@ -859,10 +843,6 @@ export class Hud {
     if (isRed !== this.lastRed) {
       this.lastRed = isRed;
       this.elRevs.classList.toggle('red', isRed);
-    }
-    if (this.rally) {
-      this.rally.update(car, dt);
-      this.minimap.waypoint = this.rally.waypoint;
     }
     if (this.mapShown || this.minimap.large) this.minimap.draw(dt);
 

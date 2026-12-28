@@ -41,14 +41,6 @@ function readBlur() {
   return !matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
-const STAGE = 'car-simulator-stage';
-/** Free driving, unless somebody has asked for the clock */
-function readStage() {
-  try {
-    return localStorage.getItem(STAGE) === 'on';
-  } catch { return false; /* private window */ }
-}
-
 export async function startGame(): Promise<void> {
   const canvas = document.getElementById('view') as HTMLCanvasElement;
   // Phones and tablets have dense screens but less power to fill them
@@ -149,22 +141,6 @@ export async function startGame(): Promise<void> {
     { group: 'extras', label: 'Tyre force arrows', key: 'KeyF', get: () => arrows.group.visible, set: (on) => { arrows.group.visible = on; } },
   ];
 
-  let timed = !!world.chart.route && readStage();
-  if (world.chart.route) {
-    options.push({
-      group: 'race',
-      label: 'Rally stage mode',
-      key: 'KeyO',
-      get: () => timed,
-      set: (on) => {
-        timed = on;
-        hud.setRally(on);
-        // A time only counts from the start line
-        if (on) restart();
-        try { localStorage.setItem(STAGE, on ? 'on' : 'off'); } catch { /* private window */ }
-      },
-    });
-  }
   if (lens) {
     options.push({
       group: 'extras',
@@ -325,7 +301,6 @@ export async function startGame(): Promise<void> {
     },
     onPhoneWheelStop: () => stopPhoneWheel(true),
   });
-  hud.setRally(timed);
   rig.snap(car);
 
   // Auto-resume an already-paired iPhone steering wheel seamlessly after map/car/quality reloads
@@ -369,7 +344,6 @@ export async function startGame(): Promise<void> {
     arcs.clear();
     sparks.clear();
     smoke.clear();
-    hud.resetRally();
     lighting.markShadowDirty();
   }
 
@@ -383,7 +357,6 @@ export async function startGame(): Promise<void> {
     debris.clear();
     sparks.clear();
     smoke.clear();
-    hud.resetRally();
     lighting.markShadowDirty();
   }
 
@@ -392,7 +365,6 @@ export async function startGame(): Promise<void> {
     debris.clear();
     sparks.clear();
     smoke.clear();
-    hud.resetRally();
     lighting.markShadowDirty();
     hud.toast('Car repaired');
   }
