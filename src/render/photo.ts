@@ -149,7 +149,14 @@ export function photo<T extends THREE.MeshStandardMaterial>(mat: T, name: Photo,
     uPbrDetail: { value: new THREE.Vector4(prof.grainFreq, prof.grainAmp, prof.style, prof.ao) },
     uPbrFlags: { value: new THREE.Vector4(isGroundWall ? 1 : 0, isUpperWall ? 1 : 0, isMasonryWall ? 1 : 0, options.road ? 1 : 0) },
   };
-  if (replace && mat.bumpMap) waiting.set(name, [...(waiting.get(name) ?? []), () => { mat.bumpScale = 0; }]);
+  if (replace && (mat.bumpMap || mat.normalMap)) {
+    const clearDrawnRelief = () => {
+      mat.bumpScale = 0;
+      mat.normalScale?.set(0, 0);
+    };
+    if (loadedShots.has(name)) clearDrawnRelief();
+    else waiting.set(name, [...(waiting.get(name) ?? []), clearDrawnRelief]);
+  }
 
   const flags = [fine && 'PHOTO_FINE', replace && 'PHOTO_REPLACE', loose && 'PHOTO_LOOSE', ground && 'PHOTO_GROUND', road && 'PHOTO_ROAD', options.wall && 'PHOTO_WALL', options.shade && 'PHOTO_SHADE', rooms && 'PHOTO_ROOMS', bay && !rooms && 'PHOTO_BAYS'].filter(Boolean) as string[];
   return chainOnBeforeCompile<T>(mat, `photo-${flags.join('-')}`, (shader) => {

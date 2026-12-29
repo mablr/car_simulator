@@ -1,6 +1,14 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { type Matter, Obstacle } from '../physics/obstacles';
+import {
+  armcoMetalPbr,
+  asphaltTrackPbr,
+  brushedMetalPbr,
+  concreteBarrierPbr,
+  meshGrillePbr,
+  paintedKerbPbr,
+} from '../render/pbrTextures';
 import { drawn, lettering } from '../render/texture';
 import type { Fixture } from './fixtures';
 import { KERB_PROFILE, kerbWidth } from './kerbs';
@@ -856,6 +864,7 @@ export class SpaScenery {
     const exclusions = new SpruceExclusions();
     // Shared builders to keep draw calls tightly batched (~18 total)
     const steelBuilder = new MeshBuilder(true);
+    const concreteBuilder = new MeshBuilder(true);
     const emissiveBuilder = new MeshBuilder(true);
     const bannerBuilder = new MeshBuilder(false);
     const paddockBuilder = new MeshBuilder(true);
@@ -884,26 +893,26 @@ export class SpaScenery {
     // 1. Iconic Red & Yellow Belgian FIA Kerbs (1 draw call)
     this.buildKerbs(host, data.kerbs);
 
-    // 2. Start/Finish Gantry + 5 Red Lights + Chequered Line + 20 Grid Boxes (1 markings draw call + shared steel/banners/emissives)
-    this.buildStartFinishAndGrid(host, track, data.startFinish, data.gridSlots, steelBuilder, bannerBuilder, emissiveBuilder, bannerBands.length, exclusions);
+    // 2. Start/Finish Gantry + 5 Red Lights + Chequered Line + 20 Grid Boxes (1 markings draw call + shared steel/concrete/banners/emissives)
+    this.buildStartFinishAndGrid(host, track, data.startFinish, data.gridSlots, steelBuilder, concreteBuilder, bannerBuilder, emissiveBuilder, bannerBands.length, exclusions);
 
-    // 3. Overhead Motorsport Sponsor Bridges (shared steel + banners)
-    this.buildBridges(host, track, data.bridges, steelBuilder, bannerBuilder, bannerBands.length, exclusions);
+    // 3. Overhead Motorsport Sponsor Bridges (shared steel + concrete + banners)
+    this.buildBridges(host, track, data.bridges, steelBuilder, concreteBuilder, bannerBuilder, bannerBands.length, exclusions);
 
     // 4. Tiered Covered & Open Grandstands + Colorful Instanced Crowds (3 draw calls)
     this.buildGrandstands(host, track, data.grandstands, exclusions);
 
-    // 5. Iconic Spa Fan-Zone Ferris Wheel (2 animated draw calls + shared steel A-frame + emissive hub lights)
-    this.buildFerrisWheel(host, track, data.ferrisWheel, steelBuilder, emissiveBuilder, exclusions);
+    // 5. Iconic Spa Fan-Zone Ferris Wheel (2 animated draw calls + shared steel A-frame + concrete feet + emissive hub lights)
+    this.buildFerrisWheel(host, track, data.ferrisWheel, steelBuilder, concreteBuilder, emissiveBuilder, exclusions);
 
     // 6. Trackside Safety Systems: Armco, TecPro, Tyre Walls, FIA Catch-Fencing 
-    this.buildBarriers(host, track, data.barriers, steelBuilder);
+    this.buildBarriers(host, track, data.barriers, steelBuilder, concreteBuilder);
 
     // 7. 150 / 100 / 50 m Braking Boards 
     this.buildBrakeBoards(host, track, data.brakeBoards, exclusions);
 
     // 8. Marshal Posts with Glowing Green/Yellow LED Flag Panels
-    this.buildMarshalPosts(host, track, data.marshalPosts, paddockBuilder, exclusions);
+    this.buildMarshalPosts(host, track, data.marshalPosts, concreteBuilder, exclusions);
 
     // 9. F1 Paddock Team Trucks & Hospitality Canopies (shared paddock)
     this.buildPaddockTrucks(host, track, data.paddockTrucks, paddockBuilder, exclusions);
@@ -914,14 +923,19 @@ export class SpaScenery {
     // 11. Ardennes spruces: only where they stand
     this.placeSpruces(host, track, data.spruceClusters, exclusions);
 
-    // Flush shared batched meshes
+    // Flush shared batched meshes (shared cached PBR textures are intentionally NOT tracked in `this.textures`)
     if (!steelBuilder.empty) {
+      const steelPbr = armcoMetalPbr();
       const geo = this.trackGeo(steelBuilder.build());
       const mat = this.trackMat(
         new THREE.MeshStandardMaterial({
           vertexColors: true,
-          roughness: 0.46,
-          metalness: 0.52,
+          normalMap: steelPbr.normalMap,
+          normalScale: new THREE.Vector2(0.65, 0.65),
+          roughnessMap: steelPbr.roughnessMap,
+          roughness: 0.85,
+          metalnessMap: steelPbr.metalnessMap,
+          metalness: 0.85,
         }),
       );
       const mesh = new THREE.Mesh(geo, mat);
@@ -933,14 +947,41 @@ export class SpaScenery {
       this.group.add(mesh);
     }
 
+    if (!concreteBuilder.empty) {
+      const concretePbr = concreteBarrierPbr();
+      const geo = this.trackGeo(concreteBuilder.build());
+      const mat = this.trackMat(
+        new THREE.MeshStandardMaterial({
+          vertexColors: true,
+          map: concretePbr.map,
+          normalMap: concretePbr.normalMap,
+          normalScale: new THREE.Vector2(0.85, 0.85),
+          roughnessMap: concretePbr.roughnessMap,
+          roughness: 1.0,
+          metalness: 0.04,
+        }),
+      );
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.name = 'spa-concrete-walls';
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.matrixAutoUpdate = false;
+      mesh.updateMatrix();
+      this.group.add(mesh);
+    }
+
     if (!bannerBuilder.empty) {
+      const metalPbr = brushedMetalPbr('aluminum');
       const tex = this.trackTex(makeBridgeBannerAtlas(bannerBands));
       const geo = this.trackGeo(bannerBuilder.build());
       const mat = this.trackMat(
         new THREE.MeshStandardMaterial({
           map: tex,
-          roughness: 0.48,
-          metalness: 0.08,
+          normalMap: metalPbr.normalMap,
+          normalScale: new THREE.Vector2(0.32, 0.32),
+          roughnessMap: metalPbr.roughnessMap,
+          roughness: 1.0,
+          metalness: 0.22,
         }),
       );
       const mesh = new THREE.Mesh(geo, mat);
@@ -969,12 +1010,16 @@ export class SpaScenery {
     }
 
     if (!paddockBuilder.empty) {
+      const metalPbr = brushedMetalPbr('aluminum');
       const geo = this.trackGeo(paddockBuilder.build());
       const mat = this.trackMat(
         new THREE.MeshStandardMaterial({
           vertexColors: true,
-          roughness: 0.56,
-          metalness: 0.24,
+          normalMap: metalPbr.normalMap,
+          normalScale: new THREE.Vector2(0.35, 0.35),
+          roughnessMap: metalPbr.roughnessMap,
+          roughness: 1.0,
+          metalness: 0.34,
         }),
       );
       const mesh = new THREE.Mesh(geo, mat);
@@ -1087,19 +1132,21 @@ export class SpaScenery {
         const col = i % 2 === 0 ? RED : YELLOW;
         const sideShade = 0.84;
 
-        // Ensure outward/upward winding regardless of side (+1 vs -1)
+        // Ensure outward/upward winding regardless of side (+1 vs -1) with v running along track for transverse kerb ribs
         for (let c = 0; c < 3; c++) {
           const shade = c === 1 ? 1.0 : sideShade;
           const r = Math.round(col[0] * shade);
           const g = Math.round(col[1] * shade);
           const bl = Math.round(col[2] * shade);
+          const u0 = c / 3;
+          const u1 = (c + 1) / 3;
           if (side > 0) {
             mb.quad(
+              a.x[c + 1], a.y[c + 1], a.z[c + 1],
               a.x[c], a.y[c], a.z[c],
               b.x[c], b.y[c], b.z[c],
               b.x[c + 1], b.y[c + 1], b.z[c + 1],
-              a.x[c + 1], a.y[c + 1], a.z[c + 1],
-              0, 0, 1, 1, r, g, bl,
+              u1, 0, u0, 1, r, g, bl,
             );
           } else {
             mb.quad(
@@ -1107,7 +1154,7 @@ export class SpaScenery {
               a.x[c + 1], a.y[c + 1], a.z[c + 1],
               b.x[c + 1], b.y[c + 1], b.z[c + 1],
               b.x[c], b.y[c], b.z[c],
-              0, 0, 1, 1, r, g, bl,
+              u0, 0, u1, 1, r, g, bl,
             );
           }
         }
@@ -1115,11 +1162,16 @@ export class SpaScenery {
     }
 
     if (mb.empty) return;
+    const kerbPbr = paintedKerbPbr();
     const geo = this.trackGeo(mb.build());
     const mat = this.trackMat(
       new THREE.MeshStandardMaterial({
         vertexColors: true,
-        roughness: 0.72,
+        map: kerbPbr.map,
+        normalMap: kerbPbr.normalMap,
+        normalScale: new THREE.Vector2(0.95, 0.95),
+        roughnessMap: kerbPbr.roughnessMap,
+        roughness: 1.0,
         metalness: 0.02,
         polygonOffset: true,
         polygonOffsetFactor: -1,
@@ -1143,6 +1195,7 @@ export class SpaScenery {
     sf: SpaSpot & { width: number },
     gridSlots: readonly SpaSpot[],
     steel: MeshBuilder,
+    concrete: MeshBuilder,
     banners: MeshBuilder,
     emissives: MeshBuilder,
     bandCount: number,
@@ -1163,13 +1216,15 @@ export class SpaScenery {
       const cx = wx(x1, z1), cz = wz(x1, z1), cy = host.groundAt(cx, cz);
       const dx = wx(x0, z1), dz = wz(x0, z1), dy = host.groundAt(dx, dz);
       if (!Number.isFinite(ay) || !Number.isFinite(by) || !Number.isFinite(cy) || !Number.isFinite(dy)) return;
-      // Upward-facing (+Y) CCW winding
+      // Upward-facing (+Y) CCW winding with world-scaled UVs for subtle tarmac aggregate relief
+      const u1 = Math.abs(x1 - x0) * 0.5;
+      const v1 = Math.abs(z1 - z0) * 0.5;
       markings.quad(
         ax, ay + yBias, az,
         dx, dy + yBias, dz,
         cx, cy + yBias, cz,
         bx, by + yBias, bz,
-        0, 0, 1, 1, r, g, b,
+        0, 0, u1, v1, r, g, b,
       );
     };
 
@@ -1221,11 +1276,15 @@ export class SpaScenery {
     }
 
     if (!markings.empty) {
+      const tarmacPbr = asphaltTrackPbr();
       const geo = this.trackGeo(markings.build());
       const mat = this.trackMat(
         new THREE.MeshStandardMaterial({
           vertexColors: true,
-          roughness: 0.76,
+          normalMap: tarmacPbr.normalMap,
+          normalScale: new THREE.Vector2(0.55, 0.55),
+          roughnessMap: tarmacPbr.roughnessMap,
+          roughness: 0.92,
           metalness: 0.02,
           polygonOffset: true,
           polygonOffsetFactor: -2,
@@ -1275,7 +1334,7 @@ export class SpaScenery {
         const legHalf = 0.34;
         const silver = 0xb8bec4;
         const darkSteel = 0x353b44;
-        const concrete = 0x8a8c8f;
+        const concreteHex = 0xe0e2e4;
 
         for (const side of [-1, 1] as const) {
           const sx = side * legOffset;
@@ -1284,7 +1343,7 @@ export class SpaScenery {
           const colH = beamTopY - colBase;
 
           // Concrete foundation plinth
-          steel.box(sf.x, 0, sf.z, cosY, sinY, sx, (footBotY + colBase + 0.55) * 0.5, 0, 1.32, colBase + 0.55 - footBotY, 1.32, concrete);
+          concrete.box(sf.x, 0, sf.z, cosY, sinY, sx, (footBotY + colBase + 0.55) * 0.5, 0, 1.32, colBase + 0.55 - footBotY, 1.32, concreteHex, 0.5);
 
           // 4 vertical steel corner chords + diagonal cross bracing
           for (const cxOff of [-legHalf, legHalf]) {
@@ -1387,6 +1446,7 @@ export class SpaScenery {
     track: TrackLoopIndex,
     bridges: readonly SpaBridge[],
     steel: MeshBuilder,
+    concrete: MeshBuilder,
     banners: MeshBuilder,
     bandCount: number,
     exclusions: SpruceExclusions,
@@ -1394,7 +1454,7 @@ export class SpaScenery {
     if (!bridges.length) return;
     const silver = 0xb4bac0;
     const darkSteel = 0x3b424c;
-    const concrete = 0x898c8f;
+    const concreteHex = 0xdfe2e5;
 
     for (let i = 0; i < bridges.length; i++) {
       const br = bridges[i];
@@ -1442,7 +1502,7 @@ export class SpaScenery {
         const colH = beamTopY - colBase;
 
         // Concrete ballast foundation sunk deeply into Ardennes slopes
-        steel.box(br.x, 0, br.z, cosY, sinY, sx, (footBotY + colBase + 0.65) * 0.5, 0, 1.65, colBase + 0.65 - footBotY, 2.75, concrete);
+        concrete.box(br.x, 0, br.z, cosY, sinY, sx, (footBotY + colBase + 0.65) * 0.5, 0, 1.65, colBase + 0.65 - footBotY, 2.75, concreteHex, 0.48);
 
         // 4 main vertical H-columns + horizontal ties & X-bracing
         for (const cxOff of [-pierHalfX, pierHalfX]) {
@@ -1606,11 +1666,11 @@ export class SpaScenery {
       const baseSink = -4.8;
 
       // Solid concrete foundation podium & rear retaining wall (buried deep for Spa slopes!)
-      struct.box(gx, gy, gz, cosY, sinY, 0, (baseSink + 0.95) * 0.5, 0, length, 0.95 - baseSink, totalD, concreteDark);
-      struct.box(gx, gy, gz, cosY, sinY, 0, (baseSink + topDeckY + 1.1) * 0.5, backZ + 0.25, length, topDeckY + 1.1 - baseSink, 0.5, concreteDark);
+      struct.box(gx, gy, gz, cosY, sinY, 0, (baseSink + 0.95) * 0.5, 0, length, 0.95 - baseSink, totalD, concreteDark, 0.45);
+      struct.box(gx, gy, gz, cosY, sinY, 0, (baseSink + topDeckY + 1.1) * 0.5, backZ + 0.25, length, topDeckY + 1.1 - baseSink, 0.5, concreteDark, 0.45);
 
       // Front trackside concrete parapet + Belgian GP red/yellow/black racing fascia
-      struct.box(gx, gy, gz, cosY, sinY, 0, 1.05, frontZ - 0.14, length, 1.15, 0.28, concreteLight);
+      struct.box(gx, gy, gz, cosY, sinY, 0, 1.05, frontZ - 0.14, length, 1.15, 0.28, concreteLight, 0.45);
       struct.box(gx, gy, gz, cosY, sinY, 0, 1.38, frontZ + 0.02, length, 0.24, 0.05, 0xd42020);
       struct.box(gx, gy, gz, cosY, sinY, 0, 1.12, frontZ + 0.02, length, 0.24, 0.05, 0xf5c818);
       struct.box(gx, gy, gz, cosY, sinY, 0, 0.86, frontZ + 0.02, length, 0.24, 0.05, 0x1a1c20);
@@ -1618,14 +1678,14 @@ export class SpaScenery {
       // Side end walls
       for (const side of [-1, 1] as const) {
         const sx = side * (length * 0.5 - 0.16);
-        struct.box(gx, gy, gz, cosY, sinY, sx, (topDeckY * 0.55), 0, 0.32, topDeckY * 1.05, totalD, concreteDark);
+        struct.box(gx, gy, gz, cosY, sinY, sx, (topDeckY * 0.55), 0, 0.32, topDeckY * 1.05, totalD, concreteDark, 0.45);
       }
 
       // Stepped concrete seating tiers + continuous colorful stadium bucket seat rows
       for (let t = 0; t < tiers; t++) {
         const ty = 0.92 + t * tierH;
         const tz = frontZ - 0.85 - t * tierD;
-        struct.box(gx, gy, gz, cosY, sinY, 0, ty - 0.15, tz, length - 0.5, tierH + 0.1, tierD + 0.04, t % 2 === 0 ? concreteLight : 0x9ca0a5);
+        struct.box(gx, gy, gz, cosY, sinY, 0, ty - 0.15, tz, length - 0.5, tierH + 0.1, tierD + 0.04, t % 2 === 0 ? concreteLight : 0x9ca0a5, 0.45);
         // Bucket seat row rail
         const seatCol = seatRowCols[(gi + Math.floor(t / 2)) % seatRowCols.length];
         struct.box(gx, gy, gz, cosY, sinY, 0, ty + 0.22, tz - 0.14, length - 1.0, 0.24, 0.34, seatCol);
@@ -1691,12 +1751,16 @@ export class SpaScenery {
     }
 
     if (!struct.empty) {
+      const concretePbr = concreteBarrierPbr();
       const geo = this.trackGeo(struct.build());
       const mat = this.trackMat(
         new THREE.MeshStandardMaterial({
           vertexColors: true,
-          roughness: 0.78,
-          metalness: 0.14,
+          normalMap: concretePbr.normalMap,
+          normalScale: new THREE.Vector2(0.8, 0.8),
+          roughnessMap: concretePbr.roughnessMap,
+          roughness: 1.0,
+          metalness: 0.08,
         }),
       );
       const mesh = new THREE.Mesh(geo, mat);
@@ -1753,6 +1817,7 @@ export class SpaScenery {
     track: TrackLoopIndex,
     fw: SpaSceneryData['ferrisWheel'],
     steel: MeshBuilder,
+    concrete: MeshBuilder,
     emissives: MeshBuilder,
     exclusions: SpruceExclusions,
   ): void {
@@ -1771,13 +1836,13 @@ export class SpaScenery {
     const legSpreadX = radius * 0.46;
     const whiteSteel = 0xe8ecf0;
     const darkSteel = 0x4b535e;
-    const concrete = 0x868a8f;
+    const concreteHex = 0xdce0e4;
 
     // Twin massive splayed steel A-frame towers straddling the wheel hub (sunk -4.2 m)
     for (const zSide of [-frameHalfZ, frameHalfZ]) {
       for (const xSign of [-1, 1]) {
         const footX = xSign * legSpreadX;
-        steel.box(fx, fy, fz, cosY, sinY, footX, -1.8, zSide, 1.85, 4.4, 1.65, concrete);
+        concrete.box(fx, fy, fz, cosY, sinY, footX, -1.8, zSide, 1.85, 4.4, 1.65, concreteHex, 0.5);
         steel.strut(fx, fy, fz, cosY, sinY, footX, 0.2, zSide, 0, hubH, zSide * 0.85, 0.56, whiteSteel);
         // Secondary diagonal brace up to mid-height
         steel.strut(fx, fy, fz, cosY, sinY, footX * 0.55, hubH * 0.45, zSide * 0.92, -footX * 0.55, hubH * 0.45, zSide * 0.92, 0.28, darkSteel);
@@ -1805,12 +1870,16 @@ export class SpaScenery {
 
     // Rotating spoked wheel mesh centered at hub
     const spokes = 18;
+    const metalPbr = brushedMetalPbr('aluminum');
     const wheelGeo = this.trackGeo(buildFerrisWheelGeometry(radius, spokes));
     const wheelMat = this.trackMat(
       new THREE.MeshStandardMaterial({
         vertexColors: true,
-        roughness: 0.42,
-        metalness: 0.45,
+        normalMap: metalPbr.normalMap,
+        normalScale: new THREE.Vector2(0.5, 0.5),
+        roughnessMap: metalPbr.roughnessMap,
+        roughness: 1.0,
+        metalness: 0.62,
       }),
     );
     const wheelMesh = new THREE.Mesh(wheelGeo, wheelMat);
@@ -1827,8 +1896,11 @@ export class SpaScenery {
     const gondolaMat = this.trackMat(
       new THREE.MeshStandardMaterial({
         vertexColors: true,
-        roughness: 0.36,
-        metalness: 0.18,
+        normalMap: metalPbr.normalMap,
+        normalScale: new THREE.Vector2(0.35, 0.35),
+        roughnessMap: metalPbr.roughnessMap,
+        roughness: 1.0,
+        metalness: 0.25,
       }),
     );
     const gondolaMesh = new THREE.InstancedMesh(gondolaGeo, gondolaMat, spokes);
@@ -1899,6 +1971,7 @@ export class SpaScenery {
     track: TrackLoopIndex,
     barriers: readonly SpaBarrierRun[],
     steel: MeshBuilder,
+    concrete: MeshBuilder,
   ): void {
     if (!barriers.length) return;
     const stretches = { armco: [] as Stretch[], tecpro: [] as Stretch[], tyrewall: [] as Stretch[] };
@@ -1964,7 +2037,7 @@ export class SpaScenery {
           stretches[run.kind].push([a, b]);
         } else {
           // FIA Concrete Debris Wall Base + Tall Galvanized Catch-Fence Stanchions + Diamond Wire Mesh
-          steel.box(mx, my, mz, cosY, sinY, 0, 0.25, 0, 0.44, 1.40, len + 0.04, 0x9aa0a6);
+          concrete.box(mx, my, mz, cosY, sinY, 0, 0.25, 0, 0.44, 1.40, len + 0.04, 0xe4e6e8, 0.45);
           // Tall vertical galvanized debris-fence stanchion post every segment
           steel.box(a[0], a[1], a[2], cosY, sinY, 0, 2.15, 0, 0.11, 3.65, 0.11, 0xb8c0c8);
           // Upper inward-angled catch overhang arm
@@ -1991,14 +2064,18 @@ export class SpaScenery {
     this.fixtures.push(guardrails(stretches.armco), tecpro(stretches.tecpro, up), tyreWalls(stretches.tyrewall, up));
 
     if (!catchWire.empty) {
+      const grillePbr = meshGrillePbr();
       const tex = this.trackTex(makeCatchfenceTexture());
       const geo = this.trackGeo(catchWire.build());
       const mat = this.trackMat(
         new THREE.MeshStandardMaterial({
           map: tex,
+          normalMap: grillePbr.normalMap,
+          normalScale: new THREE.Vector2(0.85, 0.85),
+          roughnessMap: grillePbr.roughnessMap,
+          roughness: 0.85,
           alphaTest: 0.32,
-          roughness: 0.45,
-          metalness: 0.65,
+          metalness: 0.78,
           side: THREE.DoubleSide,
         }),
       );
@@ -2046,7 +2123,7 @@ export class SpaScenery {
     host: SpaSceneryHost,
     track: TrackLoopIndex,
     posts: readonly SpaSpot[],
-    paddock: MeshBuilder,
+    concrete: MeshBuilder,
     exclusions: SpruceExclusions,
   ): void {
     const shelters: Stand[] = [], panels: [Stand[], Stand[]] = [[], []];
@@ -2064,7 +2141,7 @@ export class SpaScenery {
 
       // A block of concrete, the shelter on it, and a mast with a panel of lamps beside it
       const low = 0.45;
-      paddock.box(px, py, pz, cosY, sinY, 0, (low - 1.2) / 2, 0, 1.8, low + 1.2, 1.4, 0x878b90);
+      concrete.box(px, py, pz, cosY, sinY, 0, (low - 1.2) / 2, 0, 1.8, low + 1.2, 1.4, 0xdde0e4, 0.5);
       host.addObstacle?.(block({ x: px, y: py, z: pz, heading: p.heading }, 0, 0, 0.9, 0.7, -1.2, low, 'stone'));
       shelters.push({ x: px, y: py + low, z: pz, heading: p.heading });
       const [mx, mz] = [px + 1.2 * cosY + 0.1 * sinY, pz - 1.2 * sinY + 0.1 * cosY];

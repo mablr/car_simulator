@@ -43,6 +43,16 @@ function readBlur() {
   return !matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
+const BLOOM = 'car-simulator-bloom';
+/** Multi-mip HDR bloom preference (Desktop High only; on by default) */
+function readBloom() {
+  try {
+    const saved = localStorage.getItem(BLOOM);
+    if (saved) return saved === 'on';
+  } catch { /* private window */ }
+  return true;
+}
+
 export async function startGame(): Promise<void> {
   const canvas = document.getElementById('view') as HTMLCanvasElement;
   // Phones and tablets have dense screens but less power to fill them
@@ -145,8 +155,9 @@ export async function startGame(): Promise<void> {
     nearShadow: cost.nearShadow,
   });
   const mirror = cost.reflections ? new StreetMirror(renderer, scene, cost.reflections) : undefined;
-  let lens = cost.air ? new Lens(renderer, lighting.sun, handheld ? 4 : 3, handheld ? 8 : cost.air, handheld ? 5 : cost.blur, cost.bloom) : undefined;
   let blur = readBlur();
+  let bloomPref = readBloom();
+  let lens = cost.air ? new Lens(renderer, lighting.sun, handheld ? 4 : 3, handheld ? 8 : cost.air, handheld ? 5 : cost.blur, cost.bloom && bloomPref) : undefined;
   if (lens) lens.blur = blur;
   let shadowHold = 0;
 
@@ -207,6 +218,18 @@ export async function startGame(): Promise<void> {
         try { localStorage.setItem(BLUR, on ? 'on' : 'off'); } catch { /* private window */ }
       },
     });
+    if (cost.bloom) {
+      options.push({
+        group: 'extras',
+        label: 'Bloom',
+        get: () => bloomPref,
+        set: (on) => {
+          bloomPref = on;
+          if (lens) lens.setBloom(cost.bloom && bloomPref && thrift.level <= 1);
+          try { localStorage.setItem(BLOOM, on ? 'on' : 'off'); } catch { /* private window */ }
+        },
+      });
+    }
   }
   if (document.fullscreenEnabled && matchMedia('(any-pointer: coarse)').matches) {
     options.push({
@@ -386,7 +409,7 @@ export async function startGame(): Promise<void> {
 
   function repaint(quality: Quality) {
     if (quality === chosenQuality()) return;
-    lens?.setBloom(effectiveCost(quality, handheld).bloom);
+    lens?.setBloom(effectiveCost(quality, handheld).bloom && bloomPref);
     saveQuality(quality);
     saveSpot();
     teardownRender();
@@ -715,8 +738,9 @@ export async function startGame(): Promise<void> {
       lens.dispose();
       lens = undefined;
     } else if (lens) {
-      lens.plain = thrift.level > 0;
-      lens.setBloom(cost.bloom && thrift.level === 0);
+      const bloomActive = cost.bloom && bloomPref && thrift.level <= 1;
+      lens.plain = thrift.level > 0 && !bloomActive;
+      lens.setBloom(bloomActive);
     }
 
     wheelHost?.poll(now);

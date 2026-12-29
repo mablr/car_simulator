@@ -4,6 +4,13 @@ import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometr
 import { PANELS } from '../physics/parts';
 import type { Vehicle } from '../physics/vehicle';
 import { contain, cutOpenings, inset, type Openings, smooth } from './openings';
+import {
+  alcantaraPbr,
+  brushedMetalPbr,
+  carbonTwillPbr,
+  perforatedLeatherPbr,
+  type PbrSet,
+} from './pbrTextures';
 import { type Point, Projector, range } from './surface';
 import { drawn, lettering } from './texture';
 
@@ -53,7 +60,6 @@ const SOFT = 0x2d2e32;
 const CARPET = 0x141416;
 const SUEDE = 0x303136;
 const STITCH = 0x2568b4;
-const ALU = 0x9c958a;
 const CHROME = 0xc4c6c9;
 
 /** A sheet through at(u, v), both from 0 to 1. Texture coordinates are in metres when `scale` is the size of the sheet. */
@@ -181,6 +187,26 @@ const tiled = (t: THREE.Texture, perMetre: number) => {
   t.repeat.setScalar(perMetre);
   return t;
 };
+const cloneRepeated = (src: THREE.Texture, rx: number, ry: number): THREE.Texture => {
+  const t = src.clone();
+  t.colorSpace = src.colorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(rx, ry);
+  t.needsUpdate = true;
+  return t;
+};
+const repeatPbr = (pbr: PbrSet, rx: number, ry: number): PbrSet => ({
+  map: cloneRepeated(pbr.map, rx, ry),
+  normalMap: cloneRepeated(pbr.normalMap, rx, ry),
+  roughnessMap: cloneRepeated(pbr.roughnessMap, rx, ry),
+});
+const scaleUv = (g: THREE.BufferGeometry, su: number, sv: number) => {
+  const uv = g.attributes.uv;
+  if (uv) {
+    for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * su, uv.getY(i) * sv);
+  }
+  return g;
+};
 /** Padded leather, stitched in diamonds */
 const quilting = (ctx: CanvasRenderingContext2D) => {
   const picture = ctx.createImageData(64, 64);
@@ -191,17 +217,6 @@ const quilting = (ctx: CanvasRenderingContext2D) => {
     picture.data.set([k, k, k + 3, 255], i * 4);
   }
   ctx.putImageData(picture, 0, 0);
-};
-const weave = (ctx: CanvasRenderingContext2D) => {
-  for (let y = 0; y < 8; y++) {
-    for (let x = 0; x < 8; x++) {
-      const over = (x + y) % 4 < 2;
-      ctx.fillStyle = over ? '#34363b' : '#17181b';
-      ctx.fillRect(x * 8, y * 8, 8, 8);
-      ctx.fillStyle = over ? '#42454b' : '#101114';
-      ctx.fillRect(x * 8 + (over ? 2 : 0), y * 8 + (over ? 0 : 2), over ? 3 : 8, over ? 8 : 3);
-    }
-  }
 };
 
 const inkBig = '#f4f6f9';
@@ -226,12 +241,61 @@ export class Interior {
   private minute = '';
 
   constructor(private readonly car: Vehicle, shell: Shell) {
+    const leatherPbr = repeatPbr(perforatedLeatherPbr(), 9, 9);
+    const alcPbr = repeatPbr(alcantaraPbr(), 10, 10);
+    const carbonPbr = carbonTwillPbr(12, 12);
+    const aluPbr = repeatPbr(brushedMetalPbr('aluminum'), 6, 6);
+
     const matte = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.82, emissive: 0x060606, side: THREE.DoubleSide, envMapIntensity: 0.8 });
-    const metal = new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.9, roughness: 0.38, side: THREE.DoubleSide, envMapIntensity: 0.6 });
-    const gloss = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.22, envMapIntensity: 0.5 });
+    const leather = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      normalMap: leatherPbr.normalMap,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughnessMap: leatherPbr.roughnessMap,
+      roughness: 1.0,
+      metalness: 0.04,
+      emissive: 0x050506,
+      side: THREE.DoubleSide,
+      envMapIntensity: 0.9,
+    });
+    const alcantara = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      normalMap: alcPbr.normalMap,
+      normalScale: new THREE.Vector2(0.95, 0.95),
+      roughnessMap: alcPbr.roughnessMap,
+      roughness: 1.0,
+      metalness: 0.0,
+      emissive: 0x050506,
+      side: THREE.DoubleSide,
+      envMapIntensity: 0.65,
+    });
+    const brushedAlu = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      map: aluPbr.map,
+      normalMap: aluPbr.normalMap,
+      normalScale: new THREE.Vector2(0.65, 0.65),
+      roughnessMap: aluPbr.roughnessMap,
+      roughness: 1.0,
+      metalness: 0.88,
+      side: THREE.DoubleSide,
+      envMapIntensity: 1.2,
+    });
+    const metal = new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.9, roughness: 0.32, side: THREE.DoubleSide, envMapIntensity: 0.85 });
+    const gloss = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.2, envMapIntensity: 0.65 });
     const quiltMap = tiled(drawn(64, 64, quilting), 26);
-    const quilt = new THREE.MeshStandardMaterial({ map: quiltMap, bumpMap: quiltMap, bumpScale: 1.5, roughness: 0.55, side: THREE.DoubleSide, envMapIntensity: 0.5 });
-    const carbon = new THREE.MeshStandardMaterial({ map: tiled(drawn(64, 64, weave), 40), roughness: 0.5, side: THREE.DoubleSide, envMapIntensity: 0.5 });
+    const quilt = new THREE.MeshStandardMaterial({ map: quiltMap, bumpMap: quiltMap, bumpScale: 1.5, roughness: 0.52, side: THREE.DoubleSide, envMapIntensity: 0.6 });
+    const carbon = new THREE.MeshPhysicalMaterial({
+      map: carbonPbr.map,
+      normalMap: carbonPbr.normalMap,
+      normalScale: new THREE.Vector2(0.9, 0.9),
+      roughnessMap: carbonPbr.roughnessMap,
+      roughness: 1.0,
+      metalness: 0.14,
+      clearcoat: 0.88,
+      clearcoatRoughness: 0.12,
+      side: THREE.DoubleSide,
+      envMapIntensity: 1.15,
+    });
     const print = new THREE.MeshStandardMaterial({ map: drawn(512, 512, signs), roughness: 0.4, envMapIntensity: 0.4 });
     const screen = (w: number, h: number) => {
       const t = drawn(w, h, () => {});
@@ -244,18 +308,18 @@ export class Interior {
     const lit = (map: THREE.Texture) => new THREE.MeshBasicMaterial({ map, toneMapped: false, fog: false });
 
     const kit = new Kit();
-    this.dashboard(kit, matte, metal, gloss, carbon, print);
+    this.dashboard(kit, matte, leather, metal, brushedAlu, gloss, carbon, print);
     kit.add(lit(this.dials), facing(new THREE.PlaneGeometry(0.262, 0.1023), 0.36, 0.87, 0.638, 0.25));
     kit.add(lit(this.display), facing(new THREE.PlaneGeometry(0.152, 0.089), 0, 0.881, 0.6225, 0.2));
-    this.console(kit, matte, metal, gloss, carbon, print);
+    this.console(kit, matte, leather, metal, brushedAlu, gloss, carbon, print);
     kit.door = true;
-    this.doors(kit, matte, metal, gloss, quilt, shell.paint);
+    this.doors(kit, matte, leather, metal, brushedAlu, gloss, quilt, shell.paint);
     kit.door = false;
-    this.seats(kit, matte, quilt);
-    this.floor(kit, matte, metal);
-    this.top(kit, matte, metal);
+    this.seats(kit, matte, alcantara, quilt);
+    this.floor(kit, matte, brushedAlu);
+    this.top(kit, matte, leather, metal);
     kit.build(this.group);
-    this.steering(matte, metal, gloss, print);
+    this.steering(matte, leather, alcantara, metal, brushedAlu, gloss, carbon, print);
 
     // --- Roof lining and pillars: the body's own shape, open where the windows are
     // A little inside the paint
@@ -278,9 +342,18 @@ export class Interior {
     this.group.add(rubber);
   }
 
-  private dashboard(kit: Kit, matte: THREE.Material, metal: THREE.Material, gloss: THREE.Material, carbon: THREE.Material, print: THREE.Material) {
-    // From the foot of the windscreen over the top and down the face to the driver's knees
-    kit.add(matte, sheet((u, v) => {
+  private dashboard(
+    kit: Kit,
+    matte: THREE.Material,
+    leather: THREE.Material,
+    metal: THREE.Material,
+    brushedAlu: THREE.Material,
+    gloss: THREE.Material,
+    carbon: THREE.Material,
+    print: THREE.Material,
+  ) {
+    // From the foot of the windscreen over the top and down the face to the driver's knees (perforated Nappa leather PBR)
+    kit.add(leather, sheet((u, v) => {
       const x = 0.775 - u * 1.55;
       const front = 1.08 - 0.3 * (x / 0.8) ** 2;
       const edge = Math.max(0, Math.abs(x) - 0.6) * 0.12;
@@ -288,14 +361,14 @@ export class Interior {
       const line: Point[] = [[front, 0.925], [front - (front - back) * 0.35, 0.926], [back + 0.07, 0.915], [back + 0.012, 0.888], [back, 0.83], [back + 0.012, 0.778], [back + 0.05, 0.755], [back + 0.075, 0.69], [back + 0.15, 0.62]];
       const p = path(line.map(([z, y]): Spot => [x, y, z])).getPoint(v);
       return [p.x, p.y, p.z];
-    }, 36, 40), SOFT);
-    // Bright line across the passenger's side, and its short counterpart beside the driver's door
-    kit.add(metal, tube([[-0.135, 0.776, 0.664], [-0.4, 0.778, 0.662], [-0.6, 0.782, 0.664], [-0.735, 0.79, 0.676]], 0.0055, 16), ALU);
-    kit.add(metal, tube([[0.565, 0.778, 0.66], [0.65, 0.782, 0.664], [0.735, 0.79, 0.676]], 0.0055, 8), ALU);
-    // Seams
-    kit.add(matte, tube([[-0.13, 0.906, 0.7], [-0.4, 0.906, 0.7], [-0.72, 0.906, 0.712]], 0.0011, 16, 4), 0x0a0a0b);
+    }, 36, 40, [1.55, 0.55]), SOFT);
+    // Brushed-aluminum accent line across the passenger's side, and its short counterpart beside the driver's door
+    kit.add(brushedAlu, scaleUv(tube([[-0.135, 0.776, 0.664], [-0.4, 0.778, 0.662], [-0.6, 0.782, 0.664], [-0.735, 0.79, 0.676]], 0.0055, 16), 0.62, 0.04), 0xf0ece5);
+    kit.add(brushedAlu, scaleUv(tube([[0.565, 0.778, 0.66], [0.65, 0.782, 0.664], [0.735, 0.79, 0.676]], 0.0055, 8), 0.18, 0.04), 0xf0ece5);
+    // Contrast stitching seam along upper dash brow
+    kit.add(matte, tube([[-0.13, 0.906, 0.7], [-0.4, 0.906, 0.7], [-0.72, 0.906, 0.712]], 0.0012, 16, 4), STITCH);
 
-    // Cowl over the instruments
+    // Carbon-fiber cowl over the digital instruments
     const cowl = (u: number, v: number): Spot => {
       const s = u * 2 - 1;
       const arch = 1 - Math.abs(s) ** 3.2;
@@ -303,16 +376,18 @@ export class Interior {
     };
     kit.add(carbon, sheet(cowl, 36, 10, [0.45, 0.22]));
     kit.add(matte, sheet((u, v) => { const [x, y, z] = cowl(u, v); return [x, y - 0.007, z]; }, 36, 4), 0x0b0b0d);
-    kit.add(matte, tube(range(0, 1, 24).map((u) => { const [x, y, z] = cowl(u, 0); return [x, y - 0.0035, z]; }), 0.005, 48), BLACK);
+    kit.add(leather, scaleUv(tube(range(0, 1, 24).map((u) => { const [x, y, z] = cowl(u, 0); return [x, y - 0.0035, z]; }), 0.005, 48), 0.5, 0.04), BLACK);
     kit.add(matte, facing(block(0.34, 0.15, 0.03, 0.01), 0.36, 0.848, 0.664, 0.25), 0x0a0a0c);
     kit.add(matte, move(block(0.34, 0.03, 0.09, 0.012), 0.36, 0.8, 0.635), BLACK);
     for (const s of [-1, 1]) {
-      kit.add(metal, tube([[0.36 + s * 0.133, 0.922, 0.632], [0.36 + s * 0.146, 0.868, 0.632], [0.36 + s * 0.133, 0.814, 0.615]], 0.0026, 16), CHROME);
-      // Round vents at either end of the dashboard
+      kit.add(brushedAlu, scaleUv(tube([[0.36 + s * 0.133, 0.922, 0.632], [0.36 + s * 0.146, 0.868, 0.632], [0.36 + s * 0.133, 0.814, 0.615]], 0.0028, 16), 0.14, 0.03), 0xf4f4f6);
+      // Round turbine air vents at either end of the dashboard with brushed-aluminum bezels & center knobs
       const vent = [
-        [matte, disc(0.043, 0.05), 0x050506], [metal, new THREE.TorusGeometry(0.041, 0.0045, 10, 36).translate(0, 0, 0.026), CHROME], [matte, new THREE.TorusGeometry(0.047, 0.007, 10, 36).translate(0, 0, 0.02), BLACK],
+        [matte, disc(0.043, 0.05), 0x050506],
+        [brushedAlu, scaleUv(new THREE.TorusGeometry(0.041, 0.005, 10, 36).translate(0, 0, 0.026), 0.26, 0.04), 0xf4f5f8],
+        [matte, new THREE.TorusGeometry(0.047, 0.007, 10, 36).translate(0, 0, 0.02), BLACK],
         ...[-0.022, -0.0075, 0.0075, 0.022].map((o) => [matte, block(0.07 - Math.abs(o) * 0.9, 0.0035, 0.018, 0.001).translate(0, o, 0.024).rotateZ(0.7), 0x2a2b2f] as const),
-        [metal, disc(0.0075, 0.03, 16).translate(0, 0, 0.022), ALU],
+        [brushedAlu, scaleUv(disc(0.0085, 0.03, 16).translate(0, 0, 0.022), 0.04, 0.04), 0xf0ece5],
       ] as [THREE.Material, THREE.BufferGeometry, number][];
       for (const [material, g, color] of vent) kit.add(material, facing(g, s * 0.672, 0.872, 0.672, 0.12, s * 0.3), color);
     }
@@ -321,17 +396,18 @@ export class Interior {
     kit.add(metal, facing(block(0.188, 0.121, 0.012, 0.01), 0, 0.879, 0.634, 0.2), CHROME);
     kit.add(gloss, facing(block(0.183, 0.116, 0.014, 0.008), 0, 0.88, 0.6315, 0.2), 0x07080a);
     kit.add(matte, move(block(0.12, 0.09, 0.05, 0.01), 0, 0.87, 0.665), BLACK);
-    // Toggles, vent, and the panel for heating with its two dials
+    // Toggles, center vent with brushed aluminum surround, and the panel for heating with its two dials
     kit.add(matte, facing(block(0.215, 0.17, 0.05, 0.02), 0, 0.745, 0.672, 0.12), BLACK);
     for (let i = -2; i <= 2; i++) {
-      kit.add(metal, facing(block(0.024, 0.0075, 0.02, 0.003), i * 0.031, 0.803, 0.634, 0.5), CHROME);
+      kit.add(brushedAlu, facing(scaleUv(block(0.024, 0.0075, 0.02, 0.003), 0.06, 0.03), i * 0.031, 0.803, 0.634, 0.5), 0xf6f6f8);
       kit.add(gloss, facing(block(0.026, 0.014, 0.01, 0.003), i * 0.031, 0.813, 0.644, 0.3), 0x0c0d0f);
     }
+    kit.add(brushedAlu, facing(scaleUv(block(0.178, 0.042, 0.008, 0.006), 0.18, 0.05), 0, 0.773, 0.645, 0.12), 0xebecee);
     kit.add(matte, facing(block(0.17, 0.036, 0.01, 0.008), 0, 0.773, 0.643, 0.12), 0x030304);
     for (const y of [0.765, 0.774, 0.783]) kit.add(matte, facing(block(0.162, 0.002, 0.01, 0.001), 0, y, 0.638, 0.12), 0x2c2d31);
     kit.add(gloss, facing(block(0.19, 0.05, 0.012, 0.012), 0, 0.712, 0.649, 0.12), 0x0e0f12);
     for (const s of [-1, 1]) {
-      kit.add(metal, facing(new THREE.TorusGeometry(0.019, 0.0025, 8, 32).translate(0, 0, 0.018), s * 0.068, 0.712, 0.644, 0.12), CHROME);
+      kit.add(brushedAlu, facing(scaleUv(new THREE.TorusGeometry(0.019, 0.0028, 8, 32).translate(0, 0, 0.018), 0.12, 0.03), s * 0.068, 0.712, 0.644, 0.12), 0xf6f6f8);
       kit.add(matte, facing(disc(0.0185, 0.032), s * 0.068, 0.712, 0.64, 0.12), 0x0d0e10);
       kit.add(print, facing(sign(s > 0 ? 'TEMP' : 'FAN', new THREE.CircleGeometry(0.0155, 24)), s * 0.068, 0.7142, 0.6235, 0.12));
     }
@@ -339,41 +415,54 @@ export class Interior {
     kit.add(print, facing(sign('A', new THREE.PlaneGeometry(0.018, 0.018)), -0.016, 0.7125, 0.6422, 0.12));
   }
 
-  /** The steering wheel, on its column, with aluminium paddles behind it */
-  private steering(matte: THREE.Material, metal: THREE.Material, gloss: THREE.Material, print: THREE.Material) {
+  /** The steering wheel, on its column, with carbon-shrouded brushed-aluminum paddles behind it */
+  private steering(
+    matte: THREE.Material,
+    leather: THREE.Material,
+    alcantara: THREE.Material,
+    metal: THREE.Material,
+    brushedAlu: THREE.Material,
+    gloss: THREE.Material,
+    carbon: THREE.Material,
+    print: THREE.Material,
+  ) {
     const column = new THREE.Group();
     column.position.set(0.36, 0.8, 0.42);
     column.rotation.set(-0.38, Math.PI, 0, 'YXZ');
     const fixed = new Kit();
-    fixed.add(matte, move(block(0.095, 0.085, 0.2, 0.025), 0, -0.012, -0.135), BLACK);
+    fixed.add(leather, scaleUv(move(block(0.095, 0.085, 0.2, 0.025), 0, -0.012, -0.135), 0.12, 0.22), BLACK);
     for (const s of [-1, 1]) {
-      fixed.add(metal, sheet((u, v) => [s * (0.082 + 0.03 * u + 0.022 * v), -0.02 + 0.115 * v - 0.02 * u, -0.045 - 0.008 * u], 3, 8), 0x55575b);
+      // Sculpted carbon-fiber shift-paddle shroud housing behind the wheel hub
+      fixed.add(carbon, scaleUv(move(block(0.044, 0.064, 0.036, 0.008), s * 0.064, 0.015, -0.064), 0.06, 0.08));
+      // Brushed-aluminum column-mounted shift paddles with tactile chamfered tips
+      fixed.add(brushedAlu, sheet((u, v) => [s * (0.082 + 0.032 * u + 0.024 * v), -0.022 + 0.12 * v - 0.02 * u, -0.045 - 0.008 * u], 3, 8, [0.055, 0.125]), 0xf2f0ec);
       fixed.add(matte, tube([[s * 0.04, -0.02, -0.1], [s * 0.1, -0.012, -0.095], [s * 0.145, -0.004, -0.085]], 0.007, 10, 8), 0x101012);
     }
     fixed.build(column);
 
-    // A little flat at the bottom
+    // A little flat at the bottom — wrapped in tactile Alcantara PBR with blue 12 o'clock marker & stitching
     const rim = range(0, 47, 47).map((i): Spot => {
       const a = (i / 48) * Math.PI * 2;
       const y = Math.cos(a) * 0.178;
       return [Math.sin(a) * 0.178, y < -0.158 ? -0.158 - (-0.158 - y) * 0.25 : y, 0];
     });
     const kit = new Kit();
-    kit.add(matte, tube(rim, 0.0158, 96, 14, true), 0x1a1b1e);
+    kit.add(alcantara, scaleUv(tube(rim, 0.0158, 96, 14, true), 1.12, 0.10), 0x222429);
     // Blue mark at the top, thumb rests, and the seam on the inside
-    kit.add(matte, new THREE.TorusGeometry(0.178, 0.0163, 12, 4, 0.05).rotateZ(Math.PI / 2 - 0.025), STITCH);
+    kit.add(leather, scaleUv(new THREE.TorusGeometry(0.178, 0.0164, 12, 6, 0.055).rotateZ(Math.PI / 2 - 0.0275), 0.05, 0.08), STITCH);
     kit.add(matte, tube(rim.map(([x, y]): Spot => [x * 0.912, y * 0.912, 0.002]), 0.0011, 96, 4, true), STITCH);
     for (const s of [-1, 1]) {
-      kit.add(matte, tube([[s * 0.05, 0.012, 0.004], [s * 0.1, 0.02, 0.002], [s * 0.166, 0.018, 0]], 0.0155, 12, 10), 0x141518);
-      kit.add(gloss, move(block(0.05, 0.034, 0.012, 0.005), s * 0.09, 0.02, 0.016), 0x0d0e11);
-      kit.add(print, move(sign(s > 0 ? 'OK' : 'MODE', new THREE.PlaneGeometry(0.018, 0.018)), s * 0.099, 0.02, 0.0225));
-      kit.add(print, move(sign(s > 0 ? '+' : '-', new THREE.PlaneGeometry(0.014, 0.014)), s * 0.078, 0.02, 0.0225));
-      // The lower spokes are bare metal
-      const spoke = sheet((u, v) => [s * (0.022 + 0.05 * v + (0.015 - 0.005 * v) * (u - 0.5) * 2), -0.045 - 0.1 * v, 0.016 - 0.012 * v - 0.012 * (u - 0.5) ** 2], 6, 8);
-      kit.add(metal, spoke, ALU);
+      kit.add(alcantara, scaleUv(tube([[s * 0.05, 0.012, 0.004], [s * 0.1, 0.02, 0.002], [s * 0.166, 0.018, 0]], 0.0155, 12, 10), 0.14, 0.08), 0x1d1f24);
+      kit.add(carbon, scaleUv(move(block(0.054, 0.038, 0.010, 0.004), s * 0.09, 0.02, 0.0145), 0.06, 0.04));
+      kit.add(gloss, move(block(0.048, 0.032, 0.012, 0.005), s * 0.09, 0.02, 0.0165), 0x0d0e11);
+      kit.add(print, move(sign(s > 0 ? 'OK' : 'MODE', new THREE.PlaneGeometry(0.018, 0.018)), s * 0.099, 0.02, 0.023));
+      kit.add(print, move(sign(s > 0 ? '+' : '-', new THREE.PlaneGeometry(0.014, 0.014)), s * 0.078, 0.02, 0.023));
+      // The lower spokes are brushed aluminum
+      const spoke = sheet((u, v) => [s * (0.022 + 0.05 * v + (0.015 - 0.005 * v) * (u - 0.5) * 2), -0.045 - 0.1 * v, 0.016 - 0.012 * v - 0.012 * (u - 0.5) ** 2], 6, 8, [0.04, 0.11]);
+      kit.add(brushedAlu, spoke, 0xf0ece5);
     }
     const boss = new THREE.LatheGeometry([[0, 0.034], [0.03, 0.033], [0.052, 0.027], [0.061, 0.014], [0.063, -0.03]].map(([r, z]) => new THREE.Vector2(r, z)), 40).rotateX(Math.PI / 2);
-    kit.add(matte, boss, 0x18191c);
+    kit.add(leather, scaleUv(boss, 0.25, 0.18), 0x1e2024);
     kit.add(metal, new THREE.TorusGeometry(0.024, 0.0016, 8, 36).translate(0, 0, 0.0345), CHROME);
     kit.add(print, sign('A', new THREE.CircleGeometry(0.0235, 32)).translate(0, 0, 0.0352));
     kit.add(metal, disc(0.0125, 0.012, 24).translate(0.05, -0.055, 0.016), CHROME);
@@ -383,12 +472,21 @@ export class Interior {
     this.group.add(column);
   }
 
-  /** The bridge between the seats: carbon top in a bright edge, open space underneath */
-  private console(kit: Kit, matte: THREE.Material, metal: THREE.Material, gloss: THREE.Material, carbon: THREE.Material, print: THREE.Material) {
+  /** The bridge between the seats: carbon-fiber top in a bright edge, open space underneath */
+  private console(
+    kit: Kit,
+    matte: THREE.Material,
+    leather: THREE.Material,
+    metal: THREE.Material,
+    brushedAlu: THREE.Material,
+    gloss: THREE.Material,
+    carbon: THREE.Material,
+    print: THREE.Material,
+  ) {
     // Lies on its back: modelled in (x, along, up), rising towards the dashboard
     const lay = new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(-Math.PI / 2 + 0.1, Math.PI, 0, 'YXZ')).setPosition(0, 0.585, 0.2);
     const on = (material: THREE.Material, g: THREE.BufferGeometry, color?: number) => kit.add(material, g.applyMatrix4(lay), color);
-    on(matte, block(0.205, 0.86, 0.06, 0.026).translate(0, 0, -0.033), SOFT);
+    on(leather, scaleUv(block(0.205, 0.86, 0.06, 0.026).translate(0, 0, -0.033), 0.22, 0.86), SOFT);
     for (const s of [-1, 1]) for (const x of [0.082, 0.09]) on(matte, tube([[s * x, -0.41, -0.0035], [s * x, 0, -0.0028], [s * x, 0.4, -0.0035]], 0.0011, 12, 4), STITCH);
     on(metal, block(0.142, 0.62, 0.006, 0.003).translate(0, 0.08, -0.001), CHROME);
     on(carbon, sheet((u, v) => [-0.067 + 0.134 * u, -0.226 + 0.612 * v, 0.0026], 1, 1, [0.134, 0.612]));
@@ -404,21 +502,30 @@ export class Interior {
     on(print, sign('START', new THREE.CircleGeometry(0.0205, 32)).translate(0, 0.115, 0.0095));
     on(gloss, block(0.05, 0.09, 0.012, 0.005).translate(0, 0.01, 0.003), 0x0b0c0e);
     on(print, sign('P', new THREE.PlaneGeometry(0.024, 0.024)).translate(0, 0.03, 0.0095));
-    // The bracket that carries it, and the tunnel
-    for (const s of [-1, 1]) kit.add(metal, tube([[s * 0.092, 0.6, 0.52], [s * 0.1, 0.5, 0.45], [s * 0.1, 0.415, 0.3], [s * 0.1, 0.4, -0.1]], 0.009, 20), ALU);
+    // The brushed-aluminum bracket that carries it, and the tunnel
+    for (const s of [-1, 1]) kit.add(brushedAlu, scaleUv(tube([[s * 0.092, 0.6, 0.52], [s * 0.1, 0.5, 0.45], [s * 0.1, 0.415, 0.3], [s * 0.1, 0.4, -0.1]], 0.009, 20), 0.75, 0.06), 0xf0ece5);
     kit.add(matte, move(block(0.21, 0.24, 1.5, 0.03), 0, 0.29, 0.2), BLACK);
     kit.add(matte, move(block(0.2, 0.26, 0.2, 0.02), 0, 0.6, 0.76), BLACK);
   }
 
-  private doors(kit: Kit, matte: THREE.Material, metal: THREE.Material, gloss: THREE.Material, quilt: THREE.Material, paint: THREE.Material) {
+  private doors(
+    kit: Kit,
+    matte: THREE.Material,
+    leather: THREE.Material,
+    metal: THREE.Material,
+    brushedAlu: THREE.Material,
+    gloss: THREE.Material,
+    quilt: THREE.Material,
+    paint: THREE.Material,
+  ) {
     const both = (material: THREE.Material, g: THREE.BufferGeometry, color?: number) => {
       kit.add(material, mirrored(g), color);
       kit.add(material, g, color);
     };
-    both(matte, sheet((u, v) => {
+    both(leather, sheet((u, v) => {
       const p = path([[0.81, 0.868, 0], [0.775, 0.872, 0], [0.757, 0.845, 0], [0.752, 0.72, 0], [0.735, 0.62, 0], [0.752, 0.45, 0], [0.765, 0.2, 0]]).getPoint(v);
       return [p.x - 0.012 * Math.sin(u * Math.PI), p.y, -0.6 + 1.42 * u];
-    }, 16, 28), SOFT);
+    }, 16, 28, [1.42, 0.70]), SOFT);
     // The top is painted like the car, with a quilted pad, the handle and the flag
     both(paint, plate([[0.66, 0.856], [0.2, 0.858], [-0.25, 0.858], [-0.44, 0.85], [-0.45, 0.79], [-0.36, 0.716], [-0.2, 0.703], [0.1, 0.722], [0.4, 0.757], [0.6, 0.78], [0.68, 0.815]], 0.748, 0.012, 0.006));
     const pad: Point[] = [[0.36, 0.826], [0, 0.836], [-0.32, 0.836], [-0.385, 0.81], [-0.33, 0.748], [-0.2, 0.732], [0.1, 0.752], [0.33, 0.79]];
@@ -428,17 +535,17 @@ export class Interior {
     both(metal, tube([[0.744, 0.822, 0.43], [0.717, 0.82, 0.47], [0.716, 0.818, 0.54], [0.744, 0.816, 0.585]], 0.0075, 14, 8), CHROME);
     [0x1f3f9e, 0xf4f4f4, 0xd8232a].forEach((c, i) => both(matte, move(block(0.004, 0.008, 0.022, 0.001), 0.7255, 0.822, -0.255 - i * 0.022), c));
     // Pull strap, armrest, loudspeaker
-    both(matte, tube([[0.735, 0.7, 0.33], [0.7, 0.67, 0.325], [0.695, 0.6, 0.29], [0.722, 0.565, 0.275]], 0.011, 16, 8), BLACK);
-    for (const [y, z] of [[0.703, 0.33], [0.563, 0.274]]) both(metal, move(block(0.014, 0.012, 0.05, 0.004), 0.73, y, z), ALU);
-    both(matte, move(block(0.075, 0.06, 0.42, 0.025), 0.72, 0.585, -0.08), BLACK);
+    both(leather, scaleUv(tube([[0.735, 0.7, 0.33], [0.7, 0.67, 0.325], [0.695, 0.6, 0.29], [0.722, 0.565, 0.275]], 0.011, 16, 8), 0.22, 0.07), BLACK);
+    for (const [y, z] of [[0.703, 0.33], [0.563, 0.274]]) both(brushedAlu, scaleUv(move(block(0.014, 0.012, 0.05, 0.004), 0.73, y, z), 0.06, 0.04), 0xf0ece5);
+    both(leather, scaleUv(move(block(0.075, 0.06, 0.42, 0.025), 0.72, 0.585, -0.08), 0.14, 0.42), BLACK);
     both(matte, tube([[0.688, 0.612, 0.11], [0.686, 0.612, -0.08], [0.688, 0.612, -0.27]], 0.0012, 10, 4), STITCH);
-    both(metal, new THREE.TorusGeometry(0.078, 0.004, 8, 40).rotateY(Math.PI / 2).translate(0.735, 0.42, 0.52), 0x55585d);
+    both(brushedAlu, scaleUv(new THREE.TorusGeometry(0.078, 0.004, 8, 40).rotateY(Math.PI / 2).translate(0.735, 0.42, 0.52), 0.48, 0.04), 0xa8adb4);
     both(matte, disc(0.077, 0.02).rotateY(Math.PI / 2).translate(0.742, 0.42, 0.52), 0x08080a);
     for (const o of [-0.045, -0.015, 0.015, 0.045]) both(matte, move(block(0.006, 0.006, 0.13 - Math.abs(o) * 0.9, 0.002), 0.731, 0.42 + o, 0.52), 0x2b2c30);
   }
 
-  /** One-piece bucket seats: suede down the middle, quilted leather at the sides, blue stitching along the edge */
-  private seats(kit: Kit, matte: THREE.Material, quilt: THREE.Material) {
+  /** One-piece Sabelt bucket seats: Alcantara inserts down the middle, quilted leather at the sides, blue stitching */
+  private seats(kit: Kit, matte: THREE.Material, alcantara: THREE.Material, quilt: THREE.Material) {
     const spine = path([[0, 0.375, 0.36], [0, 0.415, 0.33], [0, 0.4, 0.2], [0, 0.355, -0.05], [0, 0.35, -0.17], [0, 0.43, -0.255], [0, 0.62, -0.33], [0, 0.82, -0.4], [0, 0.93, -0.44], [0, 1.02, -0.455], [0, 1.1, -0.475]]);
     const mix = (list: Point[]) => (v: number) => {
       const i = Math.max(1, list.findIndex(([t]) => t >= v));
@@ -455,7 +562,7 @@ export class Interior {
         // Square to the seat: up from the cushion, forward from the back
         return [middle + s * width(v) + Math.sign(s) * out * 0.25, p.y - t.z * raise, p.z + t.y * raise];
       };
-      kit.add(matte, sheet((u, v) => at((u - 0.5) * 1.12, v), 10, 48), SUEDE);
+      kit.add(alcantara, sheet((u, v) => at((u - 0.5) * 1.12, v), 10, 48, [0.28, 1.35]), SUEDE);
       for (const s of [-1, 1]) {
         kit.add(quilt, sheet((u, v) => at(s * (0.55 + 0.42 * u), v), 8, 48, [0.14, 1.35]));
         kit.add(matte, sheet((u, v) => at(s * (0.97 + 0.03 * Math.sin(u * Math.PI)), v, u * 0.17), 6, 48), BLACK);
@@ -465,7 +572,7 @@ export class Interior {
     }
   }
 
-  private floor(kit: Kit, matte: THREE.Material, metal: THREE.Material) {
+  private floor(kit: Kit, matte: THREE.Material, brushedAlu: THREE.Material) {
     kit.add(matte, move(new THREE.BoxGeometry(1.54, 0.02, 1.66), 0, 0.2, 0.2), CARPET);
     kit.add(matte, move(new THREE.BoxGeometry(1.5, 0.75, 0.02), 0, 0.5, 1), CARPET);
     // Space the front wheels take
@@ -473,16 +580,41 @@ export class Interior {
     // Bulkhead behind the seats, and the cover over the engine
     kit.add(matte, move(new THREE.BoxGeometry(1.56, 0.72, 0.02), 0, 0.55, -0.6), CARPET);
     kit.add(matte, sheet((u, v) => [0.78 - 1.56 * u, 0.905 + 0.02 * v, -0.6 - 0.72 * v], 12, 12), CARPET);
-    for (const [x, w] of [[0.41, 0.07], [0.29, 0.05]]) {
-      kit.add(metal, facing(block(w, w > 0.06 ? 0.055 : 0.13, 0.008, 0.004), x, 0.37, 0.88, 0.5), ALU);
+
+    // Drilled brushed-aluminum motorsport pedals & footrests with recessed rubber grip-dot studs
+    const addDrilledPlate = (
+      w: number,
+      h: number,
+      d: number,
+      x: number,
+      y: number,
+      z: number,
+      tilt: number,
+      cols: number,
+      rows: number,
+    ) => {
+      kit.add(brushedAlu, facing(scaleUv(block(w, h, d, 0.0035), w * 1.4, h * 1.4), x, y, z, tilt), 0xf2eee8);
+      for (let r = 0; r < rows; r++) {
+        const py = rows > 1 ? ((r / (rows - 1)) - 0.5) * (h * 0.68) : 0;
+        for (let c = 0; c < cols; c++) {
+          const px = cols > 1 ? ((c / (cols - 1)) - 0.5) * (w * 0.56) : 0;
+          kit.add(matte, facing(disc(0.0042, 0.003, 10).translate(px, py, d * 0.52), x, y, z, tilt), 0x111216);
+        }
+      }
+    };
+    // Brake pedal (wide, 3×2 grip dots) & throttle pedal (tall organ-style, 2×4 grip dots)
+    addDrilledPlate(0.072, 0.056, 0.008, 0.41, 0.37, 0.88, 0.5, 3, 2);
+    addDrilledPlate(0.050, 0.132, 0.008, 0.29, 0.37, 0.88, 0.5, 2, 4);
+    for (const x of [0.41, 0.29]) {
       kit.add(matte, tube([[x, 0.38, 0.89], [x, 0.5, 0.96]], 0.007, 4), BLACK);
     }
-    kit.add(metal, facing(block(0.055, 0.2, 0.006, 0.003), 0.53, 0.32, 0.86, 0.6), ALU);
-    kit.add(metal, facing(block(0.3, 0.13, 0.006, 0.004), -0.33, 0.33, 0.86, 0.7), ALU);
+    // Driver dead-pedal footrest & signature Alpine passenger aluminum footrest
+    addDrilledPlate(0.056, 0.20, 0.006, 0.53, 0.32, 0.86, 0.6, 2, 5);
+    addDrilledPlate(0.30, 0.13, 0.006, -0.33, 0.33, 0.86, 0.7, 5, 3);
   }
 
-  private top(kit: Kit, matte: THREE.Material, metal: THREE.Material) {
-    for (const s of [-1, 1]) kit.add(matte, move(block(0.34, 0.012, 0.13, 0.006).rotateX(0.3), s * 0.29, 1.216, 0.29), SOFT);
+  private top(kit: Kit, matte: THREE.Material, leather: THREE.Material, metal: THREE.Material) {
+    for (const s of [-1, 1]) kit.add(leather, scaleUv(move(block(0.34, 0.012, 0.13, 0.006).rotateX(0.3), s * 0.29, 1.216, 0.29), 0.34, 0.13), SOFT);
     // Mirror
     kit.add(matte, tube([[0, 1.2, 0.42], [0, 1.165, 0.445], [0, 1.15, 0.43]], 0.007, 8), BLACK);
     kit.add(matte, facing(block(0.215, 0.062, 0.022, 0.011), 0, 1.143, 0.42, -0.05, -0.35), 0x0d0d0f);

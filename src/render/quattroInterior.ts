@@ -4,6 +4,13 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Vehicle } from '../physics/vehicle';
 import { Kit, mirrored, type Shell, stepWheelSpring, type WheelSpring } from './interior';
 import { contain, cutOpenings, inset } from './openings';
+import {
+  alcantaraPbr,
+  brushedMetalPbr,
+  carbonTwillPbr,
+  kevlarWeavePbr,
+  type PbrSet,
+} from './pbrTextures';
 import { type Point, Projector } from './surface';
 import { drawn, lettering } from './texture';
 
@@ -15,20 +22,45 @@ export const QUATTRO_EYE: [number, number, number] = [0.35, 1.15, -0.08];
 /** Quick-ratio Group B rally steering rack turns per wheel steer radian. */
 const STEERING_RATIO = 10.8;
 
-// Authentic 1980s Group B rally cockpit palette (zero neon/sci-fi)
-const FLOCK = 0x1e1f22;
+const FLOCK_TINT = 0xd2d6de;
+const SUEDE_TINT = 0xc6cad2;
+const KEVLAR_DOOR = 0xa8a69e;
+const KEVLAR_FLOOR = 0x94928c;
+const KEVLAR_SEAT = 0xffe296;
 const CHARCOAL = 0x26282c;
 const SATIN_BLACK = 0x161719;
 const DEEP_BLACK = 0x0d0e10;
 const CAGE_WHITE = 0xe2e0d7;
 const CAGE_PAD = 0x18191c;
-const GUNMETAL = 0x454950;
-const ALU = 0xa9adb2;
-const CHROME = 0xc9cdd2;
+const GUNMETAL = 0x626770;
+const ALU = 0xdce0e6;
+const CHROME = 0xeef1f5;
 const RALLY_YELLOW = 0xebb914;
 const RALLY_RED = 0xc92218;
 const NOMEX = 0x23252a;
 const FLOOR_STEEL = 0x323438;
+
+function cloneTex(src: THREE.Texture, repeatX: number, repeatY: number): THREE.Texture {
+  const c = src.clone();
+  c.colorSpace = src.colorSpace;
+  c.wrapS = c.wrapT = THREE.RepeatWrapping;
+  c.minFilter = src.minFilter;
+  c.magFilter = src.magFilter;
+  c.generateMipmaps = src.generateMipmaps;
+  c.anisotropy = src.anisotropy;
+  c.repeat.set(repeatX, repeatY);
+  c.needsUpdate = true;
+  return c;
+}
+
+function clonePbr(set: PbrSet, repeatX: number, repeatY: number): PbrSet {
+  return {
+    map: cloneTex(set.map, repeatX, repeatY),
+    normalMap: cloneTex(set.normalMap, repeatX, repeatY),
+    roughnessMap: cloneTex(set.roughnessMap, repeatX, repeatY),
+    ...(set.metalnessMap ? { metalnessMap: cloneTex(set.metalnessMap, repeatX, repeatY) } : {}),
+  };
+}
 
 /** Parametric quad-strip surface through at(u, v) for u, v in [0, 1]. */
 function sheet(at: (u: number, v: number) => Spot, nu: number, nv: number, scale: Point = [1, 1]) {
@@ -82,59 +114,6 @@ const move = (g: THREE.BufferGeometry, x: number, y: number, z: number) => g.tra
 /** Place local +z facing geometry toward the driver (`up` tilts skyward, `turn` rotates right). */
 const facing = (g: THREE.BufferGeometry, x: number, y: number, z: number, up = 0, turn = 0) =>
   g.applyMatrix4(new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(-up, Math.PI + turn, 0, 'YXZ')).setPosition(x, y, z));
-
-const tiled = (t: THREE.Texture, repeat: number) => {
-  t.wrapS = t.wrapT = THREE.RepeatWrapping;
-  t.repeat.setScalar(repeat);
-  return t;
-};
-
-/** Fine matte suede / flocked anti-glare rally dashboard grain. */
-function flockGrain(ctx: CanvasRenderingContext2D) {
-  const img = ctx.createImageData(128, 128);
-  let seed = 1337;
-  for (let i = 0; i < 128 * 128; i++) {
-    seed = (seed * 16807) % 2147483647;
-    const n = (seed / 2147483647) * 24;
-    const v = Math.round(28 + n);
-    img.data.set([v, v, v + 2, 255], i * 4);
-  }
-  ctx.putImageData(img, 0, 0);
-}
-
-/** Brushed satin crinkle-metal texture for rally switch panels & alloy plates. */
-function brushedMetal(ctx: CanvasRenderingContext2D) {
-  ctx.fillStyle = '#25272b';
-  ctx.fillRect(0, 0, 128, 128);
-  let seed = 4242;
-  for (let y = 0; y < 128; y++) {
-    seed = (seed * 48271) % 2147483647;
-    const v = 32 + (seed % 18);
-    ctx.fillStyle = `rgb(${v},${v + 1},${v + 3})`;
-    ctx.fillRect(0, y, 128, 1);
-  }
-  for (let i = 0; i < 600; i++) {
-    seed = (seed * 48271) % 2147483647;
-    const x = seed % 128;
-    seed = (seed * 48271) % 2147483647;
-    const y = seed % 128;
-    ctx.fillStyle = i % 2 ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.08)';
-    ctx.fillRect(x, y, 14, 1);
-  }
-}
-
-/** Woven amber-gold Kevlar backing texture for Group B rally bucket seats. */
-function kevlarWeave(ctx: CanvasRenderingContext2D) {
-  for (let y = 0; y < 16; y++) {
-    for (let x = 0; x < 16; x++) {
-      const over = (x + y) % 4 < 2;
-      ctx.fillStyle = over ? '#8d742c' : '#2a261c';
-      ctx.fillRect(x * 4, y * 4, 4, 4);
-      ctx.fillStyle = over ? '#a88c38' : '#1b1913';
-      ctx.fillRect(x * 4 + (over ? 1 : 0), y * 4 + (over ? 0 : 1), over ? 2 : 4, over ? 4 : 2);
-    }
-  }
-}
 
 /** Classic 1985 Audi Sport steering wheel horn pad emblem (four interlocking rings + heritage stripe). */
 function audiHornEmblem(ctx: CanvasRenderingContext2D) {
@@ -260,16 +239,17 @@ function auxPodFace(ctx: CanvasRenderingContext2D) {
     const cy = 92;
     const r = 68;
     const bg = ctx.createRadialGradient(p.cx, cy, 8, p.cx, cy, r);
-    bg.addColorStop(0, '#181410');
-    bg.addColorStop(0.82, '#0e0d0c');
-    bg.addColorStop(1, '#3b2410');
+    bg.addColorStop(0, '#1e160f');
+    bg.addColorStop(0.76, '#120e0b');
+    bg.addColorStop(0.92, '#4a290e');
+    bg.addColorStop(1, '#7a4214');
     ctx.fillStyle = bg;
     ctx.beginPath();
     ctx.arc(p.cx, cy, r, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.strokeStyle = '#303236';
-    ctx.lineWidth = 4;
+    ctx.strokeStyle = 'rgba(255, 166, 62, 0.48)';
+    ctx.lineWidth = 3;
     ctx.stroke();
 
     const a0 = Math.PI * 0.8;
@@ -279,18 +259,18 @@ function auxPodFace(ctx: CanvasRenderingContext2D) {
       const f = i / (n * 2);
       const a = a0 + (a1 - a0) * f;
       const major = i % 2 === 0;
-      ctx.strokeStyle = major ? '#ffcf91' : '#a87d4a';
+      ctx.strokeStyle = major ? '#ffda9e' : '#c98c44';
       ctx.lineWidth = major ? 3 : 1.5;
       ctx.beginPath();
       ctx.moveTo(p.cx + Math.cos(a) * (r - 6), cy + Math.sin(a) * (r - 6));
       ctx.lineTo(p.cx + Math.cos(a) * (r - (major ? 16 : 11)), cy + Math.sin(a) * (r - (major ? 16 : 11)));
       ctx.stroke();
       if (major) {
-        lettering(ctx, p.marks[i / 2], '700 14px', '#ffe6c0', p.cx + Math.cos(a) * (r - 29), cy + Math.sin(a) * (r - 29));
+        lettering(ctx, p.marks[i / 2], '700 14px', '#fff0d2', p.cx + Math.cos(a) * (r - 29), cy + Math.sin(a) * (r - 29));
       }
     }
-    lettering(ctx, p.label, '700 12px', '#d8a66a', p.cx, cy + 28);
-    lettering(ctx, p.unit, '600 11px', '#9a8060', p.cx, cy + 43);
+    lettering(ctx, p.label, '700 12px', '#f5b868', p.cx, cy + 28);
+    lettering(ctx, p.unit, '600 11px', '#be9562', p.cx, cy + 43);
     // Static warm red-orange needle
     const na = a0 + (a1 - a0) * p.needleFrac;
     ctx.strokeStyle = '#ff4b1e';
@@ -413,23 +393,23 @@ function dialAngle(spec: DialSpec, value: number) {
   return spec.startAngle + (spec.endAngle - spec.startAngle) * f;
 }
 
-/** Paint a single 1980s amber-lit VDO analog dial face (static; needles are live 3D meshes). */
+/** Paint a single 1980s warm glowing amber-lit VDO analog dial face (static; needles are live 3D meshes). */
 function drawVdoDial(ctx: CanvasRenderingContext2D, d: DialSpec) {
   const { cx, cy, r } = d;
-  // Subtle recessed dark bezel shadow + warm 1980s tungsten/amber perimeter backlight
+  // Subtle recessed dark bezel shadow + warm glowing 1980s tungsten/amber perimeter backlight
   const bg = ctx.createRadialGradient(cx, cy, r * 0.08, cx, cy, r);
-  bg.addColorStop(0, '#161310');
-  bg.addColorStop(0.76, '#0d0c0b');
-  bg.addColorStop(0.93, '#2d1a0b');
-  bg.addColorStop(1, '#543012');
+  bg.addColorStop(0, '#1e1710');
+  bg.addColorStop(0.68, '#100d0b');
+  bg.addColorStop(0.88, '#46260c');
+  bg.addColorStop(1, '#844816');
   ctx.fillStyle = bg;
   ctx.beginPath();
   ctx.arc(cx, cy, r, 0, Math.PI * 2);
   ctx.fill();
 
-  // Thin crisp amber backlit ring
-  ctx.strokeStyle = 'rgba(255, 152, 56, 0.32)';
-  ctx.lineWidth = r > 80 ? 3 : 2;
+  // Warm incandescent amber backlit halo ring
+  ctx.strokeStyle = 'rgba(255, 168, 62, 0.54)';
+  ctx.lineWidth = r > 80 ? 4 : 2.5;
   ctx.beginPath();
   ctx.arc(cx, cy, r - 3, d.startAngle - 0.06, d.endAngle + 0.06);
   ctx.stroke();
@@ -443,10 +423,10 @@ function drawVdoDial(ctx: CanvasRenderingContext2D, d: DialSpec) {
     ctx.arc(cx, cy, r - (r > 80 ? 13 : 9), dialAngle(d, zone[0]), dialAngle(d, zone[1]));
     ctx.stroke();
   };
-  band(d.amberZone, '#e8931a');
-  band(d.redZone, '#d6281c');
+  band(d.amberZone, '#f49e1c');
+  band(d.redZone, '#e52b1c');
 
-  // Tick marks & crisp VDO numerals
+  // Tick marks & crisp glowing amber-ivory VDO numerals
   const steps = Math.round(((d.max - d.min) / d.majorStep) * d.minorDivs);
   const big = r > 120;
   const med = r > 80 && !big;
@@ -456,7 +436,7 @@ function drawVdoDial(ctx: CanvasRenderingContext2D, d: DialSpec) {
     const major = i % d.minorDivs === 0;
     const inRed = d.redZone ? val >= d.redZone[0] - 1e-4 && val <= d.redZone[1] + 1e-4 : false;
     const inAmber = d.amberZone ? val >= d.amberZone[0] - 1e-4 && val <= d.amberZone[1] + 1e-4 : false;
-    const tickCol = inRed ? '#ff4634' : inAmber ? '#ffbe55' : major ? '#ffe8c2' : '#c99352';
+    const tickCol = inRed ? '#ff5038' : inAmber ? '#ffca62' : major ? '#fff0cf' : '#dc9f54';
 
     const rOut = r - 6;
     const rIn = r - (major ? (big ? 24 : med ? 19 : 13) : (big ? 15 : med ? 12 : 9));
@@ -468,17 +448,16 @@ function drawVdoDial(ctx: CanvasRenderingContext2D, d: DialSpec) {
     ctx.stroke();
 
     if (major) {
-      // Skip 220/20 crowding only if tiny; all 5 gauges have generous spacing
       const label = d.formatLabel ? d.formatLabel(val) : `${Math.round(val)}`;
       const labelR = r - (big ? 43 : med ? 35 : 23);
       const fontSize = big ? 24 : med ? (d === DIAL_SPEED ? 16 : 17) : 13;
-      lettering(ctx, label, `700 ${fontSize}px`, inRed ? '#ff5c4a' : '#fff0d6', cx + Math.cos(a) * labelR, cy + Math.sin(a) * labelR);
+      lettering(ctx, label, `700 ${fontSize}px`, inRed ? '#ff6450' : '#fff5de', cx + Math.cos(a) * labelR, cy + Math.sin(a) * labelR);
     }
   }
 
   // Dial legends
-  lettering(ctx, d.title, `700 ${big ? 18 : med ? 15 : 12}px`, '#f4b56a', cx, cy + (big ? 58 : med ? 42 : 24));
-  lettering(ctx, d.subtitle, `600 ${big ? 15 : med ? 13 : 10}px`, '#9e8160', cx, cy - (big ? 44 : med ? 34 : 17));
+  lettering(ctx, d.title, `700 ${big ? 18 : med ? 15 : 12}px`, '#ffbe6e', cx, cy + (big ? 58 : med ? 42 : 24));
+  lettering(ctx, d.subtitle, `600 ${big ? 15 : med ? 13 : 10}px`, '#c09866', cx, cy - (big ? 44 : med ? 34 : 17));
 
   // Classic mechanical drum odometer window inside the speedometer
   if (d.odometer) {
@@ -564,19 +543,23 @@ function drawHaldaScreen(ctx: CanvasRenderingContext2D, tripKm: number, stageSec
   ctx.strokeRect(2, 2, 252, 156);
   lettering(ctx, 'HALDA  TRIPMASTER', '700 14px', '#d8d5cc', 128, 18);
 
-  // Two dark-red acrylic LED windows
+  // Two glowing dark-red acrylic LED windows (Halda / Tripmaster vintage rally computer)
   const win = (y: number, h: number, tag: string, value: string, size: number) => {
-    ctx.fillStyle = '#190505';
+    const bg = ctx.createRadialGradient(142, y + h * 0.6, 8, 142, y + h * 0.6, 118);
+    bg.addColorStop(0, '#360a06');
+    bg.addColorStop(0.65, '#1d0505');
+    bg.addColorStop(1, '#120303');
+    ctx.fillStyle = bg;
     ctx.fillRect(14, y, 228, h);
-    ctx.strokeStyle = '#401818';
+    ctx.strokeStyle = '#5a221c';
     ctx.lineWidth = 1.5;
     ctx.strokeRect(14, y, 228, h);
     ctx.font = `700 11px "Helvetica Neue", Helvetica, Arial, sans-serif`;
-    ctx.fillStyle = '#b98d84';
+    ctx.fillStyle = '#d4a394';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
     ctx.fillText(tag, 20, y + 12);
-    lettering(ctx, value, `700 ${size}px`, '#ff341e', 142, y + h * 0.62);
+    lettering(ctx, value, `700 ${size}px`, '#ff4824', 142, y + h * 0.62);
   };
 
   const mins = Math.floor(stageSec / 60) % 100;
@@ -647,18 +630,35 @@ export class QuattroInterior {
   private haldaStamp = '';
 
   constructor(shell: Shell) {
-    const flockTex = tiled(drawn(128, 128, flockGrain, 4), 16);
+    // --- Real PBR cockpit materials powered by `pbrTextures.ts` ---
+    const dashAlcantara = clonePbr(alcantaraPbr(), 9, 5);
     const flock = new THREE.MeshStandardMaterial({
       vertexColors: true,
-      map: flockTex,
-      bumpMap: flockTex,
-      bumpScale: 0.0025,
-      roughness: 0.96,
+      map: dashAlcantara.map,
+      normalMap: dashAlcantara.normalMap,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughnessMap: dashAlcantara.roughnessMap,
+      roughness: 1.0,
       metalness: 0.02,
       emissive: 0x050506,
       side: THREE.DoubleSide,
-      envMapIntensity: 0.35,
+      envMapIntensity: 0.32,
     });
+
+    const wheelAlcantara = clonePbr(alcantaraPbr(), 10, 2);
+    const suedeRim = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      map: wheelAlcantara.map,
+      normalMap: wheelAlcantara.normalMap,
+      normalScale: new THREE.Vector2(1.05, 1.05),
+      roughnessMap: wheelAlcantara.roughnessMap,
+      roughness: 1.0,
+      metalness: 0.02,
+      emissive: 0x040405,
+      side: THREE.DoubleSide,
+      envMapIntensity: 0.28,
+    });
+
     const matte = new THREE.MeshStandardMaterial({
       vertexColors: true,
       roughness: 0.84,
@@ -674,28 +674,62 @@ export class QuattroInterior {
       side: THREE.DoubleSide,
       envMapIntensity: 0.75,
     });
+
+    // Brushed aluminum PBR for roll-cage gussets, vertical hydraulic handbrake, dog-leg shifter & drilled pedal box!
+    const aluPbr = clonePbr(brushedMetalPbr('aluminum'), 3, 3);
     const metal = new THREE.MeshStandardMaterial({
       vertexColors: true,
+      map: aluPbr.map,
+      normalMap: aluPbr.normalMap,
+      normalScale: new THREE.Vector2(0.75, 0.75),
+      roughnessMap: aluPbr.roughnessMap,
       metalness: 0.86,
-      roughness: 0.34,
+      roughness: 1.0,
       side: THREE.DoubleSide,
-      envMapIntensity: 0.75,
+      envMapIntensity: 0.92,
     });
-    const panelMat = new THREE.MeshStandardMaterial({
-      map: tiled(drawn(128, 128, brushedMetal, 4), 3),
+
+    // Coarse Group B woven Kevlar PBR for stripped door cards, footwell/floor pan & bucket seat shells!
+    const kevlarPanelPbr = clonePbr(kevlarWeavePbr(), 6, 4);
+    const kevlarPanel = new THREE.MeshStandardMaterial({
       vertexColors: true,
-      metalness: 0.55,
-      roughness: 0.52,
+      map: kevlarPanelPbr.map,
+      normalMap: kevlarPanelPbr.normalMap,
+      normalScale: new THREE.Vector2(0.95, 0.95),
+      roughnessMap: kevlarPanelPbr.roughnessMap,
+      roughness: 1.0,
+      metalness: 0.08,
       side: THREE.DoubleSide,
       envMapIntensity: 0.55,
     });
-    const kevlar = new THREE.MeshStandardMaterial({
-      map: tiled(drawn(64, 64, kevlarWeave, 4), 28),
-      roughness: 0.48,
-      metalness: 0.1,
+
+    const kevlarSeatPbr = clonePbr(kevlarWeavePbr(), 14, 14);
+    const kevlarSeat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      map: kevlarSeatPbr.map,
+      normalMap: kevlarSeatPbr.normalMap,
+      normalScale: new THREE.Vector2(0.95, 0.95),
+      roughnessMap: kevlarSeatPbr.roughnessMap,
+      roughness: 0.95,
+      metalness: 0.10,
       side: THREE.DoubleSide,
-      envMapIntensity: 0.55,
+      envMapIntensity: 0.60,
     });
+
+    // Motorsport 2x2 diagonal twill carbon-fiber PBR for rally switch-panel bezel & Halda housing accents
+    const carbonPbr = carbonTwillPbr(3, 3);
+    const carbonMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      map: carbonPbr.map,
+      normalMap: carbonPbr.normalMap,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughnessMap: carbonPbr.roughnessMap,
+      roughness: 1.0,
+      metalness: 0.16,
+      side: THREE.DoubleSide,
+      envMapIntensity: 0.82,
+    });
+
     const switchFaceMat = new THREE.MeshStandardMaterial({
       map: drawn(512, 512, switchPanelFace),
       roughness: 0.45,
@@ -731,21 +765,21 @@ export class QuattroInterior {
 
     // --- Merged static cockpit assemblies (low draw calls via Kit)
     const kit = new Kit();
-    this.buildDashboard(kit, flock, matte, metal, panelMat, switchFaceMat, auxPodMat);
-    this.buildHalda(kit, matte, metal);
-    this.buildConsoleAndTunnel(kit, matte, metal, panelMat);
+    this.buildDashboard(kit, flock, matte, metal, carbonMat, switchFaceMat, auxPodMat);
+    this.buildHalda(kit, matte, metal, carbonMat);
+    this.buildConsoleAndTunnel(kit, matte, metal, kevlarPanel);
     this.buildRollCage(kit, cageMat, matte, metal);
     kit.door = true;
-    this.buildDoors(kit, matte, metal, panelMat, shell.paint);
+    this.buildDoors(kit, matte, metal, kevlarPanel, shell.paint);
     kit.door = false;
-    this.buildSeats(kit, matte, kevlar);
-    this.buildFloorAndPedals(kit, matte, metal, panelMat);
+    this.buildSeats(kit, matte, kevlarSeat);
+    this.buildFloorAndPedals(kit, matte, metal, kevlarPanel);
     this.buildRoofDetails(kit, matte, metal);
     kit.build(this.group);
 
     // --- Live animated sub-assemblies
     this.buildVdoCluster(matte, metal);
-    this.buildSteeringWheel(matte, metal, hornMat);
+    this.buildSteeringWheel(suedeRim, matte, metal, carbonMat, hornMat);
     this.buildHydraulicHandbrake(matte, metal);
     this.buildDogLegShifter(matte, metal);
 
@@ -826,7 +860,7 @@ export class QuattroInterior {
         32,
         [2.2, 0.9],
       ),
-      FLOCK,
+      FLOCK_TINT,
     );
 
     // Defroster vent louver strip recessed near the windscreen base
@@ -855,13 +889,13 @@ export class QuattroInterior {
         14,
         [0.45, 0.25],
       ),
-      FLOCK,
+      FLOCK_TINT,
     );
     // Underside lip of the anti-glare visor hood so it has realistic thickness
-    kit.add(flock, move(block(0.416, 0.016, 0.112, 0.004), 0.35, 0.986, 0.511), FLOCK);
+    kit.add(flock, move(block(0.416, 0.016, 0.112, 0.004), 0.35, 0.986, 0.511), FLOCK_TINT);
     // Left & right angular binnacle side cheeks (tucked inside z <= 0.58)
     for (const s of [-1, 1]) {
-      kit.add(flock, move(block(0.024, 0.142, 0.132, 0.005), 0.35 + s * 0.198, 0.924, 0.522), FLOCK);
+      kit.add(flock, move(block(0.024, 0.142, 0.132, 0.005), 0.35 + s * 0.198, 0.924, 0.522), FLOCK_TINT);
       // Classic Audi Ur-Quattro flanking vertical switch pods on left/right edges of binnacle
       kit.add(matte, facing(block(0.034, 0.116, 0.032, 0.004), 0.35 + s * 0.214, 0.918, 0.498, 0.12), SATIN_BLACK);
       for (let k = 0; k < 3; k++) {
@@ -906,11 +940,11 @@ export class QuattroInterior {
       onStack(matte, new THREE.TorusGeometry(0.0265, 0.0034, 8, 24).translate(ox, 0.068, 0.0445), DEEP_BLACK);
     }
 
-    // Textured brushed-metal rally switch panel below aux pods (local y = -0.066)
+    // Motorsport twill carbon backing plate framing the rally switch panel (local y = -0.066)
     const spY = -0.066;
     const spW = 0.202;
     const spH = 0.184;
-    onStack(panelMat, block(0.214, 0.194, 0.01, 0.003).translate(0, spY, 0.042), 0x8d9198);
+    onStack(panelMat, block(0.214, 0.194, 0.01, 0.003).translate(0, spY, 0.042), 0xd8dce2);
     onStack(switchFaceMat, new THREE.PlaneGeometry(spW, spH).translate(0, spY, 0.0478));
 
     const spX = (px: number) => (px / 512 - 0.5) * spW;
@@ -957,20 +991,20 @@ export class QuattroInterior {
   }
 
   /** Co-driver's Halda / Tripmaster rally computer with crisp red LED trip digits & map light. */
-  private buildHalda(kit: Kit, matte: THREE.Material, metal: THREE.Material) {
+  private buildHalda(kit: Kit, matte: THREE.Material, metal: THREE.Material, carbonMat: THREE.Material) {
     const hx = -0.32;
     const hy = 0.962;
     const hz = 0.53;
     const hUp = 0.16;
     const hTurn = 0.12; // angled gently toward co-driver & visible from driver glance
 
-    // Steel mounting bracket bolted to passenger dashboard top
+    // Brushed aluminum mounting bracket bolted to passenger dashboard top
     kit.add(metal, move(block(0.14, 0.012, 0.09, 0.002), hx, 0.925, hz + 0.02), GUNMETAL);
     for (const sx of [-0.062, 0.062]) {
       kit.add(metal, move(block(0.008, 0.055, 0.055, 0.002), hx + sx, 0.945, hz + 0.018), GUNMETAL);
     }
-    // Boxy matte-black cast aluminum Halda Tripmaster body
-    kit.add(matte, facing(block(0.168, 0.106, 0.072, 0.006), hx, hy, hz, hUp, hTurn), SATIN_BLACK);
+    // Boxy composite carbon-twill Halda Tripmaster housing
+    kit.add(carbonMat, facing(block(0.168, 0.106, 0.072, 0.006), hx, hy, hz, hUp, hTurn), 0xd4d8de);
     // Small top glare hood
     kit.add(matte, facing(block(0.172, 0.008, 0.032, 0.002).translate(0, 0.051, 0.044), hx, hy, hz, hUp, hTurn), DEEP_BLACK);
 
@@ -1094,8 +1128,14 @@ export class QuattroInterior {
     this.group.add(cluster);
   }
 
-  /** Deep-dish 3-spoke black suede rally steering wheel with yellow centering stripe & Audi Sport horn pad. */
-  private buildSteeringWheel(matte: THREE.Material, metal: THREE.Material, hornMat: THREE.Material) {
+  /** Deep-dish 3-spoke Alcantara suede Sparco rally steering wheel with yellow centering stripe & Audi Sport horn pad. */
+  private buildSteeringWheel(
+    suedeRim: THREE.Material,
+    matte: THREE.Material,
+    metal: THREE.Material,
+    carbonMat: THREE.Material,
+    hornMat: THREE.Material,
+  ) {
     const column = new THREE.Group();
     column.position.set(0.35, 0.87, 0.365);
     column.rotation.set(-0.32, Math.PI, 0, 'YXZ');
@@ -1124,13 +1164,13 @@ export class QuattroInterior {
     }
     fixed.build(column);
 
-    // Rotating deep-dish 3-spoke black suede rally steering wheel
+    // Rotating deep-dish 3-spoke Alcantara suede Sparco rally steering wheel
     const R = 0.168;
     const DISH = -0.056;
     const wKit = new Kit();
 
-    // Thick matte-black suede circular rim
-    wKit.add(matte, new THREE.TorusGeometry(R, 0.0165, 14, 64), 0x18191d);
+    // Thick matte-black Alcantara/suede circular rim (`alcantaraPbr()`)
+    wKit.add(suedeRim, new THREE.TorusGeometry(R, 0.0165, 14, 64), SUEDE_TINT);
     // Iconic yellow top-center 12-o'clock centering stripe
     wKit.add(matte, new THREE.TorusGeometry(R, 0.0172, 12, 8, 0.14).rotateZ(Math.PI / 2 - 0.07), RALLY_YELLOW);
     // Subtle yellow inner stitching ring
@@ -1153,7 +1193,7 @@ export class QuattroInterior {
         4,
         10,
       );
-      wKit.add(metal, spoke, 0x26282d);
+      wKit.add(metal, spoke, 0x3a3e46);
       // Spoke back thickness so side angles look solid
       const spokeBack = sheet(
         (u, v) => {
@@ -1186,12 +1226,12 @@ export class QuattroInterior {
           .applyMatrix4(holeMatrix)
           .translate(ca * hr + nx * 0.0015, sa * hr + ny * 0.0015, hz + nz * 0.0015);
         wKit.add(matte, darkHole, 0x050506);
-        wKit.add(metal, chamfer, 0x6f737a);
+        wKit.add(metal, chamfer, 0x9aa0a8);
       }
     }
 
-    // Recessed center hub plate + 6 silver Allen mounting bolts
-    wKit.add(metal, disc(0.052, 0.012, 28).translate(0, 0, DISH - 0.004), 0x232529);
+    // Recessed carbon-twill center hub plate + 6 silver Allen mounting bolts
+    wKit.add(carbonMat, disc(0.052, 0.012, 28).translate(0, 0, DISH - 0.004), 0xd4d8de);
     wKit.add(metal, new THREE.TorusGeometry(0.032, 0.0022, 8, 28).translate(0, 0, DISH + 0.004), ALU);
     for (let i = 0; i < 6; i++) {
       const a = (i / 6) * Math.PI * 2 + Math.PI / 6;
@@ -1207,10 +1247,10 @@ export class QuattroInterior {
     this.group.add(column);
   }
 
-  /** Raised motorsport center transmission tunnel & rear floor brace. */
-  private buildConsoleAndTunnel(kit: Kit, matte: THREE.Material, metal: THREE.Material, panelMat: THREE.Material) {
-    // Boxy raised sheet-metal Quattro transmission / center-diff tunnel
-    kit.add(panelMat, move(block(0.24, 0.28, 1.24, 0.018), 0, 0.42, 0.08), 0x3b3e44);
+  /** Raised motorsport center transmission tunnel (woven Kevlar composite) & brushed-alloy shifter/handbrake mounts. */
+  private buildConsoleAndTunnel(kit: Kit, matte: THREE.Material, metal: THREE.Material, kevlarPanel: THREE.Material) {
+    // Boxy raised Kevlar-clad Quattro transmission / center-diff tunnel
+    kit.add(kevlarPanel, move(block(0.24, 0.28, 1.24, 0.018), 0, 0.42, 0.08), KEVLAR_FLOOR);
     // Forward bulkhead rise joining center console
     kit.add(matte, move(block(0.23, 0.22, 0.24, 0.012), 0, 0.56, 0.62), SATIN_BLACK);
     // Exposed aluminum dog-leg shifter base plate with corner bolts
@@ -1364,10 +1404,20 @@ export class QuattroInterior {
       // Rear strut-tower backstay sloping back behind the main hoop
       kit.add(cageMat, strut([s * 0.52, 1.252, -0.42], [s * 0.535, 0.60, -1.16], BAR_R), CAGE_WHITE);
 
-      // Welded steel floor mounting footplates & A-pillar perforated reinforcement gusset
-      kit.add(metal, move(block(0.085, 0.012, 0.11, 0.002), s * 0.685, 0.275, 0.55), GUNMETAL);
-      kit.add(metal, move(block(0.085, 0.012, 0.11, 0.002), s * 0.685, 0.275, -0.42), GUNMETAL);
-      kit.add(metal, move(block(0.014, 0.075, 0.05, 0.002).rotateX(-0.7), s * 0.582, 1.115, 0.45), GUNMETAL);
+      // Welded brushed-aluminum floor mounting footplates & A-pillar perforated dimple-die reinforcement gusset
+      kit.add(metal, move(block(0.085, 0.012, 0.11, 0.002), s * 0.685, 0.275, 0.55), ALU);
+      kit.add(metal, move(block(0.085, 0.012, 0.11, 0.002), s * 0.685, 0.275, -0.42), ALU);
+      kit.add(metal, move(block(0.014, 0.092, 0.052, 0.002).rotateX(-0.7), s * 0.582, 1.115, 0.45), ALU);
+      // 3 dimple-die lightening holes along each brushed-aluminum A-pillar roll-cage gusset
+      for (const gy of [-0.025, 0, 0.025]) {
+        kit.add(
+          matte,
+          new THREE.CylinderGeometry(0.0062, 0.0062, 0.016, 10)
+            .rotateZ(Math.PI / 2)
+            .translate(s * 0.582, 1.115 + gy * 0.76, 0.45 + gy * 0.64),
+          DEEP_BLACK,
+        );
+      }
     }
 
     // Rear turret cross-brace linking left & right backstays
@@ -1415,7 +1465,7 @@ export class QuattroInterior {
       ),
     );
 
-    // Flat lightweight stripped matte-black GRP/alloy inner door card below beltline
+    // Flat lightweight stripped woven-Kevlar inner door card below beltline (`kevlarWeavePbr()`)
     both(
       panelMat,
       sheet(
@@ -1430,7 +1480,7 @@ export class QuattroInterior {
         10,
         [1.1, 0.6],
       ),
-      0x2c2e33,
+      KEVLAR_DOOR,
     );
 
     // Rear quarter interior panels behind B-pillar (-0.45 to -1.22)
@@ -1532,13 +1582,13 @@ export class QuattroInterior {
 
       // Fireproof charcoal Nomex center cushion
       kit.add(matte, sheet((u, v) => at((u - 0.5) * 1.1, v), 8, 36), NOMEX);
-      // Deep side thigh/rib bolsters + iconic woven yellow-ochre Kevlar outer bucket shell
+      // Deep side thigh/rib bolsters + iconic woven yellow-ochre Kevlar outer bucket shell (`kevlarWeavePbr()`)
       for (const s of [-1, 1]) {
         kit.add(matte, sheet((u, v) => at(s * (0.52 + 0.44 * u), v), 6, 36), 0x1a1c20);
-        kit.add(kevlar, sheet((u, v) => at(s * (0.96 + 0.04 * Math.sin(u * Math.PI)), v, u * 0.16), 5, 36, [0.18, 1.3]));
+        kit.add(kevlar, sheet((u, v) => at(s * (0.96 + 0.04 * Math.sin(u * Math.PI)), v, u * 0.16), 5, 36, [0.18, 1.3]), KEVLAR_SEAT);
       }
       // Kevlar rear shell backing closing the seat back
-      kit.add(kevlar, sheet((u, v) => at((u - 0.5) * 1.85, v, 0.155), 6, 28, [0.5, 1.2]));
+      kit.add(kevlar, sheet((u, v) => at((u - 0.5) * 1.85, v, 0.155), 6, 28, [0.5, 1.2]), KEVLAR_SEAT);
 
       // Twin shoulder harness pass-through eyelets + bright red 4-point rally shoulder belts
       for (const hs of [-0.085, 0.085]) {
@@ -1569,10 +1619,10 @@ export class QuattroInterior {
     }
   }
 
-  /** Bare rally floor pan, bulkhead, 3-pedal aluminum rally box & co-driver alloy footrest. */
-  private buildFloorAndPedals(kit: Kit, matte: THREE.Material, metal: THREE.Material, panelMat: THREE.Material) {
-    // Higher rally floor pan matching Quattro ground clearance (y = 0.27), strictly inside cabin Z
-    kit.add(panelMat, move(new THREE.BoxGeometry(1.46, 0.02, 1.84), 0, 0.27, -0.2), FLOOR_STEEL);
+  /** Woven Kevlar rally floor pan, bulkhead, drilled brushed-aluminum 3-pedal rally box & co-driver alloy footrest. */
+  private buildFloorAndPedals(kit: Kit, matte: THREE.Material, metal: THREE.Material, kevlarPanel: THREE.Material) {
+    // Higher Kevlar-clad rally floor pan matching Quattro ground clearance (y = 0.27), strictly inside cabin Z
+    kit.add(kevlarPanel, move(new THREE.BoxGeometry(1.46, 0.02, 1.84), 0, 0.27, -0.2), KEVLAR_FLOOR);
     // Front firewall bulkhead
     kit.add(matte, move(new THREE.BoxGeometry(1.46, 0.66, 0.02), 0, 0.59, 0.72), SATIN_BLACK);
     // Front inner wheelhouse tubs
@@ -1583,21 +1633,29 @@ export class QuattroInterior {
     kit.add(matte, move(new THREE.BoxGeometry(1.44, 0.42, 0.02), 0, 0.48, -1.14), FLOOR_STEEL);
     kit.add(matte, sheet((u, v) => [0.7 - 1.4 * u, 0.68 + 0.23 * v, -1.14 - 0.28 * v], 12, 12), SATIN_BLACK);
 
-    // 3 perforated aluminum rally pedals (Clutch, Brake, Throttle) + driver dead-pedal footrest
-    const pedals: [number, number, number][] = [
-      [0.455, 0.056, 0.075], // clutch
-      [0.355, 0.064, 0.075], // brake (heel-toe ready!)
-      [0.265, 0.048, 0.135], // accelerator
+    // 3 drilled brushed-aluminum rally pedals (Clutch, Brake, Throttle) + driver dead-pedal footrest
+    const pedals: [number, number, number, number][] = [
+      [0.455, 0.056, 0.075, 2], // clutch
+      [0.355, 0.064, 0.075, 2], // brake (heel-toe ready!)
+      [0.265, 0.048, 0.135, 3], // accelerator
     ];
-    for (const [px, pw, ph] of pedals) {
+    for (const [px, pw, ph, holes] of pedals) {
       kit.add(metal, facing(block(pw, ph, 0.008, 0.003), px, 0.415, 0.67, 0.45), ALU);
-      kit.add(matte, tube([[px, 0.43, 0.68], [px, 0.58, 0.72]], 0.0065, 4, 6), SATIN_BLACK);
+      // Drilled grip/lightening holes stamped down each brushed-aluminum pedal face
+      for (let h = 0; h < holes; h++) {
+        const oy = (h - (holes - 1) * 0.5) * (ph * 0.30);
+        kit.add(matte, facing(disc(0.0075, 0.010, 10).translate(0, oy, 0.001), px, 0.415, 0.67, 0.45), DEEP_BLACK);
+      }
+      kit.add(metal, tube([[px, 0.43, 0.68], [px, 0.58, 0.72]], 0.0065, 4, 6), GUNMETAL);
     }
-    // Driver alloy heel plate & dead pedal
+    // Driver brushed-aluminum heel plate & drilled dead pedal
     kit.add(metal, move(block(0.32, 0.006, 0.26, 0.002), 0.36, 0.285, 0.54), GUNMETAL);
     kit.add(metal, facing(block(0.065, 0.18, 0.008, 0.003), 0.56, 0.39, 0.64, 0.55), ALU);
+    for (const oy of [-0.048, 0, 0.048]) {
+      kit.add(matte, facing(disc(0.009, 0.010, 10).translate(0, oy, 0.001), 0.56, 0.39, 0.64, 0.55), DEEP_BLACK);
+    }
 
-    // Co-driver's tilted rally alloy footrest brace plate (classic WRC detail!)
+    // Co-driver's tilted brushed-aluminum rally footrest brace plate (classic WRC detail!)
     kit.add(metal, facing(block(0.36, 0.22, 0.01, 0.004), -0.35, 0.40, 0.62, 0.65), ALU);
     for (const rx of [-0.46, -0.35, -0.24]) {
       kit.add(matte, facing(disc(0.012, 0.012, 10), rx, 0.41, 0.616, 0.65), DEEP_BLACK);

@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { bakeNormalFromCanvas } from '../render/pbrTextures';
+import { isHandheld } from '../render/quality';
 
 /** Paint on shutters and doors. A corner's fourth colour byte picks one. */
 export const PAINTS = ['#f1efe6', '#93a7b3', '#3f6f4c', '#7c2f33', '#7a5236', '#a9aaa4', '#9fb39a', '#4b3b30', '#d9cfb4', '#5b7386'];
@@ -99,15 +101,33 @@ export class Painter {
   }
 
   material(options: THREE.MeshStandardMaterialParameters = {}, bump = 3) {
-    const [map, roughnessMap, bumpMap] = this.layers.map((ctx, i) => {
-      const t = new THREE.CanvasTexture(ctx.canvas);
-      if (i === 0) t.colorSpace = THREE.SRGBColorSpace;
-      t.wrapS = t.wrapT = THREE.RepeatWrapping;
-      t.anisotropy = 8;
-      return t;
-    });
+    const aniso = isHandheld() ? 2 : 8;
+    const map = new THREE.CanvasTexture(this.layers[0].canvas);
+    map.colorSpace = THREE.SRGBColorSpace;
+    map.wrapS = map.wrapT = THREE.RepeatWrapping;
+    map.anisotropy = aniso;
     map.userData.tile = [this.width, this.height];
-    const material = new THREE.MeshStandardMaterial({ map, roughnessMap, bumpMap, bumpScale: bump, vertexColors: true, ...options });
+
+    const roughnessMap = new THREE.CanvasTexture(this.layers[1].canvas);
+    roughnessMap.wrapS = roughnessMap.wrapT = THREE.RepeatWrapping;
+    roughnessMap.anisotropy = aniso;
+
+    const params: THREE.MeshStandardMaterialParameters = {
+      map,
+      roughnessMap,
+      vertexColors: true,
+    };
+    if (bump > 0) {
+      const strength = Math.min(3.5, 1.1 + bump * 0.35);
+      const normalMap = bakeNormalFromCanvas(this.layers[2].canvas, strength, true);
+      // Share map.repeat so scaling helpers touching [map, roughnessMap, bumpMap] keep normalMap synced
+      normalMap.repeat = map.repeat;
+      const scale = THREE.MathUtils.clamp(0.42 + bump * 0.08, 0.5, 0.78);
+      params.normalMap = normalMap;
+      params.normalScale = new THREE.Vector2(scale, scale);
+    }
+
+    const material = new THREE.MeshStandardMaterial({ ...params, ...options });
     if (this.part !== null) material.onBeforeCompile = colorByPart;
     return material;
   }

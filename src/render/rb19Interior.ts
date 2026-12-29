@@ -3,6 +3,7 @@ import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.j
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Vehicle } from '../physics/vehicle';
 import { stepWheelSpring, type Shell, type WheelSpring } from './interior';
+import { alcantaraPbr, brushedMetalPbr, carbonTwillPbr } from './pbrTextures';
 import { lettering } from './texture';
 
 type Spot = [x: number, y: number, z: number];
@@ -14,15 +15,17 @@ export const RB19_EYE: [number, number, number] = [0, 0.72, -0.02];
 const STEERING_RATIO = 5.2;
 
 // 2023 Oracle Red Bull Racing RB19 cockpit palette
+// Note: PBR-textured carbon/alcantara/titanium materials carry calibrated dark/metallic albedo maps,
+// so vertex tints stay neutral-bright to avoid crushing the weave/nap/brushed grain.
 const RB_NAVY = 0x0c1630;
 const RB_YELLOW = 0xfcd700;
 const RB_CRIMSON = 0xdc143c;
-const CARBON_DARK = 0x171920;
-const CARBON_MID = 0x242832;
-const ALCANTARA = 0x15171c;
-const FOAM_BLACK = 0x121318;
-const TITANIUM = 0x626874;
-const ALU_BRIGHT = 0xb8bec8;
+const CARBON_DARK = 0x9aa2b0;
+const CARBON_MID = 0xd8dfe8;
+const ALCANTARA = 0xc8ccd4;
+const FOAM_BLACK = 0x868a94;
+const TITANIUM = 0xd8dce4;
+const ALU_BRIGHT = 0xf2f6fc;
 const DIAL_CYAN = 0x26c6da;
 const DIAL_ORANGE = 0xff7043;
 const DIAL_GREEN = 0x2ecc71;
@@ -42,6 +45,11 @@ const SIDE_AMBER_ON = 0xffb300;
 const SIDE_CYAN_ON = 0x26e6ff;
 const SIDE_RED_ON = 0xff2626;
 const SIDE_LED_OFF = 0x12141a;
+
+/** HDR multipliers so lit RPM shift LEDs and marshal indicators catch crisp bloom in cockpit view. */
+const LED_BLOOM_BOOST = 1.75;
+const LED_FLASH_BLOOM_BOOST = 2.15;
+const SIDE_LED_BLOOM_BOOST = 1.55;
 
 const OLED_W = 512;
 const OLED_H = 320;
@@ -112,37 +120,18 @@ function makeDynamicTexture(
   return { texture: tex, ctx };
 }
 
-function tiled(t: THREE.Texture, repeatX: number, repeatY = repeatX) {
-  t.wrapS = t.wrapT = THREE.RepeatWrapping;
-  t.repeat.set(repeatX, repeatY);
-  return t;
-}
-
-/** 2×2 diagonal twill carbon-fiber weave texture (albedo + subtle bump detail). */
-function carbonWeave(ctx: CanvasRenderingContext2D) {
-  for (let y = 0; y < 16; y++) {
-    for (let x = 0; x < 16; x++) {
-      const phase = (x + y) & 3;
-      const over = phase < 2;
-      ctx.fillStyle = over ? '#323640' : '#15171d';
-      ctx.fillRect(x * 4, y * 4, 4, 4);
-      ctx.fillStyle = over ? '#444956' : '#0f1116';
-      ctx.fillRect(x * 4 + (over ? 1 : 0), y * 4 + (over ? 0 : 1), over ? 2 : 4, over ? 4 : 2);
-    }
-  }
-}
-
-/** Fine matte Alcantara / FIA headrest micro-suede grain. */
-function alcantaraGrain(ctx: CanvasRenderingContext2D) {
-  const img = ctx.createImageData(128, 128);
-  let seed = 2023;
-  for (let i = 0; i < 128 * 128; i++) {
-    seed = (seed * 16807) % 2147483647;
-    const n = (seed / 2147483647) * 20;
-    const v = Math.round(24 + n);
-    img.data.set([v, v + 1, v + 3, 255], i * 4);
-  }
-  ctx.putImageData(img, 0, 0);
+/** Clones a cached `pbrTextures` handle with custom tiling so module-level caches are never mutated or disposed. */
+function cloneTiled(src: THREE.Texture, repeatX: number, repeatY = repeatX): THREE.Texture {
+  const tex = src.clone();
+  tex.colorSpace = src.colorSpace;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.minFilter = src.minFilter;
+  tex.magFilter = src.magFilter;
+  tex.generateMipmaps = src.generateMipmaps;
+  tex.anisotropy = src.anisotropy;
+  tex.repeat.set(repeatX, repeatY);
+  tex.needsUpdate = true;
+  return tex;
 }
 
 /**
@@ -675,64 +664,94 @@ export class Rb19Interior {
   private lastOledLimit = -1;
 
   constructor(_shell?: Shell) {
-    // --- Shared procedural textures
-    const carbonTex = tiled(safeDrawn(64, 64, carbonWeave, 8, [34, 36, 44, 255]), 28);
-    const alcantaraTex = tiled(safeDrawn(128, 128, alcantaraGrain, 4, [26, 28, 34, 255]), 14);
+    // --- Shared procedural PBR texture sets (clones owned locally so shared `pbrTextures` cache is never disposed)
+    const carbonPbr = carbonTwillPbr(10, 10);
+    const tubCarbonPbr = carbonTwillPbr(14, 14);
+    const alcBase = alcantaraPbr();
+    const alcMap = cloneTiled(alcBase.map, 8, 8);
+    const alcNormal = cloneTiled(alcBase.normalMap, 8, 8);
+    const alcRough = cloneTiled(alcBase.roughnessMap, 8, 8);
+    const tiBase = brushedMetalPbr('titanium');
+    const tiMap = cloneTiled(tiBase.map, 3, 3);
+    const tiNormal = cloneTiled(tiBase.normalMap, 3, 3);
+    const tiRough = cloneTiled(tiBase.roughnessMap, 3, 3);
+
     const noseLiveryTex = safeDrawn(512, 1024, drawNoseLivery, 8, [12, 22, 48, 255]);
     const oled = makeDynamicTexture(OLED_W, OLED_H, (ctx) =>
       drawPcu8dOled(ctx, 1, 0, 4200, 13200, 0.35, 0, 0, false),
     );
     this.oledTex = oled.texture;
     this.oledCtx = oled.ctx;
-    this.ownedTexs.push(carbonTex, alcantaraTex, noseLiveryTex, this.oledTex);
+    this.ownedTexs.push(
+      alcMap,
+      alcNormal,
+      alcRough,
+      tiMap,
+      tiNormal,
+      tiRough,
+      noseLiveryTex,
+      this.oledTex,
+    );
 
-    // --- Shared materials (low draw calls via Kit batching)
+    // --- Shared PBR materials (low draw calls via Kit batching)
     const navyPaint = new THREE.MeshPhysicalMaterial({
       vertexColors: true,
-      roughness: 0.52,
-      metalness: 0.16,
-      clearcoat: 0.18,
-      clearcoatRoughness: 0.42,
-      side: THREE.DoubleSide,
-      envMapIntensity: 0.72,
-    });
-    const carbonMat = new THREE.MeshStandardMaterial({
-      vertexColors: true,
-      map: carbonTex,
-      bumpMap: carbonTex,
-      bumpScale: 0.0018,
-      roughness: 0.44,
+      roughness: 0.50,
       metalness: 0.18,
+      clearcoat: 0.22,
+      clearcoatRoughness: 0.38,
       side: THREE.DoubleSide,
-      envMapIntensity: 0.68,
+      envMapIntensity: 0.78,
+    });
+    const carbonMat = new THREE.MeshPhysicalMaterial({
+      vertexColors: true,
+      map: carbonPbr.map,
+      normalMap: carbonPbr.normalMap,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughnessMap: carbonPbr.roughnessMap,
+      roughness: 1.0,
+      metalness: 0.22,
+      clearcoat: 0.38,
+      clearcoatRoughness: 0.22,
+      sheen: 0.24,
+      sheenRoughness: 0.42,
+      sheenColor: new THREE.Color(0x3a4458),
+      side: THREE.DoubleSide,
+      envMapIntensity: 0.85,
     });
     const tubCarbonMat = new THREE.MeshStandardMaterial({
       vertexColors: true,
-      map: carbonTex,
-      bumpMap: carbonTex,
-      bumpScale: 0.0016,
-      roughness: 0.56,
-      metalness: 0.14,
+      map: tubCarbonPbr.map,
+      normalMap: tubCarbonPbr.normalMap,
+      normalScale: new THREE.Vector2(0.75, 0.75),
+      roughnessMap: tubCarbonPbr.roughnessMap,
+      roughness: 1.0,
+      metalness: 0.16,
       side: THREE.FrontSide,
-      envMapIntensity: 0.52,
+      envMapIntensity: 0.62,
     });
     const matteMat = new THREE.MeshStandardMaterial({
       vertexColors: true,
-      map: alcantaraTex,
-      bumpMap: alcantaraTex,
-      bumpScale: 0.0022,
-      roughness: 0.92,
+      map: alcMap,
+      normalMap: alcNormal,
+      normalScale: new THREE.Vector2(0.70, 0.70),
+      roughnessMap: alcRough,
+      roughness: 1.0,
       metalness: 0.02,
       emissive: 0x050507,
       side: THREE.DoubleSide,
-      envMapIntensity: 0.35,
+      envMapIntensity: 0.36,
     });
     const metalMat = new THREE.MeshStandardMaterial({
       vertexColors: true,
-      metalness: 0.86,
-      roughness: 0.32,
+      map: tiMap,
+      normalMap: tiNormal,
+      normalScale: new THREE.Vector2(0.55, 0.55),
+      roughnessMap: tiRough,
+      metalness: 0.90,
+      roughness: 1.0,
       side: THREE.DoubleSide,
-      envMapIntensity: 0.8,
+      envMapIntensity: 1.15,
     });
     const dialMat = new THREE.MeshStandardMaterial({
       vertexColors: true,
@@ -750,16 +769,17 @@ export class Rb19Interior {
     const noseDeckMat = new THREE.MeshPhysicalMaterial({
       map: noseLiveryTex,
       roughness: 0.48,
-      metalness: 0.14,
-      clearcoat: 0.22,
-      clearcoatRoughness: 0.38,
+      metalness: 0.16,
+      clearcoat: 0.24,
+      clearcoatRoughness: 0.36,
       side: THREE.DoubleSide,
       polygonOffset: true,
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -1,
-      envMapIntensity: 0.75,
+      envMapIntensity: 0.78,
     });
     const oledMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(1.24, 1.26, 1.30),
       map: this.oledTex,
       toneMapped: false,
       fog: false,
@@ -1429,24 +1449,32 @@ export class Rb19Interior {
       );
     }
 
-    // --- 6. Rear Carbon Rocker Shift Paddles & Dual-Clutch Bite-Point Paddles
+    // --- 6. Rear Carbon Rocker Shift Paddles & Dual-Clutch Bite-Point Paddles with Brushed Titanium Hardware
     for (const s of [-1, 1]) {
-      // Upper carbon shift paddle (left = downshift, right = upshift)
+      // Upper carbon shift paddle (left = downshift, right = upshift) + machined brushed-titanium hinge & outer edge blade
       wKit.add(
         carbonMat,
         move(block(0.054, 0.024, 0.005, 0.002).rotateY(s * 0.14), s * 0.088, 0.016, -0.022),
         CARBON_MID,
       );
-      wKit.add(metalMat, move(block(0.026, 0.014, 0.008, 0.002), s * 0.056, 0.016, -0.019), TITANIUM);
+      wKit.add(metalMat, move(block(0.028, 0.016, 0.009, 0.002), s * 0.056, 0.016, -0.019), TITANIUM);
+      wKit.add(metalMat, move(block(0.010, 0.022, 0.006, 0.002).rotateY(s * 0.14), s * 0.112, 0.016, -0.025), ALU_BRIGHT);
 
-      // Lower dual-clutch paddle with curved finger scoop
+      // Lower dual-clutch paddle with curved finger scoop & brushed-titanium pivot arm
       wKit.add(
         carbonMat,
         move(block(0.048, 0.020, 0.005, 0.002).rotateY(s * 0.18), s * 0.082, -0.026, -0.026),
         CARBON_DARK,
       );
-      wKit.add(metalMat, move(block(0.022, 0.012, 0.007, 0.002), s * 0.052, -0.026, -0.022), TITANIUM);
+      wKit.add(metalMat, move(block(0.024, 0.014, 0.008, 0.002), s * 0.052, -0.026, -0.022), TITANIUM);
+      wKit.add(metalMat, move(block(0.009, 0.018, 0.006, 0.002).rotateY(s * 0.18), s * 0.104, -0.026, -0.029), TITANIUM);
     }
+
+    // Crisp brushed-titanium chamfered bezel framing the OLED telemetry window
+    wKit.add(metalMat, move(block(0.104, 0.0032, 0.004, 0.001), 0, 0.0465, 0.0135), TITANIUM);
+    wKit.add(metalMat, move(block(0.104, 0.0032, 0.004, 0.001), 0, -0.0185, 0.0135), TITANIUM);
+    wKit.add(metalMat, move(block(0.0032, 0.068, 0.004, 0.001), -0.0505, 0.014, 0.0135), TITANIUM);
+    wKit.add(metalMat, move(block(0.0032, 0.068, 0.004, 0.001), 0.0505, 0.014, 0.0135), TITANIUM);
 
     wKit.build(this.wheel, this.ownedGeos);
 
@@ -1454,11 +1482,11 @@ export class Rb19Interior {
     const oledGeo = new THREE.PlaneGeometry(0.098, 0.061);
     this.ownedGeos.push(oledGeo);
     const oledMesh = new THREE.Mesh(oledGeo, oledMat);
-    oledMesh.position.set(0, 0.014, 0.014);
+    oledMesh.position.set(0, 0.014, 0.0142);
     this.wheel.add(oledMesh);
 
     // --- 8. 15 Live RGB Shift-Light LEDs across the upper brow (5 green -> 5 red -> 5 blue/magenta)
-    const ledGeo = new THREE.BoxGeometry(0.0058, 0.0068, 0.003);
+    const ledGeo = new THREE.BoxGeometry(0.0058, 0.0070, 0.0034);
     this.ownedGeos.push(ledGeo);
     for (let i = 0; i < LED_COUNT; i++) {
       const offHex = i < 5 ? LED_GREEN_OFF : i < 10 ? LED_RED_OFF : LED_MAG_OFF;
@@ -1469,7 +1497,7 @@ export class Rb19Interior {
       const x = -0.056 + (i / (LED_COUNT - 1)) * 0.112;
       // Subtle sporty brow arch across the 15 LEDs
       const arch = (1 - Math.abs(x / 0.056) ** 2) * 0.0022;
-      led.position.set(x, 0.0625 + arch, 0.0168);
+      led.position.set(x, 0.0625 + arch, 0.0170);
       this.wheel.add(led);
     }
 
@@ -1523,6 +1551,7 @@ export class Rb19Interior {
       for (let i = 0; i < LED_COUNT; i++) {
         const hex = flashOn ? (i >= 10 ? LED_FLASH_ON : LED_MAG_ON) : LED_FLASH_OFF;
         shiftMats[i].color.setHex(hex);
+        if (flashOn) shiftMats[i].color.multiplyScalar(LED_FLASH_BLOOM_BOOST);
       }
     } else {
       const shiftMats = this.shiftLedMats;
@@ -1533,6 +1562,7 @@ export class Rb19Interior {
         else if (i < 10) hex = lit ? LED_RED_ON : LED_RED_OFF;
         else hex = lit ? LED_MAG_ON : LED_MAG_OFF;
         shiftMats[i].color.setHex(hex);
+        if (lit) shiftMats[i].color.multiplyScalar(LED_BLOOM_BOOST);
       }
     }
 
@@ -1540,15 +1570,30 @@ export class Rb19Interior {
     const ersFrac = THREE.MathUtils.clamp(engine.boost * 0.7 + engine.charge * 0.3, 0, 1);
     const highBrake = car.acceleration.z < -18;
     const alertFlash = broken && Math.sin(time * 18) > 0;
-    const topHex = alertFlash || highBrake ? SIDE_RED_ON : SIDE_LED_OFF;
-    const midHex = ersFrac >= 0.65 ? SIDE_CYAN_ON : SIDE_LED_OFF;
-    const botHex = atShiftFlash ? SIDE_AMBER_ON : SIDE_LED_OFF;
+    const topLit = alertFlash || highBrake;
+    const midLit = ersFrac >= 0.65;
+    const botLit = atShiftFlash;
+    const topHex = topLit ? SIDE_RED_ON : SIDE_LED_OFF;
+    const midHex = midLit ? SIDE_CYAN_ON : SIDE_LED_OFF;
+    const botHex = botLit ? SIDE_AMBER_ON : SIDE_LED_OFF;
     this.sideLedMats[0].color.setHex(topHex);
     this.sideLedMats[3].color.setHex(topHex);
     this.sideLedMats[1].color.setHex(midHex);
     this.sideLedMats[4].color.setHex(midHex);
     this.sideLedMats[2].color.setHex(botHex);
     this.sideLedMats[5].color.setHex(botHex);
+    if (topLit) {
+      this.sideLedMats[0].color.multiplyScalar(SIDE_LED_BLOOM_BOOST);
+      this.sideLedMats[3].color.multiplyScalar(SIDE_LED_BLOOM_BOOST);
+    }
+    if (midLit) {
+      this.sideLedMats[1].color.multiplyScalar(SIDE_LED_BLOOM_BOOST);
+      this.sideLedMats[4].color.multiplyScalar(SIDE_LED_BLOOM_BOOST);
+    }
+    if (botLit) {
+      this.sideLedMats[2].color.multiplyScalar(SIDE_LED_BLOOM_BOOST);
+      this.sideLedMats[5].color.multiplyScalar(SIDE_LED_BLOOM_BOOST);
+    }
 
     // 4. Live PCU-8D OLED Telemetry Display (throttled ~20 Hz, Node-safe, zero allocations)
     if (!this.oledCtx) return;

@@ -14,7 +14,7 @@ const REACH = 112;
 
 /**
  * What a real lens would add to the picture: light that hangs in the air (volumetric sun-shafts & beams),
- * depth-aware velocity motion blur, optional quarter-res selective HDR bloom/halation, and subtle optical vignette.
+ * depth-aware velocity motion blur, optional 3-level progressive mip pyramid HDR bloom/halation, and subtle optical vignette.
  *
  * The scene is drawn once, as always, only onto a texture; colours arrive there ready for the screen, so no
  * material needs another shader. Light in the air is gathered on a small picture by walking along each line
@@ -31,11 +31,15 @@ export class Lens {
   private readonly sheet: THREE.WebGLRenderTarget;
   private readonly air: THREE.WebGLRenderTarget;
   private readonly soft: THREE.WebGLRenderTarget;
-  private bloomA?: THREE.WebGLRenderTarget;
-  private bloomB?: THREE.WebGLRenderTarget;
+  private bloom4A?: THREE.WebGLRenderTarget;
+  private bloom4B?: THREE.WebGLRenderTarget;
+  private bloom8A?: THREE.WebGLRenderTarget;
+  private bloom8B?: THREE.WebGLRenderTarget;
+  private bloom16A?: THREE.WebGLRenderTarget;
+  private bloom16B?: THREE.WebGLRenderTarget;
   private bloomExtract?: Pass;
-  private bloomBlurH?: Pass;
-  private bloomBlurV?: Pass;
+  private bloomDown?: Pass;
+  private bloomBlur?: Pass;
   private readonly gather: Pass;
   private readonly smooth: Pass;
   private readonly show: Pass;
@@ -53,7 +57,7 @@ export class Lens {
    * @param coarse how many dots of the screen share one of the air, a side.
    * @param steps along each line of sight
    * @param taps motion blur taps
-   * @param bloom optional selective quarter-res HDR bloom/halation (Desktop High only)
+   * @param bloom optional 3-level progressive mip pyramid HDR bloom/halation (Desktop High only)
    */
   constructor(
     private readonly renderer: THREE.WebGLRenderer,
@@ -191,8 +195,9 @@ void main() {
     this.show = new Pass(new THREE.ShaderMaterial({
       name: 'Lens', depthTest: false, depthWrite: false, blending: THREE.NoBlending,
       uniforms: {
-        uPicture: { value: this.sheet.texture }, uDepth: depth, uRange: range, uAir: { value: this.soft.texture }, uBloom: { value: null },
-        uPlain: { value: false }, uGlow: { value: false }, uBloomOn: { value: false }, uBloomStrength: { value: 0.34 },
+        uPicture: { value: this.sheet.texture }, uDepth: depth, uRange: range, uAir: { value: this.soft.texture },
+        uBloom4: { value: null }, uBloom8: { value: null }, uBloom16: { value: null },
+        uPlain: { value: false }, uGlow: { value: false }, uBloomOn: { value: false }, uBloomStrength: { value: 0.48 },
         uBack: { value: new THREE.Matrix4() }, uBackCar: { value: new THREE.Matrix4() }, uToCar: { value: new THREE.Matrix4() },
         uCar: { value: new THREE.Vector2() }, uCarBounds: { value: new THREE.Vector2(1.08, 2.35) },
         uOpen: { value: 0 }, uSpeed: { value: 0 }, uAspect: { value: 1 }, uTall: { value: 1 },
@@ -200,7 +205,7 @@ void main() {
       vertexShader: FULL,
       fragmentShader: /* glsl */ `
 varying vec2 vAt;
-uniform sampler2D uPicture, uDepth, uAir, uBloom;
+uniform sampler2D uPicture, uDepth, uAir, uBloom4, uBloom8, uBloom16;
 uniform mat4 uBack, uBackCar, uToCar;
 uniform vec2 uCar, uCarBounds;
 uniform float uOpen, uSpeed, uAspect, uTall, uBloomStrength;
@@ -279,11 +284,12 @@ void main() {
 		lin = 1.0 - ( 1.0 - lin ) * exp( - air / all );
 	}
 	if ( uBloomOn ) {
-		// Creamy quarter-res HDR halation around sun, wet glints, headlamps, brake & rain lights
-		vec3 halation = textureLod( uBloom, vAt, 0.0 ).rgb * uBloomStrength;
-		// Subtle warm film halation cast + soft highlight roll-off so bloom never clips flat
-		halation *= vec3( 1.04, 1.0, 0.96 );
-		lin = 1.0 - ( 1.0 - lin ) * exp( - halation );
+		// 3-level progressive mip pyramid HDR bloom + subtle warm film halation
+		vec3 mip4 = textureLod( uBloom4, vAt, 0.0 ).rgb;
+		vec3 mip8 = textureLod( uBloom8, vAt, 0.0 ).rgb;
+		vec3 mip16 = textureLod( uBloom16, vAt, 0.0 ).rgb;
+		vec3 bloom = ( mip4 * 0.42 + mip8 * 0.36 + mip16 * 0.22 ) * vec3( 1.04, 1.0, 0.95 );
+		lin = 1.0 - ( 1.0 - lin ) * exp( - bloom * uBloomStrength );
 	}
 	c = sqrt( max( lin, 0.0 ) );
 	// Subtle cinema optical vignette (~7-9% corner falloff, zero tunnel vision)
@@ -309,20 +315,28 @@ void main() {
     this.bloomEnabled = enabled;
   }
 
-  /** Lazily allocates tiny quarter-res bloom targets & separable Gaussian blur passes only when enabled. */
+  /** Lazily allocates the 3-level progressive mip pyramid (1/4, 1/8, 1/16) and bloom passes only when enabled. */
   private ensureBloom(w: number, h: number) {
-    const bw = Math.max(1, Math.ceil(w / 4));
-    const bh = Math.max(1, Math.ceil(h / 4));
-    if (!this.bloomA || !this.bloomB) {
-      const makeTarget = () => new THREE.WebGLRenderTarget(bw, bh, {
+    const w4 = Math.max(1, Math.ceil(w / 4));
+    const h4 = Math.max(1, Math.ceil(h / 4));
+    const w8 = Math.max(1, Math.ceil(w / 8));
+    const h8 = Math.max(1, Math.ceil(h / 8));
+    const w16 = Math.max(1, Math.ceil(w / 16));
+    const h16 = Math.max(1, Math.ceil(h / 16));
+    if (!this.bloom4A || !this.bloom4B || !this.bloom8A || !this.bloom8B || !this.bloom16A || !this.bloom16B) {
+      const makeTarget = (tw: number, th: number) => new THREE.WebGLRenderTarget(tw, th, {
         type: THREE.HalfFloatType,
         depthBuffer: false,
         minFilter: THREE.LinearFilter,
         magFilter: THREE.LinearFilter,
         generateMipmaps: false,
       });
-      this.bloomA = makeTarget();
-      this.bloomB = makeTarget();
+      this.bloom4A = makeTarget(w4, h4);
+      this.bloom4B = makeTarget(w4, h4);
+      this.bloom8A = makeTarget(w8, h8);
+      this.bloom8B = makeTarget(w8, h8);
+      this.bloom16A = makeTarget(w16, h16);
+      this.bloom16B = makeTarget(w16, h16);
       this.bloomExtract = new Pass(new THREE.ShaderMaterial({
         name: 'BloomExtract', depthTest: false, depthWrite: false, blending: THREE.NoBlending,
         uniforms: {
@@ -337,19 +351,20 @@ uniform vec2 uTexel;
 vec3 brightPass( vec2 uv ) {
 	vec3 s = textureLod( uPicture, uv, 0.0 ).rgb;
 	vec3 lin = s * s;
-	// Include high-energy emissive channels (red brake & F1 rain lights) alongside luminance
+	// Weight intense luminance and saturated high-energy emissive channels (brake/rain lights, lamps, sun, wet glints)
 	float luma = dot( lin, vec3( 0.2126, 0.7152, 0.0722 ) );
-	float energy = max( luma, max( lin.r * 0.96, max( lin.g, lin.b ) * 0.86 ) );
-	// Soft knee threshold keeps normal daylight surfaces crisp while lifting sun, glints & lamps
-	float threshold = 0.68;
-	float knee = 0.22;
+	float energy = max( luma, max( lin.r * 1.16, max( lin.g, lin.b ) * 0.90 ) );
+	// Soft-knee threshold + smooth non-linear highlight punch keeps normal daylight surfaces crisp
+	float threshold = 0.54;
+	float knee = 0.24;
 	float soft = clamp( energy - threshold + knee, 0.0, 2.0 * knee );
 	soft = ( soft * soft ) / ( 4.0 * knee + 1e-4 );
-	float contrib = max( soft, energy - threshold ) / max( energy, 1e-4 );
+	float punch = pow( max( energy - threshold, 0.0 ), 1.12 ) * 1.85;
+	float contrib = max( soft, punch ) / max( energy, 1e-4 );
 	return lin * contrib;
 }
 void main() {
-	// 4-tap box prefilter reduces sub-pixel specular fireflies before Gaussian blur
+	// 4-tap box prefilter reduces sub-pixel specular fireflies before Gaussian pyramid blur
 	vec2 o = uTexel;
 	vec3 sum = brightPass( vAt + vec2( - o.x, - o.y ) )
 		+ brightPass( vAt + vec2(   o.x, - o.y ) )
@@ -358,10 +373,31 @@ void main() {
 	gl_FragColor = vec4( sum * 0.25, 1.0 );
 }`,
       }));
-      const makeBlur = (name: string, src: THREE.Texture) => new Pass(new THREE.ShaderMaterial({
-        name, depthTest: false, depthWrite: false, blending: THREE.NoBlending,
+      this.bloomDown = new Pass(new THREE.ShaderMaterial({
+        name: 'BloomDownsample', depthTest: false, depthWrite: false, blending: THREE.NoBlending,
         uniforms: {
-          uSource: { value: src },
+          uSource: { value: this.bloom4A.texture },
+          uTexel: { value: new THREE.Vector2(1 / w4, 1 / h4) },
+        },
+        vertexShader: FULL,
+        // 4-tap bilinear box downsample across mip levels
+        fragmentShader: /* glsl */ `
+varying vec2 vAt;
+uniform sampler2D uSource;
+uniform vec2 uTexel;
+void main() {
+	vec2 o = uTexel;
+	vec3 sum = textureLod( uSource, vAt + vec2( - o.x, - o.y ), 0.0 ).rgb
+		+ textureLod( uSource, vAt + vec2(   o.x, - o.y ), 0.0 ).rgb
+		+ textureLod( uSource, vAt + vec2( - o.x,   o.y ), 0.0 ).rgb
+		+ textureLod( uSource, vAt + vec2(   o.x,   o.y ), 0.0 ).rgb;
+	gl_FragColor = vec4( sum * 0.25, 1.0 );
+}`,
+      }));
+      this.bloomBlur = new Pass(new THREE.ShaderMaterial({
+        name: 'BloomBlur', depthTest: false, depthWrite: false, blending: THREE.NoBlending,
+        uniforms: {
+          uSource: { value: this.bloom4A.texture },
           uStep: { value: new THREE.Vector2() },
         },
         vertexShader: FULL,
@@ -377,17 +413,24 @@ void main() {
 	gl_FragColor = vec4( sum, 1.0 );
 }`,
       }));
-      this.bloomBlurH = makeBlur('BloomBlurH', this.bloomA.texture);
-      this.bloomBlurV = makeBlur('BloomBlurV', this.bloomB.texture);
-      this.show.material.uniforms.uBloom.value = this.bloomA.texture;
+      const u = this.show.material.uniforms;
+      u.uBloom4.value = this.bloom4A.texture;
+      u.uBloom8.value = this.bloom8A.texture;
+      u.uBloom16.value = this.bloom16A.texture;
     }
-    if (this.bloomA.width !== bw || this.bloomA.height !== bh) {
-      this.bloomA.setSize(bw, bh);
-      this.bloomB.setSize(bw, bh);
+    if (this.bloom4A.width !== w4 || this.bloom4A.height !== h4) {
+      this.bloom4A.setSize(w4, h4);
+      this.bloom4B.setSize(w4, h4);
+    }
+    if (this.bloom8A.width !== w8 || this.bloom8A.height !== h8) {
+      this.bloom8A.setSize(w8, h8);
+      this.bloom8B.setSize(w8, h8);
+    }
+    if (this.bloom16A.width !== w16 || this.bloom16A.height !== h16) {
+      this.bloom16A.setSize(w16, h16);
+      this.bloom16B.setSize(w16, h16);
     }
     (this.bloomExtract!.material.uniforms.uTexel.value as THREE.Vector2).set(1 / Math.max(w, 1), 1 / Math.max(h, 1));
-    (this.bloomBlurH!.material.uniforms.uStep.value as THREE.Vector2).set(1.35 / bw, 0);
-    (this.bloomBlurV!.material.uniforms.uStep.value as THREE.Vector2).set(0, 1.35 / bh);
   }
 
   /** @param view name of the camera: a cut from one to another is no movement */
@@ -438,10 +481,40 @@ void main() {
     const doBloom = this.bloomEnabled;
     show.uBloomOn.value = doBloom;
     if (doBloom) {
+      show.uBloomStrength.value = bloomStrength(light.toLight.y, CLIMATE.uNight.value, CLIMATE.uRain.value);
       this.ensureBloom(size.x, size.y);
-      this.bloomExtract!.run(renderer, this.bloomA!);
-      this.bloomBlurH!.run(renderer, this.bloomB!);
-      this.bloomBlurV!.run(renderer, this.bloomA!);
+      const downU = this.bloomDown!.material.uniforms;
+      const blurU = this.bloomBlur!.material.uniforms;
+      const downTexel = downU.uTexel.value as THREE.Vector2;
+      const blurStep = blurU.uStep.value as THREE.Vector2;
+      // Level 1 (1/4): 4-tap box prefilter + bright-pass -> bloom4A, separable 9-tap Gaussian H/V
+      this.bloomExtract!.run(renderer, this.bloom4A!);
+      blurU.uSource.value = this.bloom4A!.texture;
+      blurStep.set(1.35 / this.bloom4A!.width, 0);
+      this.bloomBlur!.run(renderer, this.bloom4B!);
+      blurU.uSource.value = this.bloom4B!.texture;
+      blurStep.set(0, 1.35 / this.bloom4A!.height);
+      this.bloomBlur!.run(renderer, this.bloom4A!);
+      // Level 2 (1/8): 4-tap downsample bloom4A -> bloom8A, separable 9-tap Gaussian H/V
+      downU.uSource.value = this.bloom4A!.texture;
+      downTexel.set(1 / this.bloom4A!.width, 1 / this.bloom4A!.height);
+      this.bloomDown!.run(renderer, this.bloom8A!);
+      blurU.uSource.value = this.bloom8A!.texture;
+      blurStep.set(1.35 / this.bloom8A!.width, 0);
+      this.bloomBlur!.run(renderer, this.bloom8B!);
+      blurU.uSource.value = this.bloom8B!.texture;
+      blurStep.set(0, 1.35 / this.bloom8A!.height);
+      this.bloomBlur!.run(renderer, this.bloom8A!);
+      // Level 3 (1/16): 4-tap downsample bloom8A -> bloom16A, separable 9-tap Gaussian H/V
+      downU.uSource.value = this.bloom8A!.texture;
+      downTexel.set(1 / this.bloom8A!.width, 1 / this.bloom8A!.height);
+      this.bloomDown!.run(renderer, this.bloom16A!);
+      blurU.uSource.value = this.bloom16A!.texture;
+      blurStep.set(1.35 / this.bloom16A!.width, 0);
+      this.bloomBlur!.run(renderer, this.bloom16B!);
+      blurU.uSource.value = this.bloom16B!.texture;
+      blurStep.set(0, 1.35 / this.bloom16A!.height);
+      this.bloomBlur!.run(renderer, this.bloom16A!);
     }
     this.show.run(renderer, null);
   }
@@ -469,9 +542,17 @@ void main() {
   }
 
   dispose() {
-    for (const t of [this.sheet, this.air, this.soft, this.bloomA, this.bloomB]) t?.dispose();
+    for (const t of [
+      this.sheet, this.air, this.soft,
+      this.bloom4A, this.bloom4B,
+      this.bloom8A, this.bloom8B,
+      this.bloom16A, this.bloom16B,
+    ]) t?.dispose();
     this.sheet.depthTexture?.dispose();
-    for (const p of [this.gather, this.smooth, this.show, this.bloomExtract, this.bloomBlurH, this.bloomBlurV]) p?.dispose();
+    for (const p of [
+      this.gather, this.smooth, this.show,
+      this.bloomExtract, this.bloomDown, this.bloomBlur,
+    ]) p?.dispose();
   }
 }
 
@@ -480,3 +561,17 @@ export const shutter = (dt: number, jumped: boolean) => (jumped || dt <= 0 ? 0 :
 
 /** How much light a metre of air throws about. @param far how far one can see, 1 on a clear day */
 export const airThickness = (far: number) => 0.0011 / Math.max(far, 0.03) ** 0.6;
+
+/**
+ * Dynamic HDR bloom composite strength: crisp 0.48 in clear bright midday so white bodywork & buildings
+ * never wash out, smoothly rising to 0.78–0.88 during Golden Hour, Dusk, Night, and Rain.
+ */
+export function bloomStrength(sunY: number, night: number, rain: number): number {
+  const lowSun = (1 - THREE.MathUtils.smoothstep(sunY, 0.05, 0.5))
+    * (1 - THREE.MathUtils.smoothstep(night, 0.2, 0.75));
+  const dark = THREE.MathUtils.smoothstep(night, 0.05, 0.65);
+  const wet = THREE.MathUtils.smoothstep(rain, 0.05, 0.75);
+  const mood = Math.max(Math.min(1, lowSun * 1.1), dark, wet);
+  const combo = Math.min(1, Math.max(lowSun, dark)) * wet;
+  return 0.48 + mood * 0.36 + combo * 0.04;
+}

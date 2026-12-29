@@ -1,6 +1,14 @@
 import * as THREE from 'three';
 import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import { loosened, Obstacle, type ObstacleSet, type Shape } from '../physics/obstacles';
+import {
+  armcoMetalPbr,
+  asphaltTrackPbr,
+  brushedMetalPbr,
+  concreteBarrierPbr,
+  graniteWallPbr,
+  woodPlankPbr,
+} from '../render/pbrTextures';
 import { photo } from '../render/photo';
 import { chosenQuality, COST } from '../render/quality';
 import { drawn, lettering, paintStraw } from '../render/texture';
@@ -82,9 +90,14 @@ function safeNoiseTexture(
 
 const _tmpColor = new THREE.Color();
 
-/** Paint a geometry in one colour. None of these has a texture; without UVs its corners can be shared across the seams. */
+/** Paint a geometry in one colour while preserving UVs so PBR normal/roughness maps sample cleanly. */
 function prepGeo(src: THREE.BufferGeometry, colorHex: number): THREE.BufferGeometry {
-  for (const key of Object.keys(src.attributes)) if (key !== 'position' && key !== 'normal') src.deleteAttribute(key);
+  for (const key of Object.keys(src.attributes)) {
+    if (key !== 'position' && key !== 'normal' && key !== 'uv') src.deleteAttribute(key);
+  }
+  if (!src.attributes.uv) {
+    src.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(src.attributes.position.count * 2), 2));
+  }
   const g = mergeVertices(src);
   src.dispose();
   const { count } = g.attributes.position;
@@ -538,7 +551,6 @@ function buildTurbineRotorGeometry(far: boolean): THREE.BufferGeometry {
   parts.push(prepGeo(new THREE.LatheGeometry(far ? conePts.filter((_, i) => i !== 2 && i !== 5) : conePts, far ? 8 : 12).rotateX(Math.PI / 2), 0xf2f4ef));
   for (let b = 0; b < 3; b++) {
     const blade = buildSingleTurbineBlade((b * Math.PI * 2) / 3, far);
-    blade.deleteAttribute('uv');
     parts.push(blade);
   }
   const g = safeMerge(parts);
@@ -1234,11 +1246,15 @@ export class RallyScenery {
 
     if (!placed.length) return;
 
+    const metalPbr = brushedMetalPbr('aluminum');
     const turbineMat = this.trackMat(
       new THREE.MeshStandardMaterial({
         vertexColors: true,
-        roughness: 0.42,
-        metalness: 0.12,
+        normalMap: metalPbr.normalMap,
+        normalScale: new THREE.Vector2(0.35, 0.35),
+        roughnessMap: metalPbr.roughnessMap,
+        roughness: 1.0,
+        metalness: 0.22,
       }),
     );
 
@@ -1348,11 +1364,15 @@ export class RallyScenery {
     if (!buckets.some((b) => b.at.length > 0)) return;
 
     const baseMap = this.trackTex(safeNoiseTexture([172, 166, 154], 32, 2.2, 1 / 2.2, 2.2));
+    const granitePbr = graniteWallPbr();
     const granite = (flatShading: boolean) => this.trackMat(
       photo(
         new THREE.MeshStandardMaterial({
           map: baseMap,
-          roughness: 0.92,
+          normalMap: granitePbr.normalMap,
+          normalScale: new THREE.Vector2(0.75, 0.75),
+          roughnessMap: granitePbr.roughnessMap,
+          roughness: 1.0,
           metalness: 0.02,
           flatShading,
         }),
@@ -1381,6 +1401,7 @@ export class RallyScenery {
     if (!data.gantries.length) return;
     const trusses: MeshBuilder[] = [];
     const lattices: MeshBuilder[] = [];
+    const plinths = new MeshBuilder(true);
     const bannerBuilder = new MeshBuilder(false);
     const legHalf = 0.24; // 0.48 m square steel truss column
     const minClearSpan = 9.6; // strictly >= 9.5 m clear span
@@ -1431,7 +1452,7 @@ export class RallyScenery {
 
       const steelHex = 0x9aa0a4;
       const darkSteelHex = 0x5c6368;
-      const concreteHex = 0x8d8a81;
+      const concreteHex = 0xdcdad2;
 
       // Left & right open galvanized steel box truss columns + concrete ballast footings
       for (const side of [-1, 1] as const) {
@@ -1441,7 +1462,7 @@ export class RallyScenery {
         const colH = beamTopY - colBase;
 
         // Sunk concrete plinth
-        trussBuilder.box(cx, 0, cz, cosY, sinY, sx, (footBotY + colBase + 0.45) * 0.5, 0, 0.96, (colBase + 0.45) - footBotY, 0.96, concreteHex);
+        plinths.box(cx, 0, cz, cosY, sinY, sx, (footBotY + colBase + 0.45) * 0.5, 0, 0.96, (colBase + 0.45) - footBotY, 0.96, concreteHex, 0.5);
 
         // 4 vertical corner chords
         for (const cxOff of [-legHalf, legHalf]) {
@@ -1549,15 +1570,36 @@ export class RallyScenery {
     }
 
     if (trusses.length) {
+      const steelPbr = armcoMetalPbr();
       const trussMat = this.trackMat(
         new THREE.MeshStandardMaterial({
           vertexColors: true,
-          roughness: 0.56,
-          metalness: 0.42,
+          normalMap: steelPbr.normalMap,
+          normalScale: new THREE.Vector2(0.7, 0.7),
+          roughnessMap: steelPbr.roughnessMap,
+          roughness: 0.9,
+          metalnessMap: steelPbr.metalnessMap,
+          metalness: 0.78,
         }),
       );
       this.addStatic('fafe-gantry-trusses', trusses.map((b) => b.build()), trussMat);
       this.addStatic('fafe-gantry-lattice', lattices.map((b) => b.build()), trussMat, { upTo: 450 });
+    }
+
+    if (!plinths.empty) {
+      const concretePbr = concreteBarrierPbr();
+      const plinthMat = this.trackMat(
+        new THREE.MeshStandardMaterial({
+          vertexColors: true,
+          map: concretePbr.map,
+          normalMap: concretePbr.normalMap,
+          normalScale: new THREE.Vector2(0.85, 0.85),
+          roughnessMap: concretePbr.roughnessMap,
+          roughness: 1.0,
+          metalness: 0.04,
+        }),
+      );
+      this.addStatic('fafe-gantry-plinths', [plinths.build()], plinthMat);
     }
 
     if (!bannerBuilder.empty) {
@@ -1673,8 +1715,20 @@ export class RallyScenery {
       // Nobody sees the end in the ground
       const postGeo = this.trackGeo(withoutUnderside(new THREE.BoxGeometry(0.085, 1.0, 0.085)).translate(0, 0.22, 0));
       const woodTex = this.trackTex(safeNoiseTexture([126, 108, 86], 24, 1.5, 1, 1));
+      const woodPbr = woodPlankPbr();
       const postMat = this.trackMat(
-        photo(new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.92 }), 'planks', { replace: true }),
+        photo(
+          new THREE.MeshStandardMaterial({
+            map: woodTex,
+            normalMap: woodPbr.normalMap,
+            normalScale: new THREE.Vector2(0.85, 0.85),
+            roughnessMap: woodPbr.roughnessMap,
+            roughness: 1.0,
+            metalness: 0.02,
+          }),
+          'planks',
+          { replace: true },
+        ),
       );
       const places = scatter(this.group, { name: 'fafe-sign-posts', material: postMat, looks: [{ geometry: postGeo, upTo: 500 }], side: 450, casts: false }, posts);
       let next = 0;
@@ -1682,13 +1736,17 @@ export class RallyScenery {
     }
 
     if (!boardBuilder.empty) {
+      const metalPbr = brushedMetalPbr('aluminum');
       const atlas = this.trackTex(makeSignAtlasTexture());
       const geo = boardBuilder.build();
       const mat = this.trackMat(
         new THREE.MeshStandardMaterial({
           map: atlas,
-          roughness: 0.48,
-          metalness: 0.14,
+          normalMap: metalPbr.normalMap,
+          normalScale: new THREE.Vector2(0.28, 0.28),
+          roughnessMap: metalPbr.roughnessMap,
+          roughness: 1.0,
+          metalness: 0.28,
         }),
       );
       const [mesh] = this.addStatic('fafe-rally-signs', [geo], mat, { casts: false });
@@ -1776,7 +1834,18 @@ export class RallyScenery {
       }
     }
     if (!stakes.length) return;
-    const wood = this.trackMat(new THREE.MeshStandardMaterial({ color: 0x7b654a, roughness: 0.94, metalness: 0.02 }));
+    const woodPbr = woodPlankPbr();
+    const wood = this.trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xb8a084,
+        map: woodPbr.map,
+        normalMap: woodPbr.normalMap,
+        normalScale: new THREE.Vector2(0.9, 0.9),
+        roughnessMap: woodPbr.roughnessMap,
+        roughness: 1.0,
+        metalness: 0.02,
+      }),
+    );
     const ribbon = this.trackMat(new THREE.MeshStandardMaterial({ map: this.trackTex(makeSafetyTapeTexture()), roughness: 0.62, metalness: 0.02, side: THREE.DoubleSide }));
     this.cordon = new Cordon(this.group, stakes, tape, wood, ribbon, host, COST[chosenQuality()].stakes);
   }
@@ -1818,11 +1887,15 @@ export class RallyScenery {
     }
 
     if (tyres.length) {
+      const tarmacPbr = asphaltTrackPbr();
       const tyreGeo = this.trackGeo(buildTyreStackGeometry());
       const tyreMat = this.trackMat(
         new THREE.MeshStandardMaterial({
           vertexColors: true,
-          roughness: 0.88,
+          normalMap: tarmacPbr.normalMap,
+          normalScale: new THREE.Vector2(0.45, 0.45),
+          roughnessMap: tarmacPbr.roughnessMap,
+          roughness: 1.0,
           metalness: 0.04,
         }),
       );
@@ -2027,12 +2100,17 @@ export class RallyScenery {
     const wood = timbers.build(), cloth = canopies.build();
     if (wood.length) {
       const tex = this.trackTex(safeNoiseTexture([154, 132, 102], 24, 1.6, 1 / 1.4, 1.4));
+      const woodPbr = woodPlankPbr();
+      const metalPbr = brushedMetalPbr('aluminum');
       const mat = this.trackMat(
         photo(
           new THREE.MeshStandardMaterial({
             map: tex,
+            normalMap: woodPbr.normalMap,
+            normalScale: new THREE.Vector2(0.9, 0.9),
+            roughnessMap: woodPbr.roughnessMap,
+            roughness: 1.0,
             vertexColors: true,
-            roughness: 0.9,
             metalness: 0.02,
           }),
           'planks',
@@ -2040,7 +2118,14 @@ export class RallyScenery {
         ),
       );
       this.addStatic('fafe-spectator-timber', wood, mat);
-      const paint = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.86, metalness: 0.04 });
+      const paint = new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        normalMap: metalPbr.normalMap,
+        normalScale: new THREE.Vector2(0.3, 0.3),
+        roughnessMap: metalPbr.roughnessMap,
+        roughness: 1.0,
+        metalness: 0.18,
+      });
       for (const { planks, board, home, half, mass, obstacle } of huts) {
         this.fixtures.push({ levels: [{ upTo: 1200, pieces: [{ geometry: planks, material: mat, casts: true }, { geometry: board, material: paint, casts: true }] }], homes: [home], obstacles: [obstacle], loose: { half, mass } });
       }
@@ -2095,9 +2180,19 @@ export class RallyScenery {
       if (run.length) lines.push(run);
     }
     if (!lines.length) return undefined;
+    const woodPbr = woodPlankPbr();
     const power = new PowerLines(lines, {
       geometry: this.trackGeo(buildUtilityPoleGeometry()),
-      material: this.trackMat(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.88, metalness: 0.08 })),
+      material: this.trackMat(
+        new THREE.MeshStandardMaterial({
+          vertexColors: true,
+          normalMap: woodPbr.normalMap,
+          normalScale: new THREE.Vector2(0.85, 0.85),
+          roughnessMap: woodPbr.roughnessMap,
+          roughness: 1.0,
+          metalness: 0.06,
+        }),
+      ),
       radius: 0.145,
       height: 8.2,
       arms: [[-0.66, 7.95, 0.09], [0, 7.95, 0.09], [0.66, 7.95, 0.09]],
