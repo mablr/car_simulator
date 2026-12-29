@@ -4,6 +4,7 @@ import { installGrade } from './grade';
 import { installNearShadow, NearShadow } from './nearShadow';
 import { beginGpuFrame, chosenQuality, effectiveCost, isHandheld, markHeavyShadowFrame } from './quality';
 import { drawClouds, SkyDome } from './sky';
+import { installSoftShadows } from './softShadows';
 import {
   type AerialPerspectiveUniforms,
   DEFAULT_HAZE_COLOR,
@@ -144,8 +145,9 @@ export function configureSunLight(
   sun.shadow.camera.near = wide ? 15 : 1;
   sun.shadow.camera.far = wide ? 440 : 90;
   sun.shadow.camera.updateProjectionMatrix();
-  sun.shadow.bias = -0.00035;
-  sun.shadow.normalBias = wide ? 0.065 : 0.022;
+  sun.shadow.radius = wide ? (shadowRes <= 1024 ? 1.85 : 2.6) : (shadowRes <= 1024 ? 1.65 : 2.2);
+  sun.shadow.bias = wide ? -0.00028 : -0.0002;
+  sun.shadow.normalBias = wide ? (shadowRes <= 1024 ? 0.095 : 0.075) : 0.028;
 
   return { shadowRes, wide, sunDistance };
 }
@@ -184,10 +186,11 @@ export function setupLighting(
   const sunScatterColor = opts.sunScatterColor ?? DEFAULT_SUN_SCATTER_COLOR;
   const heightFalloff = opts.heightFalloff ?? DEFAULT_HEIGHT_FALLOFF;
 
-  // --- Tone mapping & shadow renderer setup
+  // --- Tone mapping & soft shadow renderer setup
   installGrade(renderer, opts.exposure ?? DEFAULT_EXPOSURE);
+  installSoftShadows(handheld);
   renderer.shadowMap.enabled = true;
-  if (handheld) renderer.shadowMap.type = THREE.PCFShadowMap;
+  renderer.shadowMap.type = THREE.PCFShadowMap;
 
   // --- Sun direction (shared singleton updated in-place for zero-config shader alignment)
   const climate = opts.climate ?? new Climate();

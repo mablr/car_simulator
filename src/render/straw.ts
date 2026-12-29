@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { Ground } from '../physics/ground';
 import type { ObstacleSet } from '../physics/obstacles';
 import type { Vehicle } from '../physics/vehicle';
+import { CLIMATE } from './climate';
 import { Pieces } from './debris';
 import { chainOnBeforeCompile } from './shaders';
 import { drawn, paintStraw } from './texture';
@@ -93,6 +94,8 @@ export class Straw {
   private sinceSearch = 0;
   private readonly at = new THREE.Vector3();
   private readonly v = new THREE.Vector3();
+  private readonly ahead = new THREE.Vector3();
+  private readonly right = new THREE.Vector3();
   private low = Infinity;
   private high = -1;
 
@@ -112,14 +115,20 @@ export class Straw {
     g.instanceCount = 0;
     const material = new THREE.MeshLambertMaterial({ side: THREE.DoubleSide });
     expose(material);
+    const u = CLIMATE;
     chainOnBeforeCompile(material, 'straw', (shader) => {
       shader.uniforms.uNow = this.uNow;
+      shader.uniforms.uStrawSun = u.uSkySun;
+      shader.uniforms.uStrawGlow = u.uSkyGlow;
+      shader.uniforms.uStrawSunLight = u.uSunLight;
       shader.vertexShader = /* glsl */ `
 // Start and moment of launch; speed and s until it lands; how it slows down, its turn, its length and the height it lands at
 attribute vec4 aFrom, aWay, aLook;
 attribute vec3 aTint;
 uniform float uNow;
 varying vec3 vStraw;
+varying vec3 vStrawPos;
+varying float vStrawAir;
 mat3 strawTurn( vec3 a ) {
 	vec3 c = cos( a ), s = sin( a );
 	return mat3( c.y, 0.0, - s.y, 0.0, 1.0, 0.0, s.y, 0.0, c.y ) * mat3( 1.0, 0.0, 0.0, 0.0, c.x, s.x, 0.0, - s.x, c.x ) * mat3( c.z, s.z, 0.0, - s.z, c.z, 0.0, 0.0, 0.0, 1.0 );
@@ -128,27 +137,59 @@ ${shader.vertexShader}`
         .replace('#include <beginnormal_vertex>', /* glsl */ `
 	float strawAge = clamp( uNow - aFrom.w, 0.0, aWay.w );
 	float strawSoon = smoothstep( 0.35, 0.0, aWay.w - strawAge );
+	float strawAir = 1.0 - strawSoon;
 	float strawSeed = fract( aLook.y * 7.31 ) * 6.283;
-	// It spins fast at first, and lies flat in the end
+	// Rapid launch spin transitioning into natural aerodynamic leaf-like flutter as it sinks
 	float strawSpun = ( 1.0 - exp( - strawAge * 1.6 ) ) * 14.0;
-	mat3 strawPose = strawTurn( vec3( ( strawSpun * ( 0.6 + fract( aLook.y * 3.7 ) ) + strawSeed ) * ( 1.0 - strawSoon ), aLook.y * 6.283 + strawSpun * 0.3, ( strawSpun * 0.7 + strawSeed * 2.0 ) * ( 1.0 - strawSoon ) ) );
-	vec3 objectNormal = normalize( mix( strawPose * vec3( 0.0, 1.0, 0.0 ), vec3( 0.0, 1.0, 0.0 ), 0.5 ) );`)
+	float strawFlutter = smoothstep( 0.05, 0.55, strawAge ) * strawAir;
+	float strawWobbleX = sin( strawAge * 8.4 + strawSeed ) * 0.52 + cos( strawAge * 14.2 + strawSeed * 1.9 ) * 0.22;
+	float strawWobbleZ = cos( strawAge * 7.1 + strawSeed * 2.3 ) * 0.48 + sin( strawAge * 12.6 + strawSeed * 0.7 ) * 0.20;
+	mat3 strawPose = strawTurn( vec3(
+		( strawSpun * ( 0.6 + fract( aLook.y * 3.7 ) ) + strawSeed ) * strawAir + strawWobbleX * strawFlutter,
+		aLook.y * 6.283 + strawSpun * 0.34 + sin( strawAge * 3.9 + strawSeed ) * 0.65 * strawFlutter,
+		( strawSpun * 0.7 + strawSeed * 2.0 ) * strawAir + strawWobbleZ * strawFlutter
+	) );
+	vec3 objectNormal = normalize( mix( strawPose * vec3( 0.0, 1.0, 0.0 ), vec3( 0.0, 1.0, 0.0 ), 0.45 ) );`)
         .replace('#include <begin_vertex>', /* glsl */ `
 	// Linear drag, solved: what is left of the throw, and the steady sinking that takes its place
 	float strawSide = aLook.x * 2.2;
 	float strawOut = strawSide * ( 1.0 - exp( - strawAge / strawSide ) );
 	float strawUp = aLook.x * ( 1.0 - exp( - strawAge / aLook.x ) );
 	vec3 transformed = aFrom.xyz + vec3( aWay.x * strawOut, aWay.y * strawUp - 9.81 * aLook.x * ( strawAge - strawUp ), aWay.z * strawOut );
-	float strawSway = smoothstep( 0.0, 0.8, strawAge ) * ( 1.0 - strawSoon ) * 0.14;
-	transformed.xz += strawSway * vec2( sin( strawAge * 5.3 + strawSeed ), cos( strawAge * 4.1 + strawSeed * 2.0 ) );
+	float strawSway = smoothstep( 0.0, 0.7, strawAge ) * strawAir * 0.16;
+	transformed.xz += strawSway * vec2(
+		sin( strawAge * 5.3 + strawSeed ) + 0.42 * cos( strawAge * 9.7 + strawSeed * 2.4 ),
+		cos( strawAge * 4.1 + strawSeed * 2.0 ) + 0.38 * sin( strawAge * 8.9 + strawSeed * 1.1 )
+	);
+	transformed.y += strawSway * 0.28 * sin( strawAge * 6.4 + strawSeed * 1.5 );
 	transformed.y = mix( transformed.y, aLook.w, strawSoon * strawSoon );
 	// Never thinner than a dot, or it would twinkle
 	float strawThin = max( 0.0035, distance( cameraPosition, transformed ) * 0.0008 );
 	transformed += strawPose * ( position * aLook.z + normal * strawThin );
-	vStraw = aTint;`);
-      shader.fragmentShader = `varying vec3 vStraw;\n${shader.fragmentShader}`.replace('#include <color_fragment>', '#include <color_fragment>\n	diffuseColor.rgb *= vStraw;')
+	vStraw = aTint;
+	vStrawPos = transformed;
+	vStrawAir = strawAir;`);
+      shader.fragmentShader = /* glsl */ `uniform vec3 uStrawSun;
+uniform vec3 uStrawGlow;
+uniform vec3 uStrawSunLight;
+varying vec3 vStraw;
+varying vec3 vStrawPos;
+varying float vStrawAir;
+${shader.fragmentShader}`
+        .replace('#include <color_fragment>', '#include <color_fragment>\n	diffuseColor.rgb *= vStraw;')
         // Light shines through a stalk: it has no dark side
-        .replace('#include <normal_fragment_begin>', '#include <normal_fragment_begin>\n	normal = normalize( vNormal );');
+        .replace('#include <normal_fragment_begin>', '#include <normal_fragment_begin>\n	normal = normalize( vNormal );')
+        .replace('#include <lights_fragment_end>', /* glsl */ `
+	#include <lights_fragment_end>
+	{
+		// Warm sunlit honey-gold translucency when dry straw stalks catch low/backlit sun
+		vec3 stView = normalize( vStrawPos - cameraPosition );
+		float stSunUp = smoothstep( - 0.06, 0.15, uStrawSun.y );
+		float stBack = pow( max( dot( stView, uStrawSun ), 0.0 ), 4.0 );
+		float stWrap = 0.28 + 0.72 * max( dot( stView, uStrawSun ) * 0.5 + 0.5, 0.0 );
+		vec3 stGold = vec3( 1.38, 0.96, 0.34 ) * ( uStrawSunLight * 0.58 + uStrawGlow * 0.26 );
+		reflectedLight.directDiffuse += stGold * ( stBack * ( 0.65 + 0.45 * vStrawAir ) + stWrap * 0.18 * vStrawAir ) * stSunUp * diffuseColor.rgb;
+	}`);
     });
     this.mesh = new THREE.Mesh(g, material);
     this.mesh.frustumCulled = false;
@@ -250,34 +291,55 @@ ${shader.vertexShader}`
     this.mesh.visible = true;
     this.mesh.geometry.instanceCount = this.count;
     if (this.high < 0) return;
-    for (const a of [this.from, this.way, this.look, this.tint]) {
-      a.clearUpdateRanges();
-      a.addUpdateRange(this.low * a.itemSize, (this.high - this.low + 1) * a.itemSize);
-      a.needsUpdate = true;
-    }
+    const span = this.high - this.low + 1;
+    const lo = this.low;
+    this.from.clearUpdateRanges();
+    this.from.addUpdateRange(lo * 4, span * 4);
+    this.from.needsUpdate = true;
+    this.way.clearUpdateRanges();
+    this.way.addUpdateRange(lo * 4, span * 4);
+    this.way.needsUpdate = true;
+    this.look.clearUpdateRanges();
+    this.look.addUpdateRange(lo * 4, span * 4);
+    this.look.needsUpdate = true;
+    this.tint.clearUpdateRanges();
+    this.tint.addUpdateRange(lo * 3, span * 3);
+    this.tint.needsUpdate = true;
     this.low = Infinity;
     this.high = -1;
   }
 
-  /** The car drags air along behind it, and with it whatever lies about */
+  /** The car drags air along behind it, swirling lying straw into fluttering slipstream eddies */
   private stir(car: Vehicle) {
     this.sinceStir = 0;
-    const { rest, from, way } = this;
+    const { rest, from, way, ahead, right } = this;
     const now = this.uNow.value;
     const { x, z } = car.position;
     const floor = car.position.y - car.spec.cgHeight;
-    let left = 14;
+    ahead.set(0, 0, 1).applyQuaternion(car.orientation);
+    right.set(1, 0, 0).applyQuaternion(car.orientation);
+    const speed = car.speed;
+    let left = Math.min(18, Math.max(8, Math.round(this.most / 90)));
     for (let i = 0; i < this.count && left; i++) {
-      const [dx, dz] = [rest[i * 3] - x, rest[i * 3 + 2] - z];
-      if (dx * dx + dz * dz > 4.4 || Math.abs(rest[i * 3 + 1] - floor) > 0.5 || now - from.getW(i) < way.getW(i) || Math.random() < 0.5) continue;
+      const k = i * 3;
+      const dx = rest[k] - x;
+      const dz = rest[k + 2] - z;
+      if (dx * dx + dz * dz > 16) continue;
+      // Slipstream wake footprint: beside the fenders and trailing behind the rear diffuser
+      const along = dx * ahead.x + dz * ahead.z;
+      const across = dx * right.x + dz * right.z;
+      if (along > 2.3 || along < -4.2 || Math.abs(across) > 2.5) continue;
+      if (Math.abs(rest[k + 1] - floor) > 0.6 || now - from.getW(i) < way.getW(i) || Math.random() < 0.45) continue;
       left--;
-      this.at.fromArray(rest, i * 3);
-      this.at.y += 0.04;
-      this.v.copy(car.velocity).multiplyScalar(0.25 + 0.3 * Math.random());
-      this.v.x += about(4);
-      this.v.y = 1 + Math.random() * (1 + car.speed * 0.12);
-      this.v.z += about(4);
-      this.fly(i, this.at, this.v, 0.1 + 0.25 * Math.random());
+      this.at.set(rest[k], rest[k + 1] + 0.04, rest[k + 2]);
+      // Wake vortex pulls outer stalks inward and lifts them in turbulent spirals behind the tail
+      const inward = -Math.sign(across || 1) * (0.6 + 0.10 * Math.min(speed, 28));
+      const wakeCarry = 0.24 + 0.34 * Math.random();
+      this.v.copy(car.velocity).multiplyScalar(wakeCarry);
+      this.v.addScaledVector(right, inward + about(3.2));
+      this.v.addScaledVector(ahead, about(2.2));
+      this.v.y = 1.05 + Math.random() * (1.2 + speed * 0.14);
+      this.fly(i, this.at, this.v, 0.14 + 0.28 * Math.random());
     }
   }
 

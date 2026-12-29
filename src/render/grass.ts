@@ -69,10 +69,13 @@ export class Grass {
       shader.uniforms.uGrassClock = CLIMATE.uClock;
       shader.uniforms.uGrassCar = CAR_SHADE;
       shader.uniforms.uGust = this.gust;
+      shader.uniforms.uGrassSun = CLIMATE.uSkySun;
+      shader.uniforms.uGrassSunLight = CLIMATE.uSunLight;
+      shader.uniforms.uGrassNight = CLIMATE.uNight;
       shader.vertexShader = `attribute vec4 aTuft, aBlade;
 uniform float uGrassClock, uGust;
 uniform vec4 uGrassCar;
-varying vec3 vBlade;
+varying vec4 vBlade;
 ${shader.vertexShader}`.replace('#include <begin_vertex>', /* glsl */ `
 vec3 transformed = vec3( 0.0 );
 {
@@ -95,13 +98,37 @@ vec3 transformed = vec3( 0.0 );
 	p.y = up * ( 1.0 - 0.85 * pressed );
 	transformed = aTuft.xyz + p * vec3( 1.0, tall, 1.0 ) + vec3( 0.0, -0.01, 0.0 );
 	if ( tall < 0.02 ) transformed = vec3( aTuft.x, -1.0e4, aTuft.z );
-	// Dark at the foot, where little light gets in
-	vBlade = aBlade.rgb * mix( 0.55, 1.08 + 0.12 * gust * uGust, up );
+	// Dark at the foot, where little light gets in; tip thinness carried in vBlade.a for backlit SSS
+	float tip = clamp( up * ( 1.0 - 0.65 * pressed ), 0.0, 1.0 );
+	vBlade = vec4( aBlade.rgb * mix( 0.48, 1.08 + 0.12 * gust * uGust, up ), tip );
 }`);
-      shader.fragmentShader = `varying vec3 vBlade;\n${shader.fragmentShader}`
-        .replace('#include <color_fragment>', 'diffuseColor.rgb = vBlade;')
+      shader.fragmentShader = `uniform vec3 uGrassSun;
+uniform vec3 uGrassSunLight;
+uniform float uGrassNight;
+varying vec4 vBlade;
+${shader.fragmentShader}`
+        .replace('#include <color_fragment>', 'diffuseColor.rgb = vBlade.rgb;')
         // Lit from above on both sides, like the ground they stand on
-        .replace('#include <normal_fragment_begin>', 'vec3 normal = normalize( ( viewMatrix * vec4( 0.0, 1.0, 0.0, 0.0 ) ).xyz ); vec3 nonPerturbedNormal = normal;');
+        .replace('#include <normal_fragment_begin>', 'vec3 normal = normalize( ( viewMatrix * vec4( 0.0, 1.0, 0.0, 0.0 ) ).xyz ); vec3 nonPerturbedNormal = normal;')
+        // View-dependent backlit SSS translucency & root-to-tip ambient occlusion
+        .replace('#include <lights_fragment_end>', /* glsl */ `
+#include <lights_fragment_end>
+{
+	float gDay = ( 1.0 - uGrassNight ) * smoothstep( -0.02, 0.08, uGrassSun.y );
+	if ( gDay > 0.002 ) {
+		vec3 gSunV = normalize( ( viewMatrix * vec4( uGrassSun, 0.0 ) ).xyz );
+		vec3 gSssDir = normalize( - gSunV + geometryNormal * 0.28 );
+		float gVoH = clamp( dot( geometryViewDir, gSssDir ), 0.0, 1.0 );
+		float gBack = pow( gVoH, 5.0 ) * 0.9 + gVoH * gVoH * 0.14;
+		float gTip = vBlade.a * vBlade.a;
+		// Respect cast shadows so shaded grass under trees/buildings stays naturally subdued
+		float gLit = clamp( ( reflectedLight.directDiffuse.r + reflectedLight.directDiffuse.g ) / max( uGrassSun.y, 0.15 ) * 2.2, 0.12, 1.0 );
+		float gGolden = 1.0 - smoothstep( 0.08, 0.45, uGrassSun.y );
+		vec3 gTint = mix( vec3( 1.02, 1.28, 0.40 ), vec3( 1.55, 1.12, 0.34 ), gGolden );
+		reflectedLight.directDiffuse += vBlade.rgb * gTint * uGrassSunLight * gDay * gBack * gTip * gLit * ( 0.95 + 0.75 * gGolden );
+	}
+	reflectedLight.indirectDiffuse *= mix( 0.62, 1.05, vBlade.a );
+}`);
     });
     this.mesh = new THREE.Mesh(geometry, material);
     this.mesh.frustumCulled = false;

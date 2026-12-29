@@ -18,9 +18,17 @@ const RUN = 1.5;
 /** Half the width of the strip a tyre presses dry, m */
 const TREAD = 0.13;
 
+/** Safe 1x1 fallback texture so shaders binding PUDDLES.uDips before Puddles() is constructed stay WebGL-valid */
+const emptyDip = (() => {
+  const t = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.needsUpdate = true;
+  return t;
+})();
+
 /** What the ground needs to know about them */
 export const PUDDLES = {
-  uDips: { value: null as THREE.Texture | null },
+  uDips: { value: emptyDip as THREE.Texture | null },
   uRipple: { value: null as THREE.Texture | null },
   /** Middle of the square, and how much of its motion shows */
   uRippleAt: { value: new THREE.Vector3(0, 0, 0) },
@@ -32,8 +40,13 @@ const brim = (wet: number) => 1 - SHARE * smoothstep(0.3, 0.95, wet);
 export const PUDDLE_PARS = /* glsl */ `
 uniform sampler2D uDips, uRipple;
 uniform vec3 uRippleAt;
-/** How far the ground at a point lies below the water that stands there; below zero there is none */
-float puddleDip( vec2 p, float wet ) { return texture2D( uDips, p / ${TILE.toFixed(1)} ).r - 1.0 + ${SHARE.toFixed(2)} * smoothstep( 0.3, 0.95, wet ); }
+/** How far the ground at a point lies below the water that stands there; below zero there is none.
+ *  A zero-mean fine-scale edge warp breaks up puddle rims organically along aggregate and stone joints. */
+float puddleDip( vec2 p, float wet ) {
+	float macro = texture2D( uDips, p / ${TILE.toFixed(1)} ).r;
+	float edge = ( texture2D( uDips, p / 13.7 + vec2( 0.37, 0.61 ) ).r - 0.5 ) * 0.036;
+	return macro + edge - 1.0 + ${SHARE.toFixed(2)} * smoothstep( 0.3, 0.95, wet );
+}
 /** xy: slopes of the water, z: froth, w: how much of it a tyre has just pressed away */
 vec4 puddleStir( vec2 p ) {
 	vec2 at = ( p - uRippleAt.xy ) / ${SQUARE.toFixed(1)} + 0.5;
@@ -56,8 +69,11 @@ export function dips(dots = DOTS, seed = 5) {
     return v - Math.floor(v);
   });
   const field = new Float32Array(dots * dots);
-  // Hollows of some metres, frayed by finer ones
-  for (const [n, much] of [[9, 0.34], [19, 0.36], [43, 0.2], [97, 0.075], [181, 0.025]] as const) {
+  // Hollows of some metres, frayed by finer micro-depressions
+  const octaves: readonly (readonly [number, number])[] = dots >= 256
+    ? [[9, 0.335], [19, 0.355], [43, 0.2], [97, 0.072], [181, 0.026], [313, 0.012]]
+    : [[9, 0.34], [19, 0.36], [43, 0.2], [97, 0.075], [181, 0.025]];
+  for (const [n, much] of octaves) {
     const at = lattice(n, seed + n);
     for (let j = 0, k = 0; j < dots; j++) {
       const y = (j / dots) * n, j0 = Math.floor(y), fy = y - j0, wy = fy * fy * (3 - 2 * fy), a = j0 * n, b = ((j0 + 1) % n) * n;
@@ -232,6 +248,7 @@ void main() {
   }
 
   dispose() {
+    if (PUDDLES.uDips.value === this.map) PUDDLES.uDips.value = emptyDip;
     this.map.dispose();
     for (const s of this.sheets) s.dispose();
     this.pass.dispose();

@@ -16,13 +16,357 @@ import { RB19_EYE, Rb19Interior } from './rb19Interior';
 import { SuspensionArms } from './suspensionArms';
 import { buildRb19Exterior, rb19Encloses, rb19PanelAt } from './rb19Model';
 import { mirrorStreet } from './reflections';
-import { enhanceCarPaint } from './shaders';
+import { chainOnBeforeCompile, enhanceCarPaint } from './shaders';
 import { curve, loft, type Point, Projector, range, type View } from './surface';
-import { drawn, lettering } from './texture';
+import { lettering } from './texture';
+
+/** Node-safe procedural CanvasTexture helper (returns a valid DataTexture in headless Node tests). */
+function safeCanvasTexture(
+  width: number,
+  height: number,
+  fallbackRgba: readonly [number, number, number, number],
+  draw: (ctx: CanvasRenderingContext2D) => void,
+  options?: { linear?: boolean; anisotropy?: number },
+): THREE.Texture {
+  const linear = options?.linear ?? false;
+  if (typeof document === 'undefined') {
+    const data = new Uint8Array([
+      ...fallbackRgba, ...fallbackRgba,
+      ...fallbackRgba, ...fallbackRgba,
+    ]);
+    const tex = new THREE.DataTexture(data, 2, 2, THREE.RGBAFormat);
+    tex.colorSpace = linear ? THREE.NoColorSpace : THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    const data = new Uint8Array([
+      ...fallbackRgba, ...fallbackRgba,
+      ...fallbackRgba, ...fallbackRgba,
+    ]);
+    const tex = new THREE.DataTexture(data, 2, 2, THREE.RGBAFormat);
+    tex.colorSpace = linear ? THREE.NoColorSpace : THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  }
+  draw(ctx);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = linear ? THREE.NoColorSpace : THREE.SRGBColorSpace;
+  tex.anisotropy = options?.anisotropy ?? 8;
+  return tex;
+}
+
+/**
+ * Adds multi-layered backlit subsurface-scattering (SSS) optical diffusion to a lamp lens material.
+ * Driven automatically by `totalEmissiveRadiance` so existing brake / reverse / headlight / ERS
+ * dynamic `emissiveIntensity` updates work seamlessly with zero extra uniforms.
+ */
+function enhanceLampLens<T extends THREE.MeshPhysicalMaterial>(
+  mat: T,
+  tag: string,
+  coreTint: readonly [number, number, number],
+  scatterTint: readonly [number, number, number],
+): T {
+  const core = `vec3(${coreTint[0].toFixed(3)}, ${coreTint[1].toFixed(3)}, ${coreTint[2].toFixed(3)})`;
+  const scatter = `vec3(${scatterTint[0].toFixed(3)}, ${scatterTint[1].toFixed(3)}, ${scatterTint[2].toFixed(3)})`;
+  return chainOnBeforeCompile<T>(mat, `lamp-sss-${tag}`, (shader) => {
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <emissivemap_fragment>',
+      /* glsl */ `
+#include <emissivemap_fragment>
+{
+	float lensPower = max( totalEmissiveRadiance.r, max( totalEmissiveRadiance.g, totalEmissiveRadiance.b ) );
+	if ( lensPower > 0.001 ) {
+		vec3 lensV = normalize( vViewPosition );
+		float lensNdotV = clamp( abs( dot( normalize( normal ), lensV ) ), 0.0, 1.0 );
+		float lensCore = pow( lensNdotV, 1.55 );
+		float lensRim = pow( 1.0 - lensNdotV, 2.0 );
+		vec3 coreShift = mix( vec3( 1.0 ), ${core}, lensCore * 0.58 );
+		vec3 rimScatter = ${scatter} * ( 0.24 + 0.68 * lensRim );
+		totalEmissiveRadiance = totalEmissiveRadiance * coreShift * ( 0.86 + 0.52 * lensCore )
+			+ rimScatter * lensPower * 0.42;
+	}
+}
+`,
+    );
+  });
+}
+
+/** Procedural Michelin Pilot Sport 4 tire maps for the Alpine A110 (ultra-matte tread vs molded sidewall). */
+function createSportTyreMaps(): { map: THREE.Texture; roughnessMap: THREE.Texture } {
+  const map = safeCanvasTexture(512, 512, [24, 25, 28, 255], (ctx) => {
+    const cx = 256;
+    const cy = 256;
+    const R = 226;
+
+    // Corner tread swatch (u,v in [0..0.12]): scrubbed matte vulcanized tread rubber with subtle longitudinal grooves
+    ctx.fillStyle = '#141518';
+    ctx.fillRect(0, 0, 512, 512);
+    ctx.fillStyle = '#0e0f12';
+    for (const gx of [12, 24, 38, 50]) ctx.fillRect(gx, 0, 3, 72);
+    ctx.fillStyle = '#191a1e';
+    for (let gy = 0; gy < 72; gy += 6) ctx.fillRect(0, gy, 72, 2);
+
+    // Warm vulcanized charcoal-black sidewall disc (#18191c)
+    const grad = ctx.createRadialGradient(cx, cy, R * 0.68, cx, cy, R);
+    grad.addColorStop(0, '#131417');
+    grad.addColorStop(0.35, '#191a1e');
+    grad.addColorStop(0.75, '#17181b');
+    grad.addColorStop(1, '#141518');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(cx, cy, R, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Subtle molded concentric sidewall ribs & bead guard lip
+    ctx.strokeStyle = '#1f2126';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(cx, cy, R * 0.89, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.strokeStyle = '#121316';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(cx, cy, R * 0.81, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Subtle embossed dark-grey sidewall lettering ("MICHELIN" / "PILOT SPORT 4")
+    const drawArcText = (text: string, radius: number, centerAngle: number, stepRad: number, sizePx: number) => {
+      ctx.save();
+      ctx.fillStyle = '#292c32';
+      ctx.font = `700 ${sizePx}px "Helvetica Neue", Helvetica, Arial, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const start = centerAngle - ((text.length - 1) * stepRad) / 2;
+      for (let i = 0; i < text.length; i++) {
+        const a = start + i * stepRad;
+        ctx.save();
+        ctx.translate(cx + Math.cos(a) * radius, cy + Math.sin(a) * radius);
+        ctx.rotate(a + Math.PI / 2);
+        ctx.fillText(text[i], 0, 0);
+        ctx.restore();
+      }
+      ctx.restore();
+    };
+    drawArcText('MICHELIN', R * 0.85, -Math.PI / 2, 0.085, 16);
+    drawArcText('PILOT SPORT 4', R * 0.85, Math.PI / 2, 0.062, 13);
+  }, { anisotropy: 12 });
+  map.wrapS = map.wrapT = THREE.ClampToEdgeWrapping;
+
+  const roughnessMap = safeCanvasTexture(512, 512, [236, 236, 236, 255], (ctx) => {
+    // Tread corner: ultra-matte vulcanized rubber (~0.94)
+    ctx.fillStyle = 'rgb(240,240,240)';
+    ctx.fillRect(0, 0, 512, 512);
+    // Sidewall disc: crisp molded matte rubber (~0.90) with subtle shoulder contrast (~0.93)
+    const grad = ctx.createRadialGradient(256, 256, 150, 256, 256, 226);
+    grad.addColorStop(0, 'rgb(232,232,232)');
+    grad.addColorStop(0.55, 'rgb(228,228,228)');
+    grad.addColorStop(0.92, 'rgb(236,236,236)');
+    grad.addColorStop(1, 'rgb(240,240,240)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(256, 256, 226, 0, Math.PI * 2);
+    ctx.fill();
+  }, { linear: true, anisotropy: 8 });
+  roughnessMap.wrapS = roughnessMap.wrapT = THREE.ClampToEdgeWrapping;
+
+  return { map, roughnessMap };
+}
+
+/** Indexed 56-segment sport tire with clean planar radial sidewall UVs vs grooved tread strip UVs. */
+function buildSportTyreGeometry(r: number, rim: number, width: number): THREE.BufferGeometry {
+  const h = width / 2;
+  const profile: Point[] = [
+    [rim, -h * 0.9],
+    [r * 0.86, -h * 1.03],
+    [r * 0.96, -h * 0.95],
+    [r, -h * 0.76],
+    [r, 0],
+    [r, h * 0.76],
+    [r * 0.96, h * 0.95],
+    [r * 0.86, h * 1.03],
+    [rim, h * 0.9],
+  ];
+  const raw = new THREE.LatheGeometry(profile.map(([x, y]) => new THREE.Vector2(x, y)), 56).rotateZ(-Math.PI / 2);
+  const pos = raw.attributes.position;
+  const nor = raw.attributes.normal;
+  const srcIdx = raw.index!;
+
+  const outPos: number[] = [];
+  const outNor: number[] = [];
+  const outUv: number[] = [];
+  const outIdx: number[] = [];
+  const remap = new Map<number, number>();
+  const sideScale = 226 / 512;
+
+  for (let t = 0; t < srcIdx.count; t += 3) {
+    const a = srcIdx.getX(t);
+    const b = srcIdx.getX(t + 1);
+    const c = srcIdx.getX(t + 2);
+    const avgAbsX = (Math.abs(pos.getX(a)) + Math.abs(pos.getX(b)) + Math.abs(pos.getX(c))) / 3;
+    const avgR = (
+      Math.hypot(pos.getY(a), pos.getZ(a)) +
+      Math.hypot(pos.getY(b), pos.getZ(b)) +
+      Math.hypot(pos.getY(c), pos.getZ(c))
+    ) / 3;
+    const isSidewall = avgAbsX > h * 0.82 && avgR < r * 0.992 ? 1 : 0;
+
+    for (const orig of [a, b, c]) {
+      const key = orig * 2 + isSidewall;
+      let next = remap.get(key);
+      if (next === undefined) {
+        next = outPos.length / 3;
+        remap.set(key, next);
+        const px = pos.getX(orig);
+        const py = pos.getY(orig);
+        const pz = pos.getZ(orig);
+        outPos.push(px, py, pz);
+        outNor.push(nor.getX(orig), nor.getY(orig), nor.getZ(orig));
+        if (isSidewall) {
+          const sign = px >= 0 ? 1 : -1;
+          outUv.push(0.5 + (pz / r) * sideScale * sign, 0.5 + (py / r) * sideScale);
+        } else {
+          // Map lateral tread coordinate cleanly across the grooved tread swatch in [0.01..0.11]
+          const tx = Math.max(0, Math.min(1, px / (2 * h) + 0.5));
+          outUv.push(0.01 + tx * 0.10, 0.06);
+        }
+      }
+      outIdx.push(next);
+    }
+  }
+
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.Float32BufferAttribute(outPos, 3));
+  out.setAttribute('normal', new THREE.Float32BufferAttribute(outNor, 3));
+  out.setAttribute('uv', new THREE.Float32BufferAttribute(outUv, 2));
+  out.setIndex(outIdx);
+  return out;
+}
+
+/** Procedural radially brushed and cross-drilled ventilated steel brake disc texture. */
+function createSteelBrakeDiscTexture(): THREE.Texture {
+  const tex = safeCanvasTexture(256, 256, [154, 158, 165, 255], (ctx) => {
+    const cx = 128;
+    const cy = 128;
+    ctx.fillStyle = '#8b9098';
+    ctx.fillRect(0, 0, 256, 256);
+
+    // Concentric radial turning & pad-wear grooves
+    for (let r = 50; r <= 122; r += 2) {
+      const shade = 148 + Math.round(Math.sin(r * 0.72) * 18 + Math.cos(r * 1.9) * 9);
+      ctx.strokeStyle = `rgb(${shade},${shade + 2},${shade + 6})`;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Dark anodized inner rotor hat
+    ctx.fillStyle = '#2d3138';
+    ctx.beginPath();
+    ctx.arc(cx, cy, 48, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Cross-drilled ventilation holes in curved 3-hole radial arcs
+    ctx.fillStyle = '#181a1f';
+    for (let arm = 0; arm < 16; arm++) {
+      const base = (arm / 16) * Math.PI * 2;
+      for (let k = 0; k < 3; k++) {
+        const rr = 66 + k * 21;
+        const a = base + k * 0.085;
+        ctx.beginPath();
+        ctx.arc(cx + Math.cos(a) * rr, cy + Math.sin(a) * rr, 3.1, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }, { anisotropy: 8 });
+  tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+  return tex;
+}
+
+/**
+ * Generates a soft, dark-grounded under-chassis & 4-wheel contact AO plane texture
+ * tailored to the exact wheelbase, track width, overhangs, and tire sizes of `spec`.
+ */
+function createContactAoTexture(
+  spec: Vehicle['spec'],
+  isRb19: boolean,
+  aoWidth: number,
+  aoLength: number,
+  aoCenterZ: number,
+): THREE.Texture {
+  const tex = safeCanvasTexture(512, 512, [6, 7, 10, 0], (ctx) => {
+    const W = 512;
+    const H = 512;
+    ctx.clearRect(0, 0, W, H);
+
+    // Map car-local (x, z) to canvas pixels: PlaneGeometry rotated -PI/2 around X puts +X -> +U (px=W),
+    // and +Z (front, from y=-H/2 -> v=0 with flipY=true) -> bottom of canvas (py=H).
+    const toPx = (x: number) => ((x / aoWidth) + 0.5) * W;
+    const toPy = (z: number) => (0.5 + (z - aoCenterZ) / aoLength) * H;
+    const sx = (m: number) => (m / aoWidth) * W;
+    const sy = (m: number) => (m / aoLength) * H;
+
+    const drawSoftEllipse = (cx: number, cy: number, rx: number, ry: number, peakAlpha: number) => {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.scale(rx, ry);
+      const grad = ctx.createRadialGradient(0, 0, 0.06, 0, 0, 1);
+      grad.addColorStop(0.0, `rgba(4,5,8,${peakAlpha.toFixed(3)})`);
+      grad.addColorStop(0.38, `rgba(5,6,9,${(peakAlpha * 0.86).toFixed(3)})`);
+      grad.addColorStop(0.68, `rgba(6,7,11,${(peakAlpha * 0.42).toFixed(3)})`);
+      grad.addColorStop(0.88, `rgba(7,8,12,${(peakAlpha * 0.11).toFixed(3)})`);
+      grad.addColorStop(1.0, 'rgba(7,8,12,0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(0, 0, 1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    };
+
+    const bodyHalfW = isRb19 ? 0.92 : Math.max(spec.front.halfTrack, spec.rear.halfTrack) + 0.16;
+    const midAxleZ = (spec.front.z + spec.rear.z) * 0.5;
+    const wheelbase = spec.front.z - spec.rear.z;
+
+    // 1. Broad soft ambient occlusion halo spanning the full vehicle envelope
+    drawSoftEllipse(toPx(0), toPy(aoCenterZ), sx(aoWidth * 0.47), sy(aoLength * 0.47), isRb19 ? 0.36 : 0.42);
+
+    // 2. Deep under-chassis floorpan occlusion core (tighter under Venturi floor for RB19)
+    if (isRb19) {
+      drawSoftEllipse(toPx(0), toPy(-0.25), sx(0.86), sy(1.88), 0.64);
+      // Slender nosecone & low sweeping front-wing contact shadow
+      drawSoftEllipse(toPx(0), toPy(2.54), sx(1.04), sy(0.42), 0.46);
+      drawSoftEllipse(toPx(0), toPy(1.55), sx(0.36), sy(1.05), 0.34);
+    } else {
+      drawSoftEllipse(toPx(0), toPy(midAxleZ), sx(bodyHalfW * 0.94), sy(wheelbase * 0.66 + 0.56), 0.58);
+      // Extra axle-line grounding shadow bars connecting left/right tires
+      drawSoftEllipse(toPx(0), toPy(spec.front.z), sx(spec.front.halfTrack * 1.04), sy(0.48), 0.30);
+      drawSoftEllipse(toPx(0), toPy(spec.rear.z), sx(spec.rear.halfTrack * 1.04), sy(0.50), 0.32);
+    }
+
+    // 3. Deep localized 4-wheel tire-to-road contact patch occlusion pools
+    const axles = [spec.front, spec.rear];
+    for (const axle of axles) {
+      const rx = sx(axle.tire.width * 1.05 + 0.12);
+      const ry = sy(axle.tire.radius * 0.95 + 0.10);
+      for (const s of [-1, 1]) {
+        drawSoftEllipse(toPx(s * axle.halfTrack), toPy(axle.z), rx, ry, 0.64);
+        // Tighter darkest rubber-meets-road core right beneath each tire footprint
+        drawSoftEllipse(toPx(s * axle.halfTrack), toPy(axle.z), rx * 0.56, ry * 0.52, 0.58);
+      }
+    }
+  }, { anisotropy: 4 });
+  tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+  return tex;
+}
 
 /** Badge on a transparent texture */
 const badge = (text: string, color: string, spacing: number, background?: string) =>
-  drawn(512, 96, (ctx) => {
+  safeCanvasTexture(512, 96, [0, 0, 0, 0], (ctx) => {
     ctx.letterSpacing = `${spacing}px`;
     lettering(ctx, text, '600 66px', color, 256 + spacing / 2, 51, background);
   });
@@ -101,13 +445,27 @@ function merged(
   }
   return [...groups.values()].map((group) => {
     const { material, castShadow } = group[0];
-    const mat = material as THREE.MeshStandardMaterial;
-    const keepUv = !!mat.map || !!(mat.defines && 'USE_UV' in mat.defines);
+    const mat = material as THREE.MeshPhysicalMaterial;
+    const keepUv = !!(
+      mat.map ||
+      mat.roughnessMap ||
+      mat.metalnessMap ||
+      mat.bumpMap ||
+      mat.normalMap ||
+      mat.emissiveMap ||
+      mat.clearcoatMap ||
+      mat.clearcoatRoughnessMap ||
+      (mat.defines && 'USE_UV' in mat.defines)
+    );
     const geometry = mergeGeometries(group.map((m) => {
       m.removeFromParent();
       m.updateMatrix();
       m.geometry.applyMatrix4(m.matrix);
-      if (!keepUv) m.geometry.deleteAttribute('uv');
+      if (!keepUv) {
+        m.geometry.deleteAttribute('uv');
+      } else if (!m.geometry.attributes.uv) {
+        m.geometry.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(m.geometry.attributes.position.count * 2), 2));
+      }
       return m.geometry;
     }));
     const mesh = new THREE.Mesh(geometry, material);
@@ -175,6 +533,12 @@ export class CarModel {
   private readonly lampFrontZ: number;
   private readonly lampRearZ: number;
   private brakeHeat = 0;
+  private readonly contactAo: THREE.Mesh;
+  private readonly contactAoMat: THREE.MeshBasicMaterial;
+  private readonly aoLift: number;
+  private readonly aoMaxY: number;
+  private readonly aoBaseOpacity: number;
+  private aoOpacity: number;
   private readonly wheelMaterials: {
     rubber: THREE.MeshStandardMaterial;
     alloy: THREE.MeshStandardMaterial;
@@ -189,23 +553,114 @@ export class CarModel {
     this.isQuattro = isQuattro;
     this.isRb19 = isRb19;
     this.eye = isRb19 ? RB19_EYE : isQuattro ? QUATTRO_EYE : EYE;
-    this.headlightColor = isQuattro ? 0xfff3d4 : 0xdfe8f2;
+    this.headlightColor = isQuattro ? 0xfff3d4 : 0xe4eef8;
     this.headlightIntensity = isQuattro ? 0.72 : 0.55;
     this.lampFrontZ = isRb19 ? 2.5 : isQuattro ? 1.96 : 2;
     this.lampRearZ = isRb19 ? -2.45 : isQuattro ? -1.95 : -1.85;
 
-    const windows = [0, 1, 2, 3].map(() => mirrorStreet(new THREE.MeshPhysicalMaterial({ color: 0x0b0e12, roughness: 0.03, clearcoat: 1, clearcoatRoughness: 0.02, opacity: 0.32 })));
-    this.glazing = new Glazing(windows);
-    this.brakeLights = [0, 1].map(() => new THREE.MeshStandardMaterial({ color: 0x8a0a0a, emissive: 0xff1408, emissiveIntensity: 0.15, roughness: 0.25 }));
-    this.reverseLights = new THREE.MeshStandardMaterial({ color: 0xb8b8b8, emissive: 0xffffff, emissiveIntensity: 0, roughness: 0.3 });
-    this.headlights = [0, 1].map(
-      () =>
-        new THREE.MeshStandardMaterial({
-          color: this.headlightColor,
-          emissive: isQuattro ? 0xffd88c : 0xdfeaff,
-          emissiveIntensity: this.headlightIntensity,
-          roughness: 0.1,
+    // Grounded under-chassis & 4-wheel contact AO plane attached directly to `this.body`
+    // (follows chassis pitch/roll cleanly without interfering with crash panels, deformer, or wheel spin).
+    const aoWidth = isRb19 ? 2.48 : isQuattro ? 2.34 : 2.28;
+    const aoLength = isRb19 ? 5.76 : 4.68;
+    const aoCenterZ = isRb19 ? 0.14 : isQuattro ? 0.025 : 0.145;
+    this.aoLift = isRb19 ? 0.026 : 0.032;
+    this.aoMaxY = isRb19 ? 0.052 : isQuattro ? 0.20 : 0.125;
+    this.aoBaseOpacity = isRb19 ? 0.90 : 0.86;
+    this.aoOpacity = this.aoBaseOpacity;
+    const aoTex = createContactAoTexture(spec, isRb19, aoWidth, aoLength, aoCenterZ);
+    this.contactAoMat = new THREE.MeshBasicMaterial({
+      map: aoTex,
+      transparent: true,
+      opacity: this.aoBaseOpacity,
+      depthWrite: false,
+      depthTest: true,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -6,
+      fog: true,
+    });
+    const aoGeo = new THREE.PlaneGeometry(aoWidth, aoLength).rotateX(-Math.PI / 2);
+    this.contactAo = new THREE.Mesh(aoGeo, this.contactAoMat);
+    this.contactAo.position.set(0, -spec.cgHeight + this.aoLift, aoCenterZ);
+    this.contactAo.castShadow = false;
+    this.contactAo.receiveShadow = false;
+    this.contactAo.renderOrder = 0;
+
+    const windows = [0, 1, 2, 3].map(() =>
+      mirrorStreet(
+        new THREE.MeshPhysicalMaterial({
+          color: 0x0a0f15,
+          metalness: 0.05,
+          roughness: 0.05,
+          ior: 1.52,
+          reflectivity: 1.0,
+          clearcoat: 1.0,
+          clearcoatRoughness: 0.04,
+          envMapIntensity: 2.1,
+          opacity: 0.34,
         }),
+      ),
+    );
+    this.glazing = new Glazing(windows);
+    this.brakeLights = [0, 1].map(() =>
+      mirrorStreet(
+        enhanceLampLens(
+          new THREE.MeshPhysicalMaterial({
+            color: 0x7c080a,
+            emissive: 0xff1608,
+            emissiveIntensity: 0.18,
+            roughness: 0.07,
+            metalness: 0.04,
+            ior: 1.52,
+            reflectivity: 1.0,
+            clearcoat: 1.0,
+            clearcoatRoughness: 0.04,
+            envMapIntensity: 1.85,
+          }),
+          'brake',
+          [1.38, 0.54, 0.20],
+          [1.18, 0.05, 0.02],
+        ),
+      ),
+    );
+    this.reverseLights = mirrorStreet(
+      enhanceLampLens(
+        new THREE.MeshPhysicalMaterial({
+          color: 0xd0d4da,
+          emissive: 0xfff8ee,
+          emissiveIntensity: 0,
+          roughness: 0.08,
+          metalness: 0.04,
+          ior: 1.5,
+          clearcoat: 1.0,
+          clearcoatRoughness: 0.04,
+          envMapIntensity: 1.75,
+        }),
+        'reverse',
+        [1.22, 1.18, 1.10],
+        [0.92, 0.90, 0.84],
+      ),
+    );
+    this.headlights = [0, 1].map(() =>
+      mirrorStreet(
+        enhanceLampLens(
+          new THREE.MeshPhysicalMaterial({
+            color: this.headlightColor,
+            emissive: isQuattro ? 0xffd27a : 0xe4f0ff,
+            emissiveIntensity: this.headlightIntensity,
+            roughness: 0.06,
+            metalness: 0.04,
+            ior: 1.52,
+            reflectivity: 1.0,
+            clearcoat: 1.0,
+            clearcoatRoughness: 0.03,
+            envMapIntensity: 2.0,
+          }),
+          isQuattro ? 'head-halogen' : 'head-led',
+          isQuattro ? [1.36, 1.12, 0.72] : [1.16, 1.24, 1.38],
+          isQuattro ? [1.18, 0.72, 0.24] : [0.64, 0.82, 1.14],
+        ),
+      ),
     );
 
     // Everything below is modelled with y = 0 on the road.
@@ -266,6 +721,7 @@ export class CarModel {
         hub.add(upright);
         this.wheels.push({ hub, spin, tyre, whole: tyre.geometry, upright });
       }
+      this.body.add(this.contactAo);
       aboard(this.root, true);
       return;
     }
@@ -317,14 +773,22 @@ export class CarModel {
         const tyre = spin.children.find((c) => (c as THREE.Mesh).material === rubber) as THREE.Mesh;
         this.wheels.push({ hub, spin, tyre, whole: tyre.geometry });
       }
+      this.body.add(this.contactAo);
       aboard(this.root, true);
       return;
     }
 
-    const paint = mirrorStreet(enhanceCarPaint(new THREE.MeshPhysicalMaterial({ color: 0x0053a6, metalness: 0.35, roughness: 0.34, clearcoat: 1, clearcoatRoughness: 0.05, side: THREE.DoubleSide })));
-    const black = new THREE.MeshStandardMaterial({ color: 0x0c0d0f, roughness: 0.75 });
-    const liner = new THREE.MeshStandardMaterial({ color: 0x07080a, roughness: 0.95, side: THREE.DoubleSide });
-    const chrome = mirrorStreet(new THREE.MeshStandardMaterial({ color: 0xc9ccd1, metalness: 1, roughness: 0.25 }));
+    const paint = mirrorStreet(
+      enhanceCarPaint(
+        new THREE.MeshPhysicalMaterial({ color: 0x0054ac, side: THREE.DoubleSide }),
+        { metalness: 0.52, roughness: 0.24, clearcoatRoughness: 0.045, envMapIntensity: 1.75, flopStrength: 1.05 },
+      ),
+    );
+    const black = new THREE.MeshStandardMaterial({ color: 0x101215, roughness: 0.85, metalness: 0.02, envMapIntensity: 0.5 });
+    const liner = new THREE.MeshStandardMaterial({ color: 0x07080a, roughness: 0.96, metalness: 0.0, envMapIntensity: 0.25, side: THREE.DoubleSide });
+    const chrome = mirrorStreet(new THREE.MeshStandardMaterial({ color: 0xd4d8de, metalness: 0.95, roughness: 0.16, envMapIntensity: 1.75 }));
+    const exhaust = mirrorStreet(new THREE.MeshStandardMaterial({ color: 0x56575e, metalness: 0.92, roughness: 0.22, envMapIntensity: 1.55 }));
+    const mirrorGlass = mirrorStreet(new THREE.MeshPhysicalMaterial({ color: 0xd0d8e2, metalness: 0.96, roughness: 0.04, clearcoat: 1.0, clearcoatRoughness: 0.03, envMapIntensity: 2.0 }));
     const add = (geo: THREE.BufferGeometry, mat: THREE.Material, x = 0, y = 0, z = 0) => {
       const m = new THREE.Mesh(geo, mat);
       m.position.set(x, y, z);
@@ -443,8 +907,10 @@ export class CarModel {
       return views.get(view)!;
     };
     const cabinSide = new Map(([ 'top', 'left', 'right'] as const).map((v) => [v as View, new Projector([glasshouse], v)]));
-    const gap = new THREE.MeshStandardMaterial({ color: 0x050a14, roughness: 0.8 });
-    const gloss = new THREE.MeshPhysicalMaterial({ color: 0x0a0c10, roughness: 0.12, clearcoat: 1 });
+    const gap = new THREE.MeshStandardMaterial({ color: 0x04070d, roughness: 0.94, metalness: 0.0, envMapIntensity: 0.2 });
+    const gloss = mirrorStreet(new THREE.MeshPhysicalMaterial({ color: 0x090b0f, roughness: 0.08, metalness: 0.04, clearcoat: 1.0, clearcoatRoughness: 0.04, envMapIntensity: 1.6 }));
+    const headlampGlass = mirrorStreet(new THREE.MeshPhysicalMaterial({ color: 0xe8f2fc, roughness: 0.045, metalness: 0.04, ior: 1.52, reflectivity: 1.0, clearcoat: 1.0, clearcoatRoughness: 0.03, envMapIntensity: 2.1, transparent: true, opacity: 0.24, depthWrite: false }));
+    const taillampRubyGlass = mirrorStreet(new THREE.MeshPhysicalMaterial({ color: 0x58060a, roughness: 0.055, metalness: 0.04, ior: 1.52, reflectivity: 1.0, clearcoat: 1.0, clearcoatRoughness: 0.03, envMapIntensity: 1.9, transparent: true, opacity: 0.34, depthWrite: false }));
     const white = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.5 });
     const flagBlue = new THREE.MeshStandardMaterial({ color: 0x1f3f9e, roughness: 0.5 });
     const flagRed = new THREE.MeshStandardMaterial({ color: 0xd8232a, roughness: 0.5 });
@@ -483,8 +949,8 @@ export class CarModel {
     flat(on('rear').patch([[-0.27, 0.46], [0.27, 0.46], [0.27, 0.59], [-0.27, 0.59]], 0.003, { round: false }), gloss);
     flat(on('rear').label(0, 0.525, 0.5, 0.1, 0.008), a110Badge);
     flat(on('rear').label(0, 0.715, 0.5, 0.075), alpineBadge);
-    add(new THREE.CylinderGeometry(0.056, 0.056, 0.14, 28, 1, true).rotateX(Math.PI / 2), chrome, 0, 0.335, back + 0.005);
-    add(new THREE.CylinderGeometry(0.05, 0.05, 0.02, 28).rotateX(Math.PI / 2), black, 0, 0.335, back + 0.0);
+    add(new THREE.CylinderGeometry(0.056, 0.056, 0.14, 28, 1, true).rotateX(Math.PI / 2), exhaust, 0, 0.335, back + 0.005);
+    add(new THREE.CylinderGeometry(0.05, 0.05, 0.02, 28).rotateX(Math.PI / 2), liner, 0, 0.335, back + 0.0);
     for (const x of [-0.42, -0.28, 0.28, 0.42]) add(new THREE.BoxGeometry(0.012, 0.08, 0.16), gloss, x, 0.3, back + 0.085).userData.panel = PANEL['rear bumper'];
 
     for (const s of [-1, 1]) {
@@ -492,20 +958,29 @@ export class CarModel {
       const stop = this.brakeLights[s > 0 ? 1 : 0];
       const flank = on(s > 0 ? 'left' : 'right');
 
-      // Main lamps under a dark cover, round driving lamps beside the badge
-      flat(on('front').patch(mirrorX([[0.735, 0.75], [0.772, 0.68], [0.75, 0.59], [0.675, 0.545], [0.575, 0.54], [0.52, 0.575], [0.55, 0.655], [0.635, 0.73]], s)), gloss);
+      // Main lamps under a dark cover with parabolic chrome reflector bezel + translucent clearcoat lens dome
+      const mainLampOutline = mirrorX([[0.735, 0.75], [0.772, 0.68], [0.75, 0.59], [0.675, 0.545], [0.575, 0.54], [0.52, 0.575], [0.55, 0.655], [0.635, 0.73]], s);
+      flat(on('front').patch(mainLampOutline), gloss);
       for (const [x, y, r] of [[0.65, 0.628, 0.058], [0.4, 0.51, 0.074]]) {
-        if (r > 0.07) flat(on('front').ring(s * x, y, r + 0.007, 0, 0.005), gloss);
+        if (r > 0.07) {
+          flat(on('front').ring(s * x, y, r + 0.008, 0, 0.005), gloss);
+          flat(on('front').ring(s * x, y, r + 0.006, r * 0.96, 0.0075), chrome);
+        }
+        flat(on('front').ring(s * x, y, r * 0.96, r * 0.74, 0.007), chrome);
         for (const half of [0, Math.PI]) flat(on('front').ring(s * x, y, r, r * 0.8, 0.0085, half + 0.1, half + Math.PI - 0.1), lamp);
-        flat(on('front').ring(s * x, y, r * 0.5, 0, 0.0085), lamp);
+        flat(on('front').ring(s * x, y, r * 0.52, 0, 0.0085), lamp);
+        if (r > 0.07) flat(on('front').ring(s * x, y, r + 0.005, 0, 0.012), headlampGlass);
       }
+      flat(on('front').patch(mainLampOutline, 0.012), headlampGlass);
       // Air curtain at the corner of the bumper
       flat(on('front').patch(mirrorX([[0.785, 0.535], [0.72, 0.41], [0.755, 0.33]], s), 0.004, { round: false }), black);
 
-      // Tail lamps: a flattened X in a dark housing
-      flat(on('rear').patch(mirrorX([[0.36, 0.7], [0.52, 0.74], [0.68, 0.755], [0.728, 0.73], [0.725, 0.63], [0.68, 0.605], [0.54, 0.635], [0.42, 0.665]], s)), gloss);
-      flat(on('rear').ribbon(mirrorX([[0.4, 0.7], [0.56, 0.69], [0.71, 0.732]], s), 0.011, 0.008, true), stop);
-      flat(on('rear').ribbon(mirrorX([[0.46, 0.67], [0.6, 0.692], [0.715, 0.638]], s), 0.011, 0.0085, true), stop);
+      // Tail lamps: backlit translucent X-signature LED light guides under a smoked ruby polycarbonate lens
+      const tailOutline = mirrorX([[0.36, 0.7], [0.52, 0.74], [0.68, 0.755], [0.728, 0.73], [0.725, 0.63], [0.68, 0.605], [0.54, 0.635], [0.42, 0.665]], s);
+      flat(on('rear').patch(tailOutline), gloss);
+      flat(on('rear').ribbon(mirrorX([[0.4, 0.7], [0.56, 0.69], [0.71, 0.732]], s), 0.013, 0.008, true), stop);
+      flat(on('rear').ribbon(mirrorX([[0.46, 0.67], [0.6, 0.692], [0.715, 0.638]], s), 0.013, 0.0085, true), stop);
+      flat(on('rear').patch(tailOutline, 0.0125), taillampRubyGlass);
       flat(on('rear').patch(mirrorX([[0.42, 0.435], [0.55, 0.435], [0.54, 0.457], [0.43, 0.457]], s), 0.005, { round: false, rings: 2 }), this.reverseLights);
 
       // Flank: glass, door, handle, badges
@@ -523,7 +998,7 @@ export class CarModel {
       // Mirrors
       const cut = 0.62 * Math.PI;
       const mirror = add(new THREE.SphereGeometry(1, 24, 14, 0, Math.PI * 2, 0, cut).rotateX(Math.PI / 2), paint, s * 0.905, 0.94, 0.6);
-      const glass = add(new THREE.CircleGeometry(Math.sin(cut), 24).rotateY(Math.PI).translate(0, 0, Math.cos(cut)), gloss, s * 0.905, 0.94, 0.6);
+      const glass = add(new THREE.CircleGeometry(Math.sin(cut), 24).rotateY(Math.PI).translate(0, 0, Math.cos(cut)), mirrorGlass, s * 0.905, 0.94, 0.6);
       for (const m of [mirror, glass]) {
         m.scale.set(0.088, 0.058, 0.075);
         m.rotation.y = -s * 0.2;
@@ -575,11 +1050,40 @@ export class CarModel {
     this.root.add(this.body);
 
     // --- Wheels hang off the body but follow their own suspension travel
+    const tyreMaps = createSportTyreMaps();
+    const discMap = createSteelBrakeDiscTexture();
     this.wheelMaterials = {
-      rubber: new THREE.MeshStandardMaterial({ color: 0x17181a, roughness: 0.92, side: THREE.DoubleSide }),
-      alloy: mirrorStreet(new THREE.MeshStandardMaterial({ color: 0xb9bdc4, metalness: 0.85, roughness: 0.32, side: THREE.DoubleSide })),
-      steel: new THREE.MeshStandardMaterial({ color: 0x85888c, metalness: 0.9, roughness: 0.4 }),
-      caliper: new THREE.MeshStandardMaterial({ color: 0x1a63c4, roughness: 0.4 }),
+      rubber: new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: tyreMaps.map,
+        roughnessMap: tyreMaps.roughnessMap,
+        roughness: 1.0,
+        metalness: 0.0,
+        envMapIntensity: 0.34,
+        side: THREE.DoubleSide,
+      }),
+      alloy: mirrorStreet(new THREE.MeshStandardMaterial({
+        color: 0xd2d6de,
+        metalness: 0.93,
+        roughness: 0.18,
+        envMapIntensity: 1.75,
+        side: THREE.DoubleSide,
+      })),
+      steel: mirrorStreet(new THREE.MeshStandardMaterial({
+        color: 0xc2c6cc,
+        map: discMap,
+        metalness: 0.90,
+        roughness: 0.26,
+        envMapIntensity: 1.45,
+      })),
+      caliper: mirrorStreet(new THREE.MeshPhysicalMaterial({
+        color: 0x1664cc,
+        metalness: 0.45,
+        roughness: 0.24,
+        clearcoat: 0.85,
+        clearcoatRoughness: 0.08,
+        envMapIntensity: 1.4,
+      })),
     };
     for (const w of car.wheels) {
       const hub = new THREE.Group();
@@ -598,6 +1102,7 @@ export class CarModel {
       const tyre = spin.children.find((c) => (c as THREE.Mesh).material === rubber) as THREE.Mesh;
       this.wheels.push({ hub, spin, tyre, whole: tyre.geometry });
     }
+    this.body.add(this.contactAo);
     aboard(this.root, true);
   }
 
@@ -612,7 +1117,7 @@ export class CarModel {
       parent.add(m);
       return m;
     };
-    mesh(lathe([[rim, -h * 0.9], [r * 0.86, -h * 1.03], [r * 0.96, -h * 0.95], [r, -h * 0.76], [r, h * 0.76], [r * 0.96, h * 0.95], [r * 0.86, h * 1.03], [rim, h * 0.9]]), rubber, spin);
+    mesh(buildSportTyreGeometry(r, rim, width), rubber, spin);
     mesh(lathe([[rim, -h * 0.9], [rim * 0.93, -h * 0.7], [rim * 0.93, h * 0.7], [rim, h * 0.92]]), alloy, spin);
 
     // Five split spokes, close together at the hub and apart at the rim
@@ -686,6 +1191,9 @@ export class CarModel {
     this.root.quaternion.copy(car.orientation);
     const carWheels = car.wheels;
     const dmgWheels = car.damage.wheels;
+    let bottomSum = 0;
+    let intact = 0;
+    let grounded = 0;
     for (let i = 0; i < carWheels.length; i++) {
       const w = carWheels[i];
       const wheel = wheels[i];
@@ -699,9 +1207,23 @@ export class CarModel {
       }
       car.hubPosition(w, hub.position);
       hub.rotation.set(0, w.steerAngle, -w.side * w.camber, 'YXZ');
-      if (!dw.lost) spin.rotation.set(w.spinAngle, 0, 0);
+      if (!dw.lost) {
+        spin.rotation.set(w.spinAngle, 0, 0);
+        bottomSum += hub.position.y - w.axle.tire.radius;
+        intact++;
+        if (w.onGround) grounded++;
+      }
       this.arms?.follow(i, hub, dw.lost);
     }
+    // Keep under-chassis contact AO tightly planted just above road contact without clipping floor or floating during jumps
+    const roadY = intact > 0 ? bottomSum / intact : -car.spec.cgHeight;
+    this.contactAo.position.y = Math.min(roadY + this.aoLift, -car.spec.cgHeight + this.aoMaxY);
+    const q = car.orientation;
+    const upY = 1 - 2 * (q.x * q.x + q.z * q.z);
+    const targetAo = smoothstep(0.35, 0.85, upY) * (grounded > 0 ? 0.25 + 0.75 * (grounded / 4) : 0) * this.aoBaseOpacity;
+    this.aoOpacity += (targetAo - this.aoOpacity) * (targetAo > this.aoOpacity ? 0.28 : 0.16);
+    this.contactAoMat.opacity = this.aoOpacity;
+    this.contactAo.visible = this.aoOpacity > 0.01;
     if (this.deformer.update()) this.breakParts();
     this.showLoose();
     if (this.isRb19) {

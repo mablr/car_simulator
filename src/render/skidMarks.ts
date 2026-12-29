@@ -17,44 +17,131 @@ const LOOK = /* glsl */ `
 	float strength = vMark.z;
 	int kind = int( vMark.w + 0.5 );
 	float rim = abs( across );
-	float streaks = markNoise( vec2( across * 11.0, along * 0.9 ) );
-	float grain = markNoise( vec2( across * 34.0, along * 70.0 ) );
+	// Smooth C1 sign across the centerline so analytical derivatives stay continuous at across == 0
+	float sgn = across / sqrt( across * across + 0.0025 );
+	float camDist = length( vViewPosition );
+	float macroFade = 1.0 - smoothstep( 28.0, 56.0, camDist );
+	float microFade = 1.0 - smoothstep( 10.0, 28.0, camDist );
+	vec3 streakD = markNoiseD( vec2( across * 11.0, along * 0.9 ) );
+	vec3 grainD = markNoiseD( vec2( across * 34.0, along * 70.0 ) );
+	float streaks = streakD.x;
+	float grain = grainD.x;
 	float ink;
+	float markRough = 0.91;
+	float markMetal = 0.0;
+	vec2 markSlope = vec2( 0.0 );
 	if ( kind == ${METAL} ) {
-		// Bare metal ploughs a few bright, uneven grooves
-		float cuts = smoothstep( 0.52, 0.72, markNoise( vec2( across * 13.0, along * 0.5 ) ) ) * ( 0.55 + 0.45 * grain );
+		// Bare metal ploughs crisp narrow grooves with bright micro-bevels and metallic glint
+		vec3 cutD = markNoiseD( vec2( across * 13.0, along * 0.5 ) );
+		vec2 cutS = markStepD( 0.52, 0.72, cutD.x );
+		float cuts = cutS.x * ( 0.55 + 0.45 * grain );
 		ink = cuts * strength;
-		diffuseColor.rgb = vec3( 0.42, 0.41, 0.39 );
+		diffuseColor.rgb = mix( vec3( 0.38, 0.37, 0.35 ), vec3( 0.66, 0.65, 0.63 ), cuts );
+		markRough = mix( 0.29, 0.22, cuts );
+		markMetal = 0.78;
+		vec2 bevel = - cutS.y * cutD.yz * vec2( 13.0, 0.5 ) * 0.018;
+		float scoreDu = cos( across * 42.0 + cutD.x * 6.0 ) * 0.30 * cuts * microFade;
+		markSlope = ( bevel + vec2( scoreDu, 0.0 ) + grainD.yz * vec2( 0.14, 0.06 ) * microFade ) * ( 0.5 + 0.5 * strength );
 	} else if ( kind == ${EARTH} ) {
-		// Torn turf, with ragged sides
-		float ragged = 1.0 - smoothstep( 0.55, 1.0, rim + 0.5 * ( markNoise( vec2( across * 3.0, along * 9.0 ) ) - 0.5 ) );
+		// Torn turf: carved soil trough with ragged displaced clods and bruised grass edges
+		vec3 ragD = markNoiseD( vec2( across * 3.0, along * 9.0 ) );
+		float ragRim = rim + 0.42 * ( ragD.x - 0.5 );
+		float ragged = 1.0 - smoothstep( 0.55, 1.0, rim + 0.5 * ( ragD.x - 0.5 ) );
 		ink = ragged * strength * ( 0.55 + 0.6 * grain );
-		diffuseColor.rgb = mix( vec3( 0.05, 0.032, 0.018 ), vec3( 0.13, 0.088, 0.05 ), streaks );
+		vec2 wall = markStepD( 0.24, 0.68, ragRim );
+		float xb = ( ragRim - 0.76 ) / 0.17;
+		float bermH = exp( - xb * xb );
+		float dBerm = - 2.0 * xb / 0.17 * bermH;
+		vec3 soil = mix( vec3( 0.045, 0.028, 0.015 ), vec3( 0.13, 0.088, 0.05 ), streaks );
+		soil *= mix( 0.78, 1.05, wall.x );
+		vec3 bruised = vec3( 0.085, 0.10, 0.036 );
+		diffuseColor.rgb = mix( soil, bruised, bermH * 0.42 );
+		markRough = 0.92 + 0.04 * grain;
+		vec2 dRagRim = vec2( sgn + 0.38 * ragD.y * 3.0, 0.45 * ragD.z );
+		float profileD = wall.y * 0.36 + dBerm * 0.075;
+		vec3 clodD = markNoiseD( vec2( across * 11.0, along * 14.0 ) );
+		vec2 clodSlope = clodD.yz * vec2( 0.26, 0.22 ) * microFade;
+		vec2 gritSlope = grainD.yz * vec2( 0.12, 0.10 ) * microFade;
+		float reliefAmt = smoothstep( 0.05, 0.45, strength );
+		markSlope = ( dRagRim * profileD + clodSlope + gritSlope ) * reliefAmt;
 	} else if ( kind == ${GRAVEL} ) {
-		// Compacted dark-ochre gravel rut with coarse pebble grain and soft displaced shoulders
-		float edge = 1.0 - smoothstep( 0.62, 1.0, rim + 0.32 * ( markNoise( vec2( across * 4.0, along * 7.0 ) ) - 0.5 ) );
+		// Deep recessed rally rut with raised displaced gravel side-berms and transverse chevron lugs
+		vec3 edgeD = markNoiseD( vec2( across * 4.0, along * 7.0 ) );
+		float edgeRim = rim + 0.28 * ( edgeD.x - 0.5 );
+		float edge = 1.0 - smoothstep( 0.62, 1.0, rim + 0.32 * ( edgeD.x - 0.5 ) );
 		float tread = 0.8 + 0.2 * smoothstep( 0.04, 0.12, abs( rim - 0.44 ) );
 		float shoulder = smoothstep( 0.58, 0.9, rim );
+		vec2 wall = markStepD( 0.26, 0.62, edgeRim );
+		float inRut = 1.0 - wall.x;
+		float xb = ( edgeRim - 0.76 ) / 0.17;
+		float bermH = exp( - xb * xb );
+		float dBerm = - 2.0 * xb / 0.17 * bermH;
+		float chevPhase = along * 32.0 + rim * 4.2;
+		float chev = sin( chevPhase ) + 0.22 * sin( 3.0 * chevPhase );
+		float dChev = cos( chevPhase ) + 0.66 * cos( 3.0 * chevPhase );
+		vec3 pebD = markNoiseD( vec2( across * 16.0, along * 26.0 ) );
 		ink = edge * strength * tread * ( 0.68 + 0.42 * grain );
-		vec3 packed = mix( vec3( 0.11, 0.068, 0.030 ), vec3( 0.19, 0.125, 0.058 ), streaks * 0.65 + grain * 0.35 );
-		vec3 berm = vec3( 0.29, 0.19, 0.092 );
-		diffuseColor.rgb = mix( packed, berm, shoulder * 0.45 );
+		vec3 packed = mix( vec3( 0.095, 0.058, 0.025 ), vec3( 0.185, 0.12, 0.054 ), streaks * 0.6 + grain * 0.4 );
+		packed *= mix( 0.76 + 0.09 * chev * microFade, 1.04, wall.x );
+		vec3 bermCol = vec3( 0.31, 0.205, 0.098 ) * ( 0.9 + 0.2 * pebD.x );
+		diffuseColor.rgb = mix( packed, bermCol, clamp( shoulder * 0.48 + bermH * 0.32, 0.0, 0.72 ) );
+		markRough = mix( 0.89, 0.96, bermH * 0.55 + grain * 0.45 );
+		vec2 dEdgeRim = vec2( sgn + 0.28 * edgeD.y * 4.0, 0.26 * edgeD.z );
+		float profileD = wall.y * 0.34 + dBerm * 0.11;
+		vec2 chevSlope = vec2( 0.30 * sgn, 0.28 ) * dChev * inRut * microFade;
+		vec2 pebSlope = ( pebD.yz * vec2( 0.36, 0.32 ) * ( 0.65 + 0.75 * bermH ) + grainD.yz * vec2( 0.16, 0.14 ) ) * microFade;
+		float reliefAmt = smoothstep( 0.03, 0.34, strength );
+		markSlope = ( dEdgeRim * profileD + chevSlope + pebSlope ) * reliefAmt;
 	} else {
-		// The ribs of the tread print first, and fill in as the tyre slides harder. The shoulders press most.
-		float grooves = smoothstep( 0.03, 0.09, abs( rim - 0.46 ) ) * smoothstep( 0.02, 0.07, rim );
-		float print = mix( grooves, 1.0, smoothstep( 0.3, 0.75, strength ) * 0.8 );
+		// Vulcanized rubber skids: raised twin shoulder beads, fine tread-rib grooves, ultra-matte rubber
+		float g1 = abs( rim - 0.46 );
+		vec2 grOuter = markStepD( 0.03, 0.09, g1 );
+		vec2 grCenter = markStepD( 0.02, 0.07, rim );
+		float grooves = grOuter.x * grCenter.x;
+		float fill = smoothstep( 0.3, 0.75, strength ) * 0.8;
+		float print = mix( grooves, 1.0, fill );
 		float sides = 1.0 - smoothstep( 0.9, 1.0, rim + 0.12 * ( grain - 0.5 ) );
 		ink = strength * print * sides * ( 0.8 + 0.3 * smoothstep( 0.5, 0.85, rim ) ) * ( 0.75 + 0.3 * streaks + 0.3 * grain );
-		if ( kind == ${BLOT} ) ink = strength * ( 0.6 + 0.5 * grain ) * ( 1.0 - smoothstep( 0.45, 1.0, length( vMark.xy ) + 0.25 * ( streaks - 0.5 ) ) );
-		diffuseColor.rgb = vec3( 0.011, 0.011, 0.012 );
+		diffuseColor.rgb = vec3( 0.011, 0.011, 0.012 ) * ( 0.88 + 0.12 * grooves );
+		markRough = 0.88 + 0.06 * grain;
+		if ( kind == ${BLOT} ) {
+			float br = length( vMark.xy );
+			ink = strength * ( 0.6 + 0.5 * grain ) * ( 1.0 - smoothstep( 0.45, 1.0, br + 0.25 * ( streaks - 0.5 ) ) );
+			float xb = br / 0.68;
+			float moundD = - 2.0 * xb / 0.68 * exp( - xb * xb ) * 0.24;
+			vec2 bDir = vMark.xy / max( br, 0.05 );
+			markSlope = bDir * moundD + ( streakD.yz * vec2( 0.14, 0.06 ) + grainD.yz * vec2( 0.18, 0.18 ) ) * microFade;
+		} else {
+			float xs = ( rim - 0.74 ) / 0.16;
+			float beadH = exp( - xs * xs );
+			float dBeadDu = - 2.0 * xs / 0.16 * beadH * sgn * 0.085;
+			float g1Sgn = ( rim - 0.46 ) / sqrt( g1 * g1 + 0.0004 );
+			float dGrooveDu = ( grOuter.y * g1Sgn * grCenter.x + grCenter.y * grOuter.x ) * sgn * 0.022 * ( 1.0 - fill * 0.55 );
+			float dFineRibDu = cos( across * 32.0 ) * 0.14 * ( 1.0 - fill * 0.5 ) * microFade;
+			vec2 rubberMicro = ( streakD.yz * vec2( 0.18, 0.05 ) + grainD.yz * vec2( 0.14, 0.10 ) ) * microFade;
+			float reliefAmt = smoothstep( 0.05, 0.55, strength ) * sides;
+			markSlope = ( vec2( dBeadDu + dGrooveDu + dFineRibDu, 0.0 ) + rubberMicro ) * reliefAmt;
+		}
 	}
 	diffuseColor.a = clamp( ink, 0.0, 0.93 ) * vFresh;
+	markSlope = clamp( markSlope * macroFade * vFresh, vec2( - 1.55 ), vec2( 1.55 ) );
+`;
+
+const NORMAL_RELIEF = /* glsl */ `
+	// Both sides of a quad face the sky; perturb along the orthonormal (across, along, normal) frame
+	normal = normalize( vNormal );
+	nonPerturbedNormal = normal;
+	vec3 markTraw = vTrackSide - normal * dot( vTrackSide, normal );
+	float markTlen = length( markTraw );
+	vec3 markT = markTlen > 1e-4 ? markTraw / markTlen : normalize( cross( abs( normal.y ) < 0.99 ? vec3( 0.0, 1.0, 0.0 ) : vec3( 1.0, 0.0, 0.0 ), normal ) );
+	vec3 markB = cross( markT, normal );
+	normal = normalize( normal - markT * markSlope.x - markB * markSlope.y );
 `;
 
 /** Half the length of the patch a tyre stands on, m */
 const PATCH = 0.075;
 const STEP = 0.12;
-const FLOATS = 3 + 3 + 4;
+const FLOATS = 3 + 3 + 4 + 3;
 /** Marks are drawn in runs of this many, about 30 m of a slide on four wheels: only those in view */
 const RUN = 1000;
 
@@ -98,6 +185,7 @@ export class SkidMarks {
     geo.setAttribute('position', new THREE.InterleavedBufferAttribute(this.buffer, 3, 0));
     geo.setAttribute('normal', new THREE.InterleavedBufferAttribute(this.buffer, 3, 3));
     geo.setAttribute('mark', new THREE.InterleavedBufferAttribute(this.buffer, 4, 6));
+    geo.setAttribute('markSide', new THREE.InterleavedBufferAttribute(this.buffer, 3, 10));
     const index = max * 4 <= 65535 ? new Uint16Array(max * 6) : new Uint32Array(max * 6);
     for (let i = 0; i < max; i++) {
       const v = i * 4;
@@ -112,24 +200,36 @@ export class SkidMarks {
     geo.setIndex(new THREE.BufferAttribute(index, 1));
     geo.setDrawRange(0, 0);
     const material = new THREE.MeshStandardMaterial({
-      transparent: true, depthWrite: false, side: THREE.DoubleSide, roughness: 0.85,
+      transparent: true, depthWrite: false, side: THREE.DoubleSide, roughness: 0.9,
       polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -12,
     });
     chainOnBeforeCompile(material, 'skidMarks', (shader) => {
       Object.assign(shader.uniforms, { ring: this.ring, uMudCells: MUD.uMudCells, uMudAt: MUD.uMudAt });
-      shader.vertexShader = `attribute vec4 mark;\nuniform vec2 ring;\nvarying vec4 vMark;\nvarying float vFresh;\n${MUD_CELLS}\n${shader.vertexShader}`.replace('#include <begin_vertex>', '#include <begin_vertex>\n	vMark = mark;\n	float age = mod( ring.x - 1.0 - float( gl_VertexID / 4 ) + ring.y, ring.y ) / ring.y;\n	vFresh = 1.0 - smoothstep( 0.8, 1.0, age );\n	// Where the ruts themselves are seen, nothing needs to be drawn over them\n	if ( uMudAt.z > 0.0 && ( mark.w == ' + EARTH.toFixed(1) + ' || mark.w == ' + GRAVEL.toFixed(1) + ' ) ) vFresh *= 1.0 - mudShown( position.xz );');
+      shader.vertexShader = `attribute vec4 mark;\nattribute vec3 markSide;\nuniform vec2 ring;\nvarying vec4 vMark;\nvarying vec3 vTrackSide;\nvarying float vFresh;\n${MUD_CELLS}\n${shader.vertexShader}`.replace('#include <begin_vertex>', '#include <begin_vertex>\n	vMark = mark;\n	float markSideLen = length( markSide );\n	vTrackSide = markSideLen > 1e-4 ? normalize( normalMatrix * markSide ) : vec3( 1.0, 0.0, 0.0 );\n	float age = mod( ring.x - 1.0 - float( gl_VertexID / 4 ) + ring.y, ring.y ) / ring.y;\n	vFresh = 1.0 - smoothstep( 0.8, 1.0, age );\n	// Where the ruts themselves are seen, nothing needs to be drawn over them\n	if ( uMudAt.z > 0.0 && ( mark.w == ' + EARTH.toFixed(1) + ' || mark.w == ' + GRAVEL.toFixed(1) + ' ) ) vFresh *= 1.0 - mudShown( position.xz );');
       shader.fragmentShader = /* glsl */ `varying vec4 vMark;
+varying vec3 vTrackSide;
 varying float vFresh;
 float markHash( vec2 p ) { p = fract( p * vec2( 0.1031, 0.103 ) ); p += dot( p, p.yx + 33.33 ); return fract( ( p.x + p.y ) * p.x ); }
-float markNoise( vec2 p ) {
+vec3 markNoiseD( vec2 p ) {
 	vec2 i = floor( p ), f = fract( p );
-	f = f * f * ( 3.0 - 2.0 * f );
-	return mix( mix( markHash( i ), markHash( i + vec2( 1, 0 ) ), f.x ), mix( markHash( i + vec2( 0, 1 ) ), markHash( i + 1.0 ), f.x ), f.y );
+	vec2 u = f * f * ( 3.0 - 2.0 * f );
+	vec2 du = 6.0 * f * ( 1.0 - f );
+	float a = markHash( i );
+	float b = markHash( i + vec2( 1.0, 0.0 ) );
+	float c = markHash( i + vec2( 0.0, 1.0 ) );
+	float d = markHash( i + vec2( 1.0, 1.0 ) );
+	float k1 = b - a, k2 = c - a, k3 = a - b - c + d;
+	return vec3( a + k1 * u.x + k2 * u.y + k3 * u.x * u.y, du.x * ( k1 + k3 * u.y ), du.y * ( k2 + k3 * u.x ) );
+}
+vec2 markStepD( float a, float b, float x ) {
+	float t = clamp( ( x - a ) / ( b - a ), 0.0, 1.0 );
+	return vec2( t * t * ( 3.0 - 2.0 * t ), 6.0 * t * ( 1.0 - t ) / ( b - a ) );
 }
 ${shader.fragmentShader}`
         .replace('#include <color_fragment>', `#include <color_fragment>\n${LOOK}`)
-        // Both sides of a quad face the sky
-        .replace('#include <normal_fragment_begin>', '#include <normal_fragment_begin>\n	normal = normalize( vNormal );');
+        .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n	roughnessFactor = markRough;')
+        .replace('#include <metalnessmap_fragment>', '#include <metalnessmap_fragment>\n	metalnessFactor = markMetal;')
+        .replace('#include <normal_fragment_begin>', `#include <normal_fragment_begin>\n${NORMAL_RELIEF}`);
     });
     this.mesh = new THREE.Mesh(geo, material);
     this.mesh.receiveShadow = true;
@@ -172,6 +272,8 @@ ${shader.fragmentShader}`
   private corner(k: number, at: THREE.Vector3, side: THREE.Vector3, s: number, n: THREE.Vector3, along: number, strength: number, kind: number) {
     const d = this.data;
     const o = (this.next * 4 + k) * FLOATS;
+    const sideLen = Math.hypot(side.x, side.y, side.z);
+    const invSide = sideLen > 1e-6 ? 1 / sideLen : 0;
     d[o] = at.x + side.x * s + n.x * 0.006;
     d[o + 1] = at.y + side.y * s + n.y * 0.006;
     d[o + 2] = at.z + side.z * s + n.z * 0.006;
@@ -182,6 +284,9 @@ ${shader.fragmentShader}`
     d[o + 7] = along;
     d[o + 8] = strength;
     d[o + 9] = kind;
+    d[o + 10] = side.x * invSide;
+    d[o + 11] = side.y * invSide;
+    d[o + 12] = side.z * invSide;
   }
 
   private pushRange(startQuad: number, quadCount: number) {

@@ -49,13 +49,13 @@ vec2 mudAt( vec2 p ) { return textureLod( uMud, p / ( 2.0 * uMudAt.z ), 0.0 ).rg
  * gets to it, so that water gathers in them. Expects `weatherAt`.
  */
 export const MUD_LOOK = /* glsl */ `
-float mudHigh = 0.0, mudBare = 0.0;
+float mudHigh = 0.0, mudBare = 0.0, mudCrest = 0.0;
 float mudShow = uMudAt.z > 0.0 ? mudShown( weatherAt.xz ) : 0.0;
 if ( mudShow > 0.0 ) {
 	vec3 mudUp = ( vec4( nonPerturbedNormal, 0.0 ) * viewMatrix ).xyz;
 	vec3 mudEye = cameraPosition - weatherAt;
 	float mudAway = length( mudEye );
-	mudEye /= mudAway;
+	mudEye /= max( mudAway, 1e-4 );
 	float mudSteep = dot( mudEye, mudUp );
 	vec2 spot = weatherAt.xz;
 	if ( mudAway < uMudAt.w ) {
@@ -76,29 +76,51 @@ if ( mudShow > 0.0 ) {
 	}
 	const float dot1 = ${DOT.toFixed(4)};
 	vec2 here = mudAt( spot );
-	vec2 tilt = vec2( mudAt( spot + vec2( dot1, 0.0 ) ).r - mudAt( spot - vec2( dot1, 0.0 ) ).r, mudAt( spot + vec2( 0.0, dot1 ) ).r - mudAt( spot - vec2( 0.0, dot1 ) ).r ) / ( 2.0 * dot1 );
+	float hR = mudAt( spot + vec2( dot1, 0.0 ) ).r;
+	float hL = mudAt( spot - vec2( dot1, 0.0 ) ).r;
+	float hU = mudAt( spot + vec2( 0.0, dot1 ) ).r;
+	float hD = mudAt( spot - vec2( 0.0, dot1 ) ).r;
+	vec2 tilt = vec2( hR - hL, hU - hD ) / ( 2.0 * dot1 );
+	// Sharper rut-wall bevel accent where slope climbs steeply from trough to ridge
+	float wallSteep = smoothstep( 0.14, 0.85, length( tilt ) );
+	tilt *= 1.0 + 0.36 * wallSteep;
+	float mudCurv = clamp( ( ( hR + hL + hU + hD ) * 0.25 - here.r ) / dot1, - 1.0, 1.0 );
 	mudHigh = here.r * mudShow;
 	mudBare = smoothstep( 0.06, 0.5, here.g ) * mudShow;
+	float mudTrough = smoothstep( 0.012, - 0.055, here.r );
+	mudCrest = smoothstep( 0.004, 0.032, here.r );
 	// Too small to see from further off: smooth, or it would glitter
 	float fine = 1.0 / ( 1.0 + pow( mudAway * 0.0018 / max( mudSteep, 0.05 ) / dot1, 2.0 ) );
 	float crumbs = 0.5;
-	if ( mudAway < 16.0 && mudBare > 0.0 ) {
-		// Lumps and grains, finer than the height map can hold
+	float pebPeak = 0.0;
+	if ( mudAway < 18.0 && mudBare > 0.0 ) {
+		float detailFade = 1.0 - smoothstep( 10.0, 18.0, mudAway );
+		// Coarse mud clods and finer gravel pebble micro-bumps
 		vec2 dx = dFdx( weatherAt.xz ) * 1.7, dy = dFdy( weatherAt.xz ) * 1.7;
 		crumbs = textureGrad( uDips, spot * 1.7, dx, dy ).r;
 		vec2 grain = vec2( textureGrad( uDips, spot * 1.7 + vec2( 0.012, 0.0 ), dx, dy ).r, textureGrad( uDips, spot * 1.7 + vec2( 0.0, 0.012 ), dx, dy ).r ) - crumbs;
-		tilt += grain * 1.5 * mudBare * ( 1.0 - smoothstep( 9.0, 16.0, mudAway ) );
+		vec2 dxP = dx * 3.1, dyP = dy * 3.1;
+		float peb = textureGrad( uDips, spot * 5.27, dxP, dyP ).r;
+		float pebX = textureGrad( uDips, spot * 5.27 + vec2( 0.015, 0.0 ), dxP, dyP ).r;
+		float pebY = textureGrad( uDips, spot * 5.27 + vec2( 0.0, 0.015 ), dxP, dyP ).r;
+		pebPeak = smoothstep( 0.48, 0.88, peb );
+		vec2 pebGrad = ( vec2( pebX, pebY ) - peb ) * ( 0.75 + 1.15 * pebPeak );
+		tilt += ( grain * 1.85 + pebGrad * 2.15 * ( 0.65 + 0.65 * mudCrest ) ) * mudBare * detailFade;
 	}
-	tilt = clamp( tilt * fine * mudShow, - 1.5, 1.5 );
+	tilt = clamp( tilt * fine * mudShow, - 1.85, 1.85 );
 	#ifdef MUD_GROWN
 		vec3 soil = vec3( 0.2, 0.135, 0.078 );
 	#else
 		vec3 soil = mix( diffuseColor.rgb * vec3( 0.8, 0.74, 0.68 ), vec3( 0.2, 0.135, 0.078 ), 0.3 * uWet );
 	#endif
-	// Deep down it is darker and damp, ridges dry first; and little light finds its way in
-	soil *= ( 0.72 + 0.56 * crumbs ) * mix( 1.0, 0.62, smoothstep( 0.03, - 0.09, here.r ) );
+	// Deep down it is darker and damp, ridges dry lighter; concave crevices hold soft occlusion
+	soil *= ( 0.72 + 0.52 * crumbs + 0.12 * pebPeak * mudCrest ) * mix( 1.0, 0.54, mudTrough ) * ( 1.0 - 0.16 * max( mudCurv, 0.0 ) + 0.08 * max( - mudCurv, 0.0 ) );
 	diffuseColor.rgb = mix( diffuseColor.rgb, soil, mudBare );
-	roughnessFactor = mix( roughnessFactor, mix( 0.95, 0.6 + 0.25 * crumbs, uWet ), mudBare );
+	// Glossy damp mud bottom (~0.18) vs dry matte crust (~0.90), broken up by proud pebbles
+	float mudDamp = clamp( mudTrough * ( 0.86 + 0.14 * uWet ) + uWet * 0.30 * ( 1.0 - mudCrest ), 0.0, 1.0 ) * ( 1.0 - 0.38 * pebPeak );
+	float dryCrustRough = clamp( 0.89 + 0.05 * mudCrest + 0.06 * ( crumbs - 0.5 ), 0.84, 0.95 );
+	float dampTroughRough = mix( 0.19, 0.15, uWet ) + 0.05 * crumbs;
+	roughnessFactor = mix( roughnessFactor, mix( dryCrustRough, dampTroughRough, mudDamp ), mudBare );
 	normal = normalize( mix( normal, nonPerturbedNormal, mudBare * 0.85 ) - ( viewMatrix * vec4( tilt.x, 0.0, tilt.y, 0.0 ) ).xyz );
 	if ( mudAway < 22.0 && uCloudSun.y > 0.02 ) {
 		// Ridges throw shadows into the ruts
@@ -191,9 +213,9 @@ vec2 last( vec2 p ) { return textureLod( uLast, p / ${(size * DOT).toFixed(4)}, 
 void main() {
 	const float o = ${DOT.toFixed(4)};
 	vec2 c = last( vAt );
-	// Too steep to stand: it slumps
+	// Too steep to stand: it slumps, while preserving crisper rut-wall bevels
 	float round = ( last( vAt + vec2( o, 0.0 ) ).r + last( vAt - vec2( o, 0.0 ) ).r + last( vAt + vec2( 0.0, o ) ).r + last( vAt - vec2( 0.0, o ) ).r ) * 0.25;
-	float h = mix( c.r, round, 0.3 * smoothstep( 0.008, 0.024, abs( round - c.r ) ) ), g = c.g;
+	float h = mix( c.r, round, 0.24 * smoothstep( 0.011, 0.028, abs( round - c.r ) ) ), g = c.g;
 	float lump = textureLod( uDips, vAt * 0.83, 0.0 ).r * 0.6 + textureLod( uDips, vAt.yx * 2.3, 0.0 ).r * 0.4;
 	for ( int i = 0; i < 4; i ++ ) {
 		float soft = uSoft[ i ].x;
@@ -205,10 +227,10 @@ void main() {
 		float away = length( vec2( t - clamp( t, 0.0, far ), s ) );
 		float half1 = uTyre[ i ].x, slip = uTyre[ i ].z, along = uTyre[ i ].w + t;
 		// The print of the tread while it rolls, long smears once it slides
-		float lugs = smoothstep( - 0.35, 0.35, sin( ( along + abs( s ) * 0.55 ) * 52.0 ) ) * 0.013 * ( 1.0 - smoothstep( 0.12, 0.45, slip ) );
-		float smears = ( textureLod( uDips, vec2( s * 1.15 + float( i ) * 0.31, along * 0.045 ), 0.0 ).r - 0.5 ) * 0.034 * slip;
+		float lugs = smoothstep( - 0.35, 0.35, sin( ( along + abs( s ) * 0.55 ) * 52.0 ) ) * 0.016 * ( 1.0 - smoothstep( 0.12, 0.45, slip ) );
+		float smears = ( textureLod( uDips, vec2( s * 1.15 + float( i ) * 0.31, along * 0.045 ), 0.0 ).r - 0.5 ) * 0.036 * slip;
 		float bed = ( lugs + smears ) * soft - uTyre[ i ].y;
-		float under = smoothstep( half1 + 0.022, half1 - 0.02, away + ( lump - 0.5 ) * 0.045 * ( 0.4 + slip ) );
+		float under = smoothstep( half1 + 0.018, half1 - 0.016, away + ( lump - 0.5 ) * 0.045 * ( 0.4 + slip ) );
 		// Under loose gravel the ground is hard
 		h = mix( h, min( h, max( min( h, bed ) - uSoft[ i ].y, mix( - 0.03, ${(-DEEP + 0.005).toFixed(3)}, uSoft[ i ].w ) ) ), under );
 		// What was there stands beside it and ahead of it, in lumps

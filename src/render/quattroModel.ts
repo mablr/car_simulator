@@ -8,7 +8,46 @@ import { clearCabin, cutOpenings } from './openings';
 import { mirrorStreet } from './reflections';
 import { enhanceCarPaint } from './shaders';
 import { curve, loft, type Point, Projector, range, type View } from './surface';
-import { drawn, lettering } from './texture';
+import { lettering } from './texture';
+
+function safeCanvasTexture(
+  width: number,
+  height: number,
+  fallbackRgba: readonly [number, number, number, number],
+  draw: (ctx: CanvasRenderingContext2D) => void,
+  options?: { linear?: boolean; anisotropy?: number },
+): THREE.Texture {
+  const linear = options?.linear ?? false;
+  if (typeof document === 'undefined') {
+    const data = new Uint8Array([
+      ...fallbackRgba, ...fallbackRgba,
+      ...fallbackRgba, ...fallbackRgba,
+    ]);
+    const tex = new THREE.DataTexture(data, 2, 2, THREE.RGBAFormat);
+    tex.colorSpace = linear ? THREE.NoColorSpace : THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    const data = new Uint8Array([
+      ...fallbackRgba, ...fallbackRgba,
+      ...fallbackRgba, ...fallbackRgba,
+    ]);
+    const tex = new THREE.DataTexture(data, 2, 2, THREE.RGBAFormat);
+    tex.colorSpace = linear ? THREE.NoColorSpace : THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  }
+  draw(ctx);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = linear ? THREE.NoColorSpace : THREE.SRGBColorSpace;
+  tex.anisotropy = options?.anisotropy ?? 8;
+  return tex;
+}
 
 const PANEL = Object.fromEntries(PANELS.map((p, i) => [p.name, i]));
 
@@ -94,8 +133,8 @@ const SWATCH = {
   charcoal: [0.77, 0.01, 0.98, 0.05] as const,
 };
 
-function createQuattroLivery(): THREE.CanvasTexture {
-  const tex = drawn(ATLAS, ATLAS, (ctx) => {
+function createQuattroLivery(): THREE.Texture {
+  const tex = safeCanvasTexture(ATLAS, ATLAS, [242, 241, 235, 255], (ctx) => {
     // Base Alpine White across entire atlas so bleed/padding and (0,0) are pure Alpine White
     ctx.fillStyle = ALPINE_WHITE;
     ctx.fillRect(0, 0, ATLAS, ATLAS);
@@ -337,13 +376,353 @@ function createQuattroLivery(): THREE.CanvasTexture {
     ctx.restore();
 
     ctx.restore();
-  }, 16);
+  }, { anisotropy: 16 });
   tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
   return tex;
 }
 
-function createRearPlateTexture(): THREE.CanvasTexture {
-  return drawn(512, 128, (ctx) => {
+/**
+ * Paired linear PBR finish map for the 1985 Sport Quattro S1 livery atlas:
+ * - R channel (`clearcoatMap`): 1.0 on glossy Alpine White & Rally Yellow body paint panels,
+ *   ~0.28 on satin vinyl rally stripes/decals/number plates, ~0.04 on matte Kevlar rocker sill & louvers.
+ * - G channel (`roughnessMap`): ~0.20 on glossy body panels, ~0.50 on satin rally decals, ~0.88 on matte rocker trim.
+ */
+function createQuattroFinishMap(): THREE.Texture {
+  const GLOSS_PAINT = 'rgb(255, 50, 0)';
+  const SATIN_DECAL = 'rgb(72, 128, 0)';
+  const MATTE_TRIM = 'rgb(12, 224, 0)';
+
+  const tex = safeCanvasTexture(ATLAS, ATLAS, [255, 50, 0, 255], (ctx) => {
+    // Base glossy automotive clearcoat across Alpine White & Rally Yellow painted body panels
+    ctx.fillStyle = GLOSS_PAINT;
+    ctx.fillRect(0, 0, ATLAS, ATLAS);
+
+    // Bottom swatch strip (py 1920..2048): white & yellow glossy; grey satin; charcoal matte
+    ctx.fillStyle = GLOSS_PAINT;
+    ctx.fillRect(0, 1920, 1024, 128);
+    ctx.fillStyle = SATIN_DECAL;
+    ctx.fillRect(1024, 1920, 512, 128);
+    ctx.fillStyle = MATTE_TRIM;
+    ctx.fillRect(1536, 1920, 512, 128);
+
+    const drawSide = (zToX: (z: number) => number, yToY: (y: number) => number, clipTop: number, clipH: number) => {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, clipTop, ATLAS, clipH);
+      ctx.clip();
+
+      const fillQuad = (pts: [number, number][], color: string) => {
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.moveTo(zToX(pts[0][0]), yToY(pts[0][1]));
+        for (let i = 1; i < pts.length; i++) ctx.lineTo(zToX(pts[i][0]), yToY(pts[i][1]));
+        ctx.closePath();
+        ctx.fill();
+      };
+
+      const slash = (zFrontAtBot: number, width: number, yBot: number, yTop: number, slant: number, color: string) => {
+        const dz = slant * (yTop - yBot);
+        fillQuad(
+          [
+            [zFrontAtBot, yBot],
+            [zFrontAtBot - width, yBot],
+            [zFrontAtBot - width + dz, yTop],
+            [zFrontAtBot + dz, yTop],
+          ],
+          color,
+        );
+      };
+
+      // Matte charcoal-black protective lower Kevlar rocker/sill band
+      fillQuad([[2.14, 0.14], [-2.12, 0.14], [-2.12, 0.278], [2.14, 0.278]], MATTE_TRIM);
+
+      // Satin vinyl rally stripes (tech grey, charcoal & red rhombus) contrasting against glossy white/yellow panels
+      const slant = -0.68;
+      slash(-0.28, 0.25, 0.24, 1.44, slant, SATIN_DECAL);
+      slash(-0.53, 0.31, 0.24, 1.44, slant, SATIN_DECAL);
+      slash(-0.87, 0.085, 0.36, 0.78, slant, SATIN_DECAL);
+
+      // Rear wing endplate grey/charcoal lower diagonal vinyl & wordmark
+      slash(-1.46, 0.08, 0.90, 1.42, -0.58, SATIN_DECAL);
+      slash(-1.38, 0.08, 0.90, 1.42, -0.58, SATIN_DECAL);
+
+      // Front box-fender grey/charcoal vinyl stripes
+      slash(1.82, 0.14, 0.20, 0.86, -0.55, SATIN_DECAL);
+      slash(1.68, 0.16, 0.20, 0.86, -0.55, SATIN_DECAL);
+      fillQuad([[2.14, 0.50], [1.86, 0.50], [1.86, 0.88], [2.14, 0.88]], GLOSS_PAINT);
+
+      // Satin vinyl door competition number plate "5"
+      const x0 = Math.min(zToX(0.34), zToX(-0.24));
+      const x1 = Math.max(zToX(0.34), zToX(-0.24));
+      const yTopPlate = yToY(0.835);
+      const yBotPlate = yToY(0.395);
+      ctx.fillStyle = SATIN_DECAL;
+      ctx.fillRect(x0, yTopPlate, x1 - x0, yBotPlate - yTopPlate);
+
+      // Matte beltline trim & rear-quarter louver shadow vents
+      fillQuad([[0.56, 0.888], [-0.56, 0.888], [-0.56, 0.905], [0.56, 0.905]], MATTE_TRIM);
+      for (let i = 0; i < 4; i++) {
+        const ly = 0.97 + i * 0.044;
+        fillQuad([[-1.04, ly], [-1.20, ly], [-1.20, ly + 0.022], [-1.04, ly + 0.022]], MATTE_TRIM);
+      }
+      ctx.restore();
+    };
+
+    drawSide(leftPx, leftPy, 0, 676);
+    drawSide(rightPx, rightPy, 680, 676);
+
+    // Top Plan View: satin vinyl bonnet stripes, roof pinstripes & bonnet competition plate "5"
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 1360, ATLAS, 556);
+    ctx.clip();
+
+    const fillTopQuad = (pts: [number, number][], color: string) => {
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(topPx(pts[0][1]), topPy(pts[0][0]));
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(topPx(pts[i][1]), topPy(pts[i][0]));
+      ctx.closePath();
+      ctx.fill();
+    };
+
+    const topBand = (zAtRight: number, width: number, slantX: number, color: string) => {
+      fillTopQuad(
+        [
+          [-0.96, zAtRight],
+          [-0.96, zAtRight - width],
+          [0.96, zAtRight - width + slantX],
+          [0.96, zAtRight + slantX],
+        ],
+        color,
+      );
+    };
+    topBand(1.69, 0.17, -0.46, SATIN_DECAL);
+    topBand(1.52, 0.20, -0.46, SATIN_DECAL);
+    fillTopQuad([[0.46, 1.32], [0.46, 1.24], [0.64, 1.19], [0.64, 1.27]], SATIN_DECAL);
+
+    for (const s of [-1, 1]) {
+      const xIn = s * 0.72;
+      const xOut = s * 0.96;
+      fillTopQuad([[xIn, -0.68], [xOut, -0.68], [xOut, -0.93], [xIn, -0.93]], SATIN_DECAL);
+      fillTopQuad([[xIn, -0.93], [xOut, -0.93], [xOut, -1.24], [xIn, -1.24]], SATIN_DECAL);
+      fillTopQuad([[xIn, 1.50], [xOut, 1.50], [xOut, 1.36], [xIn, 1.36]], SATIN_DECAL);
+      fillTopQuad([[xIn, 1.36], [xOut, 1.36], [xOut, 1.20], [xIn, 1.20]], SATIN_DECAL);
+      fillTopQuad([[s * 0.50, 0.24], [s * 0.55, 0.24], [s * 0.55, -0.84], [s * 0.50, -0.84]], SATIN_DECAL);
+      fillTopQuad([[s * 0.55, 0.24], [s * 0.60, 0.24], [s * 0.60, -0.84], [s * 0.55, -0.84]], SATIN_DECAL);
+    }
+
+    // Bonnet satin competition number plate "5"
+    const bx0 = topPx(0.95);
+    const bx1 = topPx(1.37);
+    const by0 = topPy(0.24);
+    const by1 = topPy(-0.24);
+    ctx.fillStyle = SATIN_DECAL;
+    ctx.fillRect(Math.min(bx0, bx1), Math.min(by0, by1), Math.abs(bx1 - bx0), Math.abs(by1 - by0));
+
+    ctx.restore();
+  }, { linear: true, anisotropy: 16 });
+  tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+  return tex;
+}
+
+/** Procedural 1985 Group B Michelin gravel rally tyre maps (ultra-matte tread blocks + crisp stencil sidewall). */
+function createRallyTyreMaps(): { map: THREE.Texture; roughnessMap: THREE.Texture } {
+  const map = safeCanvasTexture(512, 512, [24, 25, 28, 255], (ctx) => {
+    const cx = 256;
+    const cy = 256;
+    const R = 226;
+
+    // Corner gravel tread swatch: ultra-matte dark charcoal blocks with subtle dusty gravel sipes
+    ctx.fillStyle = '#151619';
+    ctx.fillRect(0, 0, 512, 512);
+    ctx.fillStyle = '#1f1e1c';
+    for (let y = 0; y < 80; y += 10) {
+      for (let x = 0; x < 80; x += 14) {
+        const off = ((y / 10) % 2) * 7;
+        ctx.fillRect(x + off, y, 4, 8);
+      }
+      ctx.fillRect(0, y + 7, 80, 2);
+    }
+
+    // Warm vulcanized rubber sidewall disc (#18191c)
+    const grad = ctx.createRadialGradient(cx, cy, R * 0.56, cx, cy, R);
+    grad.addColorStop(0, '#131417');
+    grad.addColorStop(0.35, '#191a1d');
+    grad.addColorStop(0.78, '#17181b');
+    grad.addColorStop(1, '#141518');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(cx, cy, R, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Rugged Group B shoulder buttress blocks along outer sidewall edge
+    ctx.strokeStyle = '#111215';
+    ctx.lineWidth = 4;
+    for (let i = 0; i < 36; i++) {
+      const a = (i / 36) * Math.PI * 2;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(a) * R * 0.90, cy + Math.sin(a) * R * 0.90);
+      ctx.lineTo(cx + Math.cos(a) * R * 0.99, cy + Math.sin(a) * R * 0.99);
+      ctx.stroke();
+    }
+
+    // Classic period white stencil "MICHELIN" & "TRX RALLY" sidewall lettering
+    const drawArcText = (text: string, radius: number, centerAngle: number, stepRad: number, color: string, sizePx: number) => {
+      ctx.save();
+      ctx.fillStyle = color;
+      ctx.font = `900 ${sizePx}px "Helvetica Neue", Helvetica, Arial, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const start = centerAngle - ((text.length - 1) * stepRad) / 2;
+      for (let i = 0; i < text.length; i++) {
+        const a = start + i * stepRad;
+        ctx.save();
+        ctx.translate(cx + Math.cos(a) * radius, cy + Math.sin(a) * radius);
+        ctx.rotate(a + Math.PI / 2);
+        ctx.fillText(text[i], 0, 0);
+        ctx.restore();
+      }
+      ctx.restore();
+    };
+    drawArcText('MICHELIN', R * 0.77, -Math.PI / 2, 0.105, '#d8d7d0', 22);
+    drawArcText('MICHELIN', R * 0.77, Math.PI / 2, 0.105, '#d8d7d0', 22);
+    drawArcText('RALLY', R * 0.77, 0, 0.088, '#9a9b9e', 15);
+    drawArcText('RALLY', R * 0.77, Math.PI, 0.088, '#9a9b9e', 15);
+  }, { anisotropy: 12 });
+  map.wrapS = map.wrapT = THREE.ClampToEdgeWrapping;
+
+  const roughnessMap = safeCanvasTexture(512, 512, [238, 238, 238, 255], (ctx) => {
+    // Ultra-matte gravel tread (~0.95)
+    ctx.fillStyle = 'rgb(242,242,242)';
+    ctx.fillRect(0, 0, 512, 512);
+    // Molded sidewall rubber (~0.91)
+    const grad = ctx.createRadialGradient(256, 256, 128, 256, 256, 226);
+    grad.addColorStop(0, 'rgb(232,232,232)');
+    grad.addColorStop(0.65, 'rgb(230,230,230)');
+    grad.addColorStop(1, 'rgb(242,242,242)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(256, 256, 226, 0, Math.PI * 2);
+    ctx.fill();
+  }, { linear: true, anisotropy: 8 });
+  roughnessMap.wrapS = roughnessMap.wrapT = THREE.ClampToEdgeWrapping;
+
+  return { map, roughnessMap };
+}
+
+/** Indexed 56-segment Group B gravel rally tyre geometry with planar sidewall vs chunky tread UVs. */
+function buildRallyTyreGeometry(r: number, rim: number, width: number): THREE.BufferGeometry {
+  const h = width / 2;
+  const profile: Point[] = [
+    [rim, -h * 0.90],
+    [rim + (r - rim) * 0.35, -h * 1.05],
+    [r * 0.91, -h * 1.04],
+    [r * 0.975, -h * 0.93],
+    [r, -h * 0.78],
+    [r, 0],
+    [r, h * 0.78],
+    [r * 0.975, h * 0.93],
+    [r * 0.91, h * 1.04],
+    [rim + (r - rim) * 0.35, h * 1.05],
+    [rim, h * 0.90],
+  ];
+  const raw = ensureIndexed(
+    new THREE.LatheGeometry(profile.map(([x, y]) => new THREE.Vector2(x, y)), 56).rotateZ(-Math.PI / 2),
+  );
+  const pos = raw.attributes.position;
+  const nor = raw.attributes.normal;
+  const srcIdx = raw.index!;
+
+  const outPos: number[] = [];
+  const outNor: number[] = [];
+  const outUv: number[] = [];
+  const outIdx: number[] = [];
+  const remap = new Map<number, number>();
+  const sideScale = 226 / 512;
+
+  for (let t = 0; t < srcIdx.count; t += 3) {
+    const a = srcIdx.getX(t);
+    const b = srcIdx.getX(t + 1);
+    const c = srcIdx.getX(t + 2);
+    const avgAbsX = (Math.abs(pos.getX(a)) + Math.abs(pos.getX(b)) + Math.abs(pos.getX(c))) / 3;
+    const avgR = (
+      Math.hypot(pos.getY(a), pos.getZ(a)) +
+      Math.hypot(pos.getY(b), pos.getZ(b)) +
+      Math.hypot(pos.getY(c), pos.getZ(c))
+    ) / 3;
+    const isSidewall = avgAbsX > h * 0.84 && avgR < r * 0.992 ? 1 : 0;
+
+    for (const orig of [a, b, c]) {
+      const key = orig * 2 + isSidewall;
+      let next = remap.get(key);
+      if (next === undefined) {
+        next = outPos.length / 3;
+        remap.set(key, next);
+        const px = pos.getX(orig);
+        const py = pos.getY(orig);
+        const pz = pos.getZ(orig);
+        outPos.push(px, py, pz);
+        outNor.push(nor.getX(orig), nor.getY(orig), nor.getZ(orig));
+        if (isSidewall) {
+          const sign = px >= 0 ? 1 : -1;
+          outUv.push(0.5 + (pz / r) * sideScale * sign, 0.5 + (py / r) * sideScale);
+        } else {
+          const tx = clamp01(px / (2 * h) + 0.5);
+          outUv.push(0.01 + tx * 0.12, 0.06);
+        }
+      }
+      outIdx.push(next);
+    }
+  }
+
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.Float32BufferAttribute(outPos, 3));
+  out.setAttribute('normal', new THREE.Float32BufferAttribute(outNor, 3));
+  out.setAttribute('uv', new THREE.Float32BufferAttribute(outUv, 2));
+  out.setIndex(outIdx);
+  return out;
+}
+
+/** Procedural cross-drilled and radially brushed steel Group B rally brake disc texture. */
+function createRallyDiscTexture(): THREE.Texture {
+  const tex = safeCanvasTexture(256, 256, [154, 158, 164, 255], (ctx) => {
+    const cx = 128;
+    const cy = 128;
+    ctx.fillStyle = '#8b9098';
+    ctx.fillRect(0, 0, 256, 256);
+
+    for (let r = 48; r <= 122; r += 2) {
+      const s = 146 + Math.round(Math.sin(r * 0.68) * 18 + Math.cos(r * 1.8) * 8);
+      ctx.strokeStyle = `rgb(${s},${s + 2},${s + 5})`;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    ctx.fillStyle = '#2a2d33';
+    ctx.beginPath();
+    ctx.arc(cx, cy, 46, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Slotted & drilled Group B rally vent pattern
+    ctx.strokeStyle = '#181a1f';
+    ctx.lineWidth = 3;
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * Math.PI * 2;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(a) * 56, cy + Math.sin(a) * 56);
+      ctx.lineTo(cx + Math.cos(a + 0.16) * 116, cy + Math.sin(a + 0.16) * 116);
+      ctx.stroke();
+    }
+  }, { anisotropy: 8 });
+  tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+  return tex;
+}
+
+function createRearPlateTexture(): THREE.Texture {
+  return safeCanvasTexture(512, 128, [246, 246, 240, 255], (ctx) => {
     ctx.fillStyle = '#f6f6f0';
     ctx.fillRect(0, 0, 512, 128);
     ctx.strokeStyle = '#191b1e';
@@ -354,7 +733,7 @@ function createRearPlateTexture(): THREE.CanvasTexture {
     ctx.fillRect(10, 10, 492, 22);
     lettering(ctx, 'AUDI SPORT · RALLYE DE PORTUGAL', '700 14px', '#f8f9fc', 256, 21);
     lettering(ctx, 'IN - NL 5', '800 72px', '#121417', 256, 78);
-  });
+  }, { anisotropy: 8 });
 }
 
 // ---------------------------------------------------------------------------
@@ -519,31 +898,34 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
   const { car, shell, windows, brakeLights, headlights, reverseLights } = ctx;
   const { spec } = car;
 
-  // --- Materials (photorealistic daylight 1985 Group B rally finishes) ---
+  // --- Materials (photorealistic 1985 Group B rally contrast: glossy body vs satin decals vs matte trim) ---
   const liveryMap = createQuattroLivery();
+  const finishMap = createQuattroFinishMap();
   const paint = mirrorStreet(
     enhanceCarPaint(
       new THREE.MeshPhysicalMaterial({
         color: 0xffffff,
         map: liveryMap,
-        metalness: 0.08,
-        roughness: 0.22,
-        clearcoat: 1,
-        clearcoatRoughness: 0.04,
+        roughnessMap: finishMap,
+        clearcoatMap: finishMap,
         side: THREE.DoubleSide,
       }),
-      { metalness: 0.08, roughness: 0.22, clearcoatRoughness: 0.04, envMapIntensity: 1.25, flopStrength: 0.3 },
+      { metalness: 0.12, roughness: 1.0, clearcoatRoughness: 0.055, envMapIntensity: 1.72, flopStrength: 0.35 },
     ),
   );
-  const black = new THREE.MeshStandardMaterial({ color: 0x15171a, roughness: 0.72, metalness: 0.05 });
-  const satinTrim = new THREE.MeshStandardMaterial({ color: 0x1e2024, roughness: 0.56, metalness: 0.12 });
-  const liner = new THREE.MeshStandardMaterial({ color: 0x090a0c, roughness: 0.95, side: THREE.DoubleSide });
-  const gap = new THREE.MeshStandardMaterial({ color: 0x0a0b0d, roughness: 0.85 });
-  const chrome = mirrorStreet(new THREE.MeshStandardMaterial({ color: 0xd4d7dc, metalness: 0.95, roughness: 0.18 }));
-  const metal = new THREE.MeshStandardMaterial({ color: 0x878c92, metalness: 0.82, roughness: 0.42 });
-  const mudflapRed = new THREE.MeshStandardMaterial({ color: 0xcc1d1d, roughness: 0.68, metalness: 0.02, side: THREE.DoubleSide });
-  const amber = new THREE.MeshStandardMaterial({ color: 0xd96b08, emissive: 0x3a1400, emissiveIntensity: 0.14, roughness: 0.2 });
-  const smokedRear = mirrorStreet(new THREE.MeshPhysicalMaterial({ color: 0x3b0b0c, roughness: 0.16, metalness: 0.12, clearcoat: 0.9 }));
+  const black = new THREE.MeshStandardMaterial({ color: 0x131518, roughness: 0.88, metalness: 0.02, envMapIntensity: 0.42 });
+  const satinTrim = new THREE.MeshStandardMaterial({ color: 0x1c1e23, roughness: 0.52, metalness: 0.10, envMapIntensity: 0.72 });
+  const liner = new THREE.MeshStandardMaterial({ color: 0x08090b, roughness: 0.96, metalness: 0.0, envMapIntensity: 0.22, side: THREE.DoubleSide });
+  const gap = new THREE.MeshStandardMaterial({ color: 0x08090c, roughness: 0.94, metalness: 0.0, envMapIntensity: 0.2 });
+  const chrome = mirrorStreet(new THREE.MeshStandardMaterial({ color: 0xe2e5ea, metalness: 0.96, roughness: 0.14, envMapIntensity: 1.8 }));
+  const exhaustMat = mirrorStreet(new THREE.MeshStandardMaterial({ color: 0x4c4846, metalness: 0.91, roughness: 0.24, envMapIntensity: 1.45 }));
+  const mirrorGlass = mirrorStreet(new THREE.MeshPhysicalMaterial({ color: 0xcfd6de, metalness: 0.95, roughness: 0.05, clearcoat: 1.0, clearcoatRoughness: 0.03, envMapIntensity: 1.95 }));
+  const metal = new THREE.MeshStandardMaterial({ color: 0x8f949b, metalness: 0.86, roughness: 0.34, envMapIntensity: 1.25 });
+  const mudflapRed = new THREE.MeshStandardMaterial({ color: 0xc81c1c, roughness: 0.80, metalness: 0.0, envMapIntensity: 0.42, side: THREE.DoubleSide });
+  const amber = mirrorStreet(new THREE.MeshPhysicalMaterial({ color: 0xde6e0a, emissive: 0x6a2600, emissiveIntensity: 0.22, roughness: 0.07, metalness: 0.04, clearcoat: 1.0, clearcoatRoughness: 0.04, envMapIntensity: 1.8 }));
+  const smokedRear = mirrorStreet(new THREE.MeshPhysicalMaterial({ color: 0x46080b, emissive: 0x260202, emissiveIntensity: 0.08, roughness: 0.06, metalness: 0.06, clearcoat: 1.0, clearcoatRoughness: 0.03, envMapIntensity: 1.9 }));
+  const lampGlassClear = mirrorStreet(new THREE.MeshPhysicalMaterial({ color: 0xfff8eb, roughness: 0.045, metalness: 0.03, ior: 1.52, reflectivity: 1.0, clearcoat: 1.0, clearcoatRoughness: 0.03, envMapIntensity: 2.05, transparent: true, opacity: 0.24, depthWrite: false }));
+  const tailGlassRuby = mirrorStreet(new THREE.MeshPhysicalMaterial({ color: 0x5c080b, roughness: 0.055, metalness: 0.04, ior: 1.52, reflectivity: 1.0, clearcoat: 1.0, clearcoatRoughness: 0.03, envMapIntensity: 1.9, transparent: true, opacity: 0.28, depthWrite: false }));
   const rearPlateMat = new THREE.MeshStandardMaterial({ map: createRearPlateTexture(), roughness: 0.42, metalness: 0.08 });
 
   const add = (geo: THREE.BufferGeometry, mat: THREE.Material, x = 0, y = 0, z = 0) => {
@@ -895,13 +1277,19 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
     add(new THREE.TorusGeometry(0.036, 0.0055, 10, 24), chrome, rx, 0.642, 2.004).userData.panel = -1;
   }
 
-  // Twin recessed rectangular main headlights + wrap-around amber corner turn signals
+  // Twin recessed rectangular main headlights + translucent glass lenses + wrap-around amber corner turn signals
   for (const s of [-1, 1]) {
     const lampMat = headlights[s > 0 ? 1 : 0];
     // Dark recessed headlamp housing
     add(new THREE.BoxGeometry(0.25, 0.175, 0.05), black, s * 0.625, 0.635, 1.968).userData.panel = -1;
-    // Warm halogen rectangular lens
-    add(new THREE.BoxGeometry(0.225, 0.148, 0.026), lampMat, s * 0.625, 0.635, 1.984).userData.panel = -1;
+    // Internal chrome parabolic reflector surround
+    add(new THREE.BoxGeometry(0.236, 0.160, 0.022), chrome, s * 0.625, 0.635, 1.976).userData.panel = -1;
+    // Warm halogen backlit reflector emitter core
+    add(new THREE.BoxGeometry(0.222, 0.145, 0.026), lampMat, s * 0.625, 0.635, 1.984).userData.panel = -1;
+    // Outer translucent clearcoat glass headlamp lens cover
+    const outerGlass = add(new THREE.BoxGeometry(0.234, 0.156, 0.012), lampGlassClear, s * 0.625, 0.635, 1.998);
+    outerGlass.castShadow = false;
+    outerGlass.userData.panel = -1;
     // Chrome divider trim
     add(new THREE.BoxGeometry(0.235, 0.008, 0.02), chrome, s * 0.625, 0.715, 1.988).userData.panel = -1;
     // Wrap-around amber turn-signal lens tucked cleanly flush into outer front fender corner
@@ -915,7 +1303,7 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
   for (const cx of [-0.375, -0.138, 0.138, 0.375]) {
     const lampMat = headlights[cx > 0 ? 1 : 0];
     const outerTilt = cx * -0.13; // outer pair aims subtly into hairpins
-    // All four lamp sub-parts share the exact same pivot (cx, 0.502, 2.028) so outerTilt stays concentric
+    // All lamp sub-parts share the exact same pivot (cx, 0.502, 2.028) so outerTilt stays concentric
     const bucket = add(new THREE.CylinderGeometry(0.088, 0.072, 0.098, 24).rotateX(Math.PI / 2), black, cx, 0.502, 2.028);
     bucket.rotation.y = outerTilt;
     bucket.userData.panel = PANEL['front bumper'];
@@ -928,13 +1316,13 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
     );
     rearCap.rotation.y = outerTilt;
     rearCap.userData.panel = PANEL['front bumper'];
-    // Chrome bezel ring
+    // Chrome bezel ring & inner parabolic reflector rim
     const bezel = add(new THREE.TorusGeometry(0.086, 0.0075, 10, 26).translate(0, 0, 0.052), chrome, cx, 0.502, 2.028);
     bezel.rotation.y = outerTilt;
     bezel.userData.panel = PANEL['front bumper'];
-    // Warm halogen glass spotlight reflector lens
+    // Warm halogen glass spotlight reflector core
     const lens = add(
-      new THREE.CylinderGeometry(0.081, 0.081, 0.014, 24).rotateX(Math.PI / 2).translate(0, 0, 0.048),
+      new THREE.CylinderGeometry(0.081, 0.081, 0.014, 24).rotateX(Math.PI / 2).translate(0, 0, 0.046),
       lampMat,
       cx,
       0.502,
@@ -942,6 +1330,14 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
     );
     lens.rotation.y = outerTilt;
     lens.userData.panel = PANEL['front bumper'];
+    // Convex translucent glass Cibie lens dome catching crisp specular sky reflections
+    const domeGeo = ensureIndexed(
+      new THREE.SphereGeometry(0.083, 20, 10, 0, Math.PI * 2, 0, Math.PI * 0.42).rotateX(Math.PI / 2).scale(1, 1, 0.34).translate(0, 0, 0.036),
+    );
+    const dome = add(domeGeo, lampGlassClear, cx, 0.502, 2.028);
+    dome.castShadow = false;
+    dome.rotation.y = outerTilt;
+    dome.userData.panel = PANEL['front bumper'];
   }
 
   // =========================================================================
@@ -1076,8 +1472,12 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
   for (const s of [-1, 1]) {
     const stopMat = brakeLights[s > 0 ? 1 : 0];
     // Rectangular glowing red brake/tail light blocks (lower full width + inner upper)
-    add(new THREE.BoxGeometry(0.35, 0.072, 0.024), stopMat, s * 0.595, 0.662, -1.998).userData.panel = -1;
-    add(new THREE.BoxGeometry(0.21, 0.064, 0.024), stopMat, s * 0.525, 0.728, -1.998).userData.panel = -1;
+    add(new THREE.BoxGeometry(0.35, 0.072, 0.024), stopMat, s * 0.595, 0.662, -1.996).userData.panel = -1;
+    add(new THREE.BoxGeometry(0.21, 0.064, 0.024), stopMat, s * 0.525, 0.728, -1.996).userData.panel = -1;
+    // Translucent ruby outer polycarbonate lens cover diffusing light across the taillight cavity
+    const tailCover = add(new THREE.BoxGeometry(0.36, 0.140, 0.010), tailGlassRuby, s * 0.595, 0.695, -2.011);
+    tailCover.castShadow = false;
+    tailCover.userData.panel = -1;
     // Outer rectangular amber turn-signal block
     add(new THREE.BoxGeometry(0.135, 0.064, 0.024), amber, s * 0.702, 0.728, -1.998).userData.panel = -1;
     // White reverse light square inside smoked reflector band
@@ -1085,7 +1485,7 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
   }
   // Thin black horizontal lens divider bars across taillight bar (authentic 1980s Audi fluted lens look!)
   for (const ly of [0.696, 0.662, 0.730]) {
-    add(new THREE.BoxGeometry(1.56, 0.006, 0.008), black, 0, ly, -2.010).userData.panel = -1;
+    add(new THREE.BoxGeometry(1.56, 0.006, 0.008), black, 0, ly, -2.018).userData.panel = -1;
   }
 
   // Recessed rear rally license plate pocket ("IN - NL 5")
@@ -1104,10 +1504,10 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
     add(new THREE.BoxGeometry(0.22, 0.085, 0.024), black, s * 0.72, 0.355, -2.058).userData.panel = PANEL['rear bumper'];
   }
 
-  // Twin side-by-side rally exhaust tailpipes poking below the left rear valance
+  // Twin side-by-side heat-cycled dark stainless rally exhaust tailpipes poking below the left rear valance
   for (const ex of [0.34, 0.445]) {
-    add(new THREE.CylinderGeometry(0.038, 0.038, 0.20, 20, 1, true).rotateX(Math.PI / 2), chrome, ex, 0.245, -2.01).userData.panel = -1;
-    add(new THREE.CylinderGeometry(0.033, 0.033, 0.02, 20).rotateX(Math.PI / 2), black, ex, 0.245, -2.075).userData.panel = -1;
+    add(new THREE.CylinderGeometry(0.038, 0.038, 0.20, 20, 1, true).rotateX(Math.PI / 2), exhaustMat, ex, 0.245, -2.01).userData.panel = -1;
+    add(new THREE.CylinderGeometry(0.033, 0.033, 0.02, 20).rotateX(Math.PI / 2), liner, ex, 0.245, -2.075).userData.panel = -1;
   }
   // Rear red rally tow hook
   const rearTow = add(new THREE.TorusGeometry(0.034, 0.008, 8, 18), mudflapRed, -0.38, 0.275, -2.062);
@@ -1164,7 +1564,7 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
     const mirrorBox = add(mShell, paint, s * 0.875, 0.99, 0.44);
     mirrorBox.rotation.y = -s * 0.14;
     mirrorBox.userData.panel = mirrorPanel;
-    const mGlass = add(new THREE.PlaneGeometry(0.128, 0.066).rotateY(Math.PI).translate(0, 0, -0.044), satinTrim, s * 0.875, 0.99, 0.44);
+    const mGlass = add(new THREE.PlaneGeometry(0.128, 0.066).rotateY(Math.PI).translate(0, 0, -0.044), mirrorGlass, s * 0.875, 0.99, 0.44);
     mGlass.rotation.y = -s * 0.14;
     mGlass.userData.panel = mirrorPanel;
     // Solid matte-black corner gusset & stalk anchored cleanly outside cabin hide volume (zero gap in cockpit view!)
@@ -1218,18 +1618,71 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
   // =========================================================================
   // 11. 15" WHITE MULTI-SPOKE SPEEDLINE / RONAL GROUP B RALLY WHEELS
   // =========================================================================
+  const rallyTyreMaps = createRallyTyreMaps();
+  const rallyDiscMap = createRallyDiscTexture();
+  const rimLipMat = mirrorStreet(
+    new THREE.MeshStandardMaterial({
+      color: 0xd6dae0,
+      metalness: 0.93,
+      roughness: 0.18,
+      envMapIntensity: 1.75,
+    }),
+  );
+
   const wheelMaterials: QuattroWheelMaterials = {
-    rubber: new THREE.MeshStandardMaterial({ color: 0x18191c, roughness: 0.94, side: THREE.DoubleSide }),
-    alloy: mirrorStreet(new THREE.MeshStandardMaterial({ color: 0xf0f1ec, metalness: 0.18, roughness: 0.30, side: THREE.DoubleSide })),
-    steel: new THREE.MeshStandardMaterial({ color: 0x878b90, metalness: 0.9, roughness: 0.38 }),
-    caliper: new THREE.MeshStandardMaterial({ color: 0xcc1f16, metalness: 0.35, roughness: 0.34 }),
-    hubNut: new THREE.MeshStandardMaterial({ color: 0x1e2024, metalness: 0.72, roughness: 0.34 }),
+    rubber: new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: rallyTyreMaps.map,
+      roughnessMap: rallyTyreMaps.roughnessMap,
+      roughness: 1.0,
+      metalness: 0.0,
+      envMapIntensity: 0.32,
+      side: THREE.DoubleSide,
+    }),
+    alloy: mirrorStreet(
+      new THREE.MeshPhysicalMaterial({
+        color: 0xf1f2ec,
+        metalness: 0.16,
+        roughness: 0.22,
+        clearcoat: 0.85,
+        clearcoatRoughness: 0.08,
+        envMapIntensity: 1.5,
+        side: THREE.DoubleSide,
+      }),
+    ),
+    steel: mirrorStreet(
+      new THREE.MeshStandardMaterial({
+        color: 0xc0c4ca,
+        map: rallyDiscMap,
+        metalness: 0.90,
+        roughness: 0.26,
+        envMapIntensity: 1.45,
+      }),
+    ),
+    caliper: mirrorStreet(
+      new THREE.MeshPhysicalMaterial({
+        color: 0xd41c14,
+        metalness: 0.44,
+        roughness: 0.24,
+        clearcoat: 0.75,
+        clearcoatRoughness: 0.10,
+        envMapIntensity: 1.35,
+      }),
+    ),
+    hubNut: mirrorStreet(
+      new THREE.MeshStandardMaterial({
+        color: 0x262930,
+        metalness: 0.90,
+        roughness: 0.22,
+        envMapIntensity: 1.55,
+      }),
+    ),
   };
 
   const buildWheel = (spin: THREE.Group, hub: THREE.Group, { radius: r, rimRadius: rim, width }: TireSpec, side: number, discR: number) => {
     const { rubber, alloy, steel, caliper: caliperMat, hubNut } = wheelMaterials;
     const h = width / 2;
-    const lathe = (pts: Point[]) => new THREE.LatheGeometry(pts.map(([x, y]) => new THREE.Vector2(x, y)), 52).rotateZ(-Math.PI / 2);
+    const lathe = (pts: Point[]) => new THREE.LatheGeometry(pts.map(([x, y]) => new THREE.Vector2(x, y)), 56).rotateZ(-Math.PI / 2);
     const mesh = (geo: THREE.BufferGeometry, mat: THREE.Material, parent: THREE.Object3D) => {
       ensureIndexed(geo);
       const m = new THREE.Mesh(geo, mat);
@@ -1238,25 +1691,10 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
       return m;
     };
 
-    // Chunky tall-sidewall 15" Michelin/Pirelli gravel rally tyre
-    mesh(
-      lathe([
-        [rim, -h * 0.90],
-        [rim + (r - rim) * 0.35, -h * 1.05],
-        [r * 0.91, -h * 1.04],
-        [r * 0.975, -h * 0.93],
-        [r, -h * 0.78],
-        [r, h * 0.78],
-        [r * 0.975, h * 0.93],
-        [r * 0.91, h * 1.04],
-        [rim + (r - rim) * 0.35, h * 1.05],
-        [rim, h * 0.90],
-      ]),
-      rubber,
-      spin,
-    );
+    // Chunky tall-sidewall 15" Michelin/Pirelli gravel rally tyre with ultra-matte tread & stencil sidewall
+    mesh(buildRallyTyreGeometry(r, rim, width), rubber, spin);
 
-    // Classic white 15" Speedline / Ronal Group B deep-lip rally rim barrel
+    // Classic white 15" Speedline / Ronal Group B deep-lip rally rim barrel + machined outer bead lip
     mesh(
       lathe([
         [rim, -h * 0.88],
@@ -1268,6 +1706,8 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
       alloy,
       spin,
     );
+    const outerLip = mesh(new THREE.TorusGeometry(rim * 0.975, 0.0075, 10, 40).rotateY(Math.PI / 2), rimLipMat, spin);
+    outerLip.position.x = side * h * 0.88;
 
     // Recessed white Speedline dish ring + center bowl
     const bowl = mesh(new THREE.CylinderGeometry(0.068, 0.078, 0.036, 24).rotateZ(-side * Math.PI / 2), alloy, spin);

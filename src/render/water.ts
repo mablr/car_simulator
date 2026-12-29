@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { WaterBody } from '../world/kit';
 import { CLIMATE, SKY_PARS } from './climate';
 import { Pass } from './pass';
+import { PLANAR_UNIFORMS } from './planarReflection';
 import { STREET, STREET_UNIFORMS } from './reflections';
 import { chainOnBeforeCompile } from './shaders';
 import { expose } from './weathered';
@@ -176,7 +177,7 @@ void main() {
       uBed: { value: this.bed ?? null }, uFoam: { value: this.foam }, uBedBox: { value: b ? new THREE.Vector4(b.x0 - b.step / 2, b.z0 - b.step / 2, 1 / (b.step * b.columns), 1 / (b.step * (b.heights.length / b.columns))) : new THREE.Vector4() },
       uWaterClock: { value: 0 }, uRough: { value: 1 }, uSunLight: u.uSunLight, uSkyMoon: u.uSkyMoon, uLight: { value: new THREE.Vector3(0, 1, 0) },
       uSkyZenith: u.uSkyZenith, uSkyHorizon: u.uSkyHorizon, uSkyAway: u.uSkyAway, uSkyGlow: u.uSkyGlow, uSkySun: u.uSkySun, uCloudLit: u.uCloudLit, uCloudShade: u.uCloudShade, uCloudAt: u.uCloudAt,
-      uCloudCover: u.uCloudCover, uFlash: u.uFlash, uCloudMap: u.uCloudMap, ...STREET_UNIFORMS,
+      uCloudCover: u.uCloudCover, uFlash: u.uFlash, uCloudMap: u.uCloudMap, ...STREET_UNIFORMS, ...PLANAR_UNIFORMS,
     };
     this.mesh = new THREE.Mesh(sheet(fine ? 120 : 72, fine ? 112 : 72), this.material(body));
     this.mesh.position.y = body.level;
@@ -201,6 +202,7 @@ uniform float uWaterClock, uRough;
 #endif
 varying vec3 vWater;
 varying vec2 vFlat;
+varying vec4 vPlanarCoord;
 /** How deep it is; the land rises out of it where this is below zero */
 float waterDepth( vec2 p ) {
 	#ifdef BED
@@ -250,7 +252,7 @@ vec3 breakers( vec2 p, float depth ) {
     chainOnBeforeCompile(mat, `water-sheet-${sea}-${!!body.bed}`, (shader) => {
       Object.assign(shader.uniforms, this.uniforms);
       shader.vertexShader = defines + shader.vertexShader
-        .replace('#include <common>', `#include <common>\n${shared}`)
+        .replace('#include <common>', `#include <common>\nuniform mat4 uPlanarMatrix;\n${shared}`)
         .replace('#include <begin_vertex>', /* glsl */ `
 vec3 transformed = position;
 {
@@ -273,6 +275,8 @@ vec3 transformed = position;
 	if ( uWakeAt.z > 0.0 && w.x > 0.0 && w.y > 0.0 && w.x < 1.0 && w.y < 1.0 ) h += textureLod( uWake, w, 0.0 ).r * uWakeAt.z;
 	transformed.y += h;
 	vWater = vec3( p.x, h, p.y );
+	vec4 worldPos = modelMatrix * vec4( transformed, 1.0 );
+	vPlanarCoord = uPlanarMatrix * worldPos;
 }`)
         // The sand is made of coarse triangles and the edge of the water is a smooth curve: let the water win where both are about as high
         .replace('#include <project_vertex>', /* glsl */ `#include <project_vertex>
@@ -291,6 +295,8 @@ ${shared}
 ${SKY_PARS}
 ${STREET}
 uniform vec3 uSunLight, uLight;
+uniform sampler2D uPlanarMap;
+uniform float uPlanarOn;
 float waterFoam;
 float waterDeep;
 vec3 waterN;`)
@@ -347,10 +353,13 @@ vec3 waterN;`)
 		waterFoam = min( waterFoam, 0.72 );
 		waterFoam = smoothstep( 0.92 - waterFoam, 1.36 - waterFoam * 0.72, grain + 0.06 ) * min( waterFoam * 1.6, 1.0 );
 	}
+	float nvLook = clamp( dot( waterN, toEye / max( away, 1e-4 ) ), 0.0, 1.0 );
+	// Deep water absorption palette (#0a2838 to #143d4d linear), showing subtle clarity looking steeply down
+	vec3 deepAbsorption = mix( vec3( 0.0030, 0.0212, 0.0395 ), vec3( 0.0072, 0.0467, 0.0742 ), pow( nvLook, 0.75 ) );
 	#ifdef SEA
-		vec3 water = mix( vec3( 0.07, 0.33, 0.31 ), vec3( 0.006, 0.062, 0.115 ), smoothstep( 0.2, 5.0, waterDeep ) );
+		vec3 water = mix( vec3( 0.07, 0.33, 0.31 ), deepAbsorption, smoothstep( 0.2, 5.0, waterDeep ) );
 	#else
-		vec3 water = vec3( 0.042, 0.066, 0.04 );
+		vec3 water = deepAbsorption;
 	#endif
 	diffuseColor.rgb = mix( water, vec3( 0.7, 0.75, 0.77 ) * froth, waterFoam );
 }`)
@@ -358,16 +367,34 @@ vec3 waterN;`)
 {
 	vec3 toEye = cameraPosition - vec3( vFlat.x, ${body.level.toFixed(3)} + vWater.y, vFlat.y );
 	float away = length( toEye );
-	vec3 v = toEye / away;
+	vec3 v = toEye / max( away, 1e-4 );
 	// Waves too small to see at this distance still tilt the mirror
 	float blur = clamp( away / 260.0, 0.0, 1.0 );
-	float nv = max( dot( waterN, v ), 0.0 );
-	float fresnel = 0.02 + 0.98 * pow( 1.0 - nv, 5.0 ) / ( 1.0 + 2.2 * blur * uRough );
+	float nv = clamp( dot( waterN, v ), 0.0, 1.0 );
+	float om = 1.0 - nv;
+	float om2 = om * om;
+	// Physically accurate Schlick Fresnel (F0 = 0.02): strong mirror at grazing angles, depth clarity looking steeply down
+	float schlick = 0.02 + 0.98 * ( om2 * om2 * om );
+	float grazeDamp = uPlanarOn > 0.5
+		? ( 1.0 + ${sea ? '1.15' : '0.45'} * blur * uRough )
+		: ( 1.0 + ${sea ? '1.8' : '1.1'} * blur * uRough );
+	float fresnel = clamp( 0.02 + ( schlick - 0.02 ) / grazeDamp, 0.02, 0.98 );
 	vec3 r = reflect( - v, waterN );
 	r.y = abs( r.y ) + 0.05 * blur;
 	r = normalize( r );
 	vec3 mirrored = skyFull( r );
-	if ( uStreetOn > 0.0 ) {
+	if ( uPlanarOn > 0.5 && vPlanarCoord.w > 0.0001 && cameraPosition.y > ${(body.level + 0.02).toFixed(3)} ) {
+		vec2 planarUv = vPlanarCoord.xy / max( vPlanarCoord.w, 0.0001 );
+		// Multi-scale wave normal UV perturbation, gently damped with distance so distant ripples stay crisp without stretching
+		float distort = ${sea ? '0.065' : '0.11'} / ( 1.0 + away * 0.022 );
+		vec2 rawMargin = min( planarUv, 1.0 - planarUv );
+		float edgeSafe = smoothstep( 0.0, 0.06, min( rawMargin.x, rawMargin.y ) );
+		vec2 sampleUv = clamp( planarUv + vec2( waterN.x, waterN.z ) * distort * edgeSafe, vec2( 0.002 ), vec2( 0.998 ) );
+		vec3 planarCol = min( texture2D( uPlanarMap, sampleUv ).rgb, vec3( 30.0 ) );
+		// Soft edge fade when projected coordinate approaches or leaves the reflection frustum
+		float edgeFade = smoothstep( 0.0, 0.025, min( rawMargin.x, rawMargin.y ) );
+		mirrored = mix( mirrored, planarCol, edgeFade );
+	} else if ( uStreetOn > 0.0 ) {
 		vec3 off = vec3( vFlat.x, ${body.level.toFixed(3)}, vFlat.y ) - uStreetAt;
 		float near = uStreetOn * ( 1.0 - smoothstep( 70.0, 170.0, length( off ) ) );
 		if ( near > 0.0 ) {
@@ -383,17 +410,18 @@ vec3 waterN;`)
 		direct = clamp( reflectedLight.directDiffuse.g / max( would, 1e-4 ), 0.0, 1.0 );
 	#endif
 	// Light through the thin top of a wave towards the eye
-	outgoingLight += uSunLight * direct * vec3( 0.02, 0.2, 0.17 ) * ${sea ? '1.0' : '0.12'} * max( vWater.y + 0.1, 0.0 ) * 2.4 * pow( max( dot( - v.xz, normalize( uLight.xz + 1e-4 ) ), 0.0 ), 2.0 );
+	outgoingLight += uSunLight * direct * vec3( 0.02, 0.2, 0.17 ) * ${sea ? '1.0' : '0.18'} * max( vWater.y + 0.1, 0.0 ) * 2.4 * pow( max( dot( - v.xz, normalize( uLight.xz + 1e-4 ) ), 0.0 ), 2.0 );
 	float cover = 1.0;
 	#ifdef SEA
 		cover = max( 1.0 - exp( - max( waterDeep, 0.0 ) * 1.15 ), waterFoam ) * smoothstep( 0.0, 0.03, waterDeep );
 	#endif
 	float shine = fresnel * ( 1.0 - 0.85 * waterFoam );
-	outgoingLight = outgoingLight * ( 1.0 - shine ) + mirrored * shine;
+	outgoingLight = mix( outgoingLight, mirrored, shine );
 	// Sparks of the sun: single ones close by, a glittering path far off
 	vec3 h = normalize( uLight + v );
+	float nh = max( dot( waterN, h ), 0.0 );
 	float sharp = mix( 900.0, 170.0, sqrt( blur ) );
-	float glint = pow( max( dot( waterN, h ), 0.0 ), sharp ) * sharp * 0.055;
+	float glint = pow( nh, sharp ) * sharp * 0.055 + pow( nh, 48.0 ) * 0.22;
 	outgoingLight += uSunLight * glint * direct * ( 1.0 - waterFoam ) * ( 0.25 + 0.75 * ( 1.0 - blur ) ) * 0.75;
 	diffuseColor.a = max( cover, min( shine * smoothstep( 0.0, 0.05, waterDeep ), 1.0 ) );
 	#ifdef SEA

@@ -17,21 +17,21 @@ const col = (r: number, g: number, b: number) => new THREE.Color(r, g, b);
 
 /** Shared by the sky, the water, the ground and the cars */
 export const CLIMATE = {
-  uSkyZenith: { value: col(0.17, 0.4, 0.92) },
-  uSkyHorizon: { value: col(0.95, 1.2, 1.45) },
+  uSkyZenith: { value: col(0.11, 0.33, 0.9) },
+  uSkyHorizon: { value: col(0.96, 1.24, 1.56) },
   /** The horizon with the sun at one's back */
-  uSkyAway: { value: col(0.95, 1.2, 1.45) },
-  uSkyGlow: { value: col(1.6, 1.4, 1.1) },
+  uSkyAway: { value: col(0.86, 1.15, 1.5) },
+  uSkyGlow: { value: col(2.1, 1.82, 1.35) },
   /** Where the sun is, even below the horizon; the lamp in the scene may be the moon */
   uSkySun: { value: new THREE.Vector3(0, 1, 0) },
   uSkyMoon: { value: new THREE.Vector3(0.45, 0.62, 0.64).normalize() },
   /** Colour times brightness of whichever of the two gives the light */
   uSunLight: { value: col(1, 0.93, 0.84) },
   uCloudMap: { value: null as THREE.Texture | null },
-  uCloudLit: { value: col(2.2, 2.2, 2.2) },
-  uCloudShade: { value: col(0.75, 0.85, 1) },
+  uCloudLit: { value: col(2.85, 2.78, 2.65) },
+  uCloudShade: { value: col(0.68, 0.82, 1.04) },
   /** Share of the sky, 0..1 */
-  uCloudCover: { value: 0.3 },
+  uCloudCover: { value: 0.38 },
   /** How far the clouds have drifted, and how dark their shadow is on the ground */
   uCloudAt: { value: new THREE.Vector3(0, 0, 0.5) },
   uNight: { value: 0 },
@@ -57,43 +57,138 @@ export const SKY_PARS = /* glsl */ `
 uniform vec3 uSkyZenith, uSkyHorizon, uSkyAway, uSkyGlow, uSkySun, uCloudLit, uCloudShade, uCloudAt;
 uniform float uCloudCover, uFlash;
 uniform sampler2D uCloudMap;
+/** Peak-normalized Henyey-Greenstein phase function (1.0 at cosT = 1.0) */
+float skyHg( float cosT, float g ) {
+	float o = 1.0 - g;
+	float den = max( 1.0 + g * g - 2.0 * g * cosT, 1e-4 );
+	return ( o * o * o ) / ( den * sqrt( den ) );
+}
 vec3 skyBare( vec3 d ) {
 	float up = max( d.y, 0.0 );
 	float toSun = dot( d, uSkySun );
 	vec2 flatWay = d.xz / max( length( d.xz ), 1e-4 );
-	float side = 0.5 + 0.5 * dot( flatWay, normalize( uSkySun.xz + 1e-4 ) );
-	vec3 rim = mix( uSkyAway, uSkyHorizon, side * side );
-	// Most of the change is close to the horizon, where one looks through the most air
-	float veil = exp( - up * 5.2 );
-	vec3 c = mix( uSkyZenith, rim, veil * 0.86 + 0.14 * exp( - up * 1.6 ) );
-	float near = max( toSun, 0.0 );
-	float n4 = near * near; n4 *= n4;
-	c += uSkyGlow * ( 0.13 * n4 * ( 0.35 + 0.65 * veil ) + 0.34 * pow( near, 36.0 ) + 1.6 * pow( near, 500.0 ) );
+	vec2 sunFlat = uSkySun.xz / max( length( uSkySun.xz ), 1e-4 );
+	float az = 0.5 + 0.5 * dot( flatWay, sunFlat );
+	float sunSide = mix( az * az, az * az * ( 3.0 - 2.0 * az ), 0.45 );
+	vec3 rim = mix( uSkyAway, uSkyHorizon, sunSide );
+
+	// Rayleigh + aerosol optical air-mass falloff from luminous horizon to crisp zenith
+	float hVeil = exp( - up * 5.8 );
+	float mVeil = exp( - up * 2.15 );
+	vec3 c = mix( uSkyZenith, rim, hVeil * 0.78 + mVeil * 0.22 );
+
+	// Golden hour & dusk Chappuis ozone / twilight scatter bands:
+	// replaces flat orange-to-blue midpoint with luminous coral/apricot -> rose -> twilight violet -> cobalt
+	float lowSun = ( 1.0 - smoothstep( 0.04, 0.42, uSkySun.y ) ) * smoothstep( -0.18, -0.04, uSkySun.y );
+	float glowMag = length( uSkyGlow );
+	float clearWarm = clamp( uSkyGlow.r / max( uSkyGlow.b + 0.35, 0.35 ) - 0.5, 0.0, 1.0 );
+	float twilight = lowSun * smoothstep( 0.05, 0.45, glowMag ) * ( 0.35 + 0.65 * clearWarm );
+	if ( twilight > 0.001 ) {
+		float roseBand = exp( - pow( ( up - 0.115 ) / 0.135, 2.0 ) );
+		float violetBand = exp( - pow( ( up - 0.28 ) / 0.19, 2.0 ) );
+		float wrap = 0.32 + 0.68 * sunSide;
+		float hLum = max( max( uSkyHorizon.r, uSkyHorizon.g ), uSkyHorizon.b );
+		// Warm apricot-coral belt above the horizon
+		vec3 coral = vec3( 1.0, 0.39, 0.31 ) * ( hLum * 0.42 );
+		c += coral * roseBand * wrap * twilight * 0.52;
+		// Chappuis ozone dip around 580 nm shifts mid-sky into lush twilight violet/lavender
+		vec3 ozoneShift = mix( vec3( 1.0 ), vec3( 1.18, 0.84, 1.24 ), violetBand * twilight * ( 0.45 + 0.55 * wrap ) );
+		c *= ozoneShift;
+		// Anti-solar Belt of Venus pink arch above Earth's cool shadow wedge
+		float anti = ( 1.0 - az ) * ( 1.0 - az );
+		float venus = exp( - pow( ( up - 0.085 ) / 0.09, 2.0 ) ) * anti;
+		float earthShade = exp( - up * 16.0 ) * anti * ( 1.0 - smoothstep( -0.02, 0.14, uSkySun.y ) );
+		c += vec3( 0.92, 0.44, 0.56 ) * ( hLum * 0.16 ) * venus * twilight;
+		c *= 1.0 - earthShade * twilight * 0.32;
+	}
+
+	// Physical Mie forward scattering: broad warm horizon wash + glowing aureole + HDR solar corona
+	float mieWide = skyHg( toSun, 0.62 );
+	float mieAureole = skyHg( toSun, 0.88 );
+	float mieCorona = skyHg( toSun, 0.965 );
+	float sunVisible = smoothstep( -0.05, 0.02, uSkySun.y );
+	float aboveCut = smoothstep( -0.09, 0.02, d.y );
+	c += uSkyGlow * (
+		0.17 * mieWide * ( 0.34 + 0.66 * mVeil ) +
+		0.56 * mieAureole * ( 0.50 + 0.50 * hVeil ) * aboveCut +
+		2.35 * mieCorona * sunVisible * smoothstep( -0.03, 0.02, d.y )
+	);
+
+	// Soft ground-bounce darkening below horizon so PMREM & horizon seams stay smooth
+	if ( d.y < 0.0 ) {
+		float below = smoothstep( 0.0, 0.28, - d.y );
+		vec3 groundBounce = mix( rim, rim * vec3( 0.42, 0.36, 0.34 ), 0.72 );
+		c = mix( c, groundBounce, below );
+	}
 	return c * ( 1.0 + uFlash * 6.0 );
 }
-/** Colour of the clouds, and in w how much of the sky they hide */
+/** Dual-layer atmospheric clouds: sculptural sunlit cumulus with silver-lining + high wispy cirrus. w = opacity */
 vec4 skyClouds( vec3 d ) {
-	if ( d.y < 0.012 ) return vec4( 0.0 );
-	vec2 at = d.xz / ( d.y + 0.16 ) * 0.17 + uCloudAt.xy;
+	if ( d.y < 0.008 ) return vec4( 0.0 );
+	vec2 at = d.xz / ( d.y + 0.145 ) * 0.165 + uCloudAt.xy;
 	vec4 m = texture2D( uCloudMap, at );
-	// Finer billows wander over the large ones
-	float fine = texture2D( uCloudMap, at * 3.7 + uCloudAt.yx * 1.7 ).g;
-	float field = m.r + ( fine - 0.5 ) * 0.22;
+	// Fine drifting cauliflower billows sculpt cloud towers and eroded rims
+	vec4 det = texture2D( uCloudMap, at * 3.15 + uCloudAt.yx * 1.35 );
+	float field = m.r + ( det.g - 0.5 ) * 0.25 + ( m.g - 0.5 ) * 0.10;
 	float edge = 1.0 - uCloudCover;
-	float body = smoothstep( edge, edge + 0.2, field );
-	float thick = smoothstep( edge, edge + 0.55, field );
-	// The side towards the sun is bright: compare with the cloud one step that way
-	float sunward = texture2D( uCloudMap, at + uSkySun.xz * 0.022 ).r;
-	float lit = clamp( 0.72 + ( m.r - sunward ) * 3.4 - thick * 0.5, 0.0, 1.0 );
-	float near = max( dot( d, uSkySun ), 0.0 );
-	vec3 c = mix( uCloudShade, uCloudLit, lit );
-	// A bright rim where the sun is behind
-	c += uSkyGlow * pow( near, 9.0 ) * ( 1.0 - thick ) * 0.8;
+	float body = smoothstep( edge, edge + 0.22, field );
+	float thick = smoothstep( edge + 0.04, edge + 0.58, field );
+	float crown = smoothstep( edge + 0.18, edge + 0.72, field );
+
+	// 2-tap Beer-Lambert optical depth toward the sun (raking light at sunset carves 3D volume)
+	vec2 sunFlat = uSkySun.xz / max( length( uSkySun.xz ), 1e-4 );
+	float lowRake = mix( 1.42, 0.78, clamp( uSkySun.y * 1.8, 0.0, 1.0 ) );
+	vec2 sunStep = sunFlat * lowRake;
+	float sNear = texture2D( uCloudMap, at + sunStep * 0.017 ).r;
+	float sFar = texture2D( uCloudMap, at + sunStep * 0.048 ).r;
+	float nearOcc = smoothstep( edge - 0.06, edge + 0.44, sNear );
+	float farOcc = smoothstep( edge - 0.08, edge + 0.52, sFar );
+	float optDepth = thick * 0.90 + nearOcc * 1.12 + farOcc * 0.82;
+
+	// Beer-Lambert transmittance + powder-sugar edge brightening + directional puff bevel
+	float beer = exp( - optDepth * 1.25 );
+	float powder = 1.0 - exp( - thick * 3.2 );
+	float bevel = clamp( ( m.r - sNear ) * 3.6 + ( det.g - 0.5 ) * 0.42, -0.42, 0.62 );
+	float lit = clamp( beer * ( 0.68 + 0.50 * powder ) + bevel * 0.46 + ( 1.0 - thick ) * 0.22, 0.0, 1.0 );
+
+	// Warm-to-cool underside shading: cool twilight blue-violet shadow bellies + subtle ambient sky fill
+	vec3 shadowBelly = mix( uCloudShade, uCloudShade * vec3( 0.78, 0.76, 0.98 ), crown * 0.55 );
+	vec3 ambFill = mix( uSkyHorizon, uSkyZenith, 0.55 ) * 0.13 * ( 1.0 - crown * 0.45 );
+	vec3 cumCol = mix( shadowBelly + ambFill, uCloudLit, lit );
+
+	// Sunlit silver-lining & forward-scattered golden rim facing the sun
+	float toSun = dot( d, uSkySun );
+	float rimEdge = ( 1.0 - thick * 0.80 ) * smoothstep( 0.02, 0.40, body );
+	float hgSilver = skyHg( toSun, 0.84 );
+	float hgBroad = skyHg( toSun, 0.58 );
+	float crestRim = rimEdge * ( 0.35 + 0.65 * det.g ) * ( 0.45 + 0.55 * beer );
+	cumCol += uSkyGlow * ( hgSilver * crestRim * 1.55 + hgBroad * ( 1.0 - thick * 0.65 ) * 0.30 );
+
+	// Sunset / dusk warm under-lighting catching cloud undersides from low sun
+	float clearGlow = smoothstep( 0.08, 0.45, length( uSkyGlow ) );
+	float sunsetUnder = ( 1.0 - smoothstep( -0.04, 0.30, uSkySun.y ) ) * smoothstep( -0.14, -0.01, uSkySun.y ) * clearGlow;
+	float azSun = 0.5 + 0.5 * dot( d.xz / max( length( d.xz ), 1e-4 ), sunFlat );
+	cumCol += uSkyHorizon * sunsetUnder * ( 0.10 + 0.28 * azSun * azSun ) * ( 0.35 + 0.65 * ( 1.0 - thick * 0.58 ) ) * ( 0.42 + 0.58 * det.g );
+
+	// Delicate high-altitude wispy cirrus streaks (higher dome projection, slower drift, pink/gold sunset light)
+	float clearSky = 1.0 - smoothstep( 0.64, 0.96, uCloudCover );
+	vec2 cirAt = d.xz / ( d.y + 0.085 ) * 0.115 + uCloudAt.xy * 0.42;
+	vec2 cirTex = texture2D( uCloudMap, cirAt ).ba;
+	float cirrus = smoothstep( 0.40, 0.90, cirTex.x * 0.72 + cirTex.y * 0.42 ) * 0.42 * clearSky;
+	vec3 cirCol = mix( uCloudLit, max( uCloudLit, uSkyHorizon * 1.18 ), sunsetUnder * 0.68 );
+	cirCol += uSkyGlow * ( 0.46 * hgSilver + 0.16 * hgBroad );
+
+	// Composite high cirrus softly behind low/mid cumulus
+	float cumAlpha = body * 0.96;
+	float cirBehind = cirrus * ( 1.0 - cumAlpha );
+	float totalAlpha = clamp( cumAlpha + cirBehind, 0.0, 1.0 );
+	vec3 c = mix( cirCol, cumCol, cumAlpha / max( totalAlpha, 1e-3 ) );
+
+	// Distant clouds melt naturally into the atmospheric horizon belt
+	vec3 farRim = mix( uSkyAway, uSkyHorizon, azSun * azSun );
+	c = mix( farRim, c, smoothstep( 0.008, 0.20, d.y ) * 0.76 + 0.24 );
 	c *= 1.0 + uFlash * 5.0;
-	// Wisps high up
-	float wisp = smoothstep( 0.5, 0.95, m.b ) * 0.35 * ( 1.0 - body );
-	c = mix( c, uCloudLit, wisp / max( wisp + body, 1e-3 ) );
-	return vec4( c, clamp( body * 0.96 + wisp, 0.0, 1.0 ) * smoothstep( 0.012, 0.13, d.y ) );
+	return vec4( c, totalAlpha * smoothstep( 0.008, 0.135, d.y ) );
 }
 vec3 skyFull( vec3 d ) {
 	vec3 c = skyBare( d );
@@ -115,29 +210,34 @@ interface Key {
 /** The sky at some heights of the sun, linear light. In between, it is mixed. */
 const KEYS: Key[] = [
   {
-    at: -14, zenith: [0.006, 0.01, 0.026], horizon: [0.03, 0.036, 0.058], away: [0.03, 0.036, 0.058], glow: [0, 0, 0],
-    sun: [0.55, 0.7, 1], power: 0.42, lit: [0.05, 0.058, 0.082], shade: [0.012, 0.015, 0.026],
-    hemiSky: [0.45, 0.6, 1], hemiGround: [0.35, 0.36, 0.45], hemi: 0.11, exposure: 1.35,
+    at: -14, zenith: [0.005, 0.011, 0.032], horizon: [0.028, 0.038, 0.068], away: [0.022, 0.03, 0.054], glow: [0, 0, 0],
+    sun: [0.58, 0.74, 1], power: 0.46, lit: [0.058, 0.072, 0.108], shade: [0.011, 0.015, 0.028],
+    hemiSky: [0.42, 0.58, 1], hemiGround: [0.28, 0.31, 0.42], hemi: 0.13, exposure: 1.36,
   },
   {
-    at: -6, zenith: [0.035, 0.06, 0.17], horizon: [0.5, 0.29, 0.24], away: [0.11, 0.12, 0.23], glow: [0.9, 0.32, 0.12],
-    sun: [0.6, 0.7, 1], power: 0.25, lit: [0.42, 0.2, 0.2], shade: [0.09, 0.085, 0.14],
-    hemiSky: [0.55, 0.62, 1], hemiGround: [0.5, 0.42, 0.42], hemi: 0.42, exposure: 1.3,
+    at: -6, zenith: [0.024, 0.052, 0.185], horizon: [0.68, 0.3, 0.28], away: [0.085, 0.105, 0.24], glow: [1.35, 0.42, 0.18],
+    sun: [0.58, 0.72, 1], power: 0.3, lit: [0.58, 0.24, 0.26], shade: [0.075, 0.075, 0.155],
+    hemiSky: [0.48, 0.58, 1], hemiGround: [0.46, 0.38, 0.42], hemi: 0.38, exposure: 1.3,
   },
   {
-    at: 0.5, zenith: [0.07, 0.15, 0.44], horizon: [2.2, 0.72, 0.2], away: [0.46, 0.36, 0.52], glow: [5.5, 1.6, 0.35],
-    sun: [1, 0.42, 0.16], power: 2.4, lit: [3.2, 0.95, 0.4], shade: [0.3, 0.2, 0.32],
-    hemiSky: [0.75, 0.75, 1], hemiGround: [0.75, 0.55, 0.42], hemi: 0.7, exposure: 1.12,
+    at: -2.5, zenith: [0.038, 0.088, 0.31], horizon: [1.55, 0.54, 0.3], away: [0.22, 0.2, 0.39], glow: [3.6, 1.12, 0.34],
+    sun: [0.66, 0.74, 1], power: 0.45, lit: [2.15, 0.68, 0.42], shade: [0.15, 0.13, 0.26],
+    hemiSky: [0.56, 0.64, 1], hemiGround: [0.62, 0.45, 0.42], hemi: 0.56, exposure: 1.22,
   },
   {
-    at: 10, zenith: [0.1, 0.27, 0.72], horizon: [2.3, 1.25, 0.5], away: [0.72, 0.72, 0.9], glow: [5.2, 2.5, 0.8],
-    sun: [1, 0.62, 0.28], power: 10.5, lit: [3.6, 2.1, 1.05], shade: [0.62, 0.55, 0.7],
-    hemiSky: [0.8, 0.84, 0.95], hemiGround: [0.75, 0.58, 0.42], hemi: 0.8, exposure: 0.98,
+    at: 1.5, zenith: [0.055, 0.145, 0.48], horizon: [2.65, 0.88, 0.26], away: [0.46, 0.34, 0.56], glow: [6.8, 2.05, 0.42],
+    sun: [1, 0.44, 0.16], power: 4.2, lit: [3.8, 1.28, 0.48], shade: [0.26, 0.2, 0.38],
+    hemiSky: [0.64, 0.7, 1], hemiGround: [0.8, 0.54, 0.38], hemi: 0.68, exposure: 1.08,
   },
   {
-    at: 34, zenith: [0.14, 0.36, 0.86], horizon: [0.92, 1.2, 1.5], away: [0.86, 1.14, 1.46], glow: [1.7, 1.5, 1.15],
-    sun: [1, 0.855, 0.672], power: 9.2, lit: [2.5, 2.45, 2.35], shade: [0.8, 0.9, 1.06],
-    hemiSky: [0.716, 0.737, 0.761], hemiGround: [0.462, 0.323, 0.188], hemi: 0.85, exposure: 0.95,
+    at: 11, zenith: [0.068, 0.215, 0.68], horizon: [2.75, 1.18, 0.42], away: [0.64, 0.58, 0.86], glow: [6.4, 2.85, 0.82],
+    sun: [1, 0.58, 0.25], power: 11.4, lit: [4.2, 2.25, 1.02], shade: [0.46, 0.41, 0.66],
+    hemiSky: [0.64, 0.74, 1], hemiGround: [0.82, 0.56, 0.36], hemi: 0.74, exposure: 0.98,
+  },
+  {
+    at: 34, zenith: [0.11, 0.33, 0.9], horizon: [0.96, 1.24, 1.56], away: [0.86, 1.15, 1.5], glow: [2.1, 1.82, 1.35],
+    sun: [1, 0.88, 0.72], power: 9.8, lit: [2.85, 2.78, 2.65], shade: [0.68, 0.82, 1.04],
+    hemiSky: [0.68, 0.76, 0.88], hemiGround: [0.48, 0.35, 0.21], hemi: 0.84, exposure: 0.95,
   },
 ];
 
@@ -154,8 +254,8 @@ export function sunAt(hour: number, out: THREE.Vector3) {
 /** What a weather asks for */
 interface Air { cover: number; rain: number; /** How much of the sun gets through */ sun: number; /** Grey over everything, 0..1 */ grey: number; near: number; far: number; wind: number }
 const AIR: Record<Weather, Air> = {
-  clear: { cover: 0.36, rain: 0, sun: 1, grey: 0, near: 1, far: 1, wind: 1 },
-  mist: { cover: 0.6, rain: 0, sun: 0.42, grey: 0.5, near: 0.0, far: 0.05, wind: 0.5 },
+  clear: { cover: 0.38, rain: 0, sun: 1, grey: 0, near: 1, far: 1, wind: 1 },
+  mist: { cover: 0.58, rain: 0, sun: 0.46, grey: 0.46, near: 0.0, far: 0.055, wind: 0.5 },
   rain: { cover: 0.97, rain: 0.62, sun: 0.1, grey: 0.86, near: 0.03, far: 0.2, wind: 1.6 },
   storm: { cover: 1.1, rain: 1, sun: 0.03, grey: 1, near: 0.015, far: 0.12, wind: 2.6 },
 };
@@ -174,9 +274,24 @@ export function graded(r: number, g: number, b: number, exposure: number): [numb
   const s = curve(0.11189821299995 * x + 0.0767994186031903 * y + 0.811302368396859 * z);
   const lin = (v: number) => Math.max(0, v) ** 2.2;
   const [u, v, w] = [lin(1.1271005818144368 * p - 0.11060664309660323 * q - 0.016493938717834573 * s), lin(-0.1413297634984383 * p + 1.157823702216272 * q - 0.016493938717834257 * s), lin(-0.14132976349843826 * p - 0.11060664309660294 * q + 1.2519364065950405 * s)];
-  const out = [1.6605 * u - 0.5876 * v - 0.0728 * w, -0.1246 * u + 1.1329 * v - 0.0083 * w, -0.0182 * u - 0.1006 * v + 1.1187 * w].map((c) => Math.min(1, Math.max(0, c)) ** 1.38 * 1.24);
+  const out = [1.6605 * u - 0.5876 * v - 0.0728 * w, -0.1246 * u + 1.1329 * v - 0.0083 * w, -0.0182 * u - 0.1006 * v + 1.1187 * w].map((c) => {
+    const base = Math.max((Math.max(0, c) + 0.002) ** 1.32 * 1.22 - 0.0015, 0);
+    const over = Math.max(base - 0.72, 0);
+    return Math.min(base, 0.72) + over / (1 + over * 1.55);
+  });
   const grey = 0.2126 * out[0] + 0.7152 * out[1] + 0.0722 * out[2];
-  return out.map((c) => Math.min(1, Math.max(0, grey + (c - grey) * 1.3))) as [number, number, number];
+  const maxC = Math.max(out[0], out[1], out[2]);
+  const minC = Math.min(out[0], out[1], out[2]);
+  const sat = (maxC - minC) / Math.max(maxC, 1e-4);
+  const vib = (1.28 + (1.12 - 1.28) * sat) * (0.92 + 0.08 * (1 - THREE.MathUtils.smoothstep(grey, 0.68, 0.96)));
+  const shadowW = THREE.MathUtils.smoothstep(grey, 0.005, 0.06) * (1 - THREE.MathUtils.smoothstep(grey, 0.08, 0.34));
+  const highW = THREE.MathUtils.smoothstep(grey, 0.26, 0.72) * (1 - 0.55 * THREE.MathUtils.smoothstep(grey, 0.85, 1.0));
+  const tint: [number, number, number] = [
+    (1 - 0.045 * shadowW) * (1 + 0.045 * highW),
+    (1 - 0.01 * shadowW) * (1 + 0.005 * highW),
+    (1 + 0.055 * shadowW) * (1 - 0.055 * highW),
+  ];
+  return out.map((c, idx) => Math.min(1, Math.max(0, (grey + (c - grey) * vib) * tint[idx]))) as [number, number, number];
 }
 
 /** The light a moment and a weather give, ready for the lamps of the scene */
@@ -346,15 +461,15 @@ export class Climate {
     light.exposure = num('exposure') * (1 + 0.12 * air.grey);
     light.near = air.near;
     light.far = air.far;
-    light.bounce = Math.min(1.1, (num('power') * air.sun) / 9.2 * 0.8 + light.hemi * 0.24);
+    light.bounce = Math.min(1.15, (num('power') * air.sun) / 9.2 * 0.82 + light.hemi * 0.26);
     u.uSunLight.value.copy(light.sun).multiplyScalar(light.power / 9.2);
 
     const h = u.uSkyHorizon.value, w = u.uSkyAway.value;
-    // As dark as the clouds that hang down to the horizon
-    const dim = 0.5 * (1 - 0.24 * air.grey);
-    const haze = graded((h.r + w.r) * dim, (h.g + w.g) * dim, (h.b + w.b) * dim, light.exposure);
+    // Blend slightly toward the anti-solar horizon for ambient haze (aerial shader lifts it at horizon and mixes scatter toward the sun)
+    const dim = 0.94 * (1 - 0.24 * air.grey);
+    const haze = graded((h.r * 0.42 + w.r * 0.58) * dim, (h.g * 0.42 + w.g * 0.58) * dim, (h.b * 0.42 + w.b * 0.58) * dim, light.exposure);
     light.haze.setRGB(...haze);
     const g = u.uSkyGlow.value;
-    light.scatter.setRGB(...graded(h.r + g.r * 0.3, h.g + g.g * 0.3, h.b + g.b * 0.3, light.exposure));
+    light.scatter.setRGB(...graded(h.r + g.r * 0.34, h.g + g.g * 0.34, h.b + g.b * 0.34, light.exposure));
   }
 }

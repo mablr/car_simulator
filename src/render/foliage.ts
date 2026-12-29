@@ -1,7 +1,8 @@
 import * as THREE from 'three';
+import { CLIMATE } from './climate';
 import { photo } from './photo';
 import { chosenQuality, COST } from './quality';
-import { chainOnBeforeCompile, translucent } from './shaders';
+import { chainOnBeforeCompile, SHARED_FOG_UNIFORMS } from './shaders';
 import { drawn } from './texture';
 
 /** Shared by everything that moves in the wind, s */
@@ -63,6 +64,11 @@ uniform vec4 uTreeFocus;
 #ifdef TREE_FADES
 	varying vec2 vShown;
 #endif
+#ifdef TREE_LEAVES
+	varying vec2 vCanopyAo;
+#else
+	varying float vRootAo;
+#endif
 attribute vec4 aSway;
 #ifdef TREE_PUSHED
 	attribute vec3 aPush;
@@ -87,6 +93,13 @@ const MOVE = /* glsl */ `
 	vec3 size = max( vec3( dot( grown[ 0 ], grown[ 0 ] ), dot( grown[ 1 ], grown[ 1 ] ), dot( grown[ 2 ], grown[ 2 ] ) ), 1e-9 );
 	vec2 stands = instanceMatrix[ 3 ].xz;
 	float up = max( position.y, 0.0 ) * sqrt( size.y );
+	#ifdef TREE_LEAVES
+		vec3 crownUp = grown * objectNormal;
+		float crownY = crownUp.y / max( length( crownUp ), 1e-5 );
+		vCanopyAo = vec2( clamp( ( aSway.z - 0.30 ) / 0.74, 0.0, 1.0 ), crownY * 0.5 + 0.5 );
+	#else
+		vRootAo = smoothstep( 0.0, 0.85, up );
+	#endif
 	float own = dot( stands, vec2( 0.37, 0.53 ) );
 	float gust = 0.55 + 0.45 * sin( uWind * 0.43 - dot( stands, vec2( 0.031, 0.022 ) ) ) * sin( uWind * 0.19 + 1.3 );
 	vec2 wind = vec2( 0.81, 0.58 );
@@ -171,7 +184,23 @@ if ( vCut.y != 0.0 ) {
         // Fresh wood where one looks into the break
         .replace('#include <color_fragment>', '#include <color_fragment>\nif ( ! gl_FrontFacing ) diffuseColor.rgb = vec3( 0.52, 0.36, 0.19 ) * ( 0.75 + 0.25 * sin( vCut.z * 40.0 ) );');
     }
-    if (!leaves) return;
+    if (!leaves) {
+      // Trunk-base contact AO where roots enter soil/grass (lower ~0.85 m)
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', '#include <common>\nvarying float vRootAo;')
+        .replace('#include <aomap_fragment>', /* glsl */ `
+#include <aomap_fragment>
+{
+	float rootOcc = mix( 0.44, 1.0, vRootAo );
+	reflectedLight.indirectDiffuse *= rootOcc * mix( vec3( 0.86, 0.91, 0.96 ), vec3( 1.0 ), vRootAo );
+	reflectedLight.indirectSpecular *= rootOcc;
+	reflectedLight.directDiffuse *= mix( 0.72, 1.0, vRootAo );
+}`);
+      return;
+    }
+    shader.uniforms.uLeafSun = CLIMATE.uSkySun;
+    shader.uniforms.uLeafSunLight = CLIMATE.uSunLight;
+    shader.uniforms.uLeafNight = CLIMATE.uNight;
     shader.vertexShader = shader.vertexShader.replace('#include <uv_vertex>', /* glsl */ `
 #include <uv_vertex>
 vMapUv = ( mapTransform * vec3( uv + vec2( aKind * 0.2, 0.0 ), 1.0 ) ).xy;
@@ -179,6 +208,12 @@ vMapUv = ( mapTransform * vec3( uv + vec2( aKind * 0.2, 0.0 ), 1.0 ) ).xy;
 	vAlphaMapUv = vMapUv;
 #endif`);
     shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', /* glsl */ `
+#include <common>
+uniform vec3 uLeafSun;
+uniform vec3 uLeafSunLight;
+uniform float uLeafNight;
+varying vec2 vCanopyAo;`)
       .replace('#include <alphamap_fragment>', /* glsl */ `
 #ifdef USE_ALPHAMAP
 	vec4 leafNr = texture2D( alphaMap, vAlphaMapUv );
@@ -199,7 +234,46 @@ normal = normalize( vNormal );
 	vec2 slope = leafNr.rb * 2.0 - 1.0;
 	normal = normalize( normal + 0.85 * ( slope.x * t / max( length( t ), 1e-6 ) + slope.y * b / max( length( b ), 1e-6 ) ) );
 }
-#endif`);
+#endif`)
+      // Physically motivated backlit Subsurface Scattering (SSS) & wrap diffuse for foliage
+      .replace('#include <lights_fragment_end>', /* glsl */ `
+#include <lights_fragment_end>
+{
+	float sssDay = ( 1.0 - uLeafNight ) * smoothstep( -0.02, 0.08, uLeafSun.y );
+	if ( sssDay > 0.002 ) {
+		vec3 sssSunV = normalize( ( viewMatrix * vec4( uLeafSun, 0.0 ) ).xyz );
+		// View-dependent Henyey-Greenstein / normal-distorted backlit transmission
+		vec3 sssDir = normalize( - sssSunV + geometryNormal * 0.36 );
+		float sssVoH = clamp( dot( geometryViewDir, sssDir ), 0.0, 1.0 );
+		float sssTight = pow( sssVoH, 4.5 );
+		float sssBroad = sssVoH * sssVoH;
+		float backLight = sssTight * 0.85 + sssBroad * 0.22;
+
+		// Outer canopy tips transmit vividly; dense interior core stays shadowed
+		float thinness = mix( 0.22, 1.0, vCanopyAo.x ) * ( 0.72 + 0.28 * vCanopyAo.y );
+		// Subtle wrap diffuse keeps shaded foliage lush instead of chalky grey
+		float sssNL = dot( geometryNormal, sssSunV );
+		float wrap = clamp( ( sssNL + 0.45 ) / 1.45, 0.0, 1.0 );
+		float wrapFill = max( 0.0, wrap - max( 0.0, sssNL ) ) * ( 0.22 + 0.14 * vCanopyAo.x );
+
+		// Sun-elevation palette: warm golden-amber-emerald at Golden Hour, fresh luminous green at midday
+		float golden = 1.0 - smoothstep( 0.08, 0.48, uLeafSun.y );
+		vec3 sssTint = mix( vec3( 1.05, 1.38, 0.42 ), vec3( 1.65, 1.18, 0.36 ), golden );
+		vec3 sunRad = uLeafSunLight * sssDay;
+		float rimLift = 0.55 + 0.45 * clamp( - sssNL * 0.5 + 0.5, 0.0, 1.0 );
+		reflectedLight.directDiffuse += sunRad * diffuseColor.rgb * sssTint * ( backLight * thinness * rimLift * ( 1.45 + 0.75 * golden ) + wrapFill * 0.45 );
+	}
+}`)
+      // Volumetric internal canopy self-AO: cooler, deeper interior & underside vs bright sunlit outer tips
+      .replace('#include <aomap_fragment>', /* glsl */ `
+#include <aomap_fragment>
+{
+	float coreAo = mix( 0.38, 1.0, vCanopyAo.x * ( 0.62 + 0.38 * vCanopyAo.y ) );
+	vec3 aoTint = mix( vec3( 0.66, 0.77, 0.84 ), vec3( 1.0 ), coreAo );
+	reflectedLight.indirectDiffuse *= aoTint * mix( 0.64, 1.04, coreAo );
+	reflectedLight.indirectSpecular *= coreAo;
+	reflectedLight.directDiffuse *= mix( 0.74, 1.0, smoothstep( 0.0, 0.52, vCanopyAo.x ) );
+}`);
   });
 }
 
@@ -207,7 +281,79 @@ export function leafMaterial(part: Part, needles = false) {
   const { map, relief } = (needles && needlePictures) || (pictures ??= { map: drawnLeaves() });
   const mat = new THREE.MeshStandardMaterial({ map, alphaTest: 0.42, roughness: 0.85, side: THREE.DoubleSide, envMapIntensity: 0.3 });
   if (relief) mat.alphaMap = relief;
-  return sway(translucent(mat), part, true);
+  return sway(mat, part, true);
+}
+
+/** Single-draw-call soft radial ground AO contact disc shader under trees (zero per-frame JS work) */
+export function canopyAoMaterial(reachScale = 0.92) {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTreeFocus: TREE_FOCUS,
+      uFogFar: SHARED_FOG_UNIFORMS.uFogFar,
+      uNight: CLIMATE.uNight,
+      uReachScale: { value: reachScale },
+    },
+    vertexShader: /* glsl */ `
+uniform vec4 uTreeFocus;
+uniform float uFogFar;
+uniform float uReachScale;
+attribute vec4 aAo;
+varying vec2 vRadial;
+varying vec4 vAo;
+varying float vFade;
+void main() {
+	vRadial = position.xz;
+	vAo = aAo;
+	#ifdef USE_INSTANCING
+		vec2 stands = instanceMatrix[ 3 ].xz;
+		float away = min( distance( stands, uTreeFocus.xy ), distance( stands, cameraPosition.xz ) );
+		float maxDist = min( uTreeFocus.w * uReachScale, max( 45.0, uFogFar * 0.65 ) );
+		vFade = 1.0 - smoothstep( maxDist * 0.58, maxDist, away );
+		float scaleSq = dot( instanceMatrix[ 0 ].xyz, instanceMatrix[ 0 ].xyz );
+		if ( vFade <= 0.002 || scaleSq <= 1e-6 ) {
+			gl_Position = vec4( 2.0, 2.0, 2.0, 1.0 );
+			return;
+		}
+		vec4 wp = modelMatrix * instanceMatrix * vec4( position, 1.0 );
+	#else
+		vFade = 1.0;
+		vec4 wp = modelMatrix * vec4( position, 1.0 );
+	#endif
+	gl_Position = projectionMatrix * viewMatrix * wp;
+}`,
+    fragmentShader: /* glsl */ `
+uniform float uNight;
+varying vec2 vRadial;
+varying vec4 vAo;
+varying float vFade;
+void main() {
+	float r2 = dot( vRadial, vRadial );
+	if ( r2 >= 1.0 ) {
+		gl_FragColor = vec4( 1.0 );
+		return;
+	}
+	// Deterministic organic canopy breakup pulling inward only (zero hard boundary edge, NaN-free)
+	float lobe = 1.0 + 0.14 * ( 0.5 + 0.5 * sin( vRadial.x * 3.1 + vAo.w ) * cos( vRadial.y * 3.3 - vAo.w * 0.7 ) );
+	float cr2 = min( 1.0, r2 * lobe );
+	float inv = 1.0 - cr2;
+	float canopy = inv * inv * ( 0.65 + 0.35 * inv );
+	// Crisp trunk-root contact shadow tapering cleanly to zero before perimeter
+	float core = exp( - r2 * vAo.y ) * smoothstep( 1.0, 0.55, r2 );
+	float occ = clamp( canopy * vAo.x + core * vAo.z, 0.0, 0.74 ) * vFade;
+	// Cool sky-occluded shadow multiplier (MultiplyBlending with premultipliedAlpha: true -> out = src * dst)
+	vec3 darkTint = mix( vec3( 0.24, 0.28, 0.35 ), vec3( 0.38, 0.41, 0.48 ), uNight );
+	gl_FragColor = vec4( mix( vec3( 1.0 ), darkTint, occ ), 1.0 );
+}`,
+    transparent: true,
+    depthWrite: false,
+    depthTest: true,
+    blending: THREE.MultiplyBlending,
+    premultipliedAlpha: true,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -4,
+    toneMapped: false,
+  });
 }
 
 export function barkMaterial(part: Part, drawing: THREE.Texture) {

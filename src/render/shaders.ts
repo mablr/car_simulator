@@ -553,6 +553,21 @@ vTerrainWorldNormal = normalize( mat3( modelMatrix ) * terrainWn );
 #include <common>
 varying vec3 vTerrainWorldPos;
 varying vec3 vTerrainWorldNormal;
+float terrainHash( vec2 p ) {
+	vec3 q = fract( vec3( p.xyx ) * 0.1031 );
+	q += dot( q, q.yzx + 33.33 );
+	return fract( ( q.x + q.y ) * q.z );
+}
+float terrainNoise( vec2 p ) {
+	vec2 i = floor( p );
+	vec2 f = p - i;
+	vec2 u = f * f * ( 3.0 - 2.0 * f );
+	float a = terrainHash( i );
+	float b = terrainHash( i + vec2( 1.0, 0.0 ) );
+	float c = terrainHash( i + vec2( 0.0, 1.0 ) );
+	float d = terrainHash( i + vec2( 1.0, 1.0 ) );
+	return mix( mix( a, b, u.x ), mix( c, d, u.x ), u.y );
+}
 `,
       )
       .replace(
@@ -561,6 +576,8 @@ varying vec3 vTerrainWorldNormal;
 #include <color_fragment>
 float terrainWaterMask = 0.0;
 float terrainCliffMask = 0.0;
+float terrainStrataCrevice = 0.0;
+float terrainSoilGrain = 0.5;
 {
 	vec3 tN = normalize( vTerrainWorldNormal );
 	vec2 tp = vTerrainWorldPos.xz;
@@ -574,24 +591,34 @@ float terrainCliffMask = 0.0;
       : ''
   }
 	float tLandMask = 1.0 - terrainWaterMask;
-
-	// Multi-scale world-space organic detail (macro ~60m foliage/ridge clumps, mid ~15m variation)
-	float nMacro = sin( tp.x * 0.017 + sin( tp.y * 0.013 ) * 1.4 ) * cos( tp.y * 0.019 - sin( tp.x * 0.011 ) * 1.2 );
-	float nMid = sin( tp.x * 0.071 + tp.y * 0.053 ) * cos( tp.y * 0.067 - tp.x * 0.049 );
 	float tDist = length( vTerrainWorldPos - cameraPosition );
-	float nFineFade = 1.0 / ( 1.0 + tDist * 0.0025 );
-	float nFine = sin( tp.x * 0.24 - tp.y * 0.19 ) * cos( tp.y * 0.29 + tp.x * 0.17 ) * nFineFade;
+	float nFineFade = 1.0 / ( 1.0 + tDist * 0.0028 );
+
+	// Multi-scale domain-warped FBM anti-tiling (macro ~55m ridges, mid ~14m patches, close ~3m micro-grain)
+	float wWarp = terrainNoise( tp * 0.014 + vec2( 3.1, 7.4 ) );
+	float nMacro = terrainNoise( tp * 0.022 + vec2( wWarp * 1.8, -wWarp * 1.4 ) ) * 2.0 - 1.0;
+	float nMid = terrainNoise( tp * 0.085 + vec2( nMacro * 0.9, 5.3 ) ) * 2.0 - 1.0;
+	float nFine = ( terrainNoise( tp * 0.34 - vec2( 2.1, 8.7 ) ) * 2.0 - 1.0 ) * nFineFade;
+	terrainSoilGrain = clamp( 0.5 + nMid * 0.25 + nFine * 0.25, 0.0, 1.0 );
 
 	float tSlope = 1.0 - clamp( tN.y, 0.0, 1.0 );
-	terrainCliffMask = smoothstep( 0.15, 0.42, tSlope + nMacro * 0.05 ) * tLandMask;
+	terrainCliffMask = smoothstep( 0.14, 0.42, tSlope + nMacro * 0.055 ) * tLandMask;
+	float screeApron = smoothstep( 0.09, 0.24, tSlope ) * ( 1.0 - smoothstep( 0.28, 0.48, tSlope ) ) * tLandMask;
 
-	// Striated granite cliff rock contrast for steep morros (Sugarloaf, Corcovado, Babilonia)
-	float strata = 0.88 + 0.12 * sin( vTerrainWorldPos.y * 0.22 + nMacro * 2.4 + nMid * 0.8 );
-	vec3 granite = ${glslColorLinear(cliffCol)} * strata;
-	diffuseColor.rgb = mix( diffuseColor.rgb, granite, terrainCliffMask * 0.72 );
+	// Layered geological rock strata & mineral cleavage on steep hillsides (Sugarloaf, Corcovado, Fafe ridges)
+	float strataWave = sin( vTerrainWorldPos.y * 0.32 + nMacro * 2.8 + nMid * 1.1 );
+	float fineStrata = sin( vTerrainWorldPos.y * 1.45 + nMid * 2.4 + nFine * 1.2 ) * nFineFade;
+	float strata = 0.84 + 0.12 * strataWave + 0.06 * fineStrata;
+	terrainStrataCrevice = clamp( ( 0.5 - 0.5 * strataWave ) * terrainCliffMask * 0.65 + ( 0.5 - 0.5 * fineStrata ) * terrainCliffMask * 0.25, 0.0, 1.0 );
+	vec3 granite = ${glslColorLinear(cliffCol)} * mix( vec3( 0.88, 0.87, 0.84 ), vec3( 1.08, 1.03, 0.96 ), 0.5 + 0.5 * nMid ) * strata;
+	vec3 scree = mix( diffuseColor.rgb * vec3( 1.06, 0.96, 0.82 ), granite * 0.92, 0.5 );
+	diffuseColor.rgb = mix( diffuseColor.rgb, scree, screeApron * 0.42 );
+	diffuseColor.rgb = mix( diffuseColor.rgb, granite, terrainCliffMask * 0.74 );
 
-	// Subtle organic luminance & sunlit elevation warmth across hillside foliage and rock
-	float lumVar = 1.0 + ( nMacro * 0.11 + nMid * 0.055 + nFine * 0.035 ) * ${detail.toFixed(3)} * tLandMask;
+	// Rich organic soil/grass/sand micro-grain on gentle & flat slopes
+	vec3 gentleShift = mix( vec3( 0.92, 0.96, 0.89 ), vec3( 1.07, 1.01, 0.90 ), terrainSoilGrain );
+	diffuseColor.rgb = mix( diffuseColor.rgb, diffuseColor.rgb * gentleShift, ( 1.0 - terrainCliffMask ) * tLandMask * 0.48 );
+	float lumVar = 1.0 + ( nMacro * 0.11 + nMid * 0.06 + nFine * 0.045 ) * ${detail.toFixed(3)} * tLandMask;
 	diffuseColor.rgb *= lumVar;
 
 	// Deepen horizon ocean water slightly toward rich Atlantic sapphire
@@ -605,8 +632,46 @@ float terrainCliffMask = 0.0;
         '#include <roughnessmap_fragment>',
         /* glsl */ `
 #include <roughnessmap_fragment>
-roughnessFactor = mix( roughnessFactor, 0.82, terrainCliffMask * 0.65 );
+roughnessFactor = mix( roughnessFactor, clamp( 0.90 + ( 0.5 - terrainSoilGrain ) * 0.08, 0.88, 0.97 ), ( 1.0 - terrainWaterMask ) * ( 1.0 - terrainCliffMask ) * 0.65 );
+roughnessFactor = mix( roughnessFactor, 0.82 + terrainStrataCrevice * 0.10, terrainCliffMask * 0.72 );
 roughnessFactor = mix( roughnessFactor, 0.18, terrainWaterMask );
+`,
+      );
+    }
+
+    if (shader.fragmentShader.includes('#include <normal_fragment_maps>')) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <normal_fragment_maps>',
+        /* glsl */ `
+#include <normal_fragment_maps>
+{
+	float tnDist = length( vTerrainWorldPos - cameraPosition );
+	float tnFade = ( 1.0 - smoothstep( 45.0, 260.0, tnDist ) ) * ( 1.0 - terrainWaterMask );
+	if ( tnFade > 0.005 ) {
+		vec2 tnp = vTerrainWorldPos.xz;
+		float eps = 0.25;
+		float h0 = terrainNoise( tnp * 0.42 );
+		float hx = terrainNoise( ( tnp + vec2( eps, 0.0 ) ) * 0.42 );
+		float hz = terrainNoise( ( tnp + vec2( 0.0, eps ) ) * 0.42 );
+		float strataStep = cos( vTerrainWorldPos.y * 1.45 ) * terrainCliffMask * 0.18;
+		vec3 tMicroN = ( viewMatrix * vec4( ( h0 - hx ) * 0.55, strataStep, ( h0 - hz ) * 0.55, 0.0 ) ).xyz;
+		normal = normalize( normal + tMicroN * tnFade );
+	}
+}
+`,
+      );
+    }
+
+    if (shader.fragmentShader.includes('#include <aomap_fragment>')) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <aomap_fragment>',
+        /* glsl */ `
+#include <aomap_fragment>
+if ( terrainStrataCrevice > 0.01 ) {
+	float tCrevAo = 1.0 - terrainStrataCrevice * 0.34;
+	reflectedLight.indirectDiffuse *= tCrevAo;
+	reflectedLight.indirectSpecular *= mix( 1.0, tCrevAo, 0.6 );
+}
 `,
       );
     }
@@ -704,15 +769,19 @@ varying vec3 vBackdropWorldNormal;
 	vec3 wallTone = mix( vec3( 0.88, 0.92, 1.01 ), vec3( 1.05, 1.02, 0.97 ), bSunFace );
 	diffuseColor.rgb *= mix( wallTone, roofLift, bRoof );
 
-	// Distance-faded architectural storey/window micro-rhythm (~3m floors) on vertical walls
+	// Distance-faded architectural storey/window micro-rhythm (~3m floors) + grounded base/cornice AO on vertical walls
 	float bDist = length( vBackdropWorldPos - cameraPosition );
 	float bDetailFade = ( 1.0 - smoothstep( 900.0, 2600.0, bDist ) ) * bWall * ${detail.toFixed(3)};
 	if ( bDetailFade > 0.005 ) {
 		float bFloorBand = sin( vBackdropWorldPos.y * 2.05 );
 		float bBayBand = sin( ( vBackdropWorldPos.x * bN.z - vBackdropWorldPos.z * bN.x ) * 1.45 );
 		float bWindow = smoothstep( 0.15, 0.65, bFloorBand ) * smoothstep( -0.1, 0.55, bBayBand );
-		diffuseColor.rgb *= 1.0 - bWindow * 0.16 * bDetailFade;
+		float bLedgeAo = smoothstep( 0.72, 0.98, -bFloorBand ) * 0.09;
+		diffuseColor.rgb *= 1.0 - ( bWindow * 0.17 + bLedgeAo ) * bDetailFade;
 	}
+	// Subtle grounded base contact darkening where low skyline/hillside buildings meet street level
+	float bStreetAo = ( 1.0 - smoothstep( 0.0, 2.2, max( vBackdropWorldPos.y, 0.0 ) ) ) * bWall * 0.22;
+	diffuseColor.rgb *= 1.0 - bStreetAo;
 }
 `,
       )

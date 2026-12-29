@@ -123,6 +123,8 @@ describe('effectiveCost() mobile budgets & desktop invariance', () => {
       farShadowStep: 0.16,
       reflections: 0,
       reflectionInterval: 6,
+      planarReflection: 0,
+      bloom: false,
       lampMap: 256,
       drops: 320,
       tufts: 600,

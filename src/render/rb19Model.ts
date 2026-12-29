@@ -127,7 +127,7 @@ const SWATCH = {
   white: [0.77, 0.01, 0.98, 0.05] as const,
 };
 
-function makeFallbackTexture(hex: number): THREE.DataTexture {
+function makeFallbackTexture(hex: number, linear = false): THREE.DataTexture {
   const r = (hex >> 16) & 0xff;
   const g = (hex >> 8) & 0xff;
   const b = hex & 0xff;
@@ -136,7 +136,7 @@ function makeFallbackTexture(hex: number): THREE.DataTexture {
     r, g, b, 255, r, g, b, 255,
   ]);
   const tex = new THREE.DataTexture(data, 2, 2, THREE.RGBAFormat);
-  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.colorSpace = linear ? THREE.NoColorSpace : THREE.SRGBColorSpace;
   tex.needsUpdate = true;
   return tex;
 }
@@ -148,16 +148,17 @@ function safeCanvasTexture(
   fallbackHex: number,
   draw: (ctx: CanvasRenderingContext2D) => void,
   anisotropy = 8,
+  linear = false,
 ): THREE.Texture {
-  if (typeof document === 'undefined') return makeFallbackTexture(fallbackHex);
+  if (typeof document === 'undefined') return makeFallbackTexture(fallbackHex, linear);
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext('2d');
-  if (!ctx) return makeFallbackTexture(fallbackHex);
+  if (!ctx) return makeFallbackTexture(fallbackHex, linear);
   draw(ctx);
   const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.colorSpace = linear ? THREE.NoColorSpace : THREE.SRGBColorSpace;
   tex.anisotropy = anisotropy;
   return tex;
 }
@@ -458,9 +459,9 @@ function createRb19LiveryAtlas(): THREE.Texture {
   return tex;
 }
 
-/** Seamless 512×512 2×2 twill raw carbon-fiber weave texture. */
-function createCarbonWeaveTexture(): THREE.Texture {
-  const tex = safeCanvasTexture(256, 256, 0x17191e, (ctx) => {
+/** Seamless 256×256 2×2 twill raw carbon-fiber weave albedo, roughness, and relief maps. */
+function createCarbonSurfaceMaps(): { map: THREE.Texture; roughnessMap: THREE.Texture; bumpMap: THREE.Texture } {
+  const map = safeCanvasTexture(256, 256, 0x17191e, (ctx) => {
     ctx.fillStyle = RB_CARBON;
     ctx.fillRect(0, 0, 256, 256);
     const cell = 8;
@@ -469,14 +470,14 @@ function createCarbonWeaveTexture(): THREE.Texture {
         const phase = ((x / cell) + (y / cell)) % 4;
         if (phase === 0 || phase === 1) {
           const g = ctx.createLinearGradient(x, y, x + cell, y + cell);
-          g.addColorStop(0, '#2a2e38');
-          g.addColorStop(0.5, '#1e2129');
+          g.addColorStop(0, '#2e3340');
+          g.addColorStop(0.5, '#20242e');
           g.addColorStop(1, '#121419');
           ctx.fillStyle = g;
         } else {
           const g = ctx.createLinearGradient(x, y + cell, x + cell, y);
           g.addColorStop(0, '#14161b');
-          g.addColorStop(0.5, '#222630');
+          g.addColorStop(0.5, '#242934');
           g.addColorStop(1, '#17191e');
           ctx.fillStyle = g;
         }
@@ -484,8 +485,114 @@ function createCarbonWeaveTexture(): THREE.Texture {
       }
     }
   }, 16);
-  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(8, 8);
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+  map.repeat.set(8, 8);
+
+  const roughnessMap = safeCanvasTexture(256, 256, 0x525252, (ctx) => {
+    ctx.fillStyle = 'rgb(84,84,84)';
+    ctx.fillRect(0, 0, 256, 256);
+    const cell = 8;
+    for (let y = 0; y < 256; y += cell) {
+      for (let x = 0; x < 256; x += cell) {
+        const phase = ((x / cell) + (y / cell)) % 4;
+        // Alternating warp/weft fiber tow roughness contrast (~0.28..0.36)
+        ctx.fillStyle = phase === 0 || phase === 1 ? 'rgb(72,72,72)' : 'rgb(94,94,94)';
+        ctx.fillRect(x, y, cell, cell);
+      }
+    }
+  }, 16, true);
+  roughnessMap.wrapS = roughnessMap.wrapT = THREE.RepeatWrapping;
+  roughnessMap.repeat.set(8, 8);
+
+  const bumpMap = safeCanvasTexture(256, 256, 0x808080, (ctx) => {
+    ctx.fillStyle = 'rgb(128,128,128)';
+    ctx.fillRect(0, 0, 256, 256);
+    const cell = 8;
+    for (let y = 0; y < 256; y += cell) {
+      for (let x = 0; x < 256; x += cell) {
+        const phase = ((x / cell) + (y / cell)) % 4;
+        ctx.fillStyle = phase === 0 || phase === 1 ? 'rgb(176,176,176)' : 'rgb(92,92,92)';
+        ctx.fillRect(x + 1, y + 1, cell - 2, cell - 2);
+      }
+    }
+  }, 16, true);
+  bumpMap.wrapS = bumpMap.wrapT = THREE.RepeatWrapping;
+  bumpMap.repeat.set(8, 8);
+
+  return { map, roughnessMap, bumpMap };
+}
+
+/** Subtle paired roughness map for RB19 matte-satin racing navy (~0.40) vs crisp vinyl decals (~0.34). */
+function createRb19RoughnessMap(): THREE.Texture {
+  const MATTE_NAVY = 'rgb(102, 102, 102)'; // ~0.40 matte-satin Red Bull F1 paint
+  const SATIN_GRAPHIC = 'rgb(86, 86, 86)'; // ~0.34 slightly sleeker vinyl yellow/crimson/white graphics
+  const tex = safeCanvasTexture(1024, 1024, 0x666666, (ctx) => {
+    ctx.fillStyle = MATTE_NAVY;
+    ctx.fillRect(0, 0, 1024, 1024);
+    // Bottom swatch strip (py 960..1024): navy matte-satin; yellow/crimson/white satin graphics
+    ctx.fillStyle = MATTE_NAVY;
+    ctx.fillRect(0, 960, 256, 64);
+    ctx.fillStyle = SATIN_GRAPHIC;
+    ctx.fillRect(256, 960, 768, 64);
+
+    // Side & top yellow nose tip, yellow airbox collar, and bull/ORACLE zones
+    const half = (fn: (v: number) => number, v: number) => fn(v) * 0.5;
+    for (const [xFn, yFn] of [[leftPx, leftPy], [rightPx, rightPy]] as const) {
+      // Yellow nose & airbox collar
+      ctx.fillStyle = SATIN_GRAPHIC;
+      ctx.fillRect(Math.min(half(xFn, 2.78), half(xFn, 2.16)), half(yFn, 0.34), Math.abs(half(xFn, 2.78) - half(xFn, 2.16)), Math.abs(half(yFn, 0.05) - half(yFn, 0.34)));
+      ctx.fillRect(Math.min(half(xFn, -0.26), half(xFn, -0.62)), half(yFn, 0.99), Math.abs(half(xFn, -0.26) - half(xFn, -0.62)), Math.abs(half(yFn, 0.72) - half(yFn, 0.99)));
+      // Engine cover sun & charging bull emblem
+      ctx.beginPath();
+      ctx.arc(half(xFn, -0.98), half(yFn, 0.735), 54, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // Top yellow nose & airbox crown
+    ctx.fillStyle = SATIN_GRAPHIC;
+    ctx.fillRect(Math.min(half(topPx, 2.20), half(topPx, 2.78)), half(topPy, 0.32), Math.abs(half(topPx, 2.78) - half(topPx, 2.20)), Math.abs(half(topPy, -0.32) - half(topPy, 0.32)));
+    ctx.fillRect(Math.min(half(topPx, -0.58), half(topPx, -0.26)), half(topPy, 0.20), Math.abs(half(topPx, -0.26) - half(topPx, -0.58)), Math.abs(half(topPy, -0.20) - half(topPy, 0.20)));
+  }, 8, true);
+  tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+  return tex;
+}
+
+/** Procedural perforated F1 carbon-carbon brake disc texture (glows incandescent orange under braking). */
+function createCarbonBrakeDiscTexture(): THREE.Texture {
+  const tex = safeCanvasTexture(256, 256, 0x353840, (ctx) => {
+    const cx = 128;
+    const cy = 128;
+    ctx.fillStyle = '#33363e';
+    ctx.fillRect(0, 0, 256, 256);
+
+    for (let r = 46; r <= 122; r += 2) {
+      const s = 54 + Math.round(Math.sin(r * 0.9) * 8);
+      ctx.strokeStyle = `rgb(${s},${s + 2},${s + 6})`;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Titanium inner brake bell
+    ctx.fillStyle = '#5a5f69';
+    ctx.beginPath();
+    ctx.arc(cx, cy, 44, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Dense F1 carbon-disc radial cooling micro-perforations
+    ctx.fillStyle = '#15171c';
+    for (let ring = 0; ring < 4; ring++) {
+      const rr = 60 + ring * 16;
+      const count = 24 + ring * 6;
+      for (let i = 0; i < count; i++) {
+        const a = (i / count) * Math.PI * 2 + ring * 0.05;
+        ctx.beginPath();
+        ctx.arc(cx + Math.cos(a) * rr, cy + Math.sin(a) * rr, 2.0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }, 8);
+  tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
   return tex;
 }
 
@@ -577,16 +684,18 @@ function createPirelliSoftTexture(): THREE.Texture {
     const cy = 512;
     const R = 450; // maps to tyre outer radius
 
-    // Matte dark rubber base everywhere (including tread corner swatch)
-    ctx.fillStyle = '#141518';
+    // Ultra-matte scrubbed slick tread rubber base (#151619) with subtle longitudinal tire-graining bands
+    ctx.fillStyle = '#151619';
     ctx.fillRect(0, 0, 1024, 1024);
+    ctx.fillStyle = '#1a1b1f';
+    for (let tx = 8; tx < 110; tx += 14) ctx.fillRect(tx, 0, 5, 110);
 
-    // Subtle concentric sidewall moulding ribs
+    // Subtle concentric vulcanized charcoal-black sidewall moulding ribs (#18191c)
     const grad = ctx.createRadialGradient(cx, cy, R * 0.62, cx, cy, R);
-    grad.addColorStop(0, '#101114');
-    grad.addColorStop(0.5, '#191b20');
-    grad.addColorStop(0.85, '#15171b');
-    grad.addColorStop(1, '#121316');
+    grad.addColorStop(0, '#121316');
+    grad.addColorStop(0.45, '#1a1b1f');
+    grad.addColorStop(0.82, '#17181c');
+    grad.addColorStop(1, '#141518');
     ctx.fillStyle = grad;
     ctx.beginPath();
     ctx.arc(cx, cy, R, 0, Math.PI * 2);
@@ -649,6 +758,38 @@ function createPirelliSoftTexture(): THREE.Texture {
     drawArcText('P ZERO', ringR, 0, 0.082, '#f2f4f8', 30);
     drawArcText('P ZERO', ringR, Math.PI, 0.082, '#f2f4f8', 30);
   }, 16);
+  tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+  return tex;
+}
+
+/** Paired linear roughness map for Pirelli P Zero Soft tyres (ultra-matte 0.94 tread vs 0.90 sidewall vs 0.78 ink). */
+function createPirelliRoughnessMap(): THREE.Texture {
+  const tex = safeCanvasTexture(512, 512, 0xeeeeee, (ctx) => {
+    const cx = 256;
+    const cy = 256;
+    const R = 225;
+
+    // Wide scrubbed F1 slick tread: ultra-matte vulcanized rubber (~0.94)
+    ctx.fillStyle = 'rgb(240,240,240)';
+    ctx.fillRect(0, 0, 512, 512);
+
+    // Molded sidewall rubber: ~0.90 with matte shoulder transition
+    const grad = ctx.createRadialGradient(cx, cy, R * 0.60, cx, cy, R);
+    grad.addColorStop(0, 'rgb(230,230,230)');
+    grad.addColorStop(0.65, 'rgb(228,228,228)');
+    grad.addColorStop(1, 'rgb(238,238,238)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(cx, cy, R, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Subtle satin painted ink contrast along Pirelli red sidewall ring (~0.78)
+    ctx.strokeStyle = 'rgb(198,198,198)';
+    ctx.lineWidth = 10;
+    ctx.beginPath();
+    ctx.arc(cx, cy, R * 0.785, 0, Math.PI * 2);
+    ctx.stroke();
+  }, 8, true);
   tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
   return tex;
 }
@@ -1102,9 +1243,10 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
   const frontInX = Math.max(0.50, spec.front.halfTrack - spec.front.tire.width * 0.5 - 0.012);
   const rearInX = Math.max(0.46, spec.rear.halfTrack - spec.rear.tire.width * 0.5 - 0.012);
 
-  // --- Authentic 2023 RB19 Satin-Matte Navy, Raw Carbon & Racing Materials ---
+  // --- Authentic 2023 RB19 Matte-Satin Racing Navy, Raw Woven Carbon & Racing Materials ---
   const liveryMap = createRb19LiveryAtlas();
-  const carbonMap = createCarbonWeaveTexture();
+  const liveryRoughnessMap = createRb19RoughnessMap();
+  const carbonMaps = createCarbonSurfaceMaps();
   const wingDecalMap = createWingDecalTexture();
   const helmetMap = createHelmetTexture();
 
@@ -1113,24 +1255,30 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
       new THREE.MeshPhysicalMaterial({
         color: 0xffffff,
         map: liveryMap,
-        metalness: 0.16,
-        roughness: 0.52,
-        clearcoat: 0.18,
-        clearcoatRoughness: 0.36,
+        roughnessMap: liveryRoughnessMap,
         side: THREE.DoubleSide,
       }),
-      { metalness: 0.16, roughness: 0.52, clearcoatRoughness: 0.36, envMapIntensity: 0.95, flopStrength: 0.22 },
+      { metalness: 0.18, roughness: 1.0, clearcoatRoughness: 0.26, envMapIntensity: 1.42, flopStrength: 0.26 },
     ),
   );
+  // Restore RB19's authentic matte-satin racing finish (enhanceCarPaint defaults clearcoat to 1.0)
+  paint.clearcoat = 0.24;
 
   const carbon = mirrorStreet(
     new THREE.MeshPhysicalMaterial({
       color: 0xffffff,
-      map: carbonMap,
-      metalness: 0.22,
-      roughness: 0.38,
-      clearcoat: 0.32,
-      clearcoatRoughness: 0.26,
+      map: carbonMaps.map,
+      roughnessMap: carbonMaps.roughnessMap,
+      bumpMap: carbonMaps.bumpMap,
+      bumpScale: 0.0022,
+      metalness: 0.18,
+      roughness: 1.0,
+      clearcoat: 0.40,
+      clearcoatRoughness: 0.20,
+      sheen: 0.25,
+      sheenRoughness: 0.42,
+      sheenColor: new THREE.Color(0x3b4458),
+      envMapIntensity: 1.52,
       side: THREE.DoubleSide,
     }),
   );
@@ -1139,26 +1287,38 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
     new THREE.MeshPhysicalMaterial({
       color: 0xffffff,
       map: wingDecalMap,
-      metalness: 0.14,
-      roughness: 0.44,
+      metalness: 0.16,
+      roughness: 0.36,
       clearcoat: 0.24,
-      clearcoatRoughness: 0.32,
+      clearcoatRoughness: 0.26,
+      envMapIntensity: 1.38,
       side: THREE.DoubleSide,
     }),
   );
 
   const darkCarbon = new THREE.MeshStandardMaterial({
-    color: 0x101216,
-    roughness: 0.84,
-    metalness: 0.08,
+    color: 0x0f1115,
+    roughness: 0.88,
+    metalness: 0.04,
+    envMapIntensity: 0.36,
     side: THREE.DoubleSide,
   });
 
   const titanium = mirrorStreet(
     new THREE.MeshStandardMaterial({
-      color: 0xa6acb5,
-      metalness: 0.90,
-      roughness: 0.28,
+      color: 0xb6bcc6,
+      metalness: 0.93,
+      roughness: 0.20,
+      envMapIntensity: 1.65,
+    }),
+  );
+
+  const exhaustMat = mirrorStreet(
+    new THREE.MeshStandardMaterial({
+      color: 0x524c50,
+      metalness: 0.92,
+      roughness: 0.22,
+      envMapIntensity: 1.55,
     }),
   );
 
@@ -1166,20 +1326,42 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
     new THREE.MeshPhysicalMaterial({
       color: 0xffffff,
       map: helmetMap,
-      metalness: 0.12,
-      roughness: 0.16,
+      metalness: 0.14,
+      roughness: 0.14,
       clearcoat: 1.0,
-      clearcoatRoughness: 0.05,
+      clearcoatRoughness: 0.04,
+      envMapIntensity: 1.75,
     }),
   );
 
   const visorMat = mirrorStreet(
     new THREE.MeshPhysicalMaterial({
-      color: 0x101828,
-      metalness: 0.85,
-      roughness: 0.08,
+      color: 0x0e182a,
+      metalness: 0.92,
+      roughness: 0.05,
       clearcoat: 1.0,
-      clearcoatRoughness: 0.04,
+      clearcoatRoughness: 0.03,
+      iridescence: 0.85,
+      iridescenceIOR: 1.45,
+      iridescenceThicknessMinimum: 180,
+      iridescenceThicknessMaximum: 420,
+      envMapIntensity: 2.15,
+    }),
+  );
+
+  const rainLensCover = mirrorStreet(
+    new THREE.MeshPhysicalMaterial({
+      color: 0x5c0508,
+      roughness: 0.05,
+      metalness: 0.04,
+      ior: 1.52,
+      reflectivity: 1.0,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.03,
+      envMapIntensity: 1.95,
+      transparent: true,
+      opacity: 0.34,
+      depthWrite: false,
     }),
   );
 
@@ -1925,7 +2107,7 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
     decalPlane.rotateY(s > 0 ? Math.PI / 2 : -Math.PI / 2);
     add(decalPlane, wingDecalMat, s * (rwSpan + 0.022), 0.745, -2.355, { panel: rwPanel, cabin: false, castShadow: false });
 
-    // Authentic 2023 F1 vertical red LED rear wing endplate rain-light strips!
+    // Authentic 2023 F1 vertical red LED rear wing endplate rain-light strips + translucent ruby lens covers!
     add(
       new THREE.BoxGeometry(0.014, 0.145, 0.016),
       s > 0 ? rainLightSide : rainLightMain,
@@ -1934,12 +2116,20 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
       -2.555,
       { panel: rwPanel, cabin: false, castShadow: false },
     );
+    add(
+      new THREE.BoxGeometry(0.016, 0.150, 0.008),
+      rainLensCover,
+      s * (rwSpan + 0.005),
+      0.585,
+      -2.564,
+      { panel: rwPanel, cabin: false, castShadow: false },
+    );
   }
 
-  // Central Single-Exit Brushed Titanium V6 Turbo Exhaust Tailpipe + Rear Crash Structure
+  // Central Single-Exit Heat-Cycled Inconel/Titanium V6 Turbo Exhaust Tailpipe + Rear Crash Structure
   add(
     new THREE.CylinderGeometry(0.044, 0.048, 0.22, 24, 1, true).rotateX(Math.PI / 2),
-    titanium,
+    exhaustMat,
     0,
     0.435,
     -2.26,
@@ -1954,12 +2144,22 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
     { panel: -1, cabin: false },
   );
 
-  // Rear Carbon Impact Structure Box + Glowing Red FIA Rear Rain Light (`brakeLights[0]`)!
+  // Rear Carbon Impact Structure Box + Recessed Bezel + Backlit Translucent FIA Rear Rain Light (`brakeLights[0]`)!
   const crashBox = baked(new THREE.BoxGeometry(0.115, 0.125, 0.24), 0, 0.295, -2.31);
   stampCarbonUV(crashBox);
   add(crashBox, carbon, 0, 0, 0, { panel: -1, cabin: false });
+  add(new THREE.BoxGeometry(0.068, 0.096, 0.014), darkCarbon, 0, 0.295, -2.432, {
+    panel: -1,
+    cabin: false,
+  });
   // FIA central vertical LED matrix rain light (brightens dramatically under braking / ERS harvest!)
-  add(new THREE.BoxGeometry(0.056, 0.084, 0.018), rainLightMain, 0, 0.295, -2.435, {
+  add(new THREE.BoxGeometry(0.056, 0.084, 0.018), rainLightMain, 0, 0.295, -2.436, {
+    panel: -1,
+    cabin: false,
+    castShadow: false,
+  });
+  // Outer translucent ruby polycarbonate prism lens cover diffusing LED glow across the FIA rain-light housing
+  add(new THREE.BoxGeometry(0.060, 0.088, 0.008), rainLensCover, 0, 0.295, -2.446, {
     panel: -1,
     cabin: false,
     castShadow: false,
@@ -2122,43 +2322,73 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
   // 9. 18-INCH PIRELLI P ZERO SOFT WHEELS, CARBON AERO COVERS & BREMBO BRAKES
   // =========================================================================
   const pirelliMap = createPirelliSoftTexture();
+  const pirelliRoughnessMap = createPirelliRoughnessMap();
+  const carbonDiscMap = createCarbonBrakeDiscTexture();
 
   const wheelMaterials: Rb19WheelMaterials = {
     rubber: new THREE.MeshStandardMaterial({
       color: 0xffffff,
       map: pirelliMap,
-      roughness: 0.86,
-      metalness: 0.04,
+      roughnessMap: pirelliRoughnessMap,
+      roughness: 1.0,
+      metalness: 0.0,
+      envMapIntensity: 0.34,
       side: THREE.DoubleSide,
     }),
     alloy: mirrorStreet(
       new THREE.MeshPhysicalMaterial({
         color: 0xffffff,
-        map: carbonMap,
-        metalness: 0.28,
-        roughness: 0.36,
-        clearcoat: 0.28,
-        clearcoatRoughness: 0.30,
+        map: carbonMaps.map,
+        roughnessMap: carbonMaps.roughnessMap,
+        bumpMap: carbonMaps.bumpMap,
+        bumpScale: 0.0020,
+        metalness: 0.24,
+        roughness: 1.0,
+        clearcoat: 0.36,
+        clearcoatRoughness: 0.22,
+        sheen: 0.22,
+        sheenRoughness: 0.44,
+        sheenColor: new THREE.Color(0x3a4254),
+        envMapIntensity: 1.48,
         side: THREE.DoubleSide,
       }),
     ),
-    steel: new THREE.MeshStandardMaterial({
-      color: 0x3b3e45, // Carbon-ceramic F1 brake disc rotor (glows incandescent orange under braking!)
-      metalness: 0.72,
-      roughness: 0.44,
-    }),
-    caliper: new THREE.MeshStandardMaterial({
-      color: 0xdc143c, // Iconic Crimson Red Brembo 6-piston monobloc caliper + center-lock ring!
-      metalness: 0.42,
-      roughness: 0.30,
-    }),
+    steel: mirrorStreet(
+      new THREE.MeshStandardMaterial({
+        color: 0x454952, // Perforated carbon-ceramic F1 brake disc rotor (glows incandescent orange under braking!)
+        map: carbonDiscMap,
+        metalness: 0.62,
+        roughness: 0.34,
+        envMapIntensity: 1.3,
+      }),
+    ),
+    caliper: mirrorStreet(
+      new THREE.MeshPhysicalMaterial({
+        color: 0xdc143c, // Iconic Crimson Red Brembo 6-piston monobloc caliper + center-lock ring!
+        metalness: 0.48,
+        roughness: 0.24,
+        clearcoat: 0.75,
+        clearcoatRoughness: 0.09,
+        envMapIntensity: 1.4,
+      }),
+    ),
   };
+
+  const rimLipMat = mirrorStreet(
+    new THREE.MeshStandardMaterial({
+      color: 0xb6bcc6, // Machined alloy 18" rim bead lip catching sunset glints beside ultra-matte rubber
+      metalness: 0.93,
+      roughness: 0.18,
+      envMapIntensity: 1.7,
+    }),
+  );
 
   const wheelNutGold = mirrorStreet(
     new THREE.MeshStandardMaterial({
-      color: 0xf5c400, // Signature anodized gold F1 center-lock wheel nut
-      metalness: 0.82,
-      roughness: 0.24,
+      color: 0xf5c410, // Signature anodized gold F1 center-lock wheel nut
+      metalness: 0.92,
+      roughness: 0.18,
+      envMapIntensity: 1.75,
     }),
   );
 
@@ -2189,7 +2419,7 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
     const lathe = (pts: Point[]) =>
       ensureIndexed(new THREE.LatheGeometry(pts.map(([x, y]) => new THREE.Vector2(x, y)), 48).rotateZ(-Math.PI / 2));
 
-    // Inner & outer rim barrel
+    // Inner & outer rim barrel + machined alloy outer bead ring
     const barrelGeo = lathe([
       [rim, -h * 0.88],
       [rim * 0.935, -h * 0.78],
@@ -2199,6 +2429,8 @@ export function buildRb19Exterior(params: Rb19ExteriorParams): Rb19ExteriorResul
     ]);
     stampCarbonUV(barrelGeo, 2.4);
     addPart(barrelGeo, alloy, spin);
+    const outerRimLip = addPart(new THREE.TorusGeometry(rim * 0.985, 0.006, 8, 42).rotateY(Math.PI / 2), rimLipMat, spin);
+    outerRimLip.position.x = side * h * 0.88;
 
     // Sculpted dished matte-carbon 2023 aero wheel cover plate on the outboard face
     const dishProfile: Point[] = [

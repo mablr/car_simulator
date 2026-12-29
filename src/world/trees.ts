@@ -5,8 +5,8 @@ import type { Blow } from '../physics/vehicle';
 import { CRATER, Marks, sleeve, stage } from '../render/wounds';
 import type { Break } from './breakage';
 import { type Limb, Timber, type Wood } from '../physics/timber';
-import { barkMaterial, leafMaterial, piecesDepth, TREE_FOCUS, WIND_TIME } from '../render/foliage';
-import { chosenQuality, COST } from '../render/quality';
+import { barkMaterial, canopyAoMaterial, leafMaterial, piecesDepth, TREE_FOCUS, WIND_TIME } from '../render/foliage';
+import { chosenQuality, COST, isHandheld } from '../render/quality';
 import { noiseTexture } from './kit';
 import { EUCALYPTUS, GORSE, PALM, PINE, SHRUB, SMALL, SPRUCE, TALL, TRUNK, treeShapes, trunkRadius, type TreeShape, type TreeSpecies } from './treeShapes';
 
@@ -278,6 +278,8 @@ export class Trees {
   private readonly roots: THREE.InstancedMesh;
   private readonly holes: THREE.InstancedMesh;
   private readonly flying: THREE.InstancedMesh;
+  /** Single forest-wide instanced soft radial ground AO contact disc mesh (1 draw call total, zero per-frame JS) */
+  private readonly ao: THREE.InstancedMesh;
   private readonly bits: { at: THREE.Vector3; v: THREE.Vector3; spin: THREE.Vector3; turn: THREE.Euler; life: number; size: number; floor: number }[] = [];
   private nextBit = 0;
   private bitsAlive = false;
@@ -295,6 +297,7 @@ export class Trees {
   private readonly q = new THREE.Quaternion();
   private readonly v = new THREE.Vector3();
   private readonly w = new THREE.Vector3();
+  private readonly aoScale = new THREE.Vector3();
   private readonly one = new THREE.Vector3(1, 1, 1);
 
   constructor(planted: Planted[], private readonly obstacles: ObstacleSet, private readonly ground: (x: number, z: number) => number, widest: number, biome: TreeBiome = 'default') {
@@ -524,6 +527,51 @@ export class Trees {
       this.flying.setColorAt(i, new THREE.Color(1.1, 1.05, 0.8));
       this.bits.push({ at: new THREE.Vector3(), v: new THREE.Vector3(), spin: new THREE.Vector3(), turn: new THREE.Euler(), life: 0, size: 1, floor: 0 });
     }
+
+    // Single instanced soft radial AO contact disc under every tree (1 draw call for the whole forest)
+    const handheld = isHandheld();
+    const aoCount = Math.max(1, n);
+    const aoParams = new Float32Array(aoCount * 4);
+    for (let i = 0; i < n; i++) {
+      const t = this.trees[i];
+      const [canopyStr, coreSharp, coreStr] = aoProfileOf(t.shape);
+      aoParams[i * 4] = canopyStr;
+      aoParams[i * 4 + 1] = coreSharp;
+      aoParams[i * 4 + 2] = coreStr;
+      aoParams[i * 4 + 3] = hash(t.x, t.z, 17) * 6.283;
+    }
+    const aoGeo = keep(new THREE.CircleGeometry(1, handheld ? 8 : 12).rotateX(-Math.PI / 2));
+    aoGeo.setAttribute('aAo', new THREE.InstancedBufferAttribute(aoParams, 4));
+    const aoMat = canopyAoMaterial(handheld ? 0.78 : 0.92);
+    this.materials.push(aoMat);
+    this.ao = new THREE.InstancedMesh(aoGeo, aoMat, aoCount);
+    this.ao.count = n;
+    for (let i = 0; i < n; i++) this.ao.setMatrixAt(i, this.aoPose(this.trees[i], this.m));
+    if (n > 0) {
+      this.ao.computeBoundingBox();
+      this.ao.computeBoundingSphere();
+    }
+    this.ao.castShadow = false;
+    this.ao.receiveShadow = false;
+    this.ao.matrixAutoUpdate = false;
+    this.ao.visible = n > 0;
+    this.group.add(this.ao);
+  }
+
+  /** Canopy ground AO contact disc matrix aligned to the local terrain slope */
+  private aoPose(t: Tree, out: THREE.Matrix4) {
+    const r = aoRadiusOf(t);
+    const e = Math.max(0.8, r * 0.45);
+    const n = this.w.set(
+      this.ground(t.x - e, t.z) - this.ground(t.x + e, t.z),
+      2 * e,
+      this.ground(t.x, t.z - e) - this.ground(t.x, t.z + e),
+    ).normalize();
+    return out.compose(
+      this.v.set(t.x + n.x * 0.03, t.y + n.y * 0.03, t.z + n.z * 0.03),
+      this.q.setFromUnitVectors(UP, n),
+      this.aoScale.set(r, 1, r),
+    );
   }
 
   /** Small trees and shrubs on the horizon wear the outline of a tall one, scaled to size */
@@ -906,6 +954,9 @@ export class Trees {
     outline.setMatrixAt(t.farIndex, t.down ? NOWHERE : this.farPose(t));
     outline.instanceMatrix.addUpdateRange(t.farIndex * 16, 16);
     outline.instanceMatrix.needsUpdate = true;
+    this.ao.setMatrixAt(t.id, t.down ? NOWHERE : this.aoPose(t, this.m));
+    this.ao.instanceMatrix.addUpdateRange(t.id * 16, 16);
+    this.ao.instanceMatrix.needsUpdate = true;
   }
 
   /** Take a place among the fallen of a shape, and show `parts` of the tree there */
@@ -1225,6 +1276,33 @@ export class Trees {
     this.bark.dispose();
     this.gashes.dispose();
     this.group.traverse((o) => { if (o instanceof THREE.InstancedMesh) o.dispose(); });
+  }
+}
+
+/** Footprint radius for the grounded canopy AO disc, scaled per species */
+function aoRadiusOf(t: Tree) {
+  switch (t.shape) {
+    case PINE: return t.radius * 1.24;
+    case EUCALYPTUS: return t.radius * 1.2;
+    case PALM: return t.radius * 1.1;
+    case SHRUB: return t.radius * 1.12;
+    case GORSE: return t.radius * 1.08;
+    default: return t.radius * 1.18;
+  }
+}
+
+/** Per-species [canopyStrength, trunkCoreSharpness, trunkCoreStrength] for grounded AO discs */
+function aoProfileOf(shape: number): readonly [number, number, number] {
+  switch (shape) {
+    case SPRUCE: return [0.56, 10, 0.28];
+    case TALL: return [0.48, 18, 0.3];
+    case SMALL: return [0.45, 16, 0.28];
+    case SHRUB: return [0.52, 6, 0.24];
+    case GORSE: return [0.44, 5.5, 0.2];
+    case PINE: return [0.38, 22, 0.32];
+    case EUCALYPTUS: return [0.32, 24, 0.28];
+    case PALM: return [0.28, 24, 0.32];
+    default: return [0.46, 16, 0.28];
   }
 }
 

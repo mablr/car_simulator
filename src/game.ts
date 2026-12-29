@@ -9,11 +9,12 @@ import { Vehicle } from './physics/vehicle';
 import { Arcs } from './render/arcs';
 import { CameraRig } from './render/cameras';
 import { CarModel } from './render/carModel';
+import { CLIMATE } from './render/climate';
 import { Debris, Sparks } from './render/debris';
 import { ForceArrows } from './render/forceArrows';
 import { setupLighting } from './render/lighting';
 import { takeLate } from './render/late';
-import { Lens } from './render/lens';
+import { airThickness, Lens } from './render/lens';
 import { Living } from './render/living';
 import { CAR_SHADE, loadPhotos, reglaze, shatter } from './render/photo';
 import { chosenQuality, effectiveCost, isHandheld, type Quality, saveQuality, Sharpness, Thrift } from './render/quality';
@@ -21,6 +22,7 @@ import { StreetMirror } from './render/reflections';
 import { SkidMarks } from './render/skidMarks';
 import { CHAFF, DUST, Smoke } from './render/smoke';
 import { Straw } from './render/straw';
+import { VolumetricBeams } from './render/volumetricBeams';
 import { Hud, NAMES, type Option } from './ui/hud';
 import { Touch } from './ui/touch';
 import type { WheelHost } from './wheel/link';
@@ -143,7 +145,7 @@ export async function startGame(): Promise<void> {
     nearShadow: cost.nearShadow,
   });
   const mirror = cost.reflections ? new StreetMirror(renderer, scene, cost.reflections) : undefined;
-  let lens = cost.air ? new Lens(renderer, lighting.sun, handheld ? 4 : 3, handheld ? 8 : cost.air, handheld ? 5 : cost.blur) : undefined;
+  let lens = cost.air ? new Lens(renderer, lighting.sun, handheld ? 4 : 3, handheld ? 8 : cost.air, handheld ? 5 : cost.blur, cost.bloom) : undefined;
   let blur = readBlur();
   if (lens) lens.blur = blur;
   let shadowHold = 0;
@@ -155,6 +157,8 @@ export async function startGame(): Promise<void> {
   const toStart = () => car.reset(world.start.x, world.start.z, world.start.heading);
   toStart();
   const model = new CarModel(car);
+  const beams = new VolumetricBeams(car.spec);
+  model.root.add(beams.group);
   const skids = new SkidMarks(cost.marks);
   const arrows = new ForceArrows();
   const groundScratch = createGroundSample();
@@ -310,6 +314,15 @@ export async function startGame(): Promise<void> {
   const suspendWheel = () => wheelHost?.suspend();
   addEventListener('pagehide', suspendWheel);
   addEventListener('beforeunload', suspendWheel);
+  let tornDown = false;
+  function teardownRender() {
+    if (tornDown) return;
+    tornDown = true;
+    model.root.remove(beams.group);
+    beams.dispose();
+    living.dispose();
+  }
+  addEventListener('beforeunload', teardownRender);
 
   const driver = new Driver(car, touch, (code) => {
     audio.start();
@@ -373,14 +386,17 @@ export async function startGame(): Promise<void> {
 
   function repaint(quality: Quality) {
     if (quality === chosenQuality()) return;
+    lens?.setBloom(effectiveCost(quality, handheld).bloom);
     saveQuality(quality);
     saveSpot();
+    teardownRender();
     location.reload();
   }
 
   function chooseCar(nextCar: CarId) {
     if (nextCar === carId) return;
     saveSpot();
+    teardownRender();
     location.search = `?map=${encodeURIComponent(mapId)}&car=${encodeURIComponent(nextCar)}`;
   }
 
@@ -698,7 +714,10 @@ export async function startGame(): Promise<void> {
       // A phone that has trouble goes back to drawing straight onto the screen, for good
       lens.dispose();
       lens = undefined;
-    } else if (lens) lens.plain = thrift.level > 0;
+    } else if (lens) {
+      lens.plain = thrift.level > 0;
+      lens.setBloom(cost.bloom && thrift.level === 0);
+    }
 
     wheelHost?.poll(now);
     tick(dt);
@@ -711,6 +730,14 @@ export async function startGame(): Promise<void> {
     if (world.water && rig.view !== 'cockpit' && rig.camera.position.y < world.water.level + 0.45 && world.covered?.(rig.camera.position.x, rig.camera.position.z)) rig.camera.position.y = world.water.level + 0.45;
     living.update(dt, driver.controls.brake, rig.camera.position, (innerHeight * sharpness.ratio) / (2 * Math.tan((rig.camera.fov * Math.PI) / 360)));
     updateLighting(dt);
+    const headlightsOn = model.lampsOn && (model.beams[0] + model.beams[1]) > 0;
+    beams.update(
+      CLIMATE.uNight.value,
+      lighting.climate.rain,
+      airThickness(lighting.climate.light.far),
+      driver.controls.brake,
+      headlightsOn,
+    );
     hud.update(dt);
     if (wheelHost) {
       const g = car.drivetrain.shifting ? car.drivetrain.targetGear : car.drivetrain.gear;
@@ -725,6 +752,7 @@ export async function startGame(): Promise<void> {
       }, now);
     }
     shade();
+    living.updateReflections(rig.camera, thrift.level);
     if (lens) lens.render(scene, rig.camera, car, lighting.climate.light, rig.view, dt);
     else renderer.render(scene, rig.camera);
     if (thrift.level < 2) mirror?.update(car.position, unseen, lighting.sky);
@@ -745,5 +773,5 @@ export async function startGame(): Promise<void> {
   });
 
   // Handle for poking at the simulation from the console during development
-  if (import.meta.env.DEV) Object.assign(window, { game: { hud, car, carId, driver, rig, tick, world, renderer, scene, restart, lighting, smoke, debris, skids, model, audio, mirror, living, thrift, lens, sharpness } });
+  if (import.meta.env.DEV) Object.assign(window, { game: { hud, car, carId, driver, rig, tick, world, renderer, scene, restart, lighting, smoke, debris, skids, model, beams, audio, mirror, living, thrift, lens, sharpness } });
 }

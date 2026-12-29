@@ -40,9 +40,21 @@ uniform vec4 uLampBox;
 uniform vec3 uBeamAt, uBeam;
 uniform mat3 uBeamTurn;
 ${RINGS}
+float weatherHash( vec2 p ) { p = fract( p * vec2( 0.1031, 0.103 ) ); p += dot( p, p.yx + 33.33 ); return fract( ( p.x + p.y ) * p.x ); }
+vec3 weatherNoiseD( vec2 p ) {
+	vec2 i = floor( p ), f = fract( p );
+	vec2 u = f * f * ( 3.0 - 2.0 * f );
+	vec2 du = 6.0 * f * ( 1.0 - f );
+	float a = weatherHash( i );
+	float b = weatherHash( i + vec2( 1.0, 0.0 ) );
+	float c = weatherHash( i + vec2( 0.0, 1.0 ) );
+	float d = weatherHash( i + vec2( 1.0, 1.0 ) );
+	float k1 = b - a, k2 = c - a, k3 = a - b - c + d;
+	return vec3( a + k1 * u.x + k2 * u.y + k3 * u.x * u.y, du.x * ( k1 + k3 * u.y ), du.y * ( k2 + k3 * u.x ) );
+}
 `;
 
-/** Rain on whatever faces the sky: darker, glossier, and puddles where the ground dips */
+/** Weathering streaks, micro-pitting relief, and rain on whatever faces the sky: darker, glossier, and puddles where the ground dips */
 const SOAK = /* glsl */ `
 vec3 weatherAt = ( vec4( - vViewPosition, 0.0 ) * viewMatrix ).xyz + cameraPosition;
 #ifdef WEATHER_MUD
@@ -53,57 +65,112 @@ if ( weatherAt.y < uShore + 0.5 ) {
 	// Sand the last waves have run over
 	float tide = smoothstep( uShore + 0.4, uShore + 0.16, weatherAt.y + 0.05 * sin( weatherAt.x * 0.31 ) * sin( weatherAt.z * 0.27 ) );
 	diffuseColor.rgb *= 1.0 - tide * vec3( 0.42, 0.45, 0.5 );
-	roughnessFactor = mix( roughnessFactor, 0.3, tide * 0.8 );
+	roughnessFactor = mix( roughnessFactor, 0.24, tide * 0.85 );
 }
 #endif
 #ifdef WEATHER_SOAKS
-if ( uWet > 0.0 ) {
+{
 	vec3 upward = viewMatrix[ 1 ].xyz;
-	float open = smoothstep( 0.25, 0.8, dot( nonPerturbedNormal, upward ) );
-	#ifdef WEATHER_LEAF
-		open = 0.6;
-	#endif
-	float soaked = uWet * ( 0.3 + 0.7 * open );
+	float upDot = dot( nonPerturbedNormal, upward );
 	// Leaves and blades hold no film that could mirror the sky
 	float growth = smoothstep( 0.06, 0.2, ( 2.0 * diffuseColor.g - diffuseColor.r - diffuseColor.b ) / ( diffuseColor.r + diffuseColor.g + diffuseColor.b + 1e-4 ) );
-	// Rough stuff drinks water and darkens; what shines already hardly changes
-	diffuseColor.rgb *= 1.0 - soaked * 0.46 * smoothstep( 0.2, 0.75, roughnessFactor );
-	roughnessFactor = mix( roughnessFactor, roughnessFactor * 0.5, soaked * 0.9 * ( 1.0 - 0.8 * growth ) );
-	#ifdef WEATHER_PUDDLES
-	float level = smoothstep( 0.962, 0.988, dot( nonPerturbedNormal, upward ) ) * ( 1.0 - growth );
-	if ( level > 0.0 ) {
-		float far = distance( weatherAt, cameraPosition );
-		float dip = puddleDip( weatherAt.xz, uWet );
-		#ifdef WEATHER_MUD
-			// Ruts reach down to the water, ridges stand out of it
-			dip -= mudHigh * 4.2;
-		#endif
-		vec4 stirred = puddleStir( weatherAt.xz );
-		// A film of water everywhere, standing water in the dips
-		// Earth lets it seep away
-		float film = level * uWet * ( 1.0 - 0.72 * smoothstep( 0.7, 0.92, roughnessFactor ) ) * ( 1.0 - 0.8 * stirred.w );
-		// Waves shift its edge
-		float pool = level * smoothstep( 0.0, 0.035, dip + stirred.x * 0.02 ) * ( 1.0 - 0.75 * stirred.w );
-		float froth = level * stirred.z * smoothstep( - 0.02, 0.03, dip );
-		roughnessFactor = mix( roughnessFactor, 0.27, film * 0.58 );
-		roughnessFactor = mix( roughnessFactor, 0.035, pool );
-		diffuseColor.rgb *= 1.0 - 0.42 * pool;
-		normal = normalize( mix( normal, nonPerturbedNormal, max( pool * 0.985, film * WEATHER_FILM ) ) );
-		if ( pool > 0.0 && dot( stirred.xy, stirred.xy ) > 1e-6 ) normal = normalize( normal - ( viewMatrix * vec4( clamp( stirred.xy, - 0.7, 0.7 ) * pool, 0.0, 0.0 ).xzyw ).xyz );
-		if ( froth > 0.01 ) {
-			// White only where bubbles crowd
-			float bubbles = froth * smoothstep( 0.3, 0.9, texture2D( uDips, weatherAt.xz * 0.23 ).r * 0.45 + texture2D( uDips, weatherAt.zx * 0.71 ).r * 0.55 );
-			diffuseColor.rgb = mix( diffuseColor.rgb, mix( vec3( 0.5, 0.53, 0.54 ), diffuseColor.rgb * 3.0, 0.45 ), bubbles * 0.62 );
-			roughnessFactor = mix( roughnessFactor, 0.5, bubbles * 0.6 );
-		}
-		// On a mere film nothing is seen of them but close by
-		float ringed = uRain * ( 0.2 * pool * ( 1.0 - far / 34.0 ) + 0.05 * max( 1.0 - far / 12.0, 0.0 ) );
-		if ( ringed > 0.004 && far < 34.0 ) {
-			vec2 rings = rainRings( weatherAt.xz, uWeatherClock ) * ringed * level;
-			normal = normalize( normal + ( viewMatrix * vec4( rings.x, 0.0, rings.y, 0.0 ) ).xyz );
+	float weatherDist = length( vViewPosition );
+	float dampVar = 0.5;
+	#ifndef WEATHER_LEAF
+	{
+		// Porous mineral/road/masonry surfaces gain micro-pitting relief, vertical weathering streaks, and dusty-vs-damp roughness contrast
+		float porous = smoothstep( 0.32, 0.65, roughnessFactor ) * ( 1.0 - growth );
+		float wallMask = 1.0 - smoothstep( 0.35, 0.72, abs( upDot ) );
+		float reliefDist = 1.0 - smoothstep( 12.0, 28.0, weatherDist );
+		if ( porous > 0.01 && ( reliefDist > 0.005 || uWet > 0.0 ) ) {
+			vec3 worldN = normalize( ( vec4( nonPerturbedNormal, 0.0 ) * viewMatrix ).xyz );
+			vec2 wXZ = vec2( - worldN.z, worldN.x );
+			vec2 wallTang = dot( wXZ, wXZ ) > 1e-6 ? normalize( wXZ ) : vec2( 1.0, 0.0 );
+			float wallU = dot( weatherAt.xz, wallTang );
+			vec2 surfUV = mix( weatherAt.xz, vec2( wallU, weatherAt.y ), wallMask );
+			vec3 patchD = weatherNoiseD( surfUV * 0.38 );
+			vec3 streakD = weatherNoiseD( vec2( wallU * 2.2, weatherAt.y * 0.36 ) );
+			float streak = smoothstep( 0.42, 0.82, streakD.x ) * wallMask;
+			dampVar = clamp( patchD.x * 0.7 + streak * 0.55, 0.0, 1.0 );
+			// Weathering runoff stains and dry-dusty vs worn/damp roughness modulation
+			diffuseColor.rgb *= 1.0 - streak * ( 0.14 + 0.16 * uWet ) * porous;
+			float dustContrast = ( 0.5 - patchD.x ) * 0.14 - streak * 0.10;
+			roughnessFactor = clamp( roughnessFactor + dustContrast * porous * ( 1.0 - 0.5 * uWet ), 0.08, 0.98 );
+			if ( reliefDist > 0.005 ) {
+				float fineDist = 1.0 - smoothstep( 7.0, 20.0, weatherDist );
+				vec3 wearD = weatherNoiseD( surfUV * 3.6 );
+				vec3 pitD = weatherNoiseD( surfUV * 13.5 );
+				float pitMask = smoothstep( 0.62, 0.90, pitD.x );
+				vec2 microGrad = wearD.yz * 0.11 + pitD.yz * ( 0.24 * pitMask ) * fineDist;
+				microGrad += vec2( streakD.y * 0.20, streakD.z * 0.03 ) * wallMask;
+				microGrad = clamp( microGrad * porous * reliefDist * ( 1.0 - 0.45 * uWet ), vec2( - 0.45 ), vec2( 0.45 ) );
+				#ifdef WEATHER_MUD
+					microGrad *= 1.0 - 0.85 * mudBare;
+				#endif
+				vec3 worldT = mix( vec3( 1.0, 0.0, 0.0 ), vec3( wallTang.x, 0.0, wallTang.y ), wallMask );
+				vec3 worldB = mix( vec3( 0.0, 0.0, 1.0 ), vec3( 0.0, 1.0, 0.0 ), wallMask );
+				vec3 wPerturb = worldT * microGrad.x + worldB * microGrad.y;
+				wPerturb -= worldN * dot( wPerturb, worldN );
+				normal = normalize( normal - ( viewMatrix * vec4( wPerturb, 0.0 ) ).xyz );
+			}
 		}
 	}
 	#endif
+	if ( uWet > 0.0 ) {
+		float open = smoothstep( 0.25, 0.8, upDot );
+		#ifdef WEATHER_LEAF
+			open = 0.6;
+		#endif
+		// Moisture clings more strongly in weathered streaks and low damp patches than dusty sheltered spots
+		float moistureBias = mix( 0.68, 1.24, dampVar );
+		float soaked = clamp( uWet * ( 0.28 + 0.72 * open ) * moistureBias, 0.0, 1.0 );
+		// Rough stuff drinks water and darkens; what shines already hardly changes
+		diffuseColor.rgb *= 1.0 - soaked * 0.48 * smoothstep( 0.2, 0.75, roughnessFactor );
+		float wetRoughTarget = mix( roughnessFactor * 0.56, roughnessFactor * 0.34, dampVar );
+		#ifdef WEATHER_MUD
+			// Preserve dry elevated mud crusts vs glossy damp mud troughs even in wet weather
+			wetRoughTarget = mix( wetRoughTarget, max( roughnessFactor * 0.86, 0.65 ), mudBare * mudCrest );
+		#endif
+		roughnessFactor = mix( roughnessFactor, wetRoughTarget, soaked * 0.92 * ( 1.0 - 0.8 * growth ) );
+		#ifdef WEATHER_PUDDLES
+		float level = smoothstep( 0.962, 0.988, upDot ) * ( 1.0 - growth );
+		if ( level > 0.0 ) {
+			float far = weatherDist;
+			float dip = puddleDip( weatherAt.xz, uWet );
+			#ifdef WEATHER_MUD
+				// Ruts reach down to the water, ridges stand out of it
+				dip -= mudHigh * 4.2;
+			#endif
+			vec4 stirred = puddleStir( weatherAt.xz );
+			// A film of water everywhere, standing water in the dips, plus a glossy damp capillary rim around puddles
+			float dampRim = level * uWet * smoothstep( - 0.085, 0.005, dip ) * ( 1.0 - 0.75 * stirred.w );
+			// Earth lets it seep away
+			float film = level * uWet * ( 1.0 - 0.72 * smoothstep( 0.7, 0.92, roughnessFactor ) ) * ( 1.0 - 0.8 * stirred.w );
+			// Waves shift its edge
+			float pool = level * smoothstep( 0.0, 0.035, dip + stirred.x * 0.02 ) * ( 1.0 - 0.75 * stirred.w );
+			float froth = level * stirred.z * smoothstep( - 0.02, 0.03, dip );
+			float rimOnly = dampRim * ( 1.0 - pool );
+			roughnessFactor = mix( roughnessFactor, 0.24, film * 0.60 );
+			roughnessFactor = mix( roughnessFactor, 0.16, rimOnly * 0.55 );
+			roughnessFactor = mix( roughnessFactor, 0.035, pool );
+			diffuseColor.rgb *= 1.0 - 0.22 * rimOnly - 0.42 * pool;
+			normal = normalize( mix( normal, nonPerturbedNormal, max( pool * 0.985, max( film * WEATHER_FILM, rimOnly * 0.35 ) ) ) );
+			if ( pool > 0.0 && dot( stirred.xy, stirred.xy ) > 1e-6 ) normal = normalize( normal - ( viewMatrix * vec4( clamp( stirred.xy, - 0.7, 0.7 ) * pool, 0.0, 0.0 ).xzyw ).xyz );
+			if ( froth > 0.01 ) {
+				// White only where bubbles crowd
+				float bubbles = froth * smoothstep( 0.3, 0.9, texture2D( uDips, weatherAt.xz * 0.23 ).r * 0.45 + texture2D( uDips, weatherAt.zx * 0.71 ).r * 0.55 );
+				diffuseColor.rgb = mix( diffuseColor.rgb, mix( vec3( 0.5, 0.53, 0.54 ), diffuseColor.rgb * 3.0, 0.45 ), bubbles * 0.62 );
+				roughnessFactor = mix( roughnessFactor, 0.5, bubbles * 0.6 );
+			}
+			// On a mere film nothing is seen of them but close by
+			float ringed = uRain * ( 0.2 * pool * ( 1.0 - far / 34.0 ) + 0.05 * max( 1.0 - far / 12.0, 0.0 ) );
+			if ( ringed > 0.004 && far < 34.0 ) {
+				vec2 rings = rainRings( weatherAt.xz, uWeatherClock ) * ringed * level;
+				normal = normalize( normal + ( viewMatrix * vec4( rings.x, 0.0, rings.y, 0.0 ) ).xyz );
+			}
+		}
+		#endif
+	}
 }
 #endif
 `;

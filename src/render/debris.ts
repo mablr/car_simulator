@@ -243,6 +243,8 @@ const BREAKS = {
 };
 /** Portuguese golden-ochre gravel clods and Minho granite stones */
 const GRAVEL_COLORS = [0xc9a068, 0xb68b54, 0x8c683d, 0xa29c90, 0x706a60].map((c) => new THREE.Color(c));
+/** Earthy loam and mossy olive turf clods torn up on grass slides */
+const TURF_COLORS = [0x4c4428, 0x5c5130, 0x3b3520, 0x625a34, 0x453924].map((c) => new THREE.Color(c));
 
 /** Dice still hanging together as they leave a car window */
 export interface Flake {
@@ -473,14 +475,15 @@ export class Debris {
   private readonly back = new THREE.Quaternion();
   private readonly groundScratch = createGroundSample();
 
-  // Zero-GC ballistic gravel pebble pool sharing `this.chips.mesh` (0 extra draw calls)
+  // Zero-GC ballistic gravel pebble & turf clod pool sharing `this.chips.mesh` (0 extra draw calls)
   private readonly gravelMax: number;
   private readonly gravelPos: Float32Array;
   private readonly gravelVel: Float32Array;
+  private readonly gravelRot: Float32Array;
+  private readonly gravelAngVel: Float32Array;
   private readonly gravelAge: Float32Array;
   private readonly gravelLife: Float32Array;
   private readonly gravelSize: Float32Array;
-  private readonly gravelSpin: Float32Array;
   private readonly gravelColor: Float32Array;
   private readonly gravelAspect: Float32Array;
   private readonly gravelFloor: Float32Array;
@@ -513,10 +516,11 @@ export class Debris {
     this.gravelMax = Math.max(48, most * 4);
     this.gravelPos = new Float32Array(this.gravelMax * 3);
     this.gravelVel = new Float32Array(this.gravelMax * 3);
+    this.gravelRot = new Float32Array(this.gravelMax * 3);
+    this.gravelAngVel = new Float32Array(this.gravelMax * 3);
     this.gravelAge = new Float32Array(this.gravelMax);
     this.gravelLife = new Float32Array(this.gravelMax);
     this.gravelSize = new Float32Array(this.gravelMax);
-    this.gravelSpin = new Float32Array(this.gravelMax);
     this.gravelColor = new Float32Array(this.gravelMax * 3);
     this.gravelAspect = new Float32Array(this.gravelMax * 3);
     this.gravelFloor = new Float32Array(this.gravelMax);
@@ -662,33 +666,54 @@ export class Debris {
     return this.fresh;
   }
 
-  /** Kick up ochre and granite gravel pebbles arcing backward off slipping tires on dirt (0 allocations, 0 extra draw calls) */
+  /** Kick up tumbling ochre/granite gravel pebbles and turf clods arcing backward off slipping tires (0 allocations, 0 extra draw calls) */
   gravel(car: Vehicle, dt: number) {
-    if (car.gravelSpray <= 0.12 || dt <= 0) return;
-    const spray = clamp((car.gravelSpray - 0.12) / 0.88, 0, 1);
+    if (dt <= 0) return;
+    const dirtSpray = car.gravelSpray > 0.10 ? clamp((car.gravelSpray - 0.10) / 0.90, 0, 1) : 0;
     const { gravelAhead: ahead, gravelRight: right, pos, vel } = this;
     const scaleRate = this.gravelMax / 120;
+    const awd = car.spec.drive === 'awd';
     for (let i = 0; i < 4; i++) {
       const w = car.wheels[i];
       const harm = car.damage.wheels[i];
-      if (!w.onGround || w.groundKind !== 'dirt' || harm.lost || (harm.punctured && harm.carcass === 0)) continue;
+      if (!w.onGround || harm.lost || (harm.punctured && harm.carcass === 0)) continue;
+      const isDirt = w.groundKind === 'dirt';
+      const isGrass = !isDirt && (w.groundKind === 'grass' || w.surface === 'grass');
+      if (!isDirt && !isGrass) continue;
       ahead.set(Math.sin(w.steerAngle), 0, Math.cos(w.steerAngle)).applyQuaternion(car.orientation);
       right.set(w.side, 0, 0).applyQuaternion(car.orientation);
-      const wheelSlip = Math.abs(car.wheelSpeed(i) * w.tire.radius - car.velocity.dot(ahead));
-      const slipFactor = clamp((w.tire.slideSpeed + wheelSlip * 0.7) / 7, 0.25, 1.5);
-      const axleBias = i >= 2 ? 1.25 : 0.75;
-      // Wet earth holds its stones, and coats those that come loose
-      const rate = (10 + 36 * spray) * slipFactor * axleBias * scaleRate * (1 - 0.75 * car.wet);
+      const spinDelta = car.wheelSpeed(i) * w.tire.radius - car.velocity.dot(ahead);
+      const wheelSlip = Math.abs(spinDelta);
+      const slide = w.tire.slideSpeed;
+      // High-slip dirt or grass ejects crisp stones / turf clods; gentle rolling stays clean
+      const localSpray = isDirt
+        ? Math.max(dirtSpray, clamp((slide + wheelSlip * 0.65 - 2.2) / 6.5, 0, 1))
+        : clamp((slide + wheelSlip * 0.7 - 2.5) / 6.5, 0, 0.85);
+      if (localSpray <= 0.04) continue;
+      const slipFactor = clamp((slide + wheelSlip * 0.72) / 6.8, 0.28, 1.55);
+      const axleBias = i >= 2 ? 1.3 : awd ? 0.92 : 0.72;
+      // Wet earth holds loose stones slightly tighter and darkens those flung loose
+      const surfaceRate = isDirt ? (11 + 40 * localSpray) : (7 + 24 * localSpray);
+      const rate = surfaceRate * slipFactor * axleBias * scaleRate * (1 - 0.68 * car.wet);
       this.gravelDue[i] = Math.min(this.gravelDue[i] + rate * dt, 5);
+      const spinDir = spinDelta < -1.2 ? -1 : 1;
       for (; this.gravelDue[i] >= 1; this.gravelDue[i]--) {
         const slot = this.gravelNext;
         this.gravelNext = (slot + 1) % this.gravelMax;
         if (this.gravelAge[slot] >= this.gravelLife[slot]) this.gravelActive++;
-        pos.copy(w.contact).addScaledVector(ahead, -0.18 - Math.random() * 0.16).addScaledVector(right, about(0.24));
-        pos.y += 0.04 + Math.random() * 0.08;
-        const backSpeed = 3.2 + (5.5 + 3.5 * Math.random()) * spray * Math.min(1.2, slipFactor);
-        const upSpeed = 1.6 + (2.4 + 1.8 * Math.random()) * spray;
-        vel.copy(car.velocity).multiplyScalar(0.22).addScaledVector(ahead, -backSpeed).addScaledVector(right, about(2.2) + w.side * (0.4 + 1.2 * spray * Math.random()));
+        // Launch from the rear tread exit patch with natural contact scatter
+        pos.copy(w.contact)
+          .addScaledVector(ahead, (-0.20 - Math.random() * 0.16) * spinDir)
+          .addScaledVector(right, about(0.22) + w.side * 0.04);
+        pos.y += 0.04 + Math.random() * 0.09;
+        // Parabolic arc: small pebbles fly higher & faster, heavier clods arc lower and tumble heavily
+        const pebbleClass = Math.random();
+        const isClod = isGrass || pebbleClass > 0.72;
+        const speedMul = isClod ? 0.78 : 1.12;
+        const backSpeed = (3.4 + (6.0 + 3.8 * Math.random()) * localSpray * Math.min(1.25, slipFactor)) * speedMul * spinDir;
+        const upSpeed = (1.7 + (2.8 + 2.1 * Math.random()) * localSpray) * (isClod ? 0.85 : 1.08);
+        const sideKick = about(2.1) + w.side * (0.45 + 1.45 * localSpray * Math.random());
+        vel.copy(car.velocity).multiplyScalar(0.22).addScaledVector(ahead, -backSpeed).addScaledVector(right, sideKick);
         vel.y += upSpeed;
         const k = slot * 3;
         this.gravelPos[k] = pos.x;
@@ -697,15 +722,23 @@ export class Debris {
         this.gravelVel[k] = vel.x;
         this.gravelVel[k + 1] = vel.y;
         this.gravelVel[k + 2] = vel.z;
+        this.gravelRot[k] = Math.random() * 6.283;
+        this.gravelRot[k + 1] = Math.random() * 6.283;
+        this.gravelRot[k + 2] = Math.random() * 6.283;
+        const tumble = (isClod ? 9 : 15) + 22 * Math.random();
+        this.gravelAngVel[k] = about(tumble);
+        this.gravelAngVel[k + 1] = about(tumble);
+        this.gravelAngVel[k + 2] = about(tumble);
         this.gravelAge[slot] = 0;
-        this.gravelLife[slot] = 0.45 + 0.55 * Math.random();
-        this.gravelSize[slot] = (0.024 + 0.026 * Math.random()) * (1 - 0.4 * car.wet);
-        this.gravelSpin[slot] = 10 + 22 * Math.random();
+        this.gravelLife[slot] = 0.50 + 0.60 * Math.random();
+        const baseSize = isClod ? 0.032 + 0.024 * Math.random() : 0.020 + 0.020 * Math.random();
+        this.gravelSize[slot] = baseSize * (1 - 0.35 * car.wet);
         this.gravelFloor[slot] = w.contact.y;
         this.gravelFloorX[slot] = pos.x;
         this.gravelFloorZ[slot] = pos.z;
-        const c = GRAVEL_COLORS[Math.floor(Math.random() * GRAVEL_COLORS.length)];
-        const shade = (0.85 + 0.3 * Math.random()) * (1 - 0.62 * car.wet);
+        const palette = isDirt ? GRAVEL_COLORS : TURF_COLORS;
+        const c = palette[Math.floor(Math.random() * palette.length)];
+        const shade = (0.82 + 0.34 * Math.random()) * (1 - 0.56 * car.wet);
         this.gravelColor[k] = c.r * shade;
         this.gravelColor[k + 1] = c.g * shade;
         this.gravelColor[k + 2] = c.b * shade;
@@ -717,8 +750,8 @@ export class Debris {
   private updateGravel(dt: number) {
     if (this.gravelActive === 0 && !this.hadGravel) return;
     const {
-      gravelPos: p, gravelVel: v, gravelAge: age, gravelLife: life,
-      gravelSize: size, gravelSpin: spin, gravelColor: col, gravelAspect: aspect,
+      gravelPos: p, gravelVel: v, gravelRot: rot, gravelAngVel: ang, gravelAge: age, gravelLife: life,
+      gravelSize: size, gravelColor: col, gravelAspect: aspect,
       gravelMat, gravelQuat, gravelEuler, gravelScale, gravelAt, gravelTint,
     } = this;
     const mesh = this.chips.mesh;
@@ -726,6 +759,7 @@ export class Debris {
     const base = this.chips.count;
     let outIdx = base;
     let alive = 0;
+    const airDrag = Math.exp(-0.42 * dt);
     for (let i = 0; i < this.gravelMax; i++) {
       const maxLife = life[i];
       if (maxLife <= 0 || age[i] >= maxLife) continue;
@@ -736,10 +770,15 @@ export class Debris {
         continue;
       }
       const k = i * 3;
-      v[k + 1] -= 9.81 * dt;
+      v[k] *= airDrag;
+      v[k + 1] = v[k + 1] * airDrag - 9.81 * dt;
+      v[k + 2] *= airDrag;
       p[k] += v[k] * dt;
       p[k + 1] += v[k + 1] * dt;
       p[k + 2] += v[k + 2] * dt;
+      rot[k] += ang[k] * dt;
+      rot[k + 1] += ang[k + 1] * dt;
+      rot[k + 2] += ang[k + 2] * dt;
       const s = size[i];
       // Only re-sample terrain height when pebble approaches its cached ground plane (or travelled far horizontally),
       // cutting per-pebble ground queries by ~10x while preserving exact bounces on sloped Fafe hills!
@@ -755,16 +794,28 @@ export class Debris {
       const floor = this.gravelFloor[i] + s * 0.4;
       if (p[k + 1] < floor) {
         p[k + 1] = floor;
-        v[k] *= 0.62;
-        v[k + 2] *= 0.62;
-        v[k + 1] = Math.abs(v[k + 1]) > 0.5 ? -v[k + 1] * 0.32 : 0;
+        const hitSpeed = -v[k + 1];
+        v[k] *= 0.60;
+        v[k + 2] *= 0.60;
+        if (hitSpeed > 0.55) {
+          v[k + 1] = hitSpeed * 0.34;
+          // Crisp tumbling kick on ground skip
+          ang[k] = ang[k] * 0.65 + (v[k + 2] * 3.5);
+          ang[k + 1] *= 0.72;
+          ang[k + 2] = ang[k + 2] * 0.65 - (v[k] * 3.5);
+        } else {
+          v[k + 1] = 0;
+          ang[k] *= 0.45;
+          ang[k + 1] *= 0.45;
+          ang[k + 2] *= 0.45;
+        }
       }
       alive++;
       if (outIdx < cap) {
         const t = a / maxLife;
         const shrink = t > 0.8 ? (1 - t) * 5 : 1;
         const r = s * shrink;
-        gravelEuler.set(a * spin[i], i * 1.9 + a * spin[i] * 0.6, a * spin[i] * 0.8);
+        gravelEuler.set(rot[k], rot[k + 1], rot[k + 2]);
         gravelQuat.setFromEuler(gravelEuler);
         gravelAt.set(p[k], p[k + 1], p[k + 2]);
         gravelScale.set(r * aspect[k], r * aspect[k + 1], r * aspect[k + 2]);

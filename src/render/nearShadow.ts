@@ -31,7 +31,7 @@ export function installNearShadow(carOnly = false) {
 		if ( receiveShadow && dot( geometryNormal, directLight.direction ) > 0.0 ) {
 			vec3 nearAt = vDirectionalShadowCoord[ 1 ].xyz;
 			vec2 nearOff = abs( nearAt.xy - 0.5 );
-			float nearEdge = 1.0 - smoothstep( 0.42, 0.5, max( nearOff.x, nearOff.y ) );
+			float nearEdge = 1.0 - smoothstep( 0.36, 0.492, max( nearOff.x, nearOff.y ) );
 			float lit = 1.0;
 			if ( ${carOnly} || nearEdge < 1.0 ) lit = getShadow( directionalShadowMap[ 0 ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowIntensity, directionalLightShadow.shadowBias, directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ 0 ] );
 			if ( nearEdge > 0.0 ) {
@@ -81,9 +81,9 @@ export class NearShadow {
     this.light.castShadow = true;
     shadow.mapSize.setScalar(size);
     shadow.intensity = sun.shadow.intensity;
-    shadow.radius = 1.6;
-    shadow.bias = -0.0001;
-    shadow.normalBias = 0.018;
+    shadow.radius = carOnly ? 2.1 : 2.5;
+    shadow.bias = -0.00008;
+    shadow.normalBias = carOnly ? 0.016 : 0.022;
     const c = shadow.camera;
     c.left = c.bottom = -this.reach;
     c.right = c.top = this.reach;

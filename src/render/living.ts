@@ -7,7 +7,8 @@ import { createGroundSample } from '../physics/ground';
 import type { World } from '../world/kit';
 import type { CarModel } from './carModel';
 import { CLIMATE, type Climate } from './climate';
-import { type Cost, isHandheld } from './quality';
+import { PLANAR_UNIFORMS, PlanarReflection } from './planarReflection';
+import { type Cost, isHandheld, isHeavyShadowFrame } from './quality';
 import { atSea, Boats, berthsAlong } from '../world/boats';
 import { Birds } from './birds';
 import { Grass } from './grass';
@@ -30,6 +31,7 @@ export class Living {
   private readonly glow?: LampGlow;
   private readonly lampMap: LampMap;
   readonly water?: Water;
+  readonly planarReflection?: PlanarReflection;
   /** The car in the water, on maps with any */
   readonly afloat?: Afloat;
   private readonly grass?: Grass;
@@ -67,11 +69,16 @@ export class Living {
       this.glow = new LampGlow(lamps.at, heightAt, lamps.tall);
       scene.add(this.glow.mesh);
     }
+    PLANAR_UNIFORMS.uPlanarMap.value = null;
+    PLANAR_UNIFORMS.uPlanarOn.value = 0;
     if (world.water) {
       if (world.water.kind === 'sea') CLIMATE.uShore.value = world.water.level;
       this.water = new Water(renderer, world.water, cost.waves, cost.waves > 128);
       scene.add(this.water.mesh);
       this.unmirrored.push(this.water.mesh);
+      if (cost.planarReflection > 0) {
+        this.planarReflection = new PlanarReflection(renderer, world.water.level, cost.planarReflection);
+      }
       const { water } = this;
       const { level } = world.water;
       const sample = createGroundSample();
@@ -127,6 +134,7 @@ export class Living {
     if (level > 1) {
       // The street mirrored in the car would stay behind
       STREET_UNIFORMS.uStreetOn.value = 0;
+      PLANAR_UNIFORMS.uPlanarOn.value = 0;
     }
     if (level > 2) {
       if (this.birds) this.birds.mesh.visible = false;
@@ -342,5 +350,26 @@ export class Living {
     }
     this.glow?.update();
     this.water?.update(dt, camera, this.climate.light.toLight, this.climate.wind, car.position);
+  }
+
+  /** Renders real-time planar water reflections before the main scene pass; yields under shadow/thrift pressure. */
+  updateReflections(camera: THREE.PerspectiveCamera, thriftLevel = this.trimmed) {
+    if (!this.planarReflection || !this.water) return;
+    this.planarReflection.update(this.scene, camera, this.water.mesh, isHeavyShadowFrame() || thriftLevel >= 2);
+  }
+
+  /** Releases GPU resources owned by Living and resets shared planar reflection uniforms. */
+  dispose() {
+    this.planarReflection?.dispose();
+    PLANAR_UNIFORMS.uPlanarMap.value = null;
+    PLANAR_UNIFORMS.uPlanarOn.value = 0;
+    this.water?.dispose();
+    this.grass?.dispose();
+    this.birds?.dispose();
+    this.boats?.dispose();
+    this.puddles.dispose();
+    this.mud?.dispose();
+    this.rain.dispose();
+    this.spray.dispose();
   }
 }
