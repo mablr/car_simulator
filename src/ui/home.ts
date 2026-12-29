@@ -1,12 +1,15 @@
 import { CARS, type CarId } from '../physics/carSpec';
-import { chosenQuality, QUALITIES, type Quality, saveQuality } from '../render/quality';
+import { chosenQuality, isHandheld, QUALITIES, type Quality, saveQuality } from '../render/quality';
 import { defaultCarForMap, localId, MAPS } from '../world/catalog';
+import { LandscapeGuard, tryLockLandscape } from './landscapeGuard';
 
 const STORE = 'car-simulator-start';
 const picture = (id: string) => `${import.meta.env.BASE_URL}home/${id}.avif`;
 
 /** The main menu: where to drive, and in what. Then the game starts, without loading the page again. */
 export function showHome() {
+  const handheld = isHandheld();
+  const landscape = new LandscapeGuard(undefined, handheld);
   let last: { map?: string; car?: CarId } = {};
   try {
     last = JSON.parse(localStorage.getItem(STORE) ?? '{}') ?? {};
@@ -92,6 +95,8 @@ export function showHome() {
   }
 
   function play() {
+    if (landscape.blocked) return;
+    if (handheld) void tryLockLandscape(true);
     try {
       localStorage.setItem(STORE, JSON.stringify({ map, ...(picked && { car }) }));
     } catch { /* private window */ }
@@ -99,6 +104,7 @@ export function showHome() {
     // Going back leads here again, with a clean page
     addEventListener('popstate', () => location.reload());
     document.documentElement.classList.remove('at-home');
+    landscape.dispose();
     home.remove();
     void import('../game').then(({ startGame }) => startGame());
   }

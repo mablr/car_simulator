@@ -24,6 +24,7 @@ import { CHAFF, DUST, Smoke } from './render/smoke';
 import { Straw } from './render/straw';
 import { VolumetricBeams } from './render/volumetricBeams';
 import { Hud, NAMES, type Option } from './ui/hud';
+import { LandscapeGuard, tryLockLandscape } from './ui/landscapeGuard';
 import { Touch } from './ui/touch';
 import type { WheelHost } from './wheel/link';
 import type { Break } from './world/breakage';
@@ -81,6 +82,17 @@ export async function startGame(): Promise<void> {
   let contextLost = false;
   let onContextLostHook: (() => void) | undefined;
   let onContextRestoredHook: (() => void) | undefined;
+  let onPortraitChangeHook: ((blocked: boolean) => void) | undefined;
+  const landscape = new LandscapeGuard((blocked) => {
+    onPortraitChangeHook?.(blocked);
+  }, handheld);
+  let portraitBlocked = landscape.blocked;
+  if (handheld) {
+    const lockOnce = () => {
+      if (!landscape.blocked) void tryLockLandscape(false);
+    };
+    addEventListener('pointerdown', lockOnce, { once: true, passive: true });
+  }
   canvas.addEventListener('webglcontextlost', (e) => {
     e.preventDefault();
     contextLost = true;
@@ -341,6 +353,7 @@ export async function startGame(): Promise<void> {
   function teardownRender() {
     if (tornDown) return;
     tornDown = true;
+    landscape.dispose();
     model.root.remove(beams.group);
     beams.dispose();
     living.dispose();
@@ -671,11 +684,34 @@ export async function startGame(): Promise<void> {
   let started = false;
   let rafId = 0;
 
+  const isSuspended = () => paused || portraitBlocked || contextLost;
+
   function scheduleFrame() {
-    if (!rafId && !paused && !contextLost) {
+    if (!rafId && !isSuspended()) {
       rafId = requestAnimationFrame(frame);
     }
   }
+
+  onPortraitChangeHook = (blocked) => {
+    portraitBlocked = blocked;
+    if (blocked) {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      resetClock = true;
+      touch.release();
+      rig.release();
+      audio.suspend();
+    } else {
+      resetClock = true;
+      last = performance.now();
+      resize();
+      audio.resume();
+      if (handheld) void acquireWakeLock();
+      if (started && !isSuspended()) scheduleFrame();
+    }
+  };
 
   onContextLostHook = () => {
     if (rafId) {
@@ -694,7 +730,7 @@ export async function startGame(): Promise<void> {
     lighting.markShadowDirty();
     renderer.shadowMap.needsUpdate = true;
     hud.toast('Graphics restored', 2.4);
-    if (started && !paused) scheduleFrame();
+    if (started && !isSuspended()) scheduleFrame();
   };
 
   document.addEventListener('visibilitychange', () => {
@@ -714,15 +750,17 @@ export async function startGame(): Promise<void> {
       paused = false;
       resetClock = true;
       last = performance.now();
-      audio.resume();
-      if (handheld) void acquireWakeLock();
-      if (started && !contextLost) scheduleFrame();
+      if (!portraitBlocked) {
+        audio.resume();
+        if (handheld) void acquireWakeLock();
+      }
+      if (started && !isSuspended()) scheduleFrame();
     }
   });
 
   function frame(now: number) {
     rafId = 0;
-    if (paused || contextLost) return;
+    if (isSuspended()) return;
     if (resetClock) {
       last = now;
       resetClock = false;
@@ -788,7 +826,7 @@ export async function startGame(): Promise<void> {
   requestAnimationFrame((now) => {
     started = true;
     last = now;
-    if (!paused && !contextLost) frame(now);
+    if (!isSuspended()) frame(now);
     // The first picture takes longest. Once it is there, the loading screen fades.
     loading.classList.add('done');
     setTimeout(() => loading.remove(), 600);

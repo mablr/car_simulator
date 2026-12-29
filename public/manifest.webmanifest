@@ -1,0 +1,12 @@
+{
+  "name": "Car Simulator",
+  "short_name": "Car Simulator",
+  "start_url": "./",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#090c11",
+  "theme_color": "#0a0e14",
+  "icons": [
+    { "src": "touch-icon.png", "sizes": "180x180", "type": "image/png" }
+  ]
+}

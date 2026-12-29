@@ -382,4 +382,46 @@ body.touch {
   .touch #telemetry { width: min(340px, 100% - var(--left) - var(--right)); }
   body.touch:has(.pane:not([hidden])) #t-actions { opacity: 0; pointer-events: none; }
 }
-@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+/* --- Landscape-only gate on handheld touch devices */
+#landscape-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 14px;
+  padding: max(24px, env(safe-area-inset-top)) max(24px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(24px, env(safe-area-inset-left));
+  text-align: center;
+  background: radial-gradient(120% 80% at 50% 45%, rgb(24 34 50 / 0.97), rgb(9 12 17 / 0.99));
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  color: var(--ink);
+  touch-action: none;
+  pointer-events: auto;
+}
+#landscape-gate .lg-icon { width: 84px; height: 84px; fill: none; stroke: var(--ink); stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
+#landscape-gate .lg-arc, #landscape-gate .lg-arrow { stroke: var(--accent); }
+#landscape-gate .lg-phone { transform-origin: 48px 48px; animation: lg-rotate 2.4s ease-in-out infinite; }
+#landscape-gate h2 { font-size: 22px; font-weight: 700; margin: 4px 0 0; letter-spacing: -0.01em; }
+#landscape-gate .lg-sub { font-size: 15px; margin: 0; color: var(--ink); max-width: 300px; }
+#landscape-gate .lg-tip { font-size: 12.5px; margin: 0; color: var(--ink-2); max-width: 300px; line-height: 1.4; }
+#landscape-lock-btn { width: auto; min-height: 46px; padding: 10px 22px; margin-top: 6px; font-size: 15px; touch-action: manipulation; }
+@keyframes lg-rotate {
+  0%, 18% { transform: rotate(0deg); }
+  52%, 80% { transform: rotate(-90deg); }
+  100% { transform: rotate(0deg); }
+}
+html.portrait-blocked #touch,
+html.portrait-blocked #hud,
+html.portrait-blocked #home {
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+html.portrait-blocked #view {
+  pointer-events: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; }
+  #landscape-gate .lg-phone { animation: none !important; transform: rotate(-90deg); }
+}
