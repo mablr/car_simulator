@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { asset } from '../assets';
 import { CLIMATE } from './climate';
 import { photo } from './photo';
 import { chosenQuality, COST } from './quality';
@@ -21,7 +22,7 @@ export async function loadLeaves(needles = false) {
   const size = COST[chosenQuality()].photos;
   const fetchOne = async (file: string, colour: boolean) => {
     const image = new Image();
-    image.src = `${import.meta.env.BASE_URL}textures/${size}/${file}.avif`;
+    image.src = asset(`textures/${size}/${file}.avif`);
     await image.decode();
     const t = new THREE.Texture(image);
     t.colorSpace = colour ? THREE.SRGBColorSpace : THREE.NoColorSpace;

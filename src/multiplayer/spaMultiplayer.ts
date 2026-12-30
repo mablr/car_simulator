@@ -7,6 +7,7 @@ import {
   type ResumedSessionInfo,
   type StandingsInfo,
 } from './client';
+import { LinkNotice } from './linkNotice';
 import { LobbyUi } from './lobbyUi';
 import {
   isF1CarId,
@@ -23,10 +24,9 @@ import {
   type RacePhase,
   type RaceResults,
 } from './protocol';
+import { t } from '../ui/i18n';
 
 const F1_CAR_STORAGE_KEY = 'car-simulator-f1-car';
-const LOCKED_RACE_NOTICE =
-  'Course déjà en cours — impossible de rejoindre en cours de route. Vous avez été placé dans un nouveau lobby.';
 
 export interface SpaRaceListeners {
   onPhase?: (phase: RacePhase) => void;
@@ -150,6 +150,7 @@ export function runSpaMultiplayer(): void {
   };
 
   let lobbyUi: LobbyUi | null = null;
+  const linkNotice = new LinkNotice(navigateToFreshLobby);
 
   const launchRaceSession = (params: {
     raceId: string;
@@ -217,7 +218,7 @@ export function runSpaMultiplayer(): void {
     // Reveal #loading cleanly while Spa loads
     document.documentElement.classList.remove('at-home');
 
-    void import('../game').then(({ startGame }) => startGame(session));
+    void import('../start').then(({ start }) => start(session));
   };
 
   const client = new MultiplayerClient({
@@ -240,7 +241,7 @@ export function runSpaMultiplayer(): void {
       },
       onLocked: () => {
         if (!raceLaunched) {
-          lobbyUi?.showNotice(LOCKED_RACE_NOTICE);
+          lobbyUi?.showNotice(t('Race already under way: it cannot be joined any more. You are in a new lobby instead.'));
         }
       },
       onLoading: (info: GridLoadingInfo) => {
@@ -362,6 +363,7 @@ export function runSpaMultiplayer(): void {
       onResumeFailed: (reason) => {
         activeListeners?.onResumeFailed?.(reason);
       },
+      onLinkState: (state) => linkNotice.show(state),
       onPeerJoin: (peer) => {
         if (activeListeners) {
           activeListeners.onPeerJoin?.(peer);

@@ -195,7 +195,7 @@ export class Mud {
     const box = vectors();
     this.press = new THREE.ShaderMaterial({
       name: 'MudPress', depthTest: false, depthWrite: false, blending: THREE.NoBlending,
-      uniforms: { uBox: box, uLast: { value: this.sheet.texture }, uDips: PUDDLES.uDips, uPath: vectors(), uTyre: vectors(), uSoft: vectors() },
+      uniforms: { uBox: box, uLast: { value: this.sheet.texture }, uDips: PUDDLES.uDips, uPath: vectors(), uTyre: vectors(), uSoft: vectors(), uSlump: { value: 0.24 }, uFill: { value: new THREE.Vector4() } },
       vertexShader: /* glsl */ `${BOX}
 void main() {
 	int i = gl_InstanceID & 3;
@@ -209,13 +209,16 @@ varying vec2 vAt;
 uniform sampler2D uLast, uDips;
 /** From and to, m. Half width, depth it presses to, slip 0..1, and the way it has rolled. Softness, what it digs out beyond, the side it leans to, and how much is earth rather than stones */
 uniform vec4 uPath[ 4 ], uTyre[ 4 ], uSoft[ 4 ];
+/** Shares of this step: how far steep walls slump, and how much of what a wheel moves falls back into older ruts */
+uniform float uSlump;
+uniform vec4 uFill;
 vec2 last( vec2 p ) { return textureLod( uLast, p / ${(size * DOT).toFixed(4)}, 0.0 ).rg; }
 void main() {
 	const float o = ${DOT.toFixed(4)};
 	vec2 c = last( vAt );
 	// Too steep to stand: it slumps, while preserving crisper rut-wall bevels
 	float round = ( last( vAt + vec2( o, 0.0 ) ).r + last( vAt - vec2( o, 0.0 ) ).r + last( vAt + vec2( 0.0, o ) ).r + last( vAt - vec2( 0.0, o ) ).r ) * 0.25;
-	float h = mix( c.r, round, 0.24 * smoothstep( 0.011, 0.028, abs( round - c.r ) ) ), g = c.g;
+	float h = mix( c.r, round, uSlump * smoothstep( 0.011, 0.028, abs( round - c.r ) ) ), g = c.g;
 	float lump = textureLod( uDips, vAt * 0.83, 0.0 ).r * 0.6 + textureLod( uDips, vAt.yx * 2.3, 0.0 ).r * 0.4;
 	for ( int i = 0; i < 4; i ++ ) {
 		float soft = uSoft[ i ].x;
@@ -229,14 +232,16 @@ void main() {
 		// The print of the tread while it rolls, long smears once it slides
 		float lugs = smoothstep( - 0.35, 0.35, sin( ( along + abs( s ) * 0.55 ) * 52.0 ) ) * 0.016 * ( 1.0 - smoothstep( 0.12, 0.45, slip ) );
 		float smears = ( textureLod( uDips, vec2( s * 1.15 + float( i ) * 0.31, along * 0.045 ), 0.0 ).r - 0.5 ) * 0.036 * slip;
-		float bed = ( lugs + smears ) * soft - uTyre[ i ].y;
+		// Churned up, it lies in clods at the bottom too
+		float clods = max( lump - 0.55, 0.0 ) * 0.11 * slip * uSoft[ i ].w;
+		float bed = ( lugs + smears + clods ) * soft - uTyre[ i ].y;
 		float under = smoothstep( half1 + 0.018, half1 - 0.016, away + ( lump - 0.5 ) * 0.045 * ( 0.4 + slip ) );
 		// Under loose gravel the ground is hard
 		h = mix( h, min( h, max( min( h, bed ) - uSoft[ i ].y, mix( - 0.03, ${(-DEEP + 0.005).toFixed(3)}, uSoft[ i ].w ) ) ), under );
 		// What was there stands beside it and ahead of it, in lumps
 		float broad = 0.04 + 0.055 * slip, x = ( away - half1 - broad * 0.95 ) / broad;
 		float ridge = exp( - x * x ) * smoothstep( - 0.03, 0.03, t ) * soft * ( 0.012 + 0.062 * slip ) * ( 0.35 + 1.1 * lump ) * clamp( 1.0 + uSoft[ i ].z * sign( s ), 0.25, 1.75 ) * ( 1.0 - under );
-		h = h < 0.0 ? min( h + ridge, max( ridge, 0.0 ) ) : max( h, ridge );
+		h = h < 0.0 ? min( h + ridge * uFill[ i ], max( ridge, 0.0 ) ) : max( h, ridge );
 		g = max( g, max( under * ( 0.6 + 0.4 * slip ), smoothstep( 0.003, 0.016, ridge ) ) * mix( 0.32, 1.0, uSoft[ i ].w ) );
 	}
 	gl_FragColor = vec4( clamp( h, ${(-DEEP + 0.005).toFixed(3)}, ${(TOP - 0.002).toFixed(3)} ), g, 0.0, 1.0 );
@@ -326,6 +331,9 @@ void main() {
     const wet = smoothstep(0.15, 0.7, CLIMATE.uWet.value);
     const boxes = press.uniforms.uBox.value as THREE.Vector4[], paths = press.uniforms.uPath.value as THREE.Vector4[];
     const tyres = press.uniforms.uTyre.value as THREE.Vector4[], softs = press.uniforms.uSoft.value as THREE.Vector4[];
+    const fill = press.uniforms.uFill.value as THREE.Vector4;
+    // As much in a second whether that is 30 pictures or 144
+    press.uniforms.uSlump.value = 1 - Math.exp(-16.5 * dt);
     let any = false, sunk = 0;
     for (let i = 0; i < 4; i++) {
       const w = car.wheels[i], b = before[i];
@@ -351,6 +359,7 @@ void main() {
       boxes[i].set(x0, z0, Math.ceil((Math.max(x, b.x) + AROUND) / DOT) - x0, Math.ceil((Math.max(z, b.y) + AROUND) / DOT) - z0);
       paths[i].set(b.x, b.y, x, z);
       tyres[i].set(half, depth, slip, along[i]);
+      fill.setComponent(i, 1 - Math.exp(-9 * moved - 5 * slip * dt));
       // A slide pushes most of it out on the side it goes to
       const lean = moved > 1e-4 ? ((-dz * axle.x + dx * axle.z) / moved) * Math.sign(dx * axle.x + dz * axle.z) * straight : 0;
       softs[i].set(soft, soft * slip * dt * 0.16, lean * 0.6, firm ? 0 : 1);

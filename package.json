@@ -10,6 +10,7 @@
     "preview": "vite preview",
     "test": "vitest run --dir tests --testTimeout=30000",
     "bench": "node scripts/bench.mjs",
+    "smoke": "node scripts/smoke.mjs",
     "map": "node scripts/import-cite.mjs",
     "check-map": "node scripts/check-map.mjs"
   },

@@ -120,22 +120,58 @@ export class RoomManager {
     const conn = this.connections.get(connId);
     if (!conn) return;
     if (this._migrating) {
-      const room = conn.room;
-      const peerId = conn.peerId;
-      conn.room = null;
-      conn.peerId = null;
-      if (room && peerId !== null) {
-        const peer = room.peers.get(peerId);
-        if (peer && peer.connId === connId) {
-          peer.connId = null;
-          peer.reconnectDeadlineAt = now + this.reconnectGraceMs;
-        }
-      }
+      this._vacateSeat(conn, now);
       this.connections.delete(connId);
       return;
     }
     this._leaveRoom(conn, now);
     this.connections.delete(connId);
+  }
+
+  /**
+   * The line went dead without a goodbye. During a race the seat stays free for whoever comes back with its token
+   * within the grace time; the others race on, and nobody waits for it on the grid. A lobby lets go at once.
+   */
+  drop(connId, now = this._now()) {
+    const conn = this.connections.get(connId);
+    if (!conn) return;
+    const { room } = conn;
+    if (this._migrating || !room || room.phase === 'lobby') {
+      this.detach(connId, now);
+      return;
+    }
+    const peer = this._vacateSeat(conn, now);
+    this.connections.delete(connId);
+    if (!peer) return;
+    peer.dropped = true;
+    room.dirty.delete(peer.id);
+    if (room.phase === 'loading') this._reviewGrid(room, now);
+    this._persistRoom(room, now);
+  }
+
+  /** Take the connection off its seat, and keep the seat for a while. @returns whose it is */
+  _vacateSeat(conn, now) {
+    const { room, peerId, connId } = conn;
+    conn.room = null;
+    conn.peerId = null;
+    const peer = room && peerId !== null ? room.peers.get(peerId) : undefined;
+    if (!peer || peer.connId !== connId) return null;
+    peer.connId = null;
+    peer.reconnectDeadlineAt = now + this.reconnectGraceMs;
+    return peer;
+  }
+
+  /** Tell everyone how many are ready on the grid, and go once all who are there are */
+  _reviewGrid(room, now) {
+    const readyCount = this._countGridReady(room);
+    const totalCount = this._countGrid(room);
+    const statusMsg = { t: 'grid_ready_status', readyCount, totalCount };
+    for (const p of room.peers.values()) {
+      this._sendToPeer(p, statusMsg);
+    }
+    if (totalCount === 0 || readyCount < totalCount) return false;
+    this._startCountdown(room, now);
+    return true;
   }
 
   handleMessage(connId, msg, now = this._now()) {
@@ -458,17 +494,8 @@ export class RoomManager {
     if (room.phase !== 'loading' || peer.gridReady) return;
 
     peer.gridReady = true;
-    const readyCount = this._countGridReady(room);
-    const totalCount = room.peers.size;
-    const statusMsg = { t: 'grid_ready_status', readyCount, totalCount };
-    for (const p of room.peers.values()) {
-      this._sendToPeer(p, statusMsg);
-    }
-
-    if (readyCount >= totalCount) {
-      this._startCountdown(room, now);
-    } else {
-      if (readyCount === 1 && room.gridReadyDeadlineAt !== null) {
+    if (!this._reviewGrid(room, now)) {
+      if (this._countGridReady(room) === 1 && room.gridReadyDeadlineAt !== null) {
         room.gridReadyDeadlineAt = Math.min(room.gridReadyDeadlineAt, now + this.gridReadyGraceMs);
       }
       this._persistRoom(room, now);
@@ -478,7 +505,16 @@ export class RoomManager {
   _countGridReady(room) {
     let count = 0;
     for (const p of room.peers.values()) {
-      if (p.gridReady) count += 1;
+      if (p.gridReady && !p.dropped) count += 1;
+    }
+    return count;
+  }
+
+  /** How many the grid waits for: not for those whose line is dead */
+  _countGrid(room) {
+    let count = 0;
+    for (const p of room.peers.values()) {
+      if (!p.dropped) count += 1;
     }
     return count;
   }
@@ -1046,17 +1082,7 @@ export class RoomManager {
 
     if (room.phase === 'loading') {
       room.grid = room.grid.filter((g) => g.id !== peerId);
-      const readyCount = this._countGridReady(room);
-      const totalCount = room.peers.size;
-      const statusMsg = { t: 'grid_ready_status', readyCount, totalCount };
-      for (const other of room.peers.values()) {
-        this._sendToPeer(other, statusMsg);
-      }
-      if (readyCount >= totalCount) {
-        this._startCountdown(room, now);
-      } else {
-        this._persistRoom(room, now);
-      }
+      if (!this._reviewGrid(room, now)) this._persistRoom(room, now);
       return;
     }
 
@@ -1205,7 +1231,8 @@ export class RoomManager {
       this.knownRaceIds.add(raceId);
       const existing = this.lockedRooms.get(raceId);
       if (existing) {
-        if (countConnected(existing) > 0) return existing;
+        // A race that began here is never older than what was saved of it, even with nobody on the line
+        if (countConnected(existing) > 0 || existing._hydratedSavedAt === undefined) return existing;
         if (savedAt <= (existing._hydratedSavedAt ?? 0)) return existing;
       }
 
@@ -1448,7 +1475,9 @@ export class RoomManager {
       }
     }
 
+    const wasDropped = peer.dropped;
     peer.connId = conn.connId;
+    peer.dropped = false;
     peer.reconnectDeadlineAt = null;
     conn.room = room;
     conn.peerId = peer.id;
@@ -1494,7 +1523,7 @@ export class RoomManager {
           ? Math.max(0, room.preStartEndsAt - now)
           : 0;
       payload.readyCount = this._countGridReady(room);
-      payload.totalCount = room.peers.size;
+      payload.totalCount = this._countGrid(room);
       payload.raceStartAt = room.raceStartAt;
       payload.raceMs = room.raceStartAt !== null ? Math.max(0, now - room.raceStartAt) : 0;
       payload.cutoffAt = room.cutoffAt;
@@ -1526,6 +1555,8 @@ export class RoomManager {
 
     if (room.phase === 'lobby') {
       this._broadcastLobby(room);
+    } else if (room.phase === 'loading' && wasDropped) {
+      this._reviewGrid(room, now);
     }
     this._persistRoom(room, now);
   }

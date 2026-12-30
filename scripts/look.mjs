@@ -27,7 +27,7 @@ try {
     window.__step = (ms = 1000 / 60) => { const now = next; next = []; clock += ms; for (const f of now) f(clock); };
   }, arg.quality ?? 'high');
   await page.goto(`http://localhost:${server.httpServer.address().port}/?map=${arg.map ?? 'cite'}${arg.car ? `&car=${arg.car}` : ''}`, { waitUntil: 'commit' });
-  await page.waitForFunction(() => window.game && !document.getElementById('loading'), null, { timeout: 240000, polling: 250 });
+  await page.waitForFunction(() => window.game && !document.getElementById('loading'), null, { timeout: Number(arg.wait ?? 240) * 1000, polling: 250 });
   await page.evaluate(() => window.__hold());
   await page.addStyleTag({ content: 'body > *:not(canvas) { display: none !important; }' });
   await page.waitForTimeout(1500);

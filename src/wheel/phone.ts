@@ -2,6 +2,7 @@ import { clamp } from '../physics/util';
 import { wheelAngle } from '../ui/touch';
 import { WheelController, type WheelPhoneStatus, type WheelTelemetry } from './link';
 import './phone.css';
+import { said, t } from '../ui/i18n';
 
 const DEADZONE_DEG = 1.2;
 const LOCK_OPTIONS = [30, 45, 65] as const;
@@ -148,7 +149,7 @@ const GATE_ICON_SVG = `
 
 /** Launch the lightweight standalone iPhone steering wheel controller. */
 export function runPhoneWheel(room: string, brokerIdx?: number): void {
-  document.title = 'Car Simulator — Wheel';
+  document.title = `Car Simulator — ${t('Wheel')}`;
   document.body.classList.add('phone-wheel');
   document.getElementById('loading')?.remove();
 
@@ -158,9 +159,9 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
     <div id="pw-gate">
       <div class="pw-card">
         ${GATE_ICON_SVG}
-        <h1>iPhone Steering Wheel</h1>
-        <p>Hold your phone sideways like a steering wheel. Tip: keep iPhone Portrait Lock ON so the screen never flips while steering.</p>
-        <button type="button" id="pw-start">Tap to start steering</button>
+        <h1>${t('iPhone Steering Wheel')}</h1>
+        <p>${t('Hold your phone sideways like a steering wheel. Tip: keep iPhone Portrait Lock ON so the screen never flips while steering.')}</p>
+        <button type="button" id="pw-start">${t('Tap to start steering')}</button>
       </div>
     </div>
 
@@ -174,20 +175,20 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
     <div id="pw-cockpit">
       <div class="pw-side" id="pw-left">
         <div class="pw-top-row">
-          <button type="button" class="pw-btn pw-paddle" id="pw-down" aria-label="Shift down">−</button>
-          <button type="button" class="pw-btn" id="pw-hb" aria-label="Handbrake">HB</button>
+          <button type="button" class="pw-btn pw-paddle" id="pw-down" aria-label="${t('Shift down')}">−</button>
+          <button type="button" class="pw-btn" id="pw-hb" aria-label="${t('Handbrake')}">HB</button>
         </div>
         <div class="pw-pedal" id="pw-brake" role="slider" aria-label="Brake" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
           <div class="pw-fill"></div>
           <span class="pw-pct" id="pw-brake-pct">0%</span>
           <div class="pw-treads"><i></i><i></i><i></i><i></i></div>
-          <span class="pw-label">BRAKE</span>
+          <span class="pw-label">${t('BRAKE')}</span>
         </div>
       </div>
 
       <div id="pw-center">
         <div class="pw-header">
-          <span id="pw-status" data-state="waiting">Connecting…</span>
+          <span id="pw-status" data-state="waiting">${t('Connecting…')}</span>
           <span id="pw-car"></span>
           <button type="button" class="pw-flip" id="pw-flip-btn" aria-label="Flip 180°" title="Flip 180°">↻</button>
         </div>
@@ -195,7 +196,7 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
         <div class="pw-stage">
           ${WHEEL_SVG}
           <div class="pw-readout">
-            <div class="pw-gear-row"><b id="pw-gear">1</b><span id="pw-mode">AUTO</span></div>
+            <div class="pw-gear-row"><b id="pw-gear">1</b><span id="pw-mode">${t('AUTO')}</span></div>
             <div class="pw-speed-row"><b id="pw-speed">0</b><small>km/h</small></div>
           </div>
         </div>
@@ -203,27 +204,27 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
         <div id="pw-bar" aria-hidden="true"><i></i></div>
 
         <div id="pw-slider-wrap" hidden>
-          <div id="pw-slider-label">Drag to steer (tilt sensor unavailable)</div>
-          <div id="pw-slider" role="slider" aria-label="Steering slider" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0"><i></i></div>
+          <div id="pw-slider-label">${t('Drag to steer (tilt sensor unavailable)')}</div>
+          <div id="pw-slider" role="slider" aria-label="${t('Steering slider')}" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0"><i></i></div>
         </div>
 
         <div class="pw-pills">
-          <button type="button" class="pw-pill" id="pw-center-btn">Center</button>
+          <button type="button" class="pw-pill" id="pw-center-btn">${t('Center')}</button>
           <button type="button" class="pw-pill" id="pw-lock-btn">45°</button>
-          <button type="button" class="pw-pill" id="pw-cam-btn">Cam</button>
-          <button type="button" class="pw-pill" id="pw-reset-btn">Reset</button>
+          <button type="button" class="pw-pill" id="pw-cam-btn">${t('Cam')}</button>
+          <button type="button" class="pw-pill" id="pw-reset-btn">${t('Reset')}</button>
         </div>
       </div>
 
       <div class="pw-side" id="pw-right">
         <div class="pw-top-row">
-          <button type="button" class="pw-btn pw-paddle" id="pw-up" aria-label="Shift up">+</button>
+          <button type="button" class="pw-btn pw-paddle" id="pw-up" aria-label="${t('Shift up')}">+</button>
         </div>
         <div class="pw-pedal" id="pw-gas" role="slider" aria-label="Gas" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
           <div class="pw-fill"></div>
           <span class="pw-pct" id="pw-gas-pct">0%</span>
           <div class="pw-treads"><i></i><i></i><i></i><i></i></div>
-          <span class="pw-label">GAS</span>
+          <span class="pw-label">${t('GAS')}</span>
         </div>
       </div>
     </div>`;
@@ -442,41 +443,41 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
   });
 
   // Telemetry rendering
-  const renderTelemetry = (t: WheelTelemetry) => {
-    elSpeed.textContent = String(Math.max(0, Math.round(t.speed)));
-    elGear.textContent = t.gear || '1';
-    elMode.textContent = t.auto ? 'AUTO' : 'MANUAL';
-    if (t.car) elCar.textContent = t.car;
+  const renderTelemetry = (now: WheelTelemetry) => {
+    elSpeed.textContent = String(Math.max(0, Math.round(now.speed)));
+    elGear.textContent = now.gear || '1';
+    elMode.textContent = t(now.auto ? 'AUTO' : 'MANUAL');
+    if (now.car) elCar.textContent = now.car;
 
-    const minRpm = t.redline * 0.35;
-    const span = Math.max(1000, t.limiter - minRpm);
-    const frac = clamp((t.rpm - minRpm) / span, 0, 1);
+    const minRpm = now.redline * 0.35;
+    const span = Math.max(1000, now.limiter - minRpm);
+    const frac = clamp((now.rpm - minRpm) / span, 0, 1);
     const lit = Math.round(frac * elLeds.length);
     for (let i = 0; i < elLeds.length; i++) {
       elLeds[i].classList.toggle('on', i < lit);
     }
-    elLedsWrap.classList.toggle('flash', t.rpm >= t.redline * 0.98);
+    elLedsWrap.classList.toggle('flash', now.rpm >= now.redline * 0.98);
   };
 
   const renderStatus = (s: WheelPhoneStatus) => {
     switch (s.state) {
       case 'connecting':
         elStatus.dataset.state = 'waiting';
-        elStatus.textContent = 'Connecting…';
+        elStatus.textContent = t('Connecting…');
         break;
       case 'waiting':
         elStatus.dataset.state = 'waiting';
-        elStatus.textContent = s.reason || 'Pairing with desktop…';
+        elStatus.textContent = said(s.reason || 'Pairing with desktop…');
         break;
       case 'connected': {
         elStatus.dataset.state = s.mode;
-        const label = s.mode === 'direct' ? 'Direct' : 'Relay';
+        const label = t(s.mode === 'direct' ? 'Direct' : 'Relay');
         elStatus.textContent = s.rttMs > 0 ? `${label} · ${s.rttMs} ms` : label;
         break;
       }
       case 'disconnected':
         elStatus.dataset.state = 'disconnected';
-        elStatus.textContent = `${s.reason || 'Disconnected'} — tap to retry`;
+        elStatus.textContent = t('{why} — tap to retry', { why: said(s.reason || 'Disconnected') });
         break;
     }
   };
@@ -512,7 +513,7 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
   // Single-tap start gate: requests iOS motion permission + wake lock + starts link
   elStart.addEventListener('click', async () => {
     elStart.disabled = true;
-    elStart.textContent = 'Starting…';
+    elStart.textContent = t('Starting…');
 
     const events = globalThis.DeviceOrientationEvent as
       | (typeof DeviceOrientationEvent & { requestPermission?(): Promise<string> })

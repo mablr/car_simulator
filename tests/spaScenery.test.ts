@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { loadCarKit } from '../src/render/car/kits';
 import { RED_BULL_RB19 } from '../src/physics/carSpec';
 import { Obstacle, ObstacleSet } from '../src/physics/obstacles';
 import { Vehicle } from '../src/physics/vehicle';
@@ -7,7 +8,8 @@ import { CarModel } from '../src/render/carModel';
 import { RB19_EYE } from '../src/render/rb19Interior';
 import { readCity } from '../src/world/cityFile';
 import { CityGround, cityWalls } from '../src/world/cityGround';
-import { isSpaMap, SpaScenery, type SpaSceneryHost } from '../src/world/spaScenery';
+import { isSpaMap } from '../src/world/catalog';
+import { SpaScenery, type SpaSceneryHost } from '../src/world/spaScenery';
 import { SPA_SCENERY_DATA } from '../src/world/spaSceneryData';
 
 // @ts-expect-error node types are not installed; tests run in node
@@ -31,6 +33,8 @@ function makeHost(obstacles: Obstacle[]): SpaSceneryHost {
     kindAt: (x, z) => spaGround.kindAt(x, z),
   };
 }
+
+beforeAll(() => loadCarKit('rb19'));
 
 describe('Circuit de Spa-Francorchamps map & scenery', () => {
   it('identifies Spa-Francorchamps map names cleanly', () => {
@@ -93,7 +97,9 @@ describe('Circuit de Spa-Francorchamps map & scenery', () => {
       }
     });
     expect(meshCount).toBeGreaterThanOrEqual(12);
-    expect(meshCount).toBeLessThanOrEqual(24);
+    // Many, but each no larger than its map square and what sticks out of it, so that a view holds only a few
+    expect(meshCount).toBeLessThanOrEqual(260);
+    for (const { mesh, x0, x1, z0, z1 } of scenery.pieces) expect(Math.max(x1 - x0, z1 - z0), mesh.name).toBeLessThan(900);
 
     // Verify Ferris wheel rotates smoothly in update(0.016) without throwing
     const wheel = scenery.group.getObjectByName('spa-ferris-wheel') as THREE.Mesh | undefined;
@@ -112,6 +118,30 @@ describe('Circuit de Spa-Francorchamps map & scenery', () => {
     // Clean disposal empties the scenery group without throwing
     scenery.dispose();
     expect(scenery.group.children.length).toBe(0);
+  });
+
+  it('cuts the circuit up, and draws the crowd in fewer triangles the further off it is', () => {
+    const scenery = new SpaScenery(makeHost([]), SPA_SCENERY_DATA);
+    const kinds = new Map<string, number>();
+    for (const { mesh } of scenery.pieces) kinds.set(mesh.name, (kinds.get(mesh.name) ?? 0) + 1);
+    for (const name of ['spa-kerbs', 'spa-steel-structures', 'spa-grandstands']) expect(kinds.get(name), name).toBeGreaterThan(4);
+    const cost = (x: number, z: number) => {
+      scenery.audience!.look(x, z);
+      let triangles = 0, people = 0;
+      for (const mesh of scenery.audience!.group.children as THREE.InstancedMesh[]) {
+        if (!mesh.visible) continue;
+        people += mesh.count;
+        triangles += (mesh.count * mesh.geometry.index!.count) / 3;
+      }
+      return { triangles, people };
+    };
+    const { startFinish } = SPA_SCENERY_DATA;
+    const start = cost(startFinish.x, startFinish.z);
+    expect(start.people).toBeGreaterThan(200);
+    expect(start.triangles).toBeLessThan(80_000);
+    const away = cost(startFinish.x + 2600, startFinish.z);
+    expect(away.triangles).toBeLessThan(away.people * 8 + 1);
+    scenery.dispose();
   });
 
   it('registers zero obstacles overlapping the GP track start/finish straight', () => {

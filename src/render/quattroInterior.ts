@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { facing, move, path, sheet, type Spot } from './car/shapes';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Vehicle } from '../physics/vehicle';
@@ -13,8 +14,6 @@ import {
 } from './pbrTextures';
 import { type Point, Projector } from './surface';
 import { drawn, lettering } from './texture';
-
-type Spot = [x: number, y: number, z: number];
 
 /** Driver eye position for the 1985 Audi Sport Quattro S1 (LHD, y = 0 on the road). */
 export const QUATTRO_EYE: [number, number, number] = [0.35, 1.15, -0.08];
@@ -62,32 +61,6 @@ function clonePbr(set: PbrSet, repeatX: number, repeatY: number): PbrSet {
   };
 }
 
-/** Parametric quad-strip surface through at(u, v) for u, v in [0, 1]. */
-function sheet(at: (u: number, v: number) => Spot, nu: number, nv: number, scale: Point = [1, 1]) {
-  const pos: number[] = [];
-  const uv: number[] = [];
-  const index: number[] = [];
-  for (let j = 0; j <= nv; j++) {
-    for (let i = 0; i <= nu; i++) {
-      pos.push(...at(i / nu, j / nv));
-      uv.push((i / nu) * scale[0], (j / nv) * scale[1]);
-      if (i < nu && j < nv) {
-        const a = j * (nu + 1) + i;
-        index.push(a, a + 1, a + nu + 1, a + 1, a + nu + 2, a + nu + 1);
-      }
-    }
-  }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
-  g.setIndex(index);
-  g.computeVertexNormals();
-  return g;
-}
-
-const path = (points: Spot[], closed = false) =>
-  new THREE.CatmullRomCurve3(points.map((p) => new THREE.Vector3(...p)), closed, 'centripetal');
-
 const tube = (points: Spot[], radius: number, steps = 20, sides = 8, closed = false) =>
   new THREE.TubeGeometry(path(points, closed), steps, radius, sides, closed);
 
@@ -108,12 +81,6 @@ const block = (w: number, h: number, d: number, round = 0.005) =>
 
 const disc = (r: number, depth: number, steps = 24) =>
   new THREE.CylinderGeometry(r, r, depth, steps).rotateX(Math.PI / 2);
-
-const move = (g: THREE.BufferGeometry, x: number, y: number, z: number) => g.translate(x, y, z);
-
-/** Place local +z facing geometry toward the driver (`up` tilts skyward, `turn` rotates right). */
-const facing = (g: THREE.BufferGeometry, x: number, y: number, z: number, up = 0, turn = 0) =>
-  g.applyMatrix4(new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(-up, Math.PI + turn, 0, 'YXZ')).setPosition(x, y, z));
 
 /** Classic 1985 Audi Sport steering wheel horn pad emblem (four interlocking rings + heritage stripe). */
 function audiHornEmblem(ctx: CanvasRenderingContext2D) {

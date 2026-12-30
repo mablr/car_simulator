@@ -487,9 +487,9 @@ describe('Phone wheel persistence & seamless reconnect across map/car/quality re
 
     // Phone continues driving on Host 2: steering works and old shiftUp counts do NOT spuriously replay
     phone.setControls(-0.35, 0.65, 0, false);
-    await new Promise((r) => setTimeout(r, 30));
+    // The relay leaves 20 ms between packets: wait for the packet itself, however late the timers run
+    await vi.waitFor(() => expect(host2.rawSteer).toBeCloseTo(-0.35, 2), { timeout: 5000, interval: 5 });
     expect(host2.input.active).toBe(true);
-    expect(host2.rawSteer).toBeCloseTo(-0.35, 2);
     expect(host2.input.gas).toBeCloseTo(0.65, 2);
     expect(host2Shifts).not.toHaveBeenCalled();
 

@@ -215,13 +215,15 @@ describe('debris', () => {
     expect([...uses.values()].every((n) => n === 2)).toBe(true);
   });
 
-  it('kicks up flying ochre/granite gravel pebbles during dirt slides with zero extra draw calls', () => {
+  it('kicks up flying ochre/granite gravel pebbles during dirt slides, and costs no draw call while none lie about', () => {
     let n = 99;
     const random = vi.spyOn(Math, 'random').mockImplementation(() => (n = (n * 16807) % 2147483647) / 2147483647);
     try {
       const debris = new Debris(FLAT_DIRT, new ObstacleSet([]), 30, false);
-      // 4 shards + 1 strips + 1 chips + 1 splinters + 1 dice = 8 draw calls (0 extra meshes)
-      expect(debris.group.children.length).toBe(8);
+      // 4 shards + 1 strips + 1 chips + 1 splinters + 1 dice = 8 draw calls, and the stones apart from them
+      expect(debris.group.children.length).toBe(9);
+      const runs = debris.group.children[8].children as THREE.Mesh<THREE.InstancedBufferGeometry>[];
+      const drawnRuns = () => runs.filter((r) => r.visible).length;
 
       // No gravel pebbles on asphalt
       const asphaltCar = rolling(75, FLAT);
@@ -231,8 +233,9 @@ describe('debris', () => {
         debris.update(asphaltCar, 0.016);
       }
       expect(debris.gravelCount).toBe(0);
+      expect(drawnRuns()).toBe(0);
 
-      // Hard slide on dirt raises gravelSpray > 0.12 and sprays solid pebbles via chips InstancedMesh
+      // Hard slide on dirt raises gravelSpray > 0.12 and sprays solid pebbles, all in a draw call or two
       const dirtCar = rolling(70, FLAT_DIRT);
       let maxSpray = 0;
       let maxPebbles = 0;
@@ -246,8 +249,9 @@ describe('debris', () => {
       expect(maxSpray).toBeGreaterThan(0.12);
       expect(maxPebbles).toBeGreaterThan(10);
       const chipsMesh = debris.group.children[5] as THREE.InstancedMesh;
-      expect(chipsMesh.visible).toBe(true);
-      expect(chipsMesh.count).toBeGreaterThanOrEqual(debris.gravelCount);
+      expect(drawnRuns()).toBeGreaterThan(0);
+      expect(drawnRuns()).toBeLessThanOrEqual(2);
+      expect(runs.reduce((sum, r) => sum + r.geometry.instanceCount, 0)).toBeGreaterThanOrEqual(debris.gravelCount);
 
       // Coexists cleanly with stone wall crumble chunks and expires cleanly after stopping
       debris.crumble(new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 1, 0), 0.3);
@@ -260,6 +264,7 @@ describe('debris', () => {
       expect(debris.gravelCount).toBe(0);
       expect(chipsMesh.count).toBe(0);
       expect(chipsMesh.visible).toBe(false);
+      expect(drawnRuns()).toBe(0);
     } finally {
       random.mockRestore();
     }

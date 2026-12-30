@@ -13,8 +13,9 @@ import { CARS, type CarId } from '../physics/carSpec';
 import type { Vehicle } from '../physics/vehicle';
 import { clamp, G, RPM } from '../physics/util';
 import type { WheelHostStatus } from '../wheel/link';
+import { said, t, type Text } from './i18n';
 
-export const NAMES = ['Front left', 'Front right', 'Rear left', 'Rear right'];
+export const NAMES: readonly Text[] = ['Front left', 'Front right', 'Rear left', 'Rear right'];
 
 /** Fixed decimals with an explicit sign, and no sign on zero */
 function signed(v: number, digits: number) {
@@ -32,7 +33,7 @@ function context(canvas: HTMLCanvasElement, w: number, h: number) {
 }
 
 /** Settings that belong together in the menu */
-const GROUPS = { aids: 'Driving aids', extras: 'Sound and display' };
+const GROUPS = { aids: 'Driving aids', extras: 'Sound and display' } as const;
 
 /** A setting: a switch in the menu, and a key */
 export interface Option {
@@ -228,113 +229,113 @@ export class Hud {
 
     this.root.innerHTML = `
       <div id="toast" class="glass" role="status"></div>
-      <button type="button" id="recentre" class="glass" hidden>Back behind the car</button>
+      <button type="button" id="recentre" class="glass" hidden>${t('Back behind the car')}</button>
 
       <figure id="map" class="glass">
-        <canvas id="map-canvas" aria-label="Map"></canvas>
-        <button type="button" id="map-size" aria-label="Enlarge the map"></button>
-        <button type="button" id="go" class="solid" hidden>Go here</button>
+        <canvas id="map-canvas" aria-label="${t('Map')}"></canvas>
+        <button type="button" id="map-size" aria-label="${t('Enlarge the map')}"></button>
+        <button type="button" id="go" class="solid" hidden>${t('Go here')}</button>
       </figure>
 
       <div class="pane glass" id="telemetry" hidden>
-        <section><h2>Tyres and suspension</h2><div class="wheels">
-          ${NAMES.map((n) => `<div class="wheel"><b>${n}</b><span class="state"></span>
+        <section><h2>${t('Tyres and suspension')}</h2><div class="wheels">
+          ${NAMES.map((n) => `<div class="wheel"><b>${t(n)}</b><span class="state"></span>
             <div class="track"><i></i></div>
-            <div class="row"><span>Load</span><span></span></div>
+            <div class="row"><span>${t('Load')}</span><span></span></div>
             <div class="track travel"><i></i></div>
-            <div class="row"><span>Travel</span><span></span></div>
-            <div class="row"><span>Slip</span><span></span></div>
-            <div class="row"><span>Tread, core</span><span></span></div>
-            <div class="row"><span>Worn</span><span></span></div></div>`).join('')}
+            <div class="row"><span>${t('Travel')}</span><span></span></div>
+            <div class="row"><span>${t('Slip')}</span><span></span></div>
+            <div class="row"><span>${t('Tread, core')}</span><span></span></div>
+            <div class="row"><span>${t('Worn')}</span><span></span></div></div>`).join('')}
         </div></section>
         <section class="pair"><dl>
-          <dt>Forward</dt><dd id="gx"></dd><dt>Lateral</dt><dd id="gy"></dd>
-          <dt>Body roll</dt><dd id="roll"></dd><dt>Pitch</dt><dd id="pitch"></dd>
-          <dt>Drift angle</dt><dd id="drift"></dd></dl>
-          <canvas id="gforce" class="plot" style="height:96px" aria-label="G-force"></canvas></section>
-        <section><canvas id="dyno" class="plot" style="height:168px" aria-label="Engine torque and power curves with the current operating point"></canvas></section>
+          <dt>${t('Forward')}</dt><dd id="gx"></dd><dt>${t('Lateral')}</dt><dd id="gy"></dd>
+          <dt>${t('Body roll')}</dt><dd id="roll"></dd><dt>${t('Pitch')}</dt><dd id="pitch"></dd>
+          <dt>${t('Drift angle')}</dt><dd id="drift"></dd></dl>
+          <canvas id="gforce" class="plot" style="height:96px" aria-label="${t('G-force')}"></canvas></section>
+        <section><canvas id="dyno" class="plot" style="height:168px" aria-label="${t('Engine torque and power curves with the current operating point')}"></canvas></section>
       </div>
 
       <div class="pane glass" id="damage" hidden>
-        <h2>Damage</h2>
-        <ul>${['Bodywork', 'Engine', 'Cooling', 'Suspension', 'Tyres'].map((n) => `<li><span>${n}</span><span class="state"></span></li>`).join('')}</ul>
+        <h2>${t('Damage')}</h2>
+        <ul>${(['Bodywork', 'Engine', 'Cooling', 'Suspension', 'Tyres'] as const).map((n) => `<li><span>${t(n)}</span><span class="state"></span></li>`).join('')}</ul>
         <p id="impact"></p>
-        <button id="repair" type="button" class="solid">Repair car</button>
+        <button id="repair" type="button" class="solid">${t('Repair car')}</button>
       </div>
 
       <div class="pane glass" id="maps" hidden>
-        <h2>Maps</h2>
-        <nav id="map-list" aria-label="Maps"></nav>
-        <button type="button" id="maps-add" class="solid">Add a map</button>
-        <p>A <b>.carmap</b> file from your device. It stays in this browser.</p>
-        <div id="maps-problem" role="alert" hidden><p></p><button type="button" id="problem-copy" class="soft">Copy for your AI agent</button></div>
+        <h2>${t('Maps')}</h2>
+        <nav id="map-list" aria-label="${t('Maps')}"></nav>
+        <button type="button" id="maps-add" class="solid">${t('Add a map')}</button>
+        <p>${t('A <b>.carmap</b> file from your device. It stays in this browser.')}</p>
+        <div id="maps-problem" role="alert" hidden><p></p><button type="button" id="problem-copy" class="soft">${t('Copy for your AI agent')}</button></div>
         <details id="maps-ai">
-          <summary>Create a map with AI</summary>
-          <p>Name a place. Paste the instructions into an AI agent that can browse and run code, then add the file it makes.</p>
-          <label>Place <input id="ai-place" type="text" maxlength="120" placeholder="Town, area or address" autocomplete="off" /></label>
-          <button type="button" id="ai-copy" class="solid">Copy instructions</button>
-          <a href="./make-a-map.md" target="_blank" rel="noopener">Read them first</a>
+          <summary>${t('Create a map with AI')}</summary>
+          <p>${t('Name a place. Paste the instructions into an AI agent that can browse and run code, then add the file it makes.')}</p>
+          <label>${t('Place')} <input id="ai-place" type="text" maxlength="120" placeholder="${t('Town, area or address')}" autocomplete="off" /></label>
+          <button type="button" id="ai-copy" class="solid">${t('Copy instructions')}</button>
+          <a href="./make-a-map.md" target="_blank" rel="noopener">${t('Read them first')}</a>
         </details>
       </div>
 
       <div class="pane glass" id="menu" hidden>
         <section>
           <div class="for-touch">
-            <h2>Steering</h2>
-            <div class="choice">${Object.entries(STEERING).map(([s, label]) => `<button type="button" data-steering="${s}">${label}</button>`).join('')}</div>
+            <h2>${t('Steering')}</h2>
+            <div class="choice">${Object.entries(STEERING).map(([s, label]) => `<button type="button" data-steering="${s}">${t(label)}</button>`).join('')}</div>
             <p id="steering-hint"></p>
           </div>
-          <h2>Time ${key('KeyJ')}</h2>
-          <div class="choice" id="moments">${Object.entries(MOMENTS).map(([m, label]) => `<button type="button" data-moment="${m}">${label}</button>`).join('')}</div>
-          <h2>Weather ${key('KeyK')}</h2>
-          <div class="choice" id="weathers">${Object.entries(WEATHERS).map(([w, label]) => `<button type="button" data-weather="${w}">${label}</button>`).join('')}</div>
-          <h2>Graphics</h2>
-          <div class="choice" id="graphics">${Object.entries(QUALITIES).map(([q, label]) => `<button type="button" data-quality="${q}" aria-pressed="${q === chosenQuality()}">${label}</button>`).join('')}</div>
-          <h2>Car</h2>
+          <h2>${t('Time')} ${key('KeyJ')}</h2>
+          <div class="choice" id="moments">${Object.entries(MOMENTS).map(([m, label]) => `<button type="button" data-moment="${m}">${t(label)}</button>`).join('')}</div>
+          <h2>${t('Weather')} ${key('KeyK')}</h2>
+          <div class="choice" id="weathers">${Object.entries(WEATHERS).map(([w, label]) => `<button type="button" data-weather="${w}">${t(label)}</button>`).join('')}</div>
+          <h2>${t('Graphics')}</h2>
+          <div class="choice" id="graphics">${Object.entries(QUALITIES).map(([q, label]) => `<button type="button" data-quality="${q}" aria-pressed="${q === chosenQuality()}">${said(label)}</button>`).join('')}</div>
+          <h2>${t('Car')}</h2>
           <div class="choice" id="cars">${CARS.map(({ id, name }) => `<button type="button" data-car="${id}" aria-pressed="${id === carId}">${name}</button>`).join('')}</div>
-          <h2>Camera ${key('KeyC')}</h2>
-          <div class="choice" id="views">${Object.entries(VIEWS).map(([v, label]) => `<button type="button" data-view="${v}">${label}</button>`).join('')}</div>
-          ${Object.entries(GROUPS).filter(([group]) => options.some((o) => o.group === group)).map(([group, title]) => `<h2>${title}</h2>${options.map((o, i) => (o.group === group ? `<button type="button" role="switch" class="option" data-option="${i}"><span>${o.label}</span>${o.key ? key(o.key) : ''}<i></i></button>` : '')).join('')}`).join('')}
+          <h2>${t('Camera')} ${key('KeyC')}</h2>
+          <div class="choice" id="views">${Object.entries(VIEWS).map(([v, label]) => `<button type="button" data-view="${v}">${t(label)}</button>`).join('')}</div>
+          ${Object.entries(GROUPS).filter(([group]) => options.some((o) => o.group === group)).map(([group, title]) => `<h2>${t(title)}</h2>${options.map((o, i) => (o.group === group ? `<button type="button" role="switch" class="option" data-option="${i}"><span>${said(o.label)}</span>${o.key ? key(o.key) : ''}<i></i></button>` : '')).join('')}`).join('')}
         </section>
         <section>
-          <h2>Driving</h2>
+          <h2>${t('Driving')}</h2>
           <dl class="keys for-touch">
-            <dt>Reverse</dt><dd>Hold brake when stopped</dd>
-            <dt>Look around</dt><dd>Drag the view</dd>
-            <dt>Zoom</dt><dd>Pinch the view</dd>
-            <dt>Go somewhere</dt><dd>Open the map, tap a place</dd>
+            <dt>${t('Reverse')}</dt><dd>${t('Hold brake when stopped')}</dd>
+            <dt>${t('Look around')}</dt><dd>${t('Drag the view')}</dd>
+            <dt>${t('Zoom')}</dt><dd>${t('Pinch the view')}</dd>
+            <dt>${t('Go somewhere')}</dt><dd>${t('Open the map, tap a place')}</dd>
           </dl>
           <dl class="keys for-keys">
-            <dt>Accelerate, brake</dt><dd><kbd>↑</kbd> <kbd>↓</kbd></dd>
-            <dt>Steer</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd>
-            <dt>Handbrake</dt><dd><kbd>Space</kbd></dd>
-            <dt>Shift down, up</dt><dd>${key('KeyQ', 'KeyE')}</dd>
-            <dt>Reverse</dt><dd>Hold brake when stopped</dd>
+            <dt>${t('Accelerate, brake')}</dt><dd><kbd>↑</kbd> <kbd>↓</kbd></dd>
+            <dt>${t('Steer')}</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd>
+            <dt>${t('Handbrake')}</dt><dd><kbd>${t('Space')}</kbd></dd>
+            <dt>${t('Shift down, up')}</dt><dd>${key('KeyQ', 'KeyE')}</dd>
+            <dt>${t('Reverse')}</dt><dd>${t('Hold brake when stopped')}</dd>
           </dl>
-          <h2 class="for-keys">View</h2>
+          <h2 class="for-keys">${t('View')}</h2>
           <dl class="keys for-keys">
-            <dt>Look around, zoom</dt><dd>Drag, scroll</dd>
-            <dt>Large map, click to go there</dt><dd>${key('KeyV')}</dd>
-            <dt>Telemetry</dt><dd>${key('KeyG')}</dd>
-            <dt>Maps</dt><dd>${key('KeyL')}</dd>
-            <dt>Menu</dt><dd>${key('KeyH')} or <kbd>Esc</kbd></dd>
+            <dt>${t('Look around, zoom')}</dt><dd>${t('Drag, scroll')}</dd>
+            <dt>${t('Large map, click to go there')}</dt><dd>${key('KeyV')}</dd>
+            <dt>${t('Telemetry')}</dt><dd>${key('KeyG')}</dd>
+            <dt>${t('Maps')}</dt><dd>${key('KeyL')}</dd>
+            <dt>${t('Menu')}</dt><dd>${t('{a} or {b}', { a: key('KeyH'), b: '<kbd>Esc</kbd>' })}</dd>
           </dl>
-          <h2 class="for-keys">Phone wheel</h2>
+          <h2 class="for-keys">${t('Phone wheel')}</h2>
           <div class="for-keys" id="phone-wheel">
-            <button type="button" id="phone-wheel-btn" class="soft">Use iPhone as wheel</button>
+            <button type="button" id="phone-wheel-btn" class="soft">${t('Use iPhone as wheel')}</button>
             <div id="phone-wheel-box" hidden>
               <div id="phone-wheel-qr" hidden></div>
               <p id="phone-wheel-status"></p>
               <div class="phone-wheel-actions">
-                <button type="button" id="phone-wheel-copy" class="soft" hidden>Copy link</button>
-                <button type="button" id="phone-wheel-stop" class="soft">Disconnect</button>
+                <button type="button" id="phone-wheel-copy" class="soft" hidden>${t('Copy link')}</button>
+                <button type="button" id="phone-wheel-stop" class="soft">${t('Disconnect')}</button>
               </div>
             </div>
           </div>
           <div class="actions">
-            <a class="soft" id="home-link" href="./">Main menu</a>
-            <button type="button" id="restart" class="solid">Back to start ${key('KeyR')}</button>
-            <button type="button" id="menu-repair" class="solid">Repair car ${key('KeyP')}</button>
+            <a class="soft" id="home-link" href="./">${t('Main menu')}</a>
+            <button type="button" id="restart" class="solid">${t('Back to start')} ${key('KeyR')}</button>
+            <button type="button" id="menu-repair" class="solid">${t('Repair car')} ${key('KeyP')}</button>
           </div>
         </section>
       </div>
@@ -344,14 +345,14 @@ export class Hud {
           <div id="revs" style="--red:${(redlineRpm / this.revMaxRpm) * 100}%" aria-hidden="true"><i></i></div>
           <div class="gear"><b id="gear"></b><small id="mode"></small></div>
           <div class="speed"><b id="speed">0</b><small>km/h</small></div>
-          <div id="where"><b id="street"></b><div class="lamps"><span id="l-tc">Traction</span><span id="l-esc">Stability</span><span id="l-abs">ABS</span><span id="l-hb">Handbrake</span></div></div>
+          <div id="where"><b id="street"></b><div class="lamps"><span id="l-tc">${t('Traction')}</span><span id="l-esc">${t('Stability')}</span><span id="l-abs">ABS</span><span id="l-hb">${t('Handbrake')}</span></div></div>
           <div class="tabs">
-            <button type="button" id="map-toggle" aria-pressed="true">${ICONS.map}<span>Minimap</span></button>
-            ${tab('telemetry', 'Telemetry')}
-            ${tab('damage', 'Damage')}
-            <button type="button" id="camera">${ICONS.camera}<span>Camera</span></button>
-            ${tab('maps', 'Maps')}
-            ${tab('menu', 'Menu')}
+            <button type="button" id="map-toggle" aria-pressed="true">${ICONS.map}<span>${t('Minimap')}</span></button>
+            ${tab('telemetry', t('Telemetry'))}
+            ${tab('damage', t('Damage'))}
+            <button type="button" id="camera">${ICONS.camera}<span>${t('Camera')}</span></button>
+            ${tab('maps', t('Maps'))}
+            ${tab('menu', t('Menu'))}
           </div>
         </div>
         <a id="credit" target="_blank" rel="noopener" hidden></a>
@@ -435,9 +436,9 @@ export class Hud {
       if (!this.phoneWheelUrl) return;
       try {
         await navigator.clipboard.writeText(this.phoneWheelUrl);
-        this.toast('Wheel link copied', 2.2);
+        this.toast(t('Wheel link copied'), 2.2);
       } catch {
-        this.toast('Could not copy link', 3);
+        this.toast(t('Could not copy link'), 3);
       }
     });
     click('recentre', () => rig.recentre());
@@ -485,12 +486,12 @@ export class Hud {
     this.nextMoment = () => {
       const all = Object.keys(MOMENTS) as Moment[];
       this.setMoment(all[(all.indexOf(climate.moment) + 1) % all.length]);
-      this.toast(MOMENTS[climate.moment]);
+      this.toast(t(MOMENTS[climate.moment]));
     };
     this.nextWeather = () => {
       const all = Object.keys(WEATHERS) as Weather[];
       this.setWeather(all[(all.indexOf(climate.weather) + 1) % all.length]);
-      this.toast(WEATHERS[climate.weather]);
+      this.toast(t(WEATHERS[climate.weather]));
     };
     for (const b of this.root.querySelectorAll<HTMLElement>('[data-moment]')) b.addEventListener('click', () => this.setMoment(b.dataset.moment as Moment));
     for (const b of this.root.querySelectorAll<HTMLElement>('[data-weather]')) b.addEventListener('click', () => this.setWeather(b.dataset.weather as Weather));
@@ -594,7 +595,7 @@ export class Hud {
     const topTick = Math.floor(maxRpm / 2000) * 2000;
     for (let r = 2000; r <= topTick; r += 2000) {
       dCtx.textAlign = r === topTick ? 'right' : 'center';
-      dCtx.fillText(r === topTick ? `${r} rpm` : String(r), r === topTick ? 284 : x(r), 162);
+      dCtx.fillText(r === topTick ? t('{n} rpm', { n: r }) : String(r), r === topTick ? 284 : x(r), 162);
     }
   }
 
@@ -611,7 +612,7 @@ export class Hud {
   private hint() {
     const name = (code: string) => this.root.querySelector(`kbd[data-code="${code}"]`)?.textContent ?? '';
     const n = this.el<HTMLElement>('toast');
-    n.textContent = this.touch.shown ? this.touch.hint : `Drive with the arrow keys. Drag to look around. ${name('KeyH')} for the menu.`;
+    n.textContent = this.touch.shown ? this.touch.hint : t('Drive with the arrow keys. Drag to look around. {key} for the menu.', { key: name('KeyH') });
     n.classList.add('show');
     this.toastTimer = Infinity;
   }
@@ -630,8 +631,8 @@ export class Hud {
       if (id === this.map) link.setAttribute('aria-current', 'page');
       row.append(link);
       if (key) {
-        const remove = Object.assign(document.createElement('button'), { type: 'button', textContent: '×', title: 'Remove from this browser' });
-        remove.setAttribute('aria-label', `Remove ${name} from this browser`);
+        const remove = Object.assign(document.createElement('button'), { type: 'button', textContent: '×', title: t('Remove from this browser') });
+        remove.setAttribute('aria-label', t('Remove {name} from this browser', { name }));
         remove.addEventListener('click', async () => {
           await forget(key);
           await this.listMaps();
@@ -648,13 +649,13 @@ export class Hud {
     const problem = this.el<HTMLElement>('maps-problem');
     const add = this.el<HTMLButtonElement>('maps-add');
     problem.hidden = this.adding = add.disabled = true;
-    add.textContent = 'Building the map…';
+    add.textContent = t('Building the map…');
     try {
       location.search = `?map=${localId(await addMap(file))}`;
     } catch (e) {
-      problem.querySelector('p')!.textContent = e instanceof Error ? e.message : String(e);
+      problem.querySelector('p')!.textContent = said(e instanceof Error ? e.message : String(e));
       problem.hidden = this.adding = add.disabled = false;
-      add.textContent = 'Add a map';
+      add.textContent = t('Add a map');
     }
   }
 
@@ -662,9 +663,9 @@ export class Hud {
     try {
       const blob = Promise.resolve(text).then((t) => new Blob([t], { type: 'text/plain' }));
       await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })]);
-      this.toast('Copied. Paste it into your AI agent', 3);
+      this.toast(t('Copied. Paste it into your AI agent'), 3);
     } catch {
-      this.toast('Could not copy. Open the instructions and copy them by hand', 4);
+      this.toast(t('Could not copy. Open the instructions and copy them by hand'), 4);
     }
   }
 
@@ -706,38 +707,38 @@ export class Hud {
       this.elPhoneQr.innerHTML = '';
       this.elPhoneCopy.hidden = true;
       this.elPhoneBtn.hidden = false;
-      this.elPhoneBtn.textContent = 'Use iPhone as wheel';
+      this.elPhoneBtn.textContent = t('Use iPhone as wheel');
       return;
     }
 
     this.elPhoneBtn.hidden = status.state !== 'error';
     if (status.state === 'error') {
-      this.elPhoneBtn.textContent = 'Retry iPhone wheel';
+      this.elPhoneBtn.textContent = t('Retry iPhone wheel');
     }
     this.elPhoneBox.hidden = false;
 
     if (status.state === 'connecting') {
       this.elPhoneQr.hidden = true;
       this.elPhoneCopy.hidden = true;
-      this.elPhoneStatus.textContent = reconnecting ? 'Reconnecting iPhone…' : 'Connecting…';
+      this.elPhoneStatus.textContent = t(reconnecting ? 'Reconnecting iPhone…' : 'Connecting…');
       this.elPhoneStatus.dataset.state = 'waiting';
     } else if (status.state === 'waiting') {
       this.phoneWheelUrl = status.url;
       if (qrSvgHtml) this.elPhoneQr.innerHTML = qrSvgHtml;
       this.elPhoneQr.hidden = false;
       this.elPhoneCopy.hidden = false;
-      this.elPhoneStatus.textContent = reconnecting ? 'Reconnecting to iPhone… (or scan QR)' : 'Scan with iPhone Camera to steer';
+      this.elPhoneStatus.textContent = t(reconnecting ? 'Reconnecting to iPhone… (or scan QR)' : 'Scan with iPhone Camera to steer');
       this.elPhoneStatus.dataset.state = 'waiting';
     } else if (status.state === 'connected') {
       this.elPhoneQr.hidden = true;
       this.elPhoneCopy.hidden = true;
-      const mode = status.mode === 'direct' ? 'Direct P2P' : 'Relay';
-      this.elPhoneStatus.textContent = `Connected (${mode})`;
+      const mode = t(status.mode === 'direct' ? 'Direct P2P' : 'Relay');
+      this.elPhoneStatus.textContent = t('Connected ({mode})', { mode });
       this.elPhoneStatus.dataset.state = status.mode;
     } else if (status.state === 'error') {
       this.elPhoneQr.hidden = true;
       this.elPhoneCopy.hidden = true;
-      this.elPhoneStatus.textContent = status.message;
+      this.elPhoneStatus.textContent = said(status.message);
       this.elPhoneStatus.dataset.state = 'error';
     }
   }
@@ -764,7 +765,7 @@ export class Hud {
 
   nextCamera() {
     this.rig.next();
-    this.toast(`Camera: ${VIEWS[this.rig.view].toLowerCase()}`);
+    this.toast(t('Camera: {view}', { view: t(VIEWS[this.rig.view]).toLowerCase() }));
   }
 
   /** Mark a point on the large map, and offer to go there */
@@ -773,7 +774,7 @@ export class Hud {
     const { x, z } = this.minimap.worldAt(px, py);
     this.target = this.minimap.pin = landing(this.world, x, z);
     this.minimap.invalidate();
-    if (!this.target) this.toast('No room for the car there');
+    if (!this.target) this.toast(t('No room for the car there'));
     this.placeGo();
   }
 
@@ -829,13 +830,13 @@ export class Hud {
     }
     n.style.width = large ? `${w}px` : '';
     n.style.height = large ? `${h}px` : '';
-    this.elMapSize.setAttribute('aria-label', large ? 'Close the map' : 'Enlarge the map');
+    this.elMapSize.setAttribute('aria-label', t(large ? 'Close the map' : 'Enlarge the map'));
     this.minimap.resize();
     this.placeGo();
   }
 
   toast(text: string, seconds = 1.4) {
-    this.elToast.textContent = text;
+    this.elToast.textContent = said(text);
     this.elToast.classList.add('show');
     this.toastTimer = seconds;
   }
@@ -922,7 +923,7 @@ export class Hud {
     if (manual !== this.lastManual) {
       this.lastManual = manual;
       document.body.classList.toggle('manual', manual);
-      this.elMode.textContent = manual ? 'Manual' : 'Auto';
+      this.elMode.textContent = t(manual ? 'Manual' : 'Auto');
     }
     // Lamps only appear when there is something to say
     this.updateLamp(this.lamps.tc, 'Traction', car.tcEnabled, car.tc.active);
@@ -967,7 +968,7 @@ export class Hud {
       const w = wheels[i];
       const n = this.wheelNodes[i];
       const dw = car.damage.wheels[i];
-      let text: string;
+      let text: Text;
       let color: string;
       if (dw.lost) { text = 'Torn off'; color = 'var(--bad)'; }
       else if (dw.punctured) { text = 'Burst'; color = 'var(--bad)'; }
@@ -975,7 +976,7 @@ export class Hud {
       else if (w.tire.rho > 1.25 && w.tire.slideSpeed > 0.5) { text = 'Sliding'; color = 'var(--bad)'; }
       else if (w.tire.rho > 0.7 && w.tire.slideSpeed > 0.2) { text = 'At limit'; color = 'var(--warn)'; }
       else { text = 'Grip'; color = 'var(--good)'; }
-      if (text !== n.lastState) { n.lastState = text; n.state.textContent = text; }
+      if (text !== n.lastState) { n.lastState = text; n.state.textContent = t(text); }
       if (color !== n.lastColor) { n.lastColor = color; n.state.style.setProperty('--c', color); }
 
       const loadStr = `${(w.load / 1000).toFixed(1)} kN`;
@@ -1091,15 +1092,15 @@ export class Hud {
     if (!showPane) return;
 
     const panels = this.car.parts.loose.length - lost;
-    this.setDamageRow(0, crush < 0.005 ? 'Intact' : `Crushed ${Math.round(crush * 100) || '<1'} cm${panels ? `, ${panels} off` : ''}`, l0);
-    this.setDamageRow(1, power === 0 ? 'Dead' : power > 99 ? 'Full power' : `${power}% power`, l1);
+    this.setDamageRow(0, crush < 0.005 ? t('Intact') : t(panels ? 'Crushed {n} cm, {off} off' : 'Crushed {n} cm', { n: Math.round(crush * 100) || '<1', off: panels }), l0);
+    this.setDamageRow(1, power === 0 ? t('Dead') : power > 99 ? t('Full power') : t('{n}% power', { n: power }), l1);
     const temperature = `${Math.round(damage.temperature)} °C`;
-    this.setDamageRow(2, damage.leak > 0.02 ? `Leaking, ${temperature}` : temperature, l2);
-    this.setDamageRow(3, lost ? `${lost} wheel${lost > 1 ? 's' : ''} off` : bent < 0.004 ? 'Straight' : bent < 0.06 ? 'Bent' : 'Badly bent', l3);
-    this.setDamageRow(4, flat ? `${flat} burst` : wear < 0.05 ? 'Good' : `${Math.round(wear * 100)}% worn`, l4);
+    this.setDamageRow(2, damage.leak > 0.02 ? t('Leaking, {heat}', { heat: temperature }) : temperature, l2);
+    this.setDamageRow(3, lost ? t(lost > 1 ? '{n} wheels off' : '{n} wheel off', { n: lost }) : t(bent < 0.004 ? 'Straight' : bent < 0.06 ? 'Bent' : 'Badly bent'), l3);
+    this.setDamageRow(4, flat ? t('{n} burst', { n: flat }) : wear < 0.05 ? t('Good') : t('{n}% worn', { n: Math.round(wear * 100) }), l4);
     const impactStr = crash.peakG
-      ? `Last impact: ${Math.round(crash.speed * 3.6)} km/h, ${crash.peakG.toFixed(crash.peakG < 10 ? 1 : 0)} g`
-      : 'No impact yet';
+      ? t('Last impact: {speed} km/h, {g} g', { speed: Math.round(crash.speed * 3.6), g: crash.peakG.toFixed(crash.peakG < 10 ? 1 : 0) })
+      : t('No impact yet');
     if (impactStr !== this.lastImpact) {
       this.lastImpact = impactStr;
       this.elImpact.textContent = impactStr;
@@ -1147,13 +1148,13 @@ export class Hud {
     const powerKw = (torque * e.omega) / 1000;
 
     // Torque
-    ctx.fillText(`Torque  ${torque.toFixed(0)} Nm`, 4, 12);
+    ctx.fillText(`${t('Torque')}  ${torque.toFixed(0)} Nm`, 4, 12);
     ctx.beginPath();
     ctx.arc(xPos, 68 - clamp(torque / this.dynoMaxTorque, 0, 1) * 50, 4, 0, Math.PI * 2);
     ctx.fill();
 
     // Power
-    ctx.fillText(`Power  ${powerKw.toFixed(0)} kW`, 4, 92);
+    ctx.fillText(`${t('Power')}  ${powerKw.toFixed(0)} kW`, 4, 92);
     ctx.beginPath();
     ctx.arc(xPos, 148 - clamp(powerKw / this.dynoMaxPower, 0, 1) * 50, 4, 0, Math.PI * 2);
     ctx.fill();

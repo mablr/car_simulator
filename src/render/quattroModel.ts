@@ -1,8 +1,10 @@
 import * as THREE from 'three';
+import { ATLAS, baked, carAtlas, ensureIndexed, projectAtlasUVs, stampSwatchUV } from './car/atlas';
+import { canvasTexture } from './car/canvas';
 import { PANELS } from '../physics/parts';
 import type { TireSpec } from '../physics/carSpec';
 import type { Vehicle } from '../physics/vehicle';
-import { smoothstep } from '../physics/util';
+import { clamp, smoothstep } from '../physics/util';
 import type { Shell } from './interior';
 import { clearCabin, cutOpenings } from './openings';
 import {
@@ -19,45 +21,6 @@ import { mirrorStreet } from './reflections';
 import { enhanceCarPaint } from './shaders';
 import { curve, loft, type Point, Projector, range, type View } from './surface';
 import { lettering } from './texture';
-
-function safeCanvasTexture(
-  width: number,
-  height: number,
-  fallbackRgba: readonly [number, number, number, number],
-  draw: (ctx: CanvasRenderingContext2D) => void,
-  options?: { linear?: boolean; anisotropy?: number },
-): THREE.Texture {
-  const linear = options?.linear ?? false;
-  if (typeof document === 'undefined') {
-    const data = new Uint8Array([
-      ...fallbackRgba, ...fallbackRgba,
-      ...fallbackRgba, ...fallbackRgba,
-    ]);
-    const tex = new THREE.DataTexture(data, 2, 2, THREE.RGBAFormat);
-    tex.colorSpace = linear ? THREE.NoColorSpace : THREE.SRGBColorSpace;
-    tex.needsUpdate = true;
-    return tex;
-  }
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    const data = new Uint8Array([
-      ...fallbackRgba, ...fallbackRgba,
-      ...fallbackRgba, ...fallbackRgba,
-    ]);
-    const tex = new THREE.DataTexture(data, 2, 2, THREE.RGBAFormat);
-    tex.colorSpace = linear ? THREE.NoColorSpace : THREE.SRGBColorSpace;
-    tex.needsUpdate = true;
-    return tex;
-  }
-  draw(ctx);
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = linear ? THREE.NoColorSpace : THREE.SRGBColorSpace;
-  tex.anisotropy = options?.anisotropy ?? 8;
-  return tex;
-}
 
 const PANEL = Object.fromEntries(PANELS.map((p, i) => [p.name, i]));
 
@@ -107,33 +70,11 @@ export function quattroPanelAt(x: number, y: number, z: number): number {
 // 1985 Audi Sport HB Works Rallye de Portugal Livery Atlas (2048x2048)
 // ---------------------------------------------------------------------------
 
-const ATLAS = 2048;
-const Z_MIN = -2.14;
-const Z_MAX = 2.16;
-const Y_MIN = 0.14;
-const Y_MAX = 1.44;
-const X_MAX = 0.96;
-
 const ALPINE_WHITE = '#f2f1eb';
 const RALLY_YELLOW = '#e8b81a';
 const TECH_GREY = '#8c8d8a';
 const CHARCOAL = '#1e2022';
 const AUDI_RED = '#d42129';
-
-const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
-
-/** Shared coordinate transforms between car metres and livery atlas pixels (guaranteed 1:1 parity). */
-const leftPx = (z: number) => 32 + clamp01((Z_MAX - z) / (Z_MAX - Z_MIN)) * 1984;
-const leftPy = (y: number) => 656 - clamp01((y - Y_MIN) / (Y_MAX - Y_MIN)) * 640;
-
-const rightPx = (z: number) => 32 + clamp01((z - Z_MIN) / (Z_MAX - Z_MIN)) * 1984;
-const rightPy = (y: number) => 1336 - clamp01((y - Y_MIN) / (Y_MAX - Y_MIN)) * 640;
-
-const topPx = (z: number) => 32 + clamp01((z - Z_MIN) / (Z_MAX - Z_MIN)) * 1984;
-const topPy = (x: number) => 1376 + clamp01((X_MAX - x) / (2 * X_MAX)) * 520;
-
-const pxToU = (px: number) => px / ATLAS;
-const pyToV = (py: number) => 1 - py / ATLAS;
 
 /** Swatch centers on the bottom strip (py in [1920..2048], v in [0..0.0625]). Note (0, 0) lies inside Alpine White! */
 const SWATCH = {
@@ -143,8 +84,14 @@ const SWATCH = {
   charcoal: [0.77, 0.01, 0.98, 0.05] as const,
 };
 
+const QUATTRO_ATLAS = carAtlas({ z: [-2.14, 2.16], y: [0.14, 1.44], x: 0.96 }, SWATCH.white, (n) => {
+  if (n.y > 0.72) return 0;
+  if (n.y < -0.56) return 3;
+  return Math.abs(n.x) >= Math.abs(n.z) * 0.42 ? (n.x >= 0 ? 1 : 2) : 3;
+});
+
 function createQuattroLivery(): THREE.Texture {
-  const tex = safeCanvasTexture(ATLAS, ATLAS, [242, 241, 235, 255], (ctx) => {
+  const tex = canvasTexture(ATLAS, ATLAS, [242, 241, 235, 255], (ctx) => {
     // Base Alpine White across entire atlas so bleed/padding and (0,0) are pure Alpine White
     ctx.fillStyle = ALPINE_WHITE;
     ctx.fillRect(0, 0, ATLAS, ATLAS);
@@ -295,8 +242,8 @@ function createQuattroLivery(): THREE.Texture {
       ctx.restore();
     };
 
-    drawSide(leftPx, leftPy, 0, 676);
-    drawSide(rightPx, rightPy, 680, 676);
+    drawSide(QUATTRO_ATLAS.leftPx, QUATTRO_ATLAS.leftPy, 0, 676);
+    drawSide(QUATTRO_ATLAS.rightPx, QUATTRO_ATLAS.rightPy, 680, 676);
 
     // --- Top Plan View (py in [1360..1916]) ---
     ctx.save();
@@ -310,8 +257,8 @@ function createQuattroLivery(): THREE.Texture {
     const fillTopQuad = (pts: [number, number][], color: string) => {
       ctx.fillStyle = color;
       ctx.beginPath();
-      ctx.moveTo(topPx(pts[0][1]), topPy(pts[0][0]));
-      for (let i = 1; i < pts.length; i++) ctx.lineTo(topPx(pts[i][1]), topPy(pts[i][0]));
+      ctx.moveTo(QUATTRO_ATLAS.topPx(pts[0][1]), QUATTRO_ATLAS.topPy(pts[0][0]));
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(QUATTRO_ATLAS.topPx(pts[i][1]), QUATTRO_ATLAS.topPy(pts[i][0]));
       ctx.closePath();
       ctx.fill();
     };
@@ -364,10 +311,10 @@ function createQuattroLivery(): THREE.Texture {
     }
 
     // Classic White Rallye de Portugal Bonnet Competition Plate ("5"), readable from front!
-    const bx0 = topPx(0.95);
-    const bx1 = topPx(1.37);
-    const by0 = topPy(0.24);
-    const by1 = topPy(-0.24);
+    const bx0 = QUATTRO_ATLAS.topPx(0.95);
+    const bx1 = QUATTRO_ATLAS.topPx(1.37);
+    const by0 = QUATTRO_ATLAS.topPy(0.24);
+    const by1 = QUATTRO_ATLAS.topPy(-0.24);
     ctx.save();
     ctx.translate((bx0 + bx1) / 2, (by0 + by1) / 2);
     ctx.rotate(-Math.PI / 2);
@@ -402,7 +349,7 @@ function createQuattroFinishMap(): THREE.Texture {
   const SATIN_DECAL = 'rgb(72, 128, 0)';
   const MATTE_TRIM = 'rgb(12, 224, 0)';
 
-  const tex = safeCanvasTexture(ATLAS, ATLAS, [255, 50, 0, 255], (ctx) => {
+  const tex = canvasTexture(ATLAS, ATLAS, [255, 50, 0, 255], (ctx) => {
     // Base glossy automotive clearcoat across Alpine White & Rally Yellow painted body panels
     ctx.fillStyle = GLOSS_PAINT;
     ctx.fillRect(0, 0, ATLAS, ATLAS);
@@ -478,8 +425,8 @@ function createQuattroFinishMap(): THREE.Texture {
       ctx.restore();
     };
 
-    drawSide(leftPx, leftPy, 0, 676);
-    drawSide(rightPx, rightPy, 680, 676);
+    drawSide(QUATTRO_ATLAS.leftPx, QUATTRO_ATLAS.leftPy, 0, 676);
+    drawSide(QUATTRO_ATLAS.rightPx, QUATTRO_ATLAS.rightPy, 680, 676);
 
     // Top Plan View: satin vinyl bonnet stripes, roof pinstripes & bonnet competition plate "5"
     ctx.save();
@@ -490,8 +437,8 @@ function createQuattroFinishMap(): THREE.Texture {
     const fillTopQuad = (pts: [number, number][], color: string) => {
       ctx.fillStyle = color;
       ctx.beginPath();
-      ctx.moveTo(topPx(pts[0][1]), topPy(pts[0][0]));
-      for (let i = 1; i < pts.length; i++) ctx.lineTo(topPx(pts[i][1]), topPy(pts[i][0]));
+      ctx.moveTo(QUATTRO_ATLAS.topPx(pts[0][1]), QUATTRO_ATLAS.topPy(pts[0][0]));
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(QUATTRO_ATLAS.topPx(pts[i][1]), QUATTRO_ATLAS.topPy(pts[i][0]));
       ctx.closePath();
       ctx.fill();
     };
@@ -523,10 +470,10 @@ function createQuattroFinishMap(): THREE.Texture {
     }
 
     // Bonnet satin competition number plate "5"
-    const bx0 = topPx(0.95);
-    const bx1 = topPx(1.37);
-    const by0 = topPy(0.24);
-    const by1 = topPy(-0.24);
+    const bx0 = QUATTRO_ATLAS.topPx(0.95);
+    const bx1 = QUATTRO_ATLAS.topPx(1.37);
+    const by0 = QUATTRO_ATLAS.topPy(0.24);
+    const by1 = QUATTRO_ATLAS.topPy(-0.24);
     ctx.fillStyle = SATIN_DECAL;
     ctx.fillRect(Math.min(bx0, bx1), Math.min(by0, by1), Math.abs(bx1 - bx0), Math.abs(by1 - by0));
 
@@ -799,8 +746,8 @@ function createQuattroNormalMap(): THREE.Texture {
     ctx.restore();
   };
 
-  drawSide(leftPx, leftPy, 0, 676);
-  drawSide(rightPx, rightPy, 680, 676);
+  drawSide(QUATTRO_ATLAS.leftPx, QUATTRO_ATLAS.leftPy, 0, 676);
+  drawSide(QUATTRO_ATLAS.rightPx, QUATTRO_ATLAS.rightPy, 680, 676);
 
   // --- Top Plan View (py in [1360..1916]) ---
   ctx.save();
@@ -811,23 +758,23 @@ function createQuattroNormalMap(): THREE.Texture {
   // Bonnet shut-line perimeter bevel
   strokeBevelSeam(
     [
-      [topPx(0.84), topPy(0.66)],
-      [topPx(1.88), topPy(0.66)],
-      [topPx(1.94), topPy(0.58)],
-      [topPx(1.95), topPy(0)],
-      [topPx(1.94), topPy(-0.58)],
-      [topPx(1.88), topPy(-0.66)],
-      [topPx(0.84), topPy(-0.66)],
+      [QUATTRO_ATLAS.topPx(0.84), QUATTRO_ATLAS.topPy(0.66)],
+      [QUATTRO_ATLAS.topPx(1.88), QUATTRO_ATLAS.topPy(0.66)],
+      [QUATTRO_ATLAS.topPx(1.94), QUATTRO_ATLAS.topPy(0.58)],
+      [QUATTRO_ATLAS.topPx(1.95), QUATTRO_ATLAS.topPy(0)],
+      [QUATTRO_ATLAS.topPx(1.94), QUATTRO_ATLAS.topPy(-0.58)],
+      [QUATTRO_ATLAS.topPx(1.88), QUATTRO_ATLAS.topPy(-0.66)],
+      [QUATTRO_ATLAS.topPx(0.84), QUATTRO_ATLAS.topPy(-0.66)],
     ],
     3.4,
   );
   // Rear boot / engine lid shut-line bevel
   strokeBevelSeam(
     [
-      [topPx(-1.46), topPy(0.64)],
-      [topPx(-1.94), topPy(0.64)],
-      [topPx(-1.94), topPy(-0.64)],
-      [topPx(-1.46), topPy(-0.64)],
+      [QUATTRO_ATLAS.topPx(-1.46), QUATTRO_ATLAS.topPy(0.64)],
+      [QUATTRO_ATLAS.topPx(-1.94), QUATTRO_ATLAS.topPy(0.64)],
+      [QUATTRO_ATLAS.topPx(-1.94), QUATTRO_ATLAS.topPy(-0.64)],
+      [QUATTRO_ATLAS.topPx(-1.46), QUATTRO_ATLAS.topPy(-0.64)],
     ],
     3.2,
   );
@@ -836,8 +783,8 @@ function createQuattroNormalMap(): THREE.Texture {
   for (const s of [-1, 1]) {
     strokeBevelSeam(
       [
-        [topPx(0.24), topPy(s * 0.48)],
-        [topPx(-0.84), topPy(s * 0.48)],
+        [QUATTRO_ATLAS.topPx(0.24), QUATTRO_ATLAS.topPy(s * 0.48)],
+        [QUATTRO_ATLAS.topPx(-0.84), QUATTRO_ATLAS.topPy(s * 0.48)],
       ],
       2.4,
     );
@@ -846,10 +793,10 @@ function createQuattroNormalMap(): THREE.Texture {
   // Bonnet cooling louver recessed slots (3 banks × 5 angled slots)
   for (const bx of [-0.36, 0, 0.36]) {
     const halfW = bx === 0 ? 0.115 : 0.095;
-    const x0 = topPx(1.54);
-    const x1 = topPx(1.82);
-    const y0 = topPy(bx + halfW);
-    const y1 = topPy(bx - halfW);
+    const x0 = QUATTRO_ATLAS.topPx(1.54);
+    const x1 = QUATTRO_ATLAS.topPx(1.82);
+    const y0 = QUATTRO_ATLAS.topPy(bx + halfW);
+    const y1 = QUATTRO_ATLAS.topPy(bx - halfW);
     // Outer louver frame recess
     ctx.fillStyle = '#525252';
     ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
@@ -859,7 +806,7 @@ function createQuattroNormalMap(): THREE.Texture {
     // 5 crisp recessed louver slot channels + raised leading lips
     for (let k = 0; k < 5; k++) {
       const lz = 1.57 + k * 0.055;
-      const sx = topPx(lz);
+      const sx = QUATTRO_ATLAS.topPx(lz);
       ctx.fillStyle = '#1e1e1e';
       ctx.fillRect(sx - 5, y0 + 4, 9, y1 - y0 - 8);
       ctx.fillStyle = '#b8b8b8';
@@ -872,10 +819,10 @@ function createQuattroNormalMap(): THREE.Texture {
     const nx = s * 0.43;
     ctx.fillStyle = '#404040';
     ctx.beginPath();
-    ctx.moveTo(topPx(1.37), topPy(nx + 0.045));
-    ctx.lineTo(topPx(1.37), topPy(nx - 0.045));
-    ctx.lineTo(topPx(1.07), topPy(nx - 0.095));
-    ctx.lineTo(topPx(1.07), topPy(nx + 0.095));
+    ctx.moveTo(QUATTRO_ATLAS.topPx(1.37), QUATTRO_ATLAS.topPy(nx + 0.045));
+    ctx.lineTo(QUATTRO_ATLAS.topPx(1.37), QUATTRO_ATLAS.topPy(nx - 0.045));
+    ctx.lineTo(QUATTRO_ATLAS.topPx(1.07), QUATTRO_ATLAS.topPy(nx - 0.095));
+    ctx.lineTo(QUATTRO_ATLAS.topPx(1.07), QUATTRO_ATLAS.topPy(nx + 0.095));
     ctx.closePath();
     ctx.fill();
     ctx.strokeStyle = '#a4a4a4';
@@ -885,16 +832,16 @@ function createQuattroNormalMap(): THREE.Texture {
 
   // Dzus quick-release fastener rings (4 bonnet corners + 2 rear boot corners)
   for (const s of [-1, 1]) {
-    drawDzus(topPx(1.85), topPy(s * 0.54), 8.5);
-    drawDzus(topPx(0.94), topPy(s * 0.58), 7.5);
-    drawDzus(topPx(-1.86), topPy(s * 0.52), 7.5);
+    drawDzus(QUATTRO_ATLAS.topPx(1.85), QUATTRO_ATLAS.topPy(s * 0.54), 8.5);
+    drawDzus(QUATTRO_ATLAS.topPx(0.94), QUATTRO_ATLAS.topPy(s * 0.58), 7.5);
+    drawDzus(QUATTRO_ATLAS.topPx(-1.86), QUATTRO_ATLAS.topPy(s * 0.52), 7.5);
   }
 
   // Top-shelf Kevlar box-fender rivet rows (front & rear widebody shelves)
   for (const s of [-1, 1]) {
     for (let i = 0; i <= 6; i++) {
-      drawRivet(topPx(0.66 + (i / 6) * 1.04), topPy(s * 0.77), 3.6);
-      drawRivet(topPx(-0.64 - (i / 6) * 1.18), topPy(s * 0.77), 3.6);
+      drawRivet(QUATTRO_ATLAS.topPx(0.66 + (i / 6) * 1.04), QUATTRO_ATLAS.topPy(s * 0.77), 3.6);
+      drawRivet(QUATTRO_ATLAS.topPx(-0.64 - (i / 6) * 1.18), QUATTRO_ATLAS.topPy(s * 0.77), 3.6);
     }
   }
 
@@ -925,12 +872,12 @@ function createFlutedLensNormalMap(kind: 'headlight' | 'taillight'): THREE.DataT
         const fresnelMask = 1 - smoothstep(0.18, 0.36, r);
         const fresnelRings = 0.5 + 0.5 * Math.sin(r * Math.PI * 26);
         const horizSplit = Math.abs(v - 0.5) < 0.025 ? -0.22 : 0;
-        height[y * size + x] = clamp01(0.52 + (verticalFlutes - 0.5) * 0.58 + (fresnelRings - 0.5) * 0.34 * fresnelMask + horizSplit);
+        height[y * size + x] = clamp(0.52 + (verticalFlutes - 0.5) * 0.58 + (fresnelRings - 0.5) * 0.34 * fresnelMask + horizSplit, 0, 1);
       } else {
         // 1980s Audi horizontal ribbed + fine vertical prismatic diffuser lens
         const horizRibs = 0.5 + 0.5 * Math.sin(v * Math.PI * 24);
         const vertPrisms = 0.5 + 0.5 * Math.sin(u * Math.PI * 44);
-        height[y * size + x] = clamp01(0.5 + (horizRibs - 0.5) * 0.56 + (vertPrisms - 0.5) * 0.28);
+        height[y * size + x] = clamp(0.5 + (horizRibs - 0.5) * 0.56 + (vertPrisms - 0.5) * 0.28, 0, 1);
       }
     }
   }
@@ -1034,7 +981,7 @@ function createRallyTyreMaps(): { map: THREE.Texture; roughnessMap: THREE.Textur
     }
   };
 
-  const map = safeCanvasTexture(W, H, [24, 25, 28, 255], (ctx) => {
+  const map = canvasTexture(W, H, [24, 25, 28, 255], (ctx) => {
     ctx.fillStyle = '#151619';
     ctx.fillRect(0, 0, W, H);
 
@@ -1083,7 +1030,7 @@ function createRallyTyreMaps(): { map: THREE.Texture; roughnessMap: THREE.Textur
   }, { anisotropy: 12 });
   map.wrapS = map.wrapT = THREE.ClampToEdgeWrapping;
 
-  const roughnessMap = safeCanvasTexture(W, H, [238, 238, 238, 255], (ctx) => {
+  const roughnessMap = canvasTexture(W, H, [238, 238, 238, 255], (ctx) => {
     // Ultra-matte gravel tread (~0.95)
     ctx.fillStyle = 'rgb(242,242,242)';
     ctx.fillRect(0, 0, W, H);
@@ -1228,8 +1175,8 @@ function buildRallyTyreGeometry(r: number, rim: number, width: number): THREE.Bu
           const sign = px >= 0 ? 1 : -1;
           outUv.push(0.25 + (pz / r) * sideScaleU * sign, 0.5 + (py / r) * sideScaleV);
         } else {
-          const tx = clamp01(px / (2 * h) + 0.5);
-          const circum = rawUv ? clamp01(rawUv.getX(orig)) : 0.5;
+          const tx = clamp(px / (2 * h) + 0.5, 0, 1);
+          const circum = rawUv ? clamp(rawUv.getX(orig), 0, 1) : 0.5;
           outUv.push(0.53 + tx * 0.44, 0.01 + circum * 0.98);
         }
       }
@@ -1246,7 +1193,7 @@ function buildRallyTyreGeometry(r: number, rim: number, width: number): THREE.Bu
 }
 
 function createRearPlateTexture(): THREE.Texture {
-  return safeCanvasTexture(512, 128, [246, 246, 240, 255], (ctx) => {
+  return canvasTexture(512, 128, [246, 246, 240, 255], (ctx) => {
     ctx.fillStyle = '#f6f6f0';
     ctx.fillRect(0, 0, 512, 128);
     ctx.strokeStyle = '#191b1e';
@@ -1263,127 +1210,6 @@ function createRearPlateTexture(): THREE.Texture {
 // ---------------------------------------------------------------------------
 // Geometry utilities (indexed-safe & zero-smear tri-zone atlas UV projection)
 // ---------------------------------------------------------------------------
-
-function ensureIndexed(geo: THREE.BufferGeometry): THREE.BufferGeometry {
-  if (!geo.index) {
-    const count = geo.attributes.position.count;
-    const idx = count > 65535 ? new Uint32Array(count) : new Uint16Array(count);
-    for (let i = 0; i < count; i++) idx[i] = i;
-    geo.setIndex(new THREE.BufferAttribute(idx, 1));
-  }
-  if (!geo.attributes.normal) geo.computeVertexNormals();
-  return geo;
-}
-
-function stampSwatchUV(geo: THREE.BufferGeometry, swatch: readonly [number, number, number, number]): THREE.BufferGeometry {
-  ensureIndexed(geo);
-  const count = geo.attributes.position.count;
-  const uvs = new Float32Array(count * 2);
-  const u = (swatch[0] + swatch[2]) * 0.5;
-  const v = (swatch[1] + swatch[3]) * 0.5;
-  for (let i = 0; i < count; i++) {
-    uvs[i * 2] = u;
-    uvs[i * 2 + 1] = v;
-  }
-  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-  return geo;
-}
-
-/**
- * Projects clean, distortion-free livery atlas UVs onto any indexed BufferGeometry in car coordinates.
- * Splits shared crease vertices ONLY across projection zone boundaries while preserving smooth normals.
- */
-function projectAtlasUVs(geo: THREE.BufferGeometry): THREE.BufferGeometry {
-  ensureIndexed(geo);
-  const pos = geo.attributes.position;
-  const nor = geo.attributes.normal;
-  const idx = geo.index!;
-
-  const outPos: number[] = [];
-  const outNor: number[] = [];
-  const outUv: number[] = [];
-  const outIdx: number[] = [];
-  const remap = new Map<number, number>();
-
-  const v0 = new THREE.Vector3();
-  const v1 = new THREE.Vector3();
-  const v2 = new THREE.Vector3();
-  const e1 = new THREE.Vector3();
-  const e2 = new THREE.Vector3();
-  const fn = new THREE.Vector3();
-
-  const uvForZone = (zone: number, x: number, y: number, z: number): [number, number] => {
-    if (zone === 0) return [pxToU(topPx(z)), pyToV(topPy(x))];
-    if (zone === 1) return [pxToU(leftPx(z)), pyToV(leftPy(y))];
-    if (zone === 2) return [pxToU(rightPx(z)), pyToV(rightPy(y))];
-    return [(SWATCH.white[0] + SWATCH.white[2]) * 0.5, (SWATCH.white[1] + SWATCH.white[3]) * 0.5];
-  };
-
-  for (let t = 0; t < idx.count; t += 3) {
-    const a = idx.getX(t);
-    const b = idx.getX(t + 1);
-    const c = idx.getX(t + 2);
-    v0.fromBufferAttribute(pos, a);
-    v1.fromBufferAttribute(pos, b);
-    v2.fromBufferAttribute(pos, c);
-    e1.subVectors(v1, v0);
-    e2.subVectors(v2, v0);
-    fn.crossVectors(e1, e2);
-    const lenSq = fn.lengthSq();
-    let zone = 3;
-    if (lenSq > 1e-14) {
-      fn.divideScalar(Math.sqrt(lenSq));
-      if (fn.y > 0.72) zone = 0;
-      else if (fn.y < -0.56) zone = 3;
-      else if (Math.abs(fn.x) >= Math.abs(fn.z) * 0.42) zone = fn.x >= 0 ? 1 : 2;
-      else zone = 3;
-    }
-
-    for (const orig of [a, b, c]) {
-      const key = orig * 4 + zone;
-      let next = remap.get(key);
-      if (next === undefined) {
-        next = outPos.length / 3;
-        remap.set(key, next);
-        const px = pos.getX(orig);
-        const py = pos.getY(orig);
-        const pz = pos.getZ(orig);
-        outPos.push(px, py, pz);
-        outNor.push(nor.getX(orig), nor.getY(orig), nor.getZ(orig));
-        const [u, v] = uvForZone(zone, px, py, pz);
-        outUv.push(u, v);
-      }
-      outIdx.push(next);
-    }
-  }
-
-  const out = new THREE.BufferGeometry();
-  out.setAttribute('position', new THREE.Float32BufferAttribute(outPos, 3));
-  out.setAttribute('normal', new THREE.Float32BufferAttribute(outNor, 3));
-  out.setAttribute('uv', new THREE.Float32BufferAttribute(outUv, 2));
-  out.setIndex(outIdx);
-  return out;
-}
-
-/** Bake a local position/rotation/scale into geometry before projecting world-car atlas UVs. */
-function baked(
-  geo: THREE.BufferGeometry,
-  x = 0,
-  y = 0,
-  z = 0,
-  rx = 0,
-  ry = 0,
-  rz = 0,
-): THREE.BufferGeometry {
-  ensureIndexed(geo);
-  const m = new THREE.Matrix4().compose(
-    new THREE.Vector3(x, y, z),
-    new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, rz, 'YXZ')),
-    new THREE.Vector3(1, 1, 1),
-  );
-  geo.applyMatrix4(m);
-  return geo;
-}
 
 export interface QuattroBuildContext {
   car: Vehicle;
@@ -1589,7 +1415,6 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
       roughness: 0.045,
       metalness: 0.03,
       ior: 1.52,
-      reflectivity: 1.0,
       clearcoat: 1.0,
       clearcoatRoughness: 0.03,
       envMapIntensity: 2.05,
@@ -1606,7 +1431,6 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
       roughness: 0.055,
       metalness: 0.04,
       ior: 1.52,
-      reflectivity: 1.0,
       clearcoat: 1.0,
       clearcoatRoughness: 0.03,
       envMapIntensity: 1.9,
@@ -1737,7 +1561,7 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
     const span = Math.max(0.02, shelfY - low);
     const yAt = (t: number) => bottom + (shelfY - bottom) * t;
     const sideWidthAt = (y: number) => {
-      const t = clamp01((y - low) / span);
+      const t = clamp((y - low) / span, 0, 1);
       // Slight crisp rocker tuck at bottom, flat vertical box-arch wall, tight top corner
       const tuck = 1 - 0.032 * (1 - smoothstep(0, 0.16, t));
       const bevel = 1 - 0.006 * smoothstep(0.90, 1.0, t);
@@ -1804,7 +1628,7 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
       if (hit) normal.setXYZ(i, hit.n.x, hit.n.y, hit.n.z);
     }
   }
-  const skin = projectAtlasUVs(rawSkin);
+  const skin = projectAtlasUVs(rawSkin, QUATTRO_ATLAS);
 
   // =========================================================================
   // 2. GLASSHOUSE LOFT (Steep Audi 80 windscreen, flat rally roof, Ur-Quattro C-pillars)
@@ -1853,7 +1677,7 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
     return loft(range(-1.52, 0.86, steps), lining, wrap);
   };
   const openings = { screen: QUATTRO_SCREEN, rear: QUATTRO_REAR, side: QUATTRO_SIDE };
-  add(cutOpenings(projectAtlasUVs(fine(108)), openings), paint).userData = { panel: 'skin', cabin: true };
+  add(cutOpenings(projectAtlasUVs(fine(108), QUATTRO_ATLAS), openings), paint).userData = { panel: 'skin', cabin: true };
   const interiorShell: Shell = { glasshouse: fine(180), paint, ...openings };
 
   // =========================================================================
@@ -2155,7 +1979,7 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
     new THREE.ExtrudeGeometry(damShape, { depth: 1.78, bevelEnabled: true, bevelSize: 0.008, bevelThickness: 0.008, bevelSegments: 2 }),
   );
   damGeo.rotateY(-Math.PI / 2).translate(0.89, 0, 0);
-  add(projectAtlasUVs(damGeo), paint).userData.panel = PANEL['front bumper'];
+  add(projectAtlasUVs(damGeo, QUATTRO_ATLAS), paint).userData.panel = PANEL['front bumper'];
 
   // Matte-black woven Kevlar lower front splitter lip protruding to z = +2.115
   add(new THREE.BoxGeometry(1.82, 0.038, 0.26, 6, 1, 2), kevlarMat, 0, 0.212, 1.985).userData.panel = PANEL['front bumper'];
@@ -2226,7 +2050,7 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
     strakeShape.closePath();
     const strakeGeo = ensureIndexed(new THREE.ExtrudeGeometry(strakeShape, { depth: 0.022, bevelEnabled: false }));
     strakeGeo.rotateY(-Math.PI / 2).translate(s > 0 ? 0.918 : -0.896, 0, 0);
-    add(projectAtlasUVs(strakeGeo), paint).userData.panel = PANEL['front bumper'];
+    add(projectAtlasUVs(strakeGeo, QUATTRO_ATLAS), paint).userData.panel = PANEL['front bumper'];
 
     // Signature Group B S1 E2 upper bumper corner aero dive-plane canard (woven Kevlar)
     const canard = add(new THREE.BoxGeometry(0.075, 0.014, 0.17), kevlarMat, s * 0.915, 0.445, 1.97);
@@ -2258,7 +2082,7 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
       new THREE.ExtrudeGeometry(epShape, { depth: 0.024, bevelEnabled: true, bevelSize: 0.004, bevelThickness: 0.004, bevelSegments: 1 }),
     );
     epGeo.rotateY(-Math.PI / 2).translate(s > 0 ? 0.80 : -0.776, 0, 0);
-    add(projectAtlasUVs(epGeo), paint).userData.panel = wingPanel;
+    add(projectAtlasUVs(epGeo, QUATTRO_ATLAS), paint).userData.panel = wingPanel;
   }
 
   // Upper main Group B airfoil wing plane (sculpted cambered airfoil profile, clean Alpine White + bold yellow trailing accent!)
@@ -2403,7 +2227,7 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
   }
 
   // Chunky Group B boxy rear bumper & woven Kevlar lower valance (extends tail cleanly to z = -2.06)
-  const rearBumper = projectAtlasUVs(baked(new THREE.BoxGeometry(1.80, 0.185, 0.12, 8, 2, 2), 0, 0.38, -2.00));
+  const rearBumper = projectAtlasUVs(baked(new THREE.BoxGeometry(1.80, 0.185, 0.12, 8, 2, 2), 0, 0.38, -2.00), QUATTRO_ATLAS);
   add(rearBumper, paint).userData.panel = PANEL['rear bumper'];
   add(new THREE.BoxGeometry(1.82, 0.048, 0.13, 6, 1, 2), kevlarMat, 0, 0.295, -2.005).userData.panel = PANEL['rear bumper'];
   // Rear bumper Kevlar rubbing strip & mesh corner extractor vents

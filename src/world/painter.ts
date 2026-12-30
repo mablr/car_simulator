@@ -1,6 +1,21 @@
 import * as THREE from 'three';
 import { bakeNormalFromCanvas } from '../render/pbrTextures';
 import { isHandheld } from '../render/quality';
+import { stream } from '../random';
+
+let chances = stream('paint');
+/** Chance for whoever draws a texture, 0 up to 1: the same at every visit */
+export const roll = () => chances();
+/** Start again from a name, so that a drawing does not depend on what was drawn before it */
+export const seedPaint = (name: string) => void (chances = stream(name));
+
+/** How many kinds of wall there are besides: each has its own dirt, tint and curtains (see render/photo) */
+const SEEDS = 25;
+/**
+ * The fourth colour byte of a building's corners: its last digit picks the paint on shutters and doors, the rest is
+ * the number that sets the building apart from its neighbours.
+ */
+export const paintByte = (paint: number, luck: number) => (paint % 10) + 10 * Math.min(SEEDS - 1, Math.floor(luck * SEEDS));
 
 /** Paint on shutters and doors. A corner's fourth colour byte picks one. */
 export const PAINTS = ['#f1efe6', '#93a7b3', '#3f6f4c', '#7c2f33', '#7a5236', '#a9aaa4', '#9fb39a', '#4b3b30', '#d9cfb4', '#5b7386'];
@@ -8,11 +23,15 @@ export const PAINTS = ['#f1efe6', '#93a7b3', '#3f6f4c', '#7c2f33', '#7a5236', '#
 function colorByPart(shader: { fragmentShader: string }) {
   const list = PAINTS.map((c) => `vec3(${new THREE.Color(c).toArray().map((v) => v.toFixed(3)).join()})`).join();
   shader.fragmentShader = `const vec3 PAINTS[${PAINTS.length}] = vec3[](${list});\n${shader.fragmentShader}`.replace('#include <color_fragment>', `
-    vec4 part = texture2D(roughnessMap, vRoughnessMapUv);
+    #ifdef PHOTO
+      vec4 part = photoDrawnRough;
+    #else
+      vec4 part = texture2D(roughnessMap, vRoughnessMapUv);
+    #endif
     diffuseColor.rgb *= mix(vec3(1.0), vColor.rgb, part.r) * mix(vec3(1.0), PAINTS[int(vColor.a * 255.0 + 0.5) % ${PAINTS.length}], part.b);`);
 }
 
-export const pick = <T>(list: readonly T[]) => list[Math.floor(Math.random() * list.length)];
+export const pick = <T>(list: readonly T[]) => list[Math.floor(roll() * list.length)];
 
 /** Paints colour, roughness and relief together. Units are metres, y upwards. */
 export class Painter {
@@ -143,7 +162,7 @@ export function ashlar(p: Painter, course: number, block: number, joint = JOINT)
   p.rect(0, 0, p.width, p.height, STONE, 0.92, 0.7);
   for (let y = 0, k = 0; y < p.height; y += course, k++) {
     for (let x = (k % 2) * block * 0.5; x < p.width; x += block) {
-      const v = 226 + Math.random() * 16;
+      const v = 226 + roll() * 16;
       p.rect(x, y, block, course, `rgb(${v + 6} ${v - 2} ${v - 20})`, 0.92, 0.7);
       p.rect(x, y, 0.015, course, joint, 0.95, 0.6);
     }
@@ -156,7 +175,7 @@ export function sash(p: Painter, x: number, y: number, w: number, h: number, pan
   const gap = 0.05;
   const leaf = (w - gap * 3) / 2;
   const glass = pick(GLASS);
-  const curtain = Math.random();
+  const curtain = roll();
   for (const side of [0, 1]) {
     const lx = x + gap + side * (leaf + gap);
     p.rect(lx, y + gap, leaf, h - gap * 2, glass, 0.08, 0.2);

@@ -16,6 +16,8 @@ import {
   SOFT_SHADOW_DESKTOP_TAPS,
   SOFT_SHADOW_HANDHELD_TAPS,
 } from '../src/render/softShadows';
+import { copyMaterial } from '../src/render/shaders';
+import { expose } from '../src/render/weathered';
 import { VolumetricBeams } from '../src/render/volumetricBeams';
 
 const STOCK_SHADOWMAP_CHUNK = THREE.ShaderChunk.shadowmap_pars_fragment;
@@ -239,4 +241,13 @@ describe('Lens bloom flag wiring', () => {
     expect(mobileLens.bloom).toBe(false);
     mobileLens.dispose();
   });
+});
+
+it('does not weather a copy of a material twice', () => {
+  const steel = new THREE.MeshStandardMaterial();
+  expose(steel, { soaks: true });
+  const copy = copyMaterial(steel);
+  const hook = copy.onBeforeCompile;
+  expose(copy);
+  expect(copy.onBeforeCompile).toBe(hook);
 });

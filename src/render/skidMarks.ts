@@ -12,6 +12,8 @@ const BLOT = 3;
 export const GRAVEL = 4;
 
 const LOOK = /* glsl */ `
+	// Under ruts, or worn away: nothing to work out
+	if ( vFresh * vMark.z < 0.004 ) discard;
 	float across = vMark.x;
 	float along = vMark.y;
 	float strength = vMark.z;
@@ -200,7 +202,7 @@ export class SkidMarks {
     geo.setIndex(new THREE.BufferAttribute(index, 1));
     geo.setDrawRange(0, 0);
     const material = new THREE.MeshStandardMaterial({
-      transparent: true, depthWrite: false, side: THREE.DoubleSide, roughness: 0.9,
+      transparent: true, depthWrite: false, side: THREE.DoubleSide, forceSinglePass: true, roughness: 0.9,
       polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -12,
     });
     chainOnBeforeCompile(material, 'skidMarks', (shader) => {

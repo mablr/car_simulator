@@ -23,11 +23,13 @@ import { type Decks, outline } from './decks';
 import { type Spot, Terrain } from './relief';
 import { PowerLines } from './powerLines';
 import { halfSize, type Kind, kindOf, parkedCar, parkedCarFar } from './parkedCar';
-import { isPortugalMap, RallyScenery } from './rallyScenery';
+import { isPortugalMap, isSpaMap } from './catalog';
+import type { RallyScenery } from './rallyScenery';
+import { paintByte } from './painter';
+import { chanceAt } from '../random';
 import { colorGeo, openBox, welded } from './shapes';
 import { Kerbs } from './kerbs';
-import { isSpaMap, SpaScenery } from './spaScenery';
-import { SPA_SCENERY_DATA } from './spaSceneryData';
+import type { SpaScenery } from './spaScenery';
 import { type Fixture, standing } from './fixtures';
 import { type Planted, Trees } from './trees';
 import { Thin } from './thin';
@@ -665,6 +667,7 @@ export class Mesher {
       for (const square of gather(parts, isHorizon ? 16000 : casts ? 6000 : 13500, trim ? 1 : 3)) {
         const geo = Part.merge(square, mat.vertexColors);
         const mesh = new THREE.Mesh(geo, mat);
+        mesh.name = `city:${material}${trim ? ':trim' : isHorizon ? ':far' : ''}`;
         const box = spread(geo.boundingBox!);
         const pad = 160;
         // The far hills lie beyond the reach of shadows
@@ -773,6 +776,7 @@ function addBuilding(m: Mesher, b: Building & { s: CityStyle }, detailed: boolea
   const tint = new THREE.Color(b.c && /^(#|[a-z]+$)/i.test(b.c) ? b.c : TINTS[b.s][Math.floor(random() * TINTS[b.s].length)]);
   if (b.c) tint.lerp(_lerpCream, 0.5);
   const blank = tint.clone().multiplyScalar(0.82);
+  const paint = paintByte(5, chanceAt(b.p[0][0], b.p[0][1], 0.1));
   let top = b.y1;
   for (let fi = 0; fi < b.r.length; fi++) {
     const r0 = b.r[fi][0];
@@ -798,7 +802,7 @@ function addBuilding(m: Mesher, b: Building & { s: CityStyle }, detailed: boolea
       const shared = b.w[k][i] === '1';
       // Seen from outside, the wall runs from c (left) to a (right)
       const wall = (mat: CityMaterial, y0: number, ya: number, yc: number, uv: (s: number, y: number) => number[], color = tint) =>
-        m.quad(mat, [[c[0], y0, c[1]], [a[0], y0, a[1]], [a[0], ya, a[1]], [c[0], yc, c[1]]], [...uv(0, y0), ...uv(1, y0), ...uv(1, ya), ...uv(0, yc)], color, y0 < 0.5 ? 0.8 : 1);
+        m.quad(mat, [[c[0], y0, c[1]], [a[0], y0, a[1]], [a[0], ya, a[1]], [c[0], yc, c[1]]], [...uv(0, y0), ...uv(1, y0), ...uv(1, ya), ...uv(0, yc)], color, y0 < 0.5 ? 0.8 : 1, paint);
       const metres = (s: number, y: number) => [s * len, y];
       const out = (u: number, o: number, y: number): Point => [a[0] + d[0] * u + d[1] * o, y, a[1] + d[1] * u - d[0] * o];
 
@@ -1100,6 +1104,16 @@ function cityChart(map: CityMap): Chart {
   };
 }
 
+/** What stands along the road on one map only is fetched along with that map */
+async function sceneryOf(name: string) {
+  const [rally, spa, data] = await Promise.all([
+    isPortugalMap(name) ? import('./rallyScenery') : undefined,
+    isSpaMap(name) ? import('./spaScenery') : undefined,
+    isSpaMap(name) ? import('./spaSceneryData') : undefined,
+  ]);
+  return { rally, spa: spa && data && { ...spa, ...data } };
+}
+
 /** A town drawn from a map file: Île de la Cité, or one of the player's own. */
 export class City implements World {
   readonly group = new THREE.Group();
@@ -1123,7 +1137,7 @@ export class City implements World {
   readonly trees?: Trees;
   readonly lines: PowerLines[] = [];
   private readonly casters: Caster[] = [];
-  private readonly trims: Caster[] = [];
+  private readonly trims: (Caster & { seen?: number })[] = [];
   private readonly thin = new Thin();
   /** Where the car was when distances were last looked at */
   private readonly sorted = new THREE.Vector2(Infinity, Infinity);
@@ -1143,8 +1157,10 @@ export class City implements World {
   private readonly _one = new THREE.Vector3(1, 1, 1);
 
   static async open(file: Blob, name: string) {
-    const [map] = await Promise.all([readCity(file), loadLeaves(isSpaMap(name))]);
-    return new City(map, map.name || name);
+    const [map] = await Promise.all([readCity(file), loadLeaves(isSpaMap(name)), sceneryOf(name)]);
+    // The name in the file counts, and is nearly always the same
+    const own = map.name || name;
+    return new City(map, own, await sceneryOf(own));
   }
 
   /** Colours of open ground, linear */
@@ -1152,7 +1168,7 @@ export class City implements World {
   /** Quays at the foot of the walls, just above the water */
   private readonly low: number[][];
 
-  private constructor(private readonly map: CityMap, readonly name: string) {
+  private constructor(private readonly map: CityMap, readonly name: string, { rally, spa }: Awaited<ReturnType<typeof sceneryOf>>) {
     this.portugal = isPortugalMap(name);
     this.spa = isSpaMap(name);
     this.credit = map.credit;
@@ -1208,8 +1224,8 @@ export class City implements World {
     }
     this.furniture(materials);
     this.parked();
-    if (this.portugal) {
-      this.rallyScenery = new RallyScenery({
+    if (rally) {
+      this.rallyScenery = new rally.RallyScenery({
         groundAt: (x, z) => this.ground.hump(x, z),
         addObstacle: (o) => { this.obstacles.items.push(o); },
         kindAt: (x, z) => this.ground.kindAt(x, z),
@@ -1220,9 +1236,9 @@ export class City implements World {
       this.group.add(this.rallyScenery.group);
       for (const f of this.rallyScenery.fixtures) this.fix(f);
     }
-    if (this.spa) {
+    if (spa) {
       const { terrain } = this.ground;
-      this.spaScenery = new SpaScenery({
+      this.spaScenery = new spa.SpaScenery({
         groundAt: (x, z) => this.ground.hump(x, z),
         normalAt: terrain
           ? (x, z) => {
@@ -1236,6 +1252,11 @@ export class City implements World {
         kindAt: (x, z) => this.ground.kindAt(x, z),
       });
       this.group.add(this.spaScenery.group);
+      if (this.spaScenery.audience) this.crowds.push(this.spaScenery.audience);
+      for (const { seen, casts, ...piece } of this.spaScenery.pieces) {
+        if (casts) this.casters.push(piece);
+        if (seen < Infinity) this.trims.push({ ...piece, seen });
+      }
       for (const f of this.spaScenery.fixtures) this.fix(f);
     }
     this.trees = this.plant();
@@ -1243,7 +1264,7 @@ export class City implements World {
     // Initialize LOD and distance culling around start pose so frame 1 is already optimal
     this.updateLOD(map.start.x, map.start.z);
     // Everything stands on the ground beneath them
-    if (this.spa) this.ground.lay(new Kerbs(SPA_SCENERY_DATA.kerbs));
+    if (spa) this.ground.lay(new Kerbs(spa.SPA_SCENERY_DATA.kerbs));
   }
 
   private surfaces(m: Mesher) {
@@ -1878,7 +1899,7 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
       const c = this.casters[i];
       c.mesh.castShadow = distanceSq(px, pz, c) < castSq;
     }
-    for (const t of this.trims) t.mesh.visible = distanceSq(px, pz, t) < trimSq;
+    for (const t of this.trims) t.mesh.visible = distanceSq(px, pz, t) < (t.seen ? t.seen * t.seen * (trimSq / TRIM_SQ) : trimSq);
     this.thin.look(px, pz);
     for (const crowd of this.crowds) crowd.look(px, pz);
   }

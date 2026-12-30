@@ -1,9 +1,10 @@
 import * as THREE from 'three';
 import { CLIMATE } from './climate';
 import { MUD, MUD_LOOK, MUD_PARS } from './mud';
+import { NOISE_PARS, RELIEF, SMOOTH_SHINE, SURFACE, useNoise } from './noise';
 import { PUDDLE_PARS, PUDDLES } from './puddles';
 import { STREET, STREET_RADIANCE, STREET_UNIFORMS } from './reflections';
-import { chainOnBeforeCompile } from './shaders';
+import { isPatched, chainOnBeforeCompile } from './shaders';
 
 /** Rings where drops fall: slopes along x and z. Each cell of the grid gets a drop at its own moment. */
 export const RINGS = /* glsl */ `
@@ -28,6 +29,11 @@ vec2 rainRings( vec2 p, float clock ) {
 }
 `;
 
+/** Street lamps whose reflections are worked out one by one */
+const NEAR_LAMPS = 6;
+/** Those nearest to the eye: where, and how bright */
+export const SHINING = { uNearLamps: { value: Array.from({ length: NEAR_LAMPS }, () => new THREE.Vector4()) } };
+
 const PARS = /* glsl */ `
 uniform vec4 uArc;
 uniform float uNight, uWet, uRain, uWeatherClock, uShore;
@@ -39,24 +45,22 @@ uniform sampler2D uLampMap;
 uniform vec4 uLampBox;
 uniform vec3 uBeamAt, uBeam;
 uniform mat3 uBeamTurn;
+uniform vec4 uNearLamps[ ${NEAR_LAMPS} ];
 ${RINGS}
-float weatherHash( vec2 p ) { p = fract( p * vec2( 0.1031, 0.103 ) ); p += dot( p, p.yx + 33.33 ); return fract( ( p.x + p.y ) * p.x ); }
-vec3 weatherNoiseD( vec2 p ) {
-	vec2 i = floor( p ), f = fract( p );
-	vec2 u = f * f * ( 3.0 - 2.0 * f );
-	vec2 du = 6.0 * f * ( 1.0 - f );
-	float a = weatherHash( i );
-	float b = weatherHash( i + vec2( 1.0, 0.0 ) );
-	float c = weatherHash( i + vec2( 0.0, 1.0 ) );
-	float d = weatherHash( i + vec2( 1.0, 1.0 ) );
-	float k1 = b - a, k2 = c - a, k3 = a - b - c + d;
-	return vec3( a + k1 * u.x + k2 * u.y + k3 * u.x * u.y, du.x * ( k1 + k3 * u.y ), du.y * ( k2 + k3 * u.x ) );
-}
 `;
 
-/** Weathering streaks, micro-pitting relief, and rain on whatever faces the sky: darker, glossier, and puddles where the ground dips */
+/**
+ * Weathering streaks, relief, and rain on whatever faces the sky. Water does three things, each once: what is porous
+ * drinks it and turns dark and a little less dull; what is not carries a film that shines; and where the ground dips
+ * it stands. Earth lets the film seep away, tarmac keeps it, a pane never had any pores.
+ */
 const SOAK = /* glsl */ `
-vec3 weatherAt = ( vec4( - vViewPosition, 0.0 ) * viewMatrix ).xyz + cameraPosition;
+vec3 weatherAt = surfAt;
+#ifndef PHOTO
+	float surfPorous = smoothstep( 0.45, 0.95, roughnessFactor ) * 0.75;
+	float surfRough = smoothstep( 0.32, 0.65, roughnessFactor ) * 0.10;
+	const float surfGrime = 1.0;
+#endif
 #ifdef WEATHER_MUD
 ${MUD_LOOK}
 #endif
@@ -74,46 +78,23 @@ if ( weatherAt.y < uShore + 0.5 ) {
 	float upDot = dot( nonPerturbedNormal, upward );
 	// Leaves and blades hold no film that could mirror the sky
 	float growth = smoothstep( 0.06, 0.2, ( 2.0 * diffuseColor.g - diffuseColor.r - diffuseColor.b ) / ( diffuseColor.r + diffuseColor.g + diffuseColor.b + 1e-4 ) );
-	float weatherDist = length( vViewPosition );
 	float dampVar = 0.5;
 	#ifndef WEATHER_LEAF
 	{
-		// Porous mineral/road/masonry surfaces gain micro-pitting relief, vertical weathering streaks, and dusty-vs-damp roughness contrast
-		float porous = smoothstep( 0.32, 0.65, roughnessFactor ) * ( 1.0 - growth );
-		float wallMask = 1.0 - smoothstep( 0.35, 0.72, abs( upDot ) );
-		float reliefDist = 1.0 - smoothstep( 12.0, 28.0, weatherDist );
-		if ( porous > 0.01 && ( reliefDist > 0.005 || uWet > 0.0 ) ) {
-			vec3 worldN = normalize( ( vec4( nonPerturbedNormal, 0.0 ) * viewMatrix ).xyz );
-			vec2 wXZ = vec2( - worldN.z, worldN.x );
-			vec2 wallTang = dot( wXZ, wXZ ) > 1e-6 ? normalize( wXZ ) : vec2( 1.0, 0.0 );
-			float wallU = dot( weatherAt.xz, wallTang );
-			vec2 surfUV = mix( weatherAt.xz, vec2( wallU, weatherAt.y ), wallMask );
-			vec3 patchD = weatherNoiseD( surfUV * 0.38 );
-			vec3 streakD = weatherNoiseD( vec2( wallU * 2.2, weatherAt.y * 0.36 ) );
-			float streak = smoothstep( 0.42, 0.82, streakD.x ) * wallMask;
-			dampVar = clamp( patchD.x * 0.7 + streak * 0.55, 0.0, 1.0 );
-			// Weathering runoff stains and dry-dusty vs worn/damp roughness modulation
-			diffuseColor.rgb *= 1.0 - streak * ( 0.14 + 0.16 * uWet ) * porous;
-			float dustContrast = ( 0.5 - patchD.x ) * 0.14 - streak * 0.10;
-			roughnessFactor = clamp( roughnessFactor + dustContrast * porous * ( 1.0 - 0.5 * uWet ), 0.08, 0.98 );
-			if ( reliefDist > 0.005 ) {
-				float fineDist = 1.0 - smoothstep( 7.0, 20.0, weatherDist );
-				vec3 wearD = weatherNoiseD( surfUV * 3.6 );
-				vec3 pitD = weatherNoiseD( surfUV * 13.5 );
-				float pitMask = smoothstep( 0.62, 0.90, pitD.x );
-				vec2 microGrad = wearD.yz * 0.11 + pitD.yz * ( 0.24 * pitMask ) * fineDist;
-				microGrad += vec2( streakD.y * 0.20, streakD.z * 0.03 ) * wallMask;
-				microGrad = clamp( microGrad * porous * reliefDist * ( 1.0 - 0.45 * uWet ), vec2( - 0.45 ), vec2( 0.45 ) );
-				#ifdef WEATHER_MUD
-					microGrad *= 1.0 - 0.85 * mudBare;
-				#endif
-				vec3 worldT = mix( vec3( 1.0, 0.0, 0.0 ), vec3( wallTang.x, 0.0, wallTang.y ), wallMask );
-				vec3 worldB = mix( vec3( 0.0, 0.0, 1.0 ), vec3( 0.0, 1.0, 0.0 ), wallMask );
-				vec3 wPerturb = worldT * microGrad.x + worldB * microGrad.y;
-				wPerturb -= worldN * dot( wPerturb, worldN );
-				normal = normalize( normal - ( viewMatrix * vec4( wPerturb, 0.0 ) ).xyz );
-			}
-		}
+		// Porous mineral/road/masonry surfaces gain relief, vertical weathering streaks, and dusty-vs-damp roughness contrast
+		float mineral = smoothstep( 0.32, 0.65, roughnessFactor ) * ( 1.0 - growth );
+		float streak = smoothstep( 0.42, 0.82, surfRun ) * ( 1.0 - smoothstep( 0.35, 0.72, abs( upDot ) ) );
+		dampVar = clamp( surfWide.g * 0.7 + streak * 0.55, 0.0, 1.0 );
+		diffuseColor.rgb *= 1.0 - streak * ( 0.14 + 0.16 * uWet ) * mineral * surfGrime;
+		float dustContrast = ( 0.5 - surfWide.g ) * 0.14 - streak * 0.10;
+		roughnessFactor = clamp( roughnessFactor + dustContrast * mineral, 0.08, 0.98 );
+		#ifndef PHOTO
+			#ifdef WEATHER_MUD
+				surfRough *= 1.0 - 0.85 * mudBare;
+			#endif
+			surfRough *= 1.0 - growth;
+${RELIEF}
+		#endif
 	}
 	#endif
 	if ( uWet > 0.0 ) {
@@ -122,39 +103,47 @@ if ( weatherAt.y < uShore + 0.5 ) {
 			open = 0.6;
 		#endif
 		// Moisture clings more strongly in weathered streaks and low damp patches than dusty sheltered spots
-		float moistureBias = mix( 0.68, 1.24, dampVar );
-		float soaked = clamp( uWet * ( 0.28 + 0.72 * open ) * moistureBias, 0.0, 1.0 );
-		// Rough stuff drinks water and darkens; what shines already hardly changes
-		diffuseColor.rgb *= 1.0 - soaked * 0.48 * smoothstep( 0.2, 0.75, roughnessFactor );
-		float wetRoughTarget = mix( roughnessFactor * 0.56, roughnessFactor * 0.34, dampVar );
+		float soaked = clamp( uWet * ( 0.28 + 0.72 * open ) * mix( 0.68, 1.24, dampVar ), 0.0, 1.0 );
+		// Water in the pores lets less light back out, and more so of the colour it swallows anyway
+		float drunk = soaked * mix( 0.14, 0.62, surfPorous );
+		diffuseColor.rgb *= 1.0 - drunk * vec3( 0.80, 0.86, 0.95 );
+		float dampRough = roughnessFactor * mix( 0.62, 0.86, surfPorous );
 		#ifdef WEATHER_MUD
 			// Preserve dry elevated mud crusts vs glossy damp mud troughs even in wet weather
-			wetRoughTarget = mix( wetRoughTarget, max( roughnessFactor * 0.86, 0.65 ), mudBare * mudCrest );
+			dampRough = mix( dampRough, max( roughnessFactor * 0.86, 0.65 ), mudBare * mudCrest );
 		#endif
-		roughnessFactor = mix( roughnessFactor, wetRoughTarget, soaked * 0.92 * ( 1.0 - 0.8 * growth ) );
+		roughnessFactor = mix( roughnessFactor, dampRough, soaked * ( 1.0 - 0.8 * growth ) );
+		// A film fills the pores first: only then does it lie on top. Upright faces let it run off.
+		float film = clamp( ( soaked * 1.25 - surfPorous * 0.9 ) / max( 1.0 - surfPorous * 0.72, 0.1 ), 0.0, 1.0 ) * ( 0.25 + 0.75 * open ) * ( 1.0 - growth );
+		#ifdef WEATHER_PUDDLES
+		vec4 stirred = puddleStir( weatherAt.xz );
+		film *= 1.0 - 0.8 * stirred.w;
+		#endif
+		roughnessFactor = mix( roughnessFactor, min( roughnessFactor, mix( 0.16, 0.34, surfFine.g ) ), film * 0.85 );
+		normal = normalize( mix( normal, nonPerturbedNormal, film * WEATHER_FILM ) );
+		#ifdef PHOTO
+			surfLost *= pow2( 1.0 - film * WEATHER_FILM );
+		#endif
 		#ifdef WEATHER_PUDDLES
 		float level = smoothstep( 0.962, 0.988, upDot ) * ( 1.0 - growth );
 		if ( level > 0.0 ) {
-			float far = weatherDist;
 			float dip = puddleDip( weatherAt.xz, uWet );
 			#ifdef WEATHER_MUD
 				// Ruts reach down to the water, ridges stand out of it
 				dip -= mudHigh * 4.2;
 			#endif
-			vec4 stirred = puddleStir( weatherAt.xz );
-			// A film of water everywhere, standing water in the dips, plus a glossy damp capillary rim around puddles
-			float dampRim = level * uWet * smoothstep( - 0.085, 0.005, dip ) * ( 1.0 - 0.75 * stirred.w );
-			// Earth lets it seep away
-			float film = level * uWet * ( 1.0 - 0.72 * smoothstep( 0.7, 0.92, roughnessFactor ) ) * ( 1.0 - 0.8 * stirred.w );
-			// Waves shift its edge
+			// A glossy damp rim around standing water, whose edge the waves shift
 			float pool = level * smoothstep( 0.0, 0.035, dip + stirred.x * 0.02 ) * ( 1.0 - 0.75 * stirred.w );
+			float rimOnly = level * uWet * smoothstep( - 0.085, 0.005, dip ) * ( 1.0 - 0.75 * stirred.w ) * ( 1.0 - pool );
 			float froth = level * stirred.z * smoothstep( - 0.02, 0.03, dip );
-			float rimOnly = dampRim * ( 1.0 - pool );
-			roughnessFactor = mix( roughnessFactor, 0.24, film * 0.60 );
 			roughnessFactor = mix( roughnessFactor, 0.16, rimOnly * 0.55 );
 			roughnessFactor = mix( roughnessFactor, 0.035, pool );
 			diffuseColor.rgb *= 1.0 - 0.22 * rimOnly - 0.42 * pool;
-			normal = normalize( mix( normal, nonPerturbedNormal, max( pool * 0.985, max( film * WEATHER_FILM, rimOnly * 0.35 ) ) ) );
+			float still = max( pool * 0.985, rimOnly * 0.35 );
+			normal = normalize( mix( normal, nonPerturbedNormal, still ) );
+			#ifdef PHOTO
+				surfLost *= pow2( 1.0 - still );
+			#endif
 			if ( pool > 0.0 && dot( stirred.xy, stirred.xy ) > 1e-6 ) normal = normalize( normal - ( viewMatrix * vec4( clamp( stirred.xy, - 0.7, 0.7 ) * pool, 0.0, 0.0 ).xzyw ).xyz );
 			if ( froth > 0.01 ) {
 				// White only where bubbles crowd
@@ -163,8 +152,8 @@ if ( weatherAt.y < uShore + 0.5 ) {
 				roughnessFactor = mix( roughnessFactor, 0.5, bubbles * 0.6 );
 			}
 			// On a mere film nothing is seen of them but close by
-			float ringed = uRain * ( 0.2 * pool * ( 1.0 - far / 34.0 ) + 0.05 * max( 1.0 - far / 12.0, 0.0 ) );
-			if ( ringed > 0.004 && far < 34.0 ) {
+			float ringed = uRain * ( 0.2 * pool * ( 1.0 - surfAway / 34.0 ) + 0.05 * max( 1.0 - surfAway / 12.0, 0.0 ) );
+			if ( ringed > 0.004 && surfAway < 34.0 ) {
 				vec2 rings = rainRings( weatherAt.xz, uWeatherClock ) * ringed * level;
 				normal = normalize( normal + ( viewMatrix * vec4( rings.x, 0.0, rings.y, 0.0 ) ).xyz );
 			}
@@ -233,9 +222,63 @@ const LIGHTS = /* glsl */ `
 				if ( near2 < 90.0 ) glow += vec3( 1.0, 0.035, 0.015 ) * uBeam.y * 0.62 / ( 0.9 + near2 ) * smoothstep( 0.0, - 0.5, tail.z );
 			}
 		}
-		reflectedLight.directDiffuse += glow * uNight * diffuseColor.rgb;
+		#ifdef STANDARD
+			reflectedLight.directDiffuse += glow * uNight * material.diffuseContribution;
+			nightShine( lampSpot, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
+		#else
+			reflectedLight.directDiffuse += glow * uNight * diffuseColor.rgb;
+		#endif
 	}
 }
+`;
+
+/** Lamps mirrored in whatever is smooth or wet: each is a point, and the shape of its reflection is worked out exactly */
+const SHINE = /* glsl */ `
+#ifdef STANDARD
+void nightShine( vec3 spot, vec3 geometryPosition, vec3 geometryNormal, vec3 geometryViewDir, vec3 geometryClearcoatNormal, PhysicalMaterial material, inout ReflectedLight reflectedLight ) {
+	#ifndef USE_CLEARCOAT
+		// On what is dull they are part of the light above
+		float gloss = 1.0 - smoothstep( 0.5, 0.68, material.roughness );
+		if ( gloss <= 0.0 ) return;
+	#else
+		const float gloss = 1.0;
+	#endif
+	vec3 dull = reflectedLight.directDiffuse;
+	float alpha = pow2( material.roughness );
+	#ifdef USE_CLEARCOAT
+		float alphaCoat = pow2( material.clearcoatRoughness );
+	#endif
+	IncidentLight lamp;
+	lamp.visible = true;
+	for ( int i = 0; i < ${NEAR_LAMPS}; i ++ ) {
+		if ( uNearLamps[ i ].w <= 0.0 ) continue;
+		vec3 to = uNearLamps[ i ].xyz - spot;
+		float away2 = dot( to, to );
+		lamp.direction = normalize( ( viewMatrix * vec4( to, 0.0 ) ).xyz );
+		// A lantern is no point: a calm puddle shows it as wide as it is
+		float wideness = 0.16 / sqrt( away2 + 0.1 );
+		material.roughness = sqrt( min( alpha + wideness, 1.0 ) );
+		#ifdef USE_CLEARCOAT
+			material.clearcoatRoughness = sqrt( min( alphaCoat + wideness, 1.0 ) );
+		#endif
+		// As bright as on the map of lamps, see LampMap, but without its limit: the water shows a lamp from afar
+		lamp.color = vec3( 1.0, 0.66, 0.34 ) * ( 7.2 * gloss * uNight * uNearLamps[ i ].w / ( 1.0 + away2 / 15.0 ) );
+		RE_Direct( lamp, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
+	}
+	if ( uBeam.x > 0.0 ) {
+		vec3 ray = spot - uBeamAt;
+		vec3 own = ray * uBeamTurn;
+		if ( own.z > 0.35 && own.z < 130.0 ) {
+			float side = own.x / own.z, high = own.y / own.z, away2 = dot( own, own );
+			float wide = exp( - side * side * 3.2 ) * smoothstep( 0.05, - 0.035, high );
+			lamp.direction = normalize( ( viewMatrix * vec4( - ray, 0.0 ) ).xyz );
+			lamp.color = vec3( 1.0, 0.93, 0.8 ) * ( 3.14 * gloss * uNight * uBeam.x * ( wide + 0.02 ) * 950.0 / ( 40.0 + away2 ) * smoothstep( 0.35, 1.1, own.z ) );
+			RE_Direct( lamp, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
+		}
+	}
+	reflectedLight.directDiffuse = dull;
+}
+#endif
 `;
 
 export interface Exposed {
@@ -259,11 +302,12 @@ export function expose(mat: THREE.Material, { soaks = false, puddles = false, le
   if (seen.has(mat)) return;
   seen.add(mat);
   if ((mat as THREE.ShaderMaterial).isShaderMaterial) return;
-  if (!lit(mat)) return;
+  if (!lit(mat) || isPatched(mat, 'weather-')) return;
   const standard = (mat as THREE.MeshStandardMaterial).isMeshStandardMaterial;
   const wet = soaks && standard;
   const defines = [wet && 'WEATHER_SOAKS', wet && puddles && 'WEATHER_PUDDLES', leaf && 'WEATHER_LEAF', wet && soft && 'WEATHER_MUD', soft === 'grown' && 'MUD_GROWN', `WEATHER_FILM ${soft ? '0.45 * ( 1.0 - 0.8 * mudBare )' : '0.45'}`].filter(Boolean).map((d) => `#define ${d}\n`).join('');
   chainOnBeforeCompile(mat, `weather-${defines.length}-${soft}-${mirrors}`, (shader) => {
+    Object.assign(shader.uniforms, SHINING);
     const u = CLIMATE;
     Object.assign(shader.uniforms, {
       uArc: u.uArc, uNight: u.uNight, uWet: u.uWet, uRain: u.uRain, uWeatherClock: u.uClock, uShore: u.uShore, uCloudDrift: u.uCloudAt, uCloudSun: u.uSkySun, uCloudShare: u.uCloudCover, uCloudField: u.uCloudMap,
@@ -271,17 +315,20 @@ export function expose(mat: THREE.Material, { soaks = false, puddles = false, le
     });
     shader.fragmentShader = defines + shader.fragmentShader
       .replace('#include <common>', `#include <common>\n${PARS}`)
+      .replace('#include <lights_physical_pars_fragment>', `#include <lights_physical_pars_fragment>\n${SHINE}`)
       .replace('#include <lights_fragment_end>', `#include <lights_fragment_end>\n${LIGHTS}`);
+    if (standard ) shader.fragmentShader = shader.fragmentShader.replace('#include <lights_physical_fragment>', `#include <lights_physical_fragment>\n${SMOOTH_SHINE}`);
     if (!wet) return;
+    useNoise(shader);
     if (soft) {
-      Object.assign(shader.uniforms, PUDDLES, MUD);
-      shader.fragmentShader = shader.fragmentShader.replace('#include <common>', `#include <common>\n${puddles ? '' : 'uniform sampler2D uDips;'}\n${MUD_PARS}`);
+      Object.assign(shader.uniforms, MUD);
+      shader.fragmentShader = shader.fragmentShader.replace('#include <common>', `#include <common>\n${MUD_PARS}`);
     }
     if (puddles) {
-      Object.assign(shader.uniforms, PUDDLES);
+      Object.assign(shader.uniforms, { uRipple: PUDDLES.uRipple, uRippleAt: PUDDLES.uRippleAt });
       shader.fragmentShader = shader.fragmentShader.replace('#include <common>', `#include <common>\n${PUDDLE_PARS}`);
     }
-    shader.fragmentShader = shader.fragmentShader.replace('#include <lights_physical_fragment>', `${SOAK}\n#include <lights_physical_fragment>`);
+    shader.fragmentShader = shader.fragmentShader.replace('#include <common>', `#include <common>\n${NOISE_PARS}`).replace('#include <lights_physical_fragment>', `${SURFACE}\n${SOAK}\n#include <lights_physical_fragment>`);
     if (mirrors && !shader.fragmentShader.includes('uStreetOn')) {
       Object.assign(shader.uniforms, STREET_UNIFORMS);
       shader.fragmentShader = shader.fragmentShader.replace('#include <envmap_physical_pars_fragment>', `${STREET}\n${STREET_RADIANCE}`);
@@ -313,6 +360,8 @@ export class LampMap {
   private readonly map?: THREE.DataTexture;
   private readonly tops: Float32Array;
   private readonly shine: Float32Array;
+  private readonly order: number[] = [];
+  private readonly score: Float32Array;
   /** x0, z0, and dots per metre along each */
   private readonly from: [number, number, number, number] = [0, 0, 1, 1];
 
@@ -320,6 +369,8 @@ export class LampMap {
     CLIMATE.uLampMap.value?.dispose();
     this.tops = Float32Array.from(lamps, ([x, z]) => heightAt(x, z) + tall);
     this.shine = new Float32Array(lamps.length).fill(1);
+    this.score = new Float32Array(lamps.length);
+    for (const l of SHINING.uNearLamps.value) l.set(0, 0, 0, 0);
     if (!lamps.length) {
       this.half = new Uint16Array(0);
       CLIMATE.uLampBox.value.set(0, 0, 0, 0);
@@ -362,6 +413,33 @@ export class LampMap {
       const k = ((j - j0) * wide + i - i0) * 2;
       light[k] += v;
       light[k + 1] += v * this.tops[lamp];
+    }
+  }
+
+  /**
+   * Picks the lamps whose reflections are worth working out: the nearest, those ahead before those behind. Each fades
+   * out before another takes its place. @param ahead which way the eye looks, more or less
+   */
+  gather(eye: THREE.Vector3, ahead: THREE.Vector3) {
+    const { order, score } = this;
+    const near = SHINING.uNearLamps.value;
+    order.length = 0;
+    for (let i = 0; i < this.lamps.length; i++) {
+      const dx = this.lamps[i][0] - eye.x, dz = this.lamps[i][1] - eye.z, away = Math.hypot(dx, dz);
+      score[i] = away * 1.3 - 0.6 * (dx * ahead.x + dz * ahead.z);
+      if (away > 140 || this.shine[i] <= 0) continue;
+      // The best few, in order, and the first that does not make it
+      let k = order.length;
+      if (k > NEAR_LAMPS) { if (score[i] >= score[order[k - 1]]) continue; k--; }
+      while (k > 0 && score[order[k - 1]] > score[i]) { order[k] = order[k - 1]; k--; }
+      order[k] = i;
+    }
+    const last = order.length > NEAR_LAMPS ? score[order[NEAR_LAMPS]] : Infinity;
+    for (let k = 0; k < NEAR_LAMPS; k++) {
+      if (k >= order.length) { near[k].w = 0; continue; }
+      const i = order[k], s = score[i];
+      const seen = Math.min(1, Math.max(0, (last - s) / (0.3 * last))) * Math.min(1, Math.max(0, (140 - s / 1.9) / 30));
+      near[k].set(this.lamps[i][0], this.tops[i], this.lamps[i][1], this.shine[i] * seen);
     }
   }
 

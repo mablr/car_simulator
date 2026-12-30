@@ -98,3 +98,21 @@ describe('kerbs', () => {
     expect(raised).toBeGreaterThan(SPA_SCENERY_DATA.kerbs.length * 0.9);
   });
 });
+
+describe('the ground a car feels at Spa', () => {
+  it('is sand in the gravel traps only, and turf around them', () => {
+    const { x0, z0, step, columns, tints, palette } = spa.relief!;
+    let sand = 0, soft = 0;
+    tints.forEach((tint, i) => {
+      const { kind, soil, rough } = ground.sample(x0 + (i % columns) * step, z0 + Math.floor(i / columns) * step);
+      if (kind === 'asphalt') expect(soil).toBeUndefined();
+      expect(rough).toBeGreaterThan(0);
+      if (soil) soft++;
+      if (soil !== 'sand') return;
+      sand++;
+      expect(['#c0ab7c', '#b8a375']).toContain(palette[tint]);
+    });
+    expect(sand).toBeGreaterThan(1000);
+    expect(soft).toBeGreaterThan(10 * sand);
+  });
+});

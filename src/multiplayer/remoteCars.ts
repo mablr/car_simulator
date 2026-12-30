@@ -3,7 +3,7 @@ import { CAR_SPECS } from '../physics/carSpec';
 import { FLAT } from '../physics/ground';
 import { clamp, smoothstep } from '../physics/util';
 import { Vehicle } from '../physics/vehicle';
-import { CarModel } from '../render/carModel';
+import { type RemoteCar, RemoteCarStore } from '../render/car/remoteCar';
 import type { Sparks } from '../render/debris';
 import { GRAVEL_DUST, type Smoke } from '../render/smoke';
 import { CarInterpolator } from './interpolator';
@@ -29,6 +29,10 @@ const BROADPHASE_DIST_SQ = 5.0 * 5.0;
 const MAX_VERTICAL_DIFF = 1.6;
 const COLLISION_RESTITUTION = 0.35;
 const MAX_IMPULSE = 14;
+/** Nothing heard of a car for so long, ms: its driver has lost the line, and nobody must run into what stays behind */
+const SILENT_AFTER_MS = 2000;
+/** How visible its name still is */
+const SILENT_NAMETAG = 0.35;
 
 const TIRE_SMOKE_TINT = [0.58, 0.61, 0.67] as const;
 const SMOKE_EMIT_INTERVAL_S = 0.12;
@@ -66,11 +70,12 @@ export interface RemoteCarsUpdateOptions {
 interface RemotePeerEntry {
   info: PlayerInfo;
   vehicle: Vehicle;
-  model: CarModel;
+  model: RemoteCar;
   interp: CarInterpolator;
   nametag: THREE.Sprite;
   nametagMat: THREE.SpriteMaterial;
   hasState: boolean;
+  heardAt: number;
   smokeTimer: number;
   plankSparkTimer: number;
   lastSlip: number;
@@ -218,6 +223,7 @@ export class RemoteCarsManager {
   readonly group = new THREE.Group();
 
   private readonly peers = new Map<number, RemotePeerEntry>();
+  private readonly store = new RemoteCarStore();
   private readonly sampleState: CarNetState = createEmptyNetState();
   private readonly smokePos = new THREE.Vector3();
   private readonly contactPos = new THREE.Vector3();
@@ -261,7 +267,7 @@ export class RemoteCarsManager {
         nextVehicle.velocity.copy(prevVel);
         for (let i = 0; i < 4; i++) nextVehicle.wheels[i].onGround = true;
 
-        const nextModel = new CarModel(nextVehicle, { remote: true });
+        const nextModel = this.store.make(nextVehicle, carId);
         nextModel.lampsOn = prevLamps;
         this.group.add(nextModel.root);
 
@@ -286,7 +292,7 @@ export class RemoteCarsManager {
 
     const vehicle = new Vehicle(resolveF1Spec(carId), FLAT);
     for (let i = 0; i < 4; i++) vehicle.wheels[i].onGround = true;
-    const model = new CarModel(vehicle, { remote: true });
+    const model = this.store.make(vehicle, carId);
     this.group.add(model.root);
 
     const { sprite: nametag, material: nametagMat } = createNametagSprite(info.name, info.color);
@@ -300,6 +306,7 @@ export class RemoteCarsManager {
       nametag,
       nametagMat,
       hasState: false,
+      heardAt: 0,
       smokeTimer: SMOKE_EMIT_INTERVAL_S,
       plankSparkTimer: PLANK_SPARK_INTERVAL_S,
       lastSlip: 0,
@@ -382,6 +389,7 @@ export class RemoteCarsManager {
   pushState(id: number, state: CarNetState, arrivalMs: number, sourceTimeMs?: number): void {
     const peer = this.peers.get(id);
     if (!peer) return;
+    peer.heardAt = arrivalMs;
     peer.interp.push(state, arrivalMs, sourceTimeMs);
   }
 
@@ -429,6 +437,7 @@ export class RemoteCarsManager {
 
     for (const peer of this.peers.values()) {
       const { vehicle, model, nametag, nametagMat } = peer;
+      const silent = peer.hasState && nowMs - peer.heardAt > SILENT_AFTER_MS;
 
       if (peer.interp.sample(nowMs, s)) {
         const firstFrame = !peer.hasState;
@@ -585,6 +594,7 @@ export class RemoteCarsManager {
       const cdy = py + NAMETAG_Y_OFFSET - cameraPos.y;
       const cdz = pz - cameraPos.z;
       const camDist = Math.hypot(cdx, cdy, cdz);
+      model.seenFrom(camDist);
 
       if (camDist > NAMETAG_MAX_DIST || camDist < NAMETAG_MIN_DIST) {
         nametag.visible = false;
@@ -594,7 +604,7 @@ export class RemoteCarsManager {
         nametag.scale.set(height * NAMETAG_ASPECT, height, 1);
         const nearFade = smoothstep(NAMETAG_MIN_DIST, 4.2, camDist);
         const farFade = 1 - smoothstep(160, NAMETAG_MAX_DIST, camDist);
-        nametagMat.opacity = nearFade * farFade * 0.94;
+        nametagMat.opacity = nearFade * farFade * (silent ? SILENT_NAMETAG : 0.94);
       }
 
       // Dual rear-wheel tire smoke / gravel dust trail for slipping or off-track remote F1 cars
@@ -643,7 +653,7 @@ export class RemoteCarsManager {
       }
 
       // Horizontal 2-circle capsule car-to-car collision resolution
-      if (opts.collisions) {
+      if (opts.collisions && !silent) {
         this.resolveCollision(localCar, lfx, lfz, peer, opts);
       }
     }
@@ -824,6 +834,7 @@ export class RemoteCarsManager {
 
   dispose(): void {
     this.clear();
+    this.store.dispose();
     this.group.removeFromParent();
   }
 }

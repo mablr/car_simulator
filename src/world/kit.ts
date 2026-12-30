@@ -121,6 +121,8 @@ export function noiseTexture(base: [number, number, number], spread: number, blo
   }, 8);
   t.wrapS = t.wrapT = THREE.RepeatWrapping;
   t.repeat.set(repeat, repeat);
+  // Specks and nothing else: not worth a look once a photo lies on top
+  t.userData.plain = true;
   return t;
 }
 

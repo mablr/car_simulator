@@ -1,4 +1,5 @@
 import { isHandheld } from '../render/quality';
+import { t } from './i18n';
 
 type LockableOrientation = ScreenOrientation & {
   lock?: (orientation: string) => Promise<void>;
@@ -105,13 +106,13 @@ export class LandscapeGuard {
     gate.setAttribute('aria-live', 'polite');
 
     const lockBtnHtml = supportsLandscapeLock()
-      ? '<button type="button" id="landscape-lock-btn" class="solid">Passer en horizontal</button>'
+      ? `<button type="button" id="landscape-lock-btn" class="solid">${t('Go landscape')}</button>`
       : '';
     gate.innerHTML = `
       ${PHONE_SVG}
-      <h2>Tournez votre téléphone</h2>
-      <p class="lg-sub">Ce jeu se joue uniquement à l'horizontale.</p>
-      <p class="lg-tip">Si l'écran reste vertical, désactivez le verrouillage d'orientation.</p>
+      <h2>${t('Turn your phone')}</h2>
+      <p class="lg-sub">${t('This game is played sideways only.')}</p>
+      <p class="lg-tip">${t('If the screen stays upright, switch off the rotation lock.')}</p>
       ${lockBtnHtml}`;
 
     const lockBtn = gate.querySelector<HTMLButtonElement>('#landscape-lock-btn');

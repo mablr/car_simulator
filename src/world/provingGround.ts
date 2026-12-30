@@ -76,6 +76,8 @@ export const provingGround: Ground & { sample(x: number, z: number, out?: Ground
       out.grip = grass ? 0.72 : 1;
       out.drag = grass ? 1.7 : 1;
       out.kind = grass ? 'grass' : 'asphalt';
+      out.rough = grass ? 5 : 1;
+      out.soil = grass ? 'turf' : undefined;
       out.kerb = undefined;
       return out;
     }

@@ -1,10 +1,12 @@
+import { asset } from '../assets';
 import { CARS, type CarId } from '../physics/carSpec';
 import { chosenQuality, isHandheld, QUALITIES, type Quality, saveQuality } from '../render/quality';
 import { defaultCarForMap, localId, MAPS } from '../world/catalog';
 import { LandscapeGuard, tryLockLandscape } from './landscapeGuard';
+import { said, t } from './i18n';
 
 const STORE = 'car-simulator-start';
-const picture = (id: string) => `${import.meta.env.BASE_URL}home/${id}.avif`;
+const picture = (id: string) => asset(`home/${id}.avif`);
 
 /** The main menu: where to drive, and in what. Then the game starts, without loading the page again. */
 export function showHome() {
@@ -25,16 +27,16 @@ export function showHome() {
   home.id = 'home';
   home.innerHTML = `
     <h1>Car Simulator</h1>
-    <section><h2>Map</h2><div class="cards" id="home-maps">${MAPS.map((m) => card('map', m.id, m.name.split(/,| — /)[0], m.place)).join('')}</div><div id="home-own"><button type="button" id="home-add">Add a map</button></div><p id="home-problem" role="alert" hidden></p></section>
+    <section><h2>${t('Map')}</h2><div class="cards" id="home-maps">${MAPS.map((m) => card('map', m.id, said(m.name.split(/,| — /)[0]), said(m.place))).join('')}</div><div id="home-own"><button type="button" id="home-add">${t('Add a map')}</button></div><p id="home-problem" role="alert" hidden></p></section>
     <section class="last">
-      <div><h2>Car</h2><div class="cards">${CARS.map((c) => card('car', c.id, c.name)).join('')}</div></div>
+      <div><h2>${t('Car')}</h2><div class="cards">${CARS.map((c) => card('car', c.id, c.name)).join('')}</div></div>
       <div>
-        <h2>Graphics</h2>
-        <div class="choice" id="home-graphics">${Object.entries(QUALITIES).map(([q, label]) => `<button type="button" data-quality="${q}">${label}</button>`).join('')}</div>
+        <h2>${t('Graphics')}</h2>
+        <div class="choice" id="home-graphics">${Object.entries(QUALITIES).map(([q, label]) => `<button type="button" data-quality="${q}">${said(label)}</button>`).join('')}</div>
         <p class="home-quality-note" id="home-quality-note"></p>
         <div id="home-playbar">
-          <button type="button" id="home-mp-btn"><span class="home-mp-title">Multijoueur · Spa F1 GP</span><span id="home-mp-count" hidden></span></button>
-          <button type="button" id="play" class="solid">Drive</button>
+          <button type="button" id="home-mp-btn"><span class="home-mp-title">${t('Multiplayer')} · Spa F1 GP</span><span id="home-mp-count" hidden></span></button>
+          <button type="button" id="play" class="solid">${t('Drive')}</button>
         </div>
       </div>
     </section>`;
@@ -45,8 +47,8 @@ export function showHome() {
   const mpCountBadge = home.querySelector<HTMLElement>('#home-mp-count')!;
   const mpRoomsController = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const qualityNotes: Record<Quality, string> = {
-    low: 'Recommended on phones for smooth 60 FPS.',
-    high: 'Sharper textures and shadows; best on newer devices.',
+    low: t('Recommended on phones for smooth 60 FPS.'),
+    high: t('Sharper textures and shadows; best on newer devices.'),
   };
 
   const mark = () => {
@@ -91,12 +93,12 @@ export function showHome() {
     const file = await pickFile();
     if (!file) return;
     problem.hidden = false;
-    problem.textContent = 'Checking the map…';
+    problem.textContent = t('Checking the map…');
     try {
       await listOwn(localId(await addMap(file)));
       problem.hidden = true;
     } catch (e) {
-      problem.textContent = e instanceof Error ? e.message : 'This file could not be read.';
+      problem.textContent = e instanceof Error ? said(e.message) : t('This file could not be read.');
     }
   }
 
@@ -129,7 +131,7 @@ export function showHome() {
     document.documentElement.classList.remove('at-home');
     landscape.dispose();
     home.remove();
-    void import('../game').then(({ startGame }) => startGame());
+    void import('../start').then(({ start }) => start());
   }
 
   mark();
@@ -138,13 +140,13 @@ export function showHome() {
   // Everything else is fetched while the player makes up their mind
   setTimeout(() => {
     void listOwn().catch(() => { /* private windows may refuse */ });
-    void import('../game');
+    void import('../start').then(({ fetchGame }) => fetchGame(car));
     if (typeof fetch === 'function') {
       fetch('/api/rooms', mpRoomsController ? { signal: mpRoomsController.signal } : undefined)
         .then((res) => (res.ok ? res.json() : null))
         .then((data: { players?: unknown } | null) => {
           if (!data || typeof data.players !== 'number' || !Number.isFinite(data.players)) return;
-          mpCountBadge.textContent = data.players > 0 ? `${data.players} en ligne` : 'En ligne';
+          mpCountBadge.textContent = data.players > 0 ? t('{n} online', { n: data.players }) : t('Online');
           mpCountBadge.hidden = false;
         })
         .catch(() => { /* offline or static hosting */ });

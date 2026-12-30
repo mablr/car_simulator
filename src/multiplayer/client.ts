@@ -30,7 +30,14 @@ const MAX_HIT_IMPULSE = 14;
 const PING_INTERVAL_MS = 3000;
 const RECONNECT_DELAYS_MS = [1500, 3000, 6000] as const;
 const RESTART_RECONNECT_DELAYS_MS = [300, 600, 1200, 2000, 3500, 5000] as const;
+/** Tries to get back into a race: all within the 30 s the server keeps the seat */
+const RACE_RECONNECT_DELAYS_MS = [300, 600, 1200, 2000, 3500, 5000, 5000, 5000, 5000] as const;
+/** So many pings without a word from the server, and the line is dead although nobody has closed it */
+const PINGS_UNANSWERED = 4;
+/** A try to reconnect that has got nowhere by then makes room for the next */
+const CONNECT_TIMEOUT_MS = 6000;
 const GRACEFUL_RESTART_CLOSE_CODE = 4012;
+const LINE_DEAD_CLOSE_CODE = 4000;
 const DEFAULT_SELF_COLOR = '#39c5ff';
 
 export interface GridLoadingInfo {
@@ -90,6 +97,9 @@ export interface ResumedSessionInfo {
   results: RaceResults | null;
 }
 
+/** The line to the server during a race: gone and being mended, back again, or given up */
+export type LinkState = 'lost' | 'restored' | 'failed';
+
 export interface MultiplayerCallbacks {
   onPhase?: (phase: RacePhase) => void;
   onLobby?: (lobby: LobbyState) => void;
@@ -105,6 +115,7 @@ export interface MultiplayerCallbacks {
   onLocked?: (reason: string) => void;
   onResumed?: (info: ResumedSessionInfo) => void;
   onResumeFailed?: (reason: string) => void;
+  onLinkState?: (state: LinkState) => void;
   onPeerJoin?: (peer: PlayerInfo) => void;
   onPeerLeave?: (id: number) => void;
   onPeerMeta?: (peer: PlayerInfo) => void;
@@ -262,6 +273,9 @@ export class MultiplayerClient {
   private serverRestarting = false;
   private restartDelayHintMs: number | null = null;
   private resumingPhase: RacePhase | null = null;
+  private linkLost = false;
+  private unanswered = 0;
+  private connectTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Preallocated scratch buffers for zero-GC snapshot decoding
   private readonly scratchState: CarNetState = createEmptyNetState();
@@ -295,6 +309,7 @@ export class MultiplayerClient {
   disconnect(): void {
     this.manualDisconnect = true;
     this.clearReconnectTimer();
+    this.clearConnectTimer();
     this.clearPingTimer();
 
     const socket = this.ws;
@@ -309,6 +324,7 @@ export class MultiplayerClient {
 
     this.resetSessionState();
     this.clearResumeState();
+    this.linkLost = false;
     this.reconnectAttempts = 0;
     this.setPhase('offline');
     this.emitLobby();
@@ -595,10 +611,19 @@ export class MultiplayerClient {
     }
 
     this.ws = ws;
+    this.unanswered = 0;
+    if (preserveSession) {
+      this.clearConnectTimer();
+      this.connectTimer = setTimeout(() => {
+        if (this.ws === ws && ws.readyState === WS_CONNECTING) this.abandon(ws);
+      }, CONNECT_TIMEOUT_MS);
+    }
 
     ws.onopen = () => {
       if (this.ws !== ws) return;
-      this.reconnectAttempts = 0;
+      this.clearConnectTimer();
+      // Getting back into a race has only worked once the server says so
+      if (!this.resumingPhase) this.reconnectAttempts = 0;
       this.lastStateSendMs = -Infinity;
       if (this.resumeToken && this.resumingPhase) {
         this.sendResume();
@@ -610,6 +635,7 @@ export class MultiplayerClient {
 
     ws.onmessage = (event: MessageEvent) => {
       if (this.ws !== ws) return;
+      this.unanswered = 0;
       if (typeof event.data !== 'string') return;
       let msg: unknown;
       try {
@@ -649,13 +675,20 @@ export class MultiplayerClient {
       return;
     }
 
-    // Seamless backend-restart handover: keep rivals & active race intact while reconnecting fast
-    if (this.serverRestarting && this.resumeToken && this.resumingPhase) {
-      if (this.reconnectAttempts < RESTART_RECONNECT_DELAYS_MS.length) {
+    // In a race the server keeps the seat for a while: rivals and race stay as they are while the line is mended.
+    // The same goes for a server that restarts, there also in the lobby.
+    if (this.resumeToken && !this.resumingPhase && this.isRacing()) this.resumingPhase = this.phase;
+    if (this.resumeToken && this.resumingPhase) {
+      if (this.isRacing() && !this.linkLost) {
+        this.linkLost = true;
+        this.callbacks.onLinkState?.('lost');
+      }
+      const delays = this.serverRestarting ? RESTART_RECONNECT_DELAYS_MS : RACE_RECONNECT_DELAYS_MS;
+      if (this.reconnectAttempts < delays.length) {
         const delay =
           this.reconnectAttempts === 0 && this.restartDelayHintMs !== null
             ? this.restartDelayHintMs
-            : RESTART_RECONNECT_DELAYS_MS[this.reconnectAttempts];
+            : delays[this.reconnectAttempts];
         this.reconnectAttempts++;
         this.clearReconnectTimer();
         this.reconnectTimer = setTimeout(() => {
@@ -670,6 +703,7 @@ export class MultiplayerClient {
       this.resetSessionState();
       this.setPhase('offline');
       this.emitLobby();
+      this.giveUpLink();
       return;
     }
 
@@ -689,6 +723,35 @@ export class MultiplayerClient {
     } else {
       this.setPhase('offline');
       this.emitLobby();
+    }
+  }
+
+  private isRacing(): boolean {
+    return this.isConnected() && this.phase !== 'lobby';
+  }
+
+  /** Drop a line that nobody has closed but that no longer carries anything */
+  private abandon(ws: WebSocket): void {
+    this.ws = null;
+    try {
+      // Any code but a goodbye: should it still get there, the server keeps the seat
+      ws.close(LINE_DEAD_CLOSE_CODE);
+    } catch {
+      // Already closed
+    }
+    this.handleDisconnect();
+  }
+
+  private giveUpLink(): void {
+    if (!this.linkLost) return;
+    this.linkLost = false;
+    this.callbacks.onLinkState?.('failed');
+  }
+
+  private clearConnectTimer(): void {
+    if (this.connectTimer !== null) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
     }
   }
 
@@ -1395,6 +1458,10 @@ export class MultiplayerClient {
       selfFinished,
       results,
     });
+    if (this.linkLost) {
+      this.linkLost = false;
+      this.callbacks.onLinkState?.('restored');
+    }
   }
 
   private handleResumeFailed(msg: Record<string, unknown>): void {
@@ -1408,8 +1475,11 @@ export class MultiplayerClient {
       this.sendJoin();
       return;
     }
-    this.clearPeers();
+    // The seat is gone. The race can only be left, not joined again.
+    this.disconnect();
     this.callbacks.onResumeFailed?.(reason);
+    this.linkLost = true;
+    this.giveUpLink();
   }
 
   private handleSnap(msg: Record<string, unknown>): void {
@@ -1561,9 +1631,14 @@ export class MultiplayerClient {
   private startPingTimer(): void {
     this.clearPingTimer();
     this.pingTimer = setInterval(() => {
-      if (this.ws && this.ws.readyState === WS_OPEN) {
-        this.sendJson({ t: 'ping', ts: nowMs() });
+      const { ws } = this;
+      if (!ws || ws.readyState !== WS_OPEN) return;
+      if (this.unanswered >= PINGS_UNANSWERED) {
+        this.abandon(ws);
+        return;
       }
+      this.unanswered++;
+      this.sendJson({ t: 'ping', ts: nowMs() });
     }, PING_INTERVAL_MS);
   }
 

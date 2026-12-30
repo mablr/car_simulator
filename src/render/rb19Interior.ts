@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { move, path, sheet, type Spot } from './car/shapes';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { F1CarId } from '../physics/carSpec';
@@ -6,8 +7,6 @@ import type { Vehicle } from '../physics/vehicle';
 import { stepWheelSpring, type Shell, type WheelSpring } from './interior';
 import { alcantaraPbr, brushedMetalPbr, carbonTwillPbr } from './pbrTextures';
 import { lettering } from './texture';
-
-type Spot = [x: number, y: number, z: number];
 
 /** Centered 2023 Formula 1 RB19 driver eye position (car axes: +X left, +Y up, +Z forward, y = 0 on road). */
 export const RB19_EYE: [number, number, number] = [0, 0.72, -0.02];
@@ -492,36 +491,6 @@ function drawNoseLivery(ctx: CanvasRenderingContext2D, carId: F1CarId = 'rb19') 
   lettering(ctx, theme.noseBrand, '800 34px', '#f0f4fa', W * 0.5, Math.round(H * 0.86));
 }
 
-/** Parametric indexed quad-strip surface through at(u, v) for u, v in [0, 1]. */
-function sheet(at: (u: number, v: number) => Spot, nu: number, nv: number, scale: [number, number] = [1, 1]) {
-  const pos: number[] = [];
-  const uv: number[] = [];
-  const index: number[] = [];
-  for (let j = 0; j <= nv; j++) {
-    for (let i = 0; i <= nu; i++) {
-      pos.push(...at(i / nu, j / nv));
-      uv.push((i / nu) * scale[0], (j / nv) * scale[1]);
-      if (i < nu && j < nv) {
-        const a = j * (nu + 1) + i;
-        index.push(a, a + 1, a + nu + 1, a + 1, a + nu + 2, a + nu + 1);
-      }
-    }
-  }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
-  g.setIndex(index);
-  g.computeVertexNormals();
-  return g;
-}
-
-const path = (points: Spot[], closed = false) =>
-  new THREE.CatmullRomCurve3(
-    points.map((p) => new THREE.Vector3(...p)),
-    closed,
-    'centripetal',
-  );
-
 const tube = (points: Spot[], radius: number, steps = 20, sides = 10, closed = false) =>
   new THREE.TubeGeometry(path(points, closed), steps, radius, sides, closed);
 
@@ -596,8 +565,6 @@ const block = (w: number, h: number, d: number, round = 0.004) =>
 
 const disc = (r: number, depth: number, steps = 20) =>
   new THREE.CylinderGeometry(r, r, depth, steps).rotateX(Math.PI / 2);
-
-const move = (g: THREE.BufferGeometry, x: number, y: number, z: number) => g.translate(x, y, z);
 
 /** Merge static geometries sharing a material into a single draw call with per-vertex color tinting. */
 class Kit {

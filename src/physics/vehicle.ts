@@ -1,15 +1,20 @@
 import { Quaternion, Vector3 } from 'three';
+import { Aero } from './aero';
 import { Abs, StabilityControl, TractionControl } from './assists';
 import { Bodywork, CONTACT_STIFFNESS, CORE_STIFFNESS, type CrushNode } from './bodywork';
-import type { AxleSpec, CarSpec } from './carSpec';
+import { Brakes } from './brakes';
+import { type AxleSpec, type CarSpec, yawInertia } from './carSpec';
 import { Damage } from './damage';
 import { Drivetrain } from './drivetrain';
 import { createGroundSample, levelOf, SURFACE_ASPHALT, surfaceCode, type Ground, type GroundKind, type GroundSample } from './ground';
 import { ObstacleSet, type Obstacle } from './obstacles';
 import { Parts } from './parts';
+import { roughnessAt } from './roughness';
+import { At, ejection, Ruts, SoilWheel } from './soil';
+import { soak, type Soaked } from './standing';
 import { Timber } from './timber';
 import { Tire } from './tire';
-import { clamp, G, smoothstep } from './util';
+import { AIR_DENSITY, clamp, G, smoothstep } from './util';
 
 export interface Controls {
   throttle: number; // 0..1
@@ -27,6 +32,8 @@ export class Wheel {
   travelRate = 0;
   spinAngle = 0;
   steerAngle = 0;
+  /** Share of that which comes from toe, bump and the give of the bushes, rad */
+  give = 0;
   camber = 0;
   load = 0;
   onGround = false;
@@ -41,6 +48,14 @@ export class Wheel {
   readonly contact = new Vector3();
   readonly normal = new Vector3(0, 1, 0);
   readonly force = new Vector3();
+  /** The ground under it, where that gives way: `sink` is how deep it stands, `thrown` how much it throws up, m³/s */
+  readonly soil = new SoilWheel();
+  /** World velocity of that ground as it leaves the tread, m/s */
+  readonly ejecta = new Vector3();
+  /** Water it pushes aside, m³/s */
+  splash = 0;
+  /** Unevenness of what it rolls on, 1 = class A */
+  rough = 0;
   /** Hub height in car axes at zero travel */
   readonly hubY: number;
 
@@ -52,7 +67,10 @@ export class Wheel {
   }
 }
 
-const FIXED_DT = 1 / 1000;
+/** Longest step the tyres and hubs are computed with, s */
+const STEP = 1 / 1000;
+/** How quickly bushes give way, s. Also keeps the toe they cause from chasing the force that causes it within one step. */
+const BUSH = 0.005;
 /** Bottom of the brake disc below the hub, which a car without that wheel slides on */
 const DISC_RADIUS = 0.15;
 /** Slope that counts as an edge, as the upward part of its normal */
@@ -62,7 +80,6 @@ const STEEP = Math.sqrt(1 / EDGE ** 2 - 1); // the same as a slope
 const PINCH = 0.62;
 /** Speed straight at a kerb below which a tyre survives it, m/s */
 const KERB_SPEED = 21;
-const AIR_DENSITY = 1.2;
 const TWO_PI = Math.PI * 2;
 
 // Precomputed 12-point ring for kerbSpeed() (zero per-call trig/array allocations)
@@ -100,8 +117,12 @@ export class Vehicle {
   readonly angularVelocity = new Vector3();
   /** How wet the ground is, 0..1 */
   wet = 0;
-  /** How far the water under each wheel lifts it off the road at speed, 0..1 */
+  /** Depth of standing water under each wheel, m. Whoever knows the puddles writes it. */
+  readonly puddle = [0, 0, 0, 0];
+  /** Share of its load that the water under each wheel carries, 0..1: at 1 it floats and neither steers nor brakes */
   readonly swim = [0, 0, 0, 0];
+  /** Grip under the car, 1 = dry asphalt: the ground and the water on it, wheels counted by the load they carry */
+  footing = 1;
   /** Felt acceleration in car axes, m/s² (gravity excluded) */
   readonly acceleration = new Vector3();
 
@@ -110,6 +131,12 @@ export class Vehicle {
   readonly abs: Abs;
   readonly tc: TractionControl;
   readonly esc: StabilityControl;
+  /** Disc temperatures, glow and smoke */
+  readonly brakes: Brakes;
+  /** Air: `aero.wake` is for whoever knows of cars ahead, see `wakeOf` */
+  readonly aero: Aero;
+  /** Where the wheels have pressed the ground, made when they first do */
+  private ruts?: Ruts;
   absEnabled = true;
   /** Traction and stability control */
   tcEnabled = true;
@@ -147,7 +174,6 @@ export class Vehicle {
   private readonly sprungMass: number;
   private readonly unsprungMass: number;
   private readonly yawInertia: number;
-  private accumulator = 0;
 
   // Pre-allocated scratch buffers for zero-GC step() / collide()
   private readonly _wheelForce = new Float64Array(4);
@@ -155,6 +181,9 @@ export class Vehicle {
   private readonly _brakeTorque = new Float64Array(4);
   private readonly _before = new Float64Array(4);
   private readonly _pack = new Float64Array(16);
+  private readonly _rough = new Float64Array(3);
+  private readonly _soilPack = new Float64Array(At.slots);
+  private readonly _soaked: Soaked = { grip: 1, lift: 0, fade: 0, drag: 0, splash: 0 };
   private readonly _axles = [new Vector3(), new Vector3(), new Vector3(), new Vector3()];
   private readonly _force = new Vector3();
   private readonly _torque = new Vector3();
@@ -197,6 +226,9 @@ export class Vehicle {
     this.abs = new Abs(spec);
     this.tc = new TractionControl(spec);
     this.esc = new StabilityControl(spec);
+    this.brakes = new Brakes(spec);
+    this.abs.bite = this.brakes.bite;
+    this.aero = new Aero(spec.aero);
     this.unsprungMass = 2 * (front.unsprungMass + rear.unsprungMass);
     this.sprungMass = spec.mass - this.unsprungMass;
     const wheelbase = front.z - rear.z;
@@ -214,10 +246,7 @@ export class Vehicle {
     this.parts = new Parts(this, spec.bodyProfile);
     this.wheelInertias = new Float64Array(this.wheels.map((w) => w.axle.wheelInertia));
     // Wheels move with the body in yaw, so their mass counts there.
-    this.yawInertia =
-      spec.inertia.y +
-      2 * front.unsprungMass * (front.z ** 2 + front.halfTrack ** 2) +
-      2 * rear.unsprungMass * (rear.z ** 2 + rear.halfTrack ** 2);
+    this.yawInertia = yawInertia(spec);
     this.drivetrain = new Drivetrain(spec.drivetrain, spec.engine, spec);
     this.reset();
   }
@@ -294,17 +323,24 @@ export class Vehicle {
     this.wheelSpeeds[0] = this.wheelSpeeds[1] = this.wheelSpeeds[2] = this.wheelSpeeds[3] = 0;
     for (let i = 0; i < 4; i++) {
       const w = this.wheels[i];
-      w.travel = w.travelRate = 0;
+      w.travel = w.travelRate = w.give = 0;
       w.surface = g.kind;
       w.groundKind = g.kind;
       w.tire.slipX = w.tire.slipY = 0;
       w.tire.plowingDrag = 0;
       w.tire.cool();
+      w.soil.clear();
+      w.rough = g.rough ?? 0;
+      w.splash = 0;
+      this.puddle[i] = this.swim[i] = 0;
     }
+    this.changeTyres();
+    this.brakes.reset();
+    this.aero.reset();
+    this.footing = 1;
     this.surfaceKind = g.kind;
     this.dirtIntensity = 0;
     this.gravelSpray = 0;
-    this.accumulator = 0;
     this._owed.set(0, 0, 0);
     this.sinceSearch = 0;
     this.nearby.length = this.poles.length = 0;
@@ -314,17 +350,29 @@ export class Vehicle {
     this.esc.reset();
   }
 
-  /** Advance by a frame's worth of time in fixed 1 ms steps. */
+  /**
+   * Advance by a frame's worth of time, in equal steps of at most 1 ms that end exactly with the frame.
+   * Fixed steps would leave a rest: at 144 Hz the car would go 6 ms ahead in one picture and 7 in the next.
+   */
   update(controls: Controls, frameTime: number) {
-    this.accumulator += frameTime < 0.1 ? frameTime : 0.1;
-    while (this.accumulator >= FIXED_DT) {
-      this.step(controls, FIXED_DT);
-      this.accumulator -= FIXED_DT;
-    }
+    if (!(frameTime > 0)) return;
+    const time = frameTime < 0.1 ? frameTime : 0.1;
+    const steps = Math.max(1, Math.ceil(time / STEP - 1e-6));
+    // Between two frames a tree may have come down or a crate broken up: look around anew, or the car drives through it at first
+    this.sinceSearch = 0;
+    for (let i = 0; i < steps; i++) this.step(controls, time / steps);
+  }
+
+  /** On a wet road a car that has them gets its rain tyres while it stands, as in a pit stop */
+  private changeTyres() {
+    const { onRain } = this.tires[0];
+    const rain = this.wet > (onRain ? 0.2 : 0.35);
+    if (rain !== onRain) for (const t of this.tires) t.fit(rain);
   }
 
   step(controls: Controls, dt: number) {
     const { spec, wheels } = this;
+    if (this.tires[0].spec.rain && this.velocity.lengthSq() < 0.04) this.changeTyres();
     this.syncOrientationBasis();
     const ux = this._ux;
     const uy = this._uy;
@@ -359,9 +407,15 @@ export class Vehicle {
       const wb = spec.front.z - spec.rear.z;
       const tan = Math.tan(steerAngle);
       const halfTrack = spec.front.halfTrack;
+      const ease = 1 - Math.exp(-dt / BUSH);
       for (let i = 0; i < 4; i++) {
         const wheel = wheels[i];
-        let a = this.damage.wheels[i].toe;
+        const { toe, bumpToe, sideCompliance, brakeCompliance } = wheel.axle.suspension;
+        const { fx, fy } = wheel.tire;
+        // What the links and bushes do to it. A side force turns both wheels the same way, the rest turns them towards or away from each other.
+        const inward = toe + bumpToe * wheel.travel + brakeCompliance * fx;
+        wheel.give += (-wheel.side * inward - sideCompliance * fy - wheel.give) * ease;
+        let a = this.damage.wheels[i].toe + wheel.give;
         if (i < 2) a += Math.atan((wb * tan) / (wb - wheel.side * halfTrack * tan));
         wheel.steerAngle = a;
       }
@@ -369,6 +423,9 @@ export class Vehicle {
 
     // Forces along the suspension axis on each wheel, resolved after the body accelerates.
     let footing = 0;
+    let loads = 0;
+    let heightF = spec.aero.floor ? spec.aero.floor.static - spec.cgHeight : 0;
+    let heightR = heightF;
     let groundedCount = 0;
     let asphaltWheels = 0;
     let cobblesWheels = 0;
@@ -403,7 +460,7 @@ export class Vehicle {
         this._torque.x = torqueX;
         this._torque.y = torqueY;
         this._torque.z = torqueZ;
-        this.slideOnHub(wheel, vbx, vby, vbz);
+        this.slideOnHub(wheel, vbx, vby, vbz, dt);
         forceX = this._force.x;
         forceY = this._force.y;
         forceZ = this._force.z;
@@ -422,7 +479,7 @@ export class Vehicle {
       const hvy = angZ * hx - angX * hz + vby + wheel.travelRate;
       const hvz = angX * hy - angY * hx + vbz;
 
-      wheel.camber = sus.camber + sus.camberGain * wheel.travel + harm.camber;
+      wheel.camber = sus.camber + sus.camberGain * wheel.travel + harm.camber + side * sus.caster * Math.sin(wheel.steerAngle);
       const lean = -side * wheel.camber;
       const cosLean = Math.cos(lean);
       const axX = cosLean * Math.cos(wheel.steerAngle);
@@ -438,17 +495,36 @@ export class Vehicle {
       const hwz = pz + uz * hx + vz * hy + wz * hz;
 
       const g = this.ground.sample(hwx, hwz, this._groundSample);
-      const gnx = g.normal.x;
-      const gny = g.normal.y;
-      const gnz = g.normal.z;
+      let gnx = g.normal.x;
+      let gny = g.normal.y;
+      let gnz = g.normal.z;
+      const steep = g.kerb ? g.kerb.slope > STEEP : gny < EDGE;
+      // The ground is as high as its map says, plus its unevenness, less what the wheel has sunk into it
+      const soil = wheel.soil;
+      if (!g.soil) soil.sink = 0;
+      let level = g.height - soil.sink;
+      // From one surface to the next it changes over half a metre, or there would be a step
+      const uneven = (wheel.rough += ((g.rough ?? 0) - wheel.rough) * (1 - Math.exp(-(0.5 + this.speed) * 2 * dt)));
+      if (uneven > 0.01) {
+        const r = this._rough;
+        roughnessAt(hwx, hwz, r);
+        level += uneven * r[0];
+        const sx = gnx / gny - uneven * r[1];
+        const sz = gnz / gny - uneven * r[2];
+        gny = 1 / Math.sqrt(sx * sx + 1 + sz * sz);
+        gnx = sx * gny;
+        gnz = sz * gny;
+      }
       const nx = ux * gnx + uy * gny + uz * gnz;
       const ny = vx * gnx + vy * gny + vz * gnz;
       const nz = wx * gnx + wy * gny + wz * gnz;
 
-      const clearance = (hwy - g.height) * gny;
+      const clearance = (hwy - level) * gny;
+      if (index < 2) heightF += 0.5 * (clearance - wheel.travel - wheel.hubY);
+      else heightR += 0.5 * (clearance - wheel.travel - wheel.hubY);
       const squash = axle.tire.radius - harm.sag - clearance;
       const sidewall = axle.tire.radius - axle.tire.rimRadius;
-      wheel.sinceEdge = squash > 0 && (g.kerb ? g.kerb.slope > STEEP : gny < EDGE) ? 0 : wheel.sinceEdge + dt;
+      wheel.sinceEdge = squash > 0 && steep ? 0 : wheel.sinceEdge + dt;
       // Worn through, or cut between a kerb and the rim
       if (tire.wear >= 1 || (!harm.punctured && squash > PINCH * sidewall && wheel.sinceEdge < 0.05 && this.kerbSpeed(hwx, hwz) > KERB_SPEED)) {
         harm.punctured = true;
@@ -510,8 +586,44 @@ export class Vehicle {
       pack[3] = this.wheelSpeeds[index];
       pack[4] = inclination;
       // Water between rubber and road: worst on smooth stones, least on gravel & grass turf
-      pack[5] = g.grip * (1 - this.wet * (g.kind === 'asphalt' ? 0.24 : g.kind === 'cobbles' ? 0.36 : g.kind === 'dirt' ? 0.14 : 0.16)) * (1 - 0.35 * this.swim[index]) * (1 - tire.flat * (0.6 - 0.15 * harm.carcass));
-      footing += g.grip;
+      const wades = this.wet > 0 || this.puddle[index] > 0;
+      const soaked = this._soaked;
+      if (wades) {
+        soak(g.kind, this.wet, load > 0 ? this.puddle[index] : 0, Math.sqrt(vLong * vLong + vLat * vLat), tire.grooves, tire.spec.pressure, tire.spec.width, index > 1, soaked);
+      }
+      this.swim[index] = wades ? soaked.lift : 0;
+      wheel.splash = wades && load > 0 ? soaked.splash : 0;
+      let mu = g.grip * (wades ? soaked.grip : 1) * (1 - tire.flat * (0.6 - 0.15 * harm.carcass));
+      pack[12] = wades ? soaked.fade : 0;
+      pack[13] = 0;
+      pack[14] = this.wet;
+      if (g.soil) {
+        const p = this._soilPack;
+        p[At.load] = load;
+        p[At.along] = vLong;
+        p[At.across] = vLat;
+        p[At.spin] = this.wheelSpeeds[index];
+        p[At.wet] = this.wet;
+        p[At.width] = tire.spec.width;
+        p[At.radius] = tire.radius;
+        p[At.pressure] = tire.spec.pressure;
+        p[At.dt] = dt;
+        p[At.x] = hwx;
+        p[At.z] = hwz;
+        const ax = ux * fwdX + vx * fwdY + wx * fwdZ;
+        const az = uz * fwdX + vz * fwdY + wz * fwdZ;
+        const flat = 1 / Math.sqrt(ax * ax + az * az + 1e-9);
+        p[At.aheadX] = ax * flat;
+        p[At.aheadZ] = az * flat;
+        soil.tread(g.soil, (this.ruts ??= new Ruts()), p);
+        if (load > 0 && soil.hold > 0) {
+          pack[13] = soil.hold;
+          mu = Math.min(mu, soil.most / (load * tire.spec.muY));
+        }
+      } else if (soil.along || soil.across || soil.thrown) soil.clear();
+      pack[5] = pack[13] > 0 ? g.grip : mu;
+      footing += mu * load;
+      loads += load;
       pack[6] = g.drag;
       pack[7] = harm.carcass;
       pack[8] = g.kind === 'grass' ? 0.15 : g.kind === 'dirt' ? 0.42 : g.grip;
@@ -520,8 +632,7 @@ export class Vehicle {
       tire.stepPacked(pack);
       roadTorque[index] = pack[10];
 
-      // Subtle symmetric multi-frequency gravel washboard feel & dirt/spray telemetry (zero-alloc)
-      let washboardForce = 0;
+      // Dirt and spray telemetry (zero-alloc)
       if (load > 0 && g.kind === 'dirt') {
         const wSpeed = Math.sqrt(vLong * vLong + vLat * vLat);
         const rollDirt = smoothstep(1.5, 22, wSpeed) * 0.72;
@@ -540,23 +651,34 @@ export class Vehicle {
         const wSpray = wSprayRaw < 1 ? wSprayRaw : 1;
         gravelSpraySum += wSpray;
         if (wSpray > gravelSprayMax) gravelSprayMax = wSpray;
-
-        const washSpeed = smoothstep(3, 18, wSpeed);
-        if (washSpeed > 0) {
-          const absHwx = hwx < 0 ? -hwx : hwx;
-          const wave =
-            0.65 * Math.sin(hwz * 3.8 + absHwx * 2.1) +
-            0.35 * Math.sin(hwz * 7.4 - absHwx * 4.3);
-          washboardForce = wave * washSpeed * wheel.sprungLoad * 0.075;
-        }
       }
 
-      const tfx = nx * load + fwdX * tire.fx + latX * tire.fy;
-      const tfy = ny * load + fwdY * tire.fx + latY * tire.fy;
-      const tfz = nz * load + fwdZ * tire.fx + latZ * tire.fy;
+      let pushLong = tire.fx;
+      let pushLat = tire.fy;
+      if (g.soil && load > 0) {
+        // What the surface's own rolling resistance has already counted is not counted again
+        const counted = tire.spec.rollingResistance * (g.drag - 1) * load;
+        pushLong += Math.sign(soil.along) * Math.max(0, Math.abs(soil.along) - counted);
+        pushLat += soil.across;
+        if (soil.thrown > 0) {
+          const f = this._hub.set(ux * fwdX + vx * fwdY + wx * fwdZ, uy * fwdX + vy * fwdY + wy * fwdZ, uz * fwdX + vz * fwdY + wz * fwdZ);
+          ejection(wheel.ejecta, f, g.normal, vLong, this.wheelSpeeds[index] * tire.radius, soil.sink, tire.radius);
+        }
+      }
+      if (wades && load > 0 && soaked.drag > 0) {
+        // Wading holds back each wheel for itself, so deeper water on one side pulls the car that way
+        const pace = Math.sqrt(vLong * vLong + vLat * vLat);
+        const held = Math.min(soaked.drag / (pace > 0.1 ? pace : 0.1), 400);
+        pushLong -= vLong * held;
+        pushLat -= vLat * held;
+      }
+      const tfx = nx * load + fwdX * pushLong + latX * pushLat;
+      const tfy = ny * load + fwdY * pushLong + latY * pushLat;
+      const tfz = nz * load + fwdZ * pushLong + latZ * pushLat;
 
       wheel.contact.x = px + ux * cx + vx * cy + wx * cz;
-      wheel.contact.y = py + uy * cx + vy * cy + wy * cz;
+      // Where the ground is drawn, not where the tyre feels it, or marks would end up under the road
+      wheel.contact.y = py + uy * cx + vy * cy + wy * cz + g.height - level;
       wheel.contact.z = pz + uz * cx + vz * cy + wz * cz;
       wheel.normal.x = gnx;
       wheel.normal.y = gny;
@@ -582,10 +704,10 @@ export class Vehicle {
       const knee = sus.kneeVelocity;
       const damping = slow * (pace < knee ? pace : knee) + fast * (pace > knee ? pace - knee : 0);
 
-      const jacking = sideLink * tire.fy + longLink * tire.fx;
+      const jacking = sideLink * pushLat + longLink * pushLong;
       const rateSign = rate > 0 ? 1 : rate < 0 ? -1 : 0;
       const suspension = spring + bar + rateSign * damping;
-      wheelForce[index] = tfy + jacking - suspension + washboardForce;
+      wheelForce[index] = tfy + jacking - suspension;
 
       // In-plane tyre force goes through the links; vertical goes through the springs.
       forceX += tfx;
@@ -639,8 +761,10 @@ export class Vehicle {
     pack[2] = angY;
     pack[3] = Math.atan2(vbx, absVbz);
     pack[4] = (wheels[0].steerAngle + wheels[1].steerAngle) * 0.5;
-    pack[5] = footing * 0.25;
-    this.esc.update(this.tcEnabled, pack, onDirt, onGrass);
+    // In the air it expects what the ground gave last
+    if (loads > 0) this.footing = footing / loads;
+    pack[5] = this.footing;
+    this.esc.update(this.tcEnabled, pack, onDirt, onGrass, this.aero.share);
     pack[0] = absVbz;
     const ratio = this.drivetrain.ratio();
     const clutch = this.drivetrain.clutchEngagement;
@@ -652,9 +776,13 @@ export class Vehicle {
     const ws = this.wheelSpeeds;
     for (let i = 0; i < 4; i++) {
       const dmg = this.damage.wheels[i];
-      brakeTorque[i] = (dmg.lost ? 40 : dmg.rub) + this.abs.torque[i] + controls.handbrake * wheels[i].axle.handbrakeTorque;
+      brakeTorque[i] = (dmg.lost ? 40 : dmg.rub) + this.abs.torque[i] + controls.handbrake * wheels[i].axle.handbrakeTorque * this.brakes.bite[i];
       before[i] = ws[i];
     }
+    pack[0] = absVbz;
+    pack[1] = dt;
+    pack[2] = this.wet;
+    this.brakes.update(brakeTorque, ws, this.tires, pack);
     const engineSpeedBefore = engine.omega;
     const throttle = Math.min(pedal * this.esc.throttle, this.tc.limit);
     pack[0] = this.drivetrain.engine.charge;
@@ -676,12 +804,30 @@ export class Vehicle {
     }
     const kick = spec.engine.inertia * (this.drivetrain.engine.omega - engineSpeedBefore) * invDt;
     if (spec.engine.transverse) torqueX -= kick;
-    else torqueZ -= kick;
+    else torqueZ += kick; // seen from the front it turns clockwise, as nearly all do
+
+    // What spins resists being turned: -ω x H. In a bend the wheels lean the car outwards a little more,
+    // and in the air yaw and roll pull on each other.
+    const crank = spec.engine.inertia * this.drivetrain.engine.omega;
+    let hX = spec.engine.transverse ? crank : 0;
+    let hY = 0;
+    let hZ = spec.engine.transverse ? 0 : -crank;
+    for (let i = 0; i < 4; i++) {
+      const h = this.wheelInertias[i] * ws[i];
+      hX += axles[i].x * h;
+      hY += axles[i].y * h;
+      hZ += axles[i].z * h;
+    }
+    torqueX -= angY * hZ - angZ * hY;
+    torqueY -= angZ * hX - angX * hZ;
+    torqueZ -= angX * hY - angY * hX;
 
     // --- Aerodynamics
     const airspeed = Math.sqrt(vbx * vbx + vby * vby + vbz * vbz);
-    const dragFactor = -0.5 * AIR_DENSITY * airspeed * spec.aero.dragArea;
-    const dfx = vbx * dragFactor;
+    const { aero } = this;
+    const thick = -0.5 * AIR_DENSITY * airspeed;
+    const dragFactor = thick * spec.aero.dragArea * aero.wake.drag;
+    const dfx = vbx * (dragFactor + thick * spec.aero.sideArea);
     const dfy = vby * dragFactor;
     const dfz = vbz * dragFactor;
     const aeroY = spec.aero.height - spec.cgHeight;
@@ -691,10 +837,19 @@ export class Vehicle {
     torqueX += aeroY * dfz;
     torqueZ -= aeroY * dfx;
     const dynamic = 0.5 * AIR_DENSITY * vbz * vbz;
-    const liftF = dynamic * spec.aero.liftAreaFront * this.parts.downforce[0];
-    const liftR = dynamic * spec.aero.liftAreaRear * this.parts.downforce[1];
+    pack[0] = vbz;
+    pack[1] = vbx;
+    pack[2] = dynamic;
+    pack[3] = dt;
+    pack[4] = heightF;
+    pack[5] = heightR;
+    aero.update(pack, this.parts.downforce);
+    const liftF = aero.lift[0];
+    const liftR = aero.lift[1];
     forceY += liftF + liftR;
     torqueX -= spec.front.z * liftF + spec.rear.z * liftR;
+    // The side force acts ahead of the middle of a road car, which unsettles it, and behind it where a car has a fin
+    torqueY += spec.aero.sideCentre * vbx * thick * spec.aero.sideArea;
 
     this._force.x = forceX;
     this._force.y = forceY;
@@ -826,12 +981,12 @@ export class Vehicle {
   }
 
   /** A corner that lost its wheel drops onto the brake disc and scrapes along. */
-  private slideOnHub(wheel: Wheel, vbx: number, vby: number, vbz: number) {
+  private slideOnHub(wheel: Wheel, vbx: number, vby: number, vbz: number, dt: number) {
     wheel.travel = wheel.travelRate = wheel.load = 0;
     wheel.onGround = false;
     wheel.force.set(0, 0, 0);
     this._pack.fill(0, 0, 9);
-    this._pack[9] = FIXED_DT;
+    this._pack[9] = dt;
     this._pack[11] = SURFACE_ASPHALT;
     wheel.tire.stepPacked(this._pack);
     if (this.bodywork.wheelNodes.length) {

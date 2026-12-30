@@ -2,50 +2,22 @@ import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
-import zlib from 'node:zlib';
 import { WebSocket, WebSocketServer } from 'ws';
 import { RoomManager } from './rooms.mjs';
+import { createFileServer } from './static.mjs';
 import { createStore } from './store.mjs';
-
-const gzip = promisify(zlib.gzip);
 
 const DEFAULT_DIST_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'dist');
 
-const MIME_TYPES = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.mjs': 'application/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.avif': 'image/avif',
-  '.bin': 'application/octet-stream',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.svg': 'image/svg+xml; charset=utf-8',
-  '.webmanifest': 'application/manifest+json; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.md': 'text/markdown; charset=utf-8',
-  '.wasm': 'application/wasm',
-};
-
-const COMPRESSIBLE_EXTS = new Set([
-  '.html',
-  '.js',
-  '.mjs',
-  '.css',
-  '.json',
-  '.svg',
-  '.md',
-  '.webmanifest',
-  '.bin',
-]);
-
-const GZIP_MIN_BYTES = 1024;
 const TICK_INTERVAL_MS = 20; // 50 Hz relay tick for low-jitter car sync
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 30_000;
 const MAX_WS_PAYLOAD = 8192;
+/** Closed on purpose, by the game or because the page was left. Anything else is a line that broke. */
+const GOODBYE_CODES = new Set([1000, 1001, 1005]);
+/** What may wait to be sent to one player: beyond the first, positions are left out; beyond the second, the line counts as dead */
+const SLOW_CLIENT_BYTES = 64 * 1024;
+const STUCK_CLIENT_BYTES = 1024 * 1024;
 const GRACEFUL_CLOSE_CODE = 4012;
 const GRACEFUL_PERSIST_TIMEOUT_MS = 3000;
 const GRACEFUL_FLUSH_WAIT_MS = 350;
@@ -66,18 +38,6 @@ function hasPathEscape(rawPath) {
     }
   }
   return false;
-}
-
-function cacheControlFor(urlPath, ext) {
-  if (ext === '.html') return 'no-cache';
-  if (
-    urlPath.startsWith('/assets/') ||
-    urlPath.startsWith('/textures/') ||
-    urlPath.startsWith('/home/')
-  ) {
-    return 'public, max-age=31536000, immutable';
-  }
-  return 'public, max-age=3600';
 }
 
 function sendJson(res, statusCode, payload, extraHeaders, isHead) {
@@ -109,6 +69,8 @@ export function createAppServer({
   roomOptions = {},
   heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
   heartbeatTimeoutMs = DEFAULT_HEARTBEAT_TIMEOUT_MS,
+  slowClientBytes = SLOW_CLIENT_BYTES,
+  stuckClientBytes = STUCK_CLIENT_BYTES,
 } = {}) {
   const resolvedDistDir = path.resolve(distDir);
   const listenHost = host ?? (process.env.HOST || '0.0.0.0');
@@ -134,9 +96,15 @@ export function createAppServer({
     lastSeen.set(ws, Date.now());
 
     const connId = manager.attach((msg) => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify(msg));
+      if (ws.readyState !== WebSocket.OPEN) return;
+      // Someone on a slow line gets fewer positions of the others, not older and older ones
+      if (msg.t === 'snap' && ws.bufferedAmount > slowClientBytes) return;
+      if (ws.bufferedAmount > stuckClientBytes) {
+        // Not even the rest gets through any more
+        ws.terminate();
+        return;
       }
+      ws.send(JSON.stringify(msg));
     });
 
     ws.on('pong', () => {
@@ -155,16 +123,18 @@ export function createAppServer({
       manager.handleMessage(connId, parsed);
     });
 
-    ws.on('close', () => {
-      manager.detach(connId);
+    ws.on('close', (code) => {
+      if (GOODBYE_CODES.has(code)) manager.detach(connId);
+      else manager.drop(connId);
     });
 
-    ws.on('error', () => {
-      manager.detach(connId);
-    });
+    // Always followed by 'close', which says how it ended
+    ws.on('error', () => {});
   });
 
-  async function handleStatic(req, res, rawPath, isHead) {
+  const serveFile = createFileServer();
+
+  async function handleStatic(req, res, rawPath, isHead, version) {
     if (hasPathEscape(rawPath)) {
       sendText(res, 403, 'Forbidden', isHead);
       return;
@@ -210,42 +180,7 @@ export function createAppServer({
       return;
     }
 
-    const ext = path.extname(filePath).toLowerCase();
-    const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-    const cacheControl = cacheControlFor(decodedPath, ext);
-    const acceptEncoding = String(req.headers['accept-encoding'] || '');
-    const compressible = COMPRESSIBLE_EXTS.has(ext);
-    const shouldGzip =
-      compressible &&
-      stat.size > GZIP_MIN_BYTES &&
-      /\bgzip\b/i.test(acceptEncoding);
-
-    const headers = {
-      'Content-Type': contentType,
-      'Cache-Control': cacheControl,
-    };
-    if (compressible) {
-      headers.Vary = 'Accept-Encoding';
-    }
-
-    if (shouldGzip) {
-      const raw = await fs.readFile(filePath);
-      const compressed = await gzip(raw);
-      headers['Content-Encoding'] = 'gzip';
-      headers['Content-Length'] = compressed.length;
-      res.writeHead(200, headers);
-      res.end(isHead ? undefined : compressed);
-      return;
-    }
-
-    headers['Content-Length'] = stat.size;
-    res.writeHead(200, headers);
-    if (isHead) {
-      res.end();
-      return;
-    }
-    const data = await fs.readFile(filePath);
-    res.end(data);
+    await serveFile(req, res, { file: filePath, stat, urlPath: decodedPath, version, isHead });
   }
 
   const server = http.createServer((req, res) => {
@@ -332,11 +267,13 @@ export function createAppServer({
       return;
     }
 
-    handleStatic(req, res, rawPath, isHead).catch(() => {
+    const version = queryIdx === -1 ? null : new URLSearchParams(rawUrl.slice(queryIdx + 1)).get('v');
+    handleStatic(req, res, rawPath, isHead, version).catch(() => {
       if (!res.headersSent) {
         sendText(res, 500, 'Internal Server Error', isHead);
       } else {
-        res.end();
+        // Cut off halfway: the browser must not take it for the whole file
+        res.destroy();
       }
     });
   });

@@ -1,4 +1,4 @@
-import type { TireSpec } from './carSpec';
+import type { RubberSpec, TireSpec } from './carSpec';
 import { SURFACE_DIRT } from './ground';
 import { clamp, smoothstep } from './util';
 
@@ -11,7 +11,7 @@ import { clamp, smoothstep } from './util';
  *
  * Two temperatures, as in the thermal models used in racing, only with fewer layers: the
  * tread surface heats up in seconds and sets most of the grip, the carcass below follows
- * slowly. Sliding turns grip into heat, and heat into wear.
+ * slowly. Sliding turns grip into heat, and heat into wear. Each compound has its own window.
  */
 const AMBIENT = 30; // °C, air and road on a sunny day
 /** Heat to warm each layer by one degree, J/K, and what flows between them, W/K */
@@ -73,9 +73,18 @@ export class Tire {
 
   /** Rolling radius, less without air */
   radius: number;
+  /** What it is made of, how deep its grooves are, mm, and its grip next to the usual tyre: they change with the weather */
+  rubber: RubberSpec;
+  tread: number;
+  private hold = 1;
+  /** Fitted for rain */
+  onRain = false;
 
   constructor(readonly spec: TireSpec) {
     this.radius = spec.radius;
+    this.rubber = spec.rubber;
+    this.tread = spec.tread;
+    this.cool();
     // Choose B so that the curve peaks exactly at rho = 1.
     this.bigB = Math.tan(Math.PI / (2 * spec.shape));
     // Softened gravel shape factor for a wide, progressive rally drift plateau without B singularity.
@@ -97,20 +106,46 @@ export class Tire {
   }
 
   cool() {
-    this.surface = this.core = AMBIENT;
+    this.surface = this.core = this.rubber.start;
+  }
+
+  /** Change to the tyres the weather asks for. Says whether there was anything to change. */
+  fit(rain: boolean) {
+    const other = this.spec.rain;
+    if (!other || rain === this.onRain) return false;
+    this.onRain = rain;
+    this.rubber = rain ? other.rubber : this.spec.rubber;
+    this.tread = rain ? other.tread : this.spec.tread;
+    this.hold = rain ? other.grip : 1;
+    this.wear = 0;
+    this.cool();
+    return true;
+  }
+
+  /** Heat from the brake next to it, J */
+  warm(heat: number) {
+    this.core += heat * INV_CORE_HEAT;
+  }
+
+  /** Grooves left, mm */
+  get grooves() {
+    return this.tread * (1 - this.wear);
   }
 
   /** Rubber grips better once warm, and goes greasy when overheated. */
   get warmth() {
     const t = 0.75 * this.surface + 0.25 * this.core;
-    return 1 + 0.1 * smoothstep(AMBIENT, 80, t) - 0.35 * smoothstep(115, 230, t);
+    const r = this.rubber;
+    return r.cold + (1.1 - r.cold) * smoothstep(AMBIENT, r.low, t) - r.fade * smoothstep(r.high, r.burnt, t);
   }
 
   /**
    * Force, rolling torque and temperature for one step, through a packed Float64Array to avoid float64 HeapNumber argument boxing across non-inlined JS call boundaries.
    * Input slots: [0]=load, [1]=vx, [2]=vy, [3]=omega, [4]=camber, [5]=grip,
    *              [6]=drag, [7]=carcass, [8]=abrasion, [9]=dt,
-   *              [11]=surfaceCode (optional; default 0 = asphalt).
+   *              [11]=surfaceCode (optional; default 0 = asphalt),
+   *              [12]=loss of grip with sliding on water, s/m, [13]=most the ground can take, N, or 0,
+   *              [14]=wetness, 0..1 (optional, all three).
    * Output slot: [10]=roadTorque.
    */
   stepPacked(buf: Float64Array) {
@@ -124,6 +159,7 @@ export class Tire {
     const carcass = buf[7];
     const abrasion = buf[8];
     const dt = buf[9];
+    const more = buf.length > 14;
     const isDirt = buf.length > 11 && buf[11] === SURFACE_DIRT;
 
     const s = this.spec;
@@ -149,8 +185,10 @@ export class Tire {
       const invVRef = 1 / vRef;
 
       const soft = 1 + flat;
-      const peakX = s.peakSlipX * soft * (isDirt ? DIRT_PEAK_SLIP_X : 1);
-      const peakY = s.peakSlipY * soft * (isDirt ? DIRT_PEAK_SLIP_Y : 1);
+      // Loose ground moves along with the tread, so it takes more slip to get the most out of it
+      const loose = isDirt || (more && buf[13] > 0);
+      const peakX = s.peakSlipX * soft * (loose ? DIRT_PEAK_SLIP_X : 1);
+      const peakY = s.peakSlipY * soft * (loose ? DIRT_PEAK_SLIP_Y : 1);
       const invRX = isDirt ? this.dirtInvRelaxX : this.invRelaxX;
       const invRY = isDirt ? this.dirtInvRelaxY : this.invRelaxY;
 
@@ -186,18 +224,26 @@ export class Tire {
       const sensitivity = clamp(1 - s.loadSensitivity * overload, 0.5, 1.2);
       const camberLoss = 1 - 1.2 * camber * camber;
       const worn = 1 - 0.12 * smoothstep(0.6, 1, this.wear);
-      const t = 0.75 * this.surface + 0.25 * this.core;
-      const warmth = 1 + 0.1 * smoothstep(AMBIENT, 80, t) - 0.35 * smoothstep(115, 230, t);
+      const warmth = this.warmth * this.hold;
       // A locked or spinning tyre smears over the road instead of biting into it, the more the faster
       slideSpeed = Math.sqrt(slideX * slideX + vy * vy);
       const smear = 1 - 0.12 * smoothstep(1, 2.5, rho) * smoothstep(1, 12, slideSpeed);
       const shape = isDirt ? this.dirtShape : s.shape;
       const bigB = isDirt ? this.dirtB : this.bigB;
-      const budget = grip * warmth * worn * smear * load * sensitivity * camberLoss * Math.sin(shape * Math.atan(bigB * rho));
+      const slippery = more && buf[12] > 0 ? Math.exp(-slideSpeed * buf[12]) : 1;
+      const budget = slippery * grip * warmth * worn * smear * load * sensitivity * camberLoss * Math.sin(shape * Math.atan(bigB * rho));
       const inv = rho > 1e-9 ? 1 / rho : 0;
 
       fx = s.muX * budget * nx * inv;
       fy = -s.muY * budget * ny * inv;
+
+      if (more && buf[13] > 0) {
+        // Ground that shears off before the rubber lets go. Rounded where the two meet.
+        const share = Math.sqrt(fx * fx + fy * fy) / buf[13];
+        const cut = 1 / Math.sqrt(Math.sqrt(1 + share * share * share * share));
+        fx *= cut;
+        fy *= cut;
+      }
 
       if (isDirt) {
         // Low-speed longitudinal gravel dig-in bite under throttle at low slip ratios (+8% traction)
@@ -250,10 +296,10 @@ export class Tire {
 
     // Thermal update (rubber friction comes from Pacejka contact forces, not gravel plowing)
     const patchSpeed = Math.sqrt(vx * vx + vy * vy);
-    const rollingHeat = 0.6 * s.rollingResistance * load * patchSpeed;
+    const rollingHeat = this.rubber.flex * s.rollingResistance * load * patchSpeed;
     const friction = Math.sqrt(pacejkaFx * pacejkaFx + pacejkaFy * pacejkaFy) * slideSpeed;
     const inward = CONDUCTION * (this.surface - this.core);
-    const cooling = (8 + 1.6 * patchSpeed) * (this.surface - AMBIENT);
+    const cooling = (8 + 1.6 * patchSpeed) * (more ? 1 + 2 * buf[14] : 1) * (this.surface - AMBIENT);
     this.surface += (HEAT_SHARE * friction - inward - cooling) * dt * INV_SURFACE_HEAT;
     this.core += (inward + rollingHeat - 6 * (this.core - AMBIENT)) * dt * INV_CORE_HEAT;
     if (friction > 0 && rho > 0.9) {

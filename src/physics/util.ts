@@ -6,3 +6,5 @@ export const smoothstep = (a: number, b: number, v: number) => {
 };
 export const RPM = 60 / (2 * Math.PI);
 export const G = 9.81;
+/** kg/m³ at 20 °C and sea level. One number for the car, its aids and its driver, or they expect different downforce. */
+export const AIR_DENSITY = 1.2;

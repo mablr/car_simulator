@@ -1,9 +1,10 @@
 import { clamp } from '../physics/util';
+import { t, type Text } from './i18n';
 
 export const STEERING = { buttons: 'Buttons', slide: 'Slide', tilt: 'Tilt' } as const;
 export type Steering = keyof typeof STEERING;
 
-export const HINTS: Record<Steering, string> = {
+export const HINTS: Record<Steering, Text> = {
   buttons: 'Steer with the arrows on the left, go and brake on the right.',
   slide: 'Slide your left thumb to steer, go and brake on the right.',
   tilt: 'Turn the device like a steering wheel. Go on the right, brake on the left.',
@@ -149,10 +150,10 @@ export class Touch {
     this.root.innerHTML = `
       <div id="t-steer" data-on="steer"><div class="slide"><i></i></div><b class="left">${arrow('m15 5-7 7 7 7')}</b><b class="right">${arrow('m9 5 7 7-7 7')}</b></div>
       <div id="t-gears"><b data-shift="-1">−</b><b data-shift="1">+</b></div>
-      <div id="t-actions"><b id="t-cam" data-action="camera" aria-label="Change camera">Cam</b><b id="t-reset" data-action="restart" aria-label="Restart">↺</b><b id="t-center" data-action="center" aria-label="Center tilt">◎</b></div>
-      <b id="t-handbrake" data-on="handbrake">Hand&shy;brake</b>
-      <b id="t-brake" data-on="pedals" aria-label="Brake and reverse"><span class="t-fill" aria-hidden="true"></span>${arrow('m5 9 7 7 7-7')}</b>
-      <b id="t-gas" data-on="pedals" aria-label="Accelerate"><span class="t-fill" aria-hidden="true"></span>${arrow('m5 15 7-7 7 7')}</b>`;
+      <div id="t-actions"><b id="t-cam" data-action="camera" aria-label="${t('Change camera')}">${t('Cam')}</b><b id="t-reset" data-action="restart" aria-label="${t('Restart')}">↺</b><b id="t-center" data-action="center" aria-label="${t('Center tilt')}">◎</b></div>
+      <b id="t-handbrake" data-on="handbrake">${t('Hand&shy;brake')}</b>
+      <b id="t-brake" data-on="pedals" aria-label="${t('Brake and reverse')}"><span class="t-fill" aria-hidden="true"></span>${arrow('m5 9 7 7 7-7')}</b>
+      <b id="t-gas" data-on="pedals" aria-label="${t('Accelerate')}"><span class="t-fill" aria-hidden="true"></span>${arrow('m5 15 7-7 7 7')}</b>`;
     document.getElementById('hud')!.before(this.root);
     for (const n of this.root.querySelectorAll<HTMLElement>('[id]')) this.nodes[n.id.slice(2)] = n;
 
@@ -220,7 +221,7 @@ export class Touch {
   }
 
   get hint() {
-    return this.steering === 'tilt' && !this.listening ? 'Tap the screen to turn on tilt steering' : HINTS[this.steering];
+    return t(this.steering === 'tilt' && !this.listening ? 'Tap the screen to turn on tilt steering' : HINTS[this.steering]);
   }
 
   show(on: boolean) {
@@ -271,7 +272,7 @@ export class Touch {
       this.onChange();
     } catch {
       this.listening = false;
-      return this.giveUp('Tilt needs access to motion. Steering by buttons instead');
+      return this.giveUp(t('Tilt needs access to motion. Steering by buttons instead'));
     }
     addEventListener('deviceorientation', (e) => {
       if (e.beta === null || e.gamma === null) return;
@@ -300,7 +301,7 @@ export class Touch {
   private checkSensor() {
     clearTimeout(this.check);
     this.check = setTimeout(() => {
-      if (!this.sensed) this.giveUp('This device does not report tilt. Steering by buttons instead');
+      if (!this.sensed) this.giveUp(t('This device does not report tilt. Steering by buttons instead'));
     }, 1500);
   }
 

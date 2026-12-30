@@ -1016,6 +1016,93 @@ describe('MultiplayerClient (Spa F1 GP)', () => {
     client.disconnect();
   });
 
+  describe('a line that breaks during a race', () => {
+    const grid = [
+      { id: 1, slot: 0, x: 251.5, z: 810.9, heading: 0.515, name: 'Max', car: 'rb19', color: '#39c5ff' },
+      { id: 2, slot: 1, x: 245.2, z: 804.1, heading: 0.515, name: 'Lewis', car: 'w14', color: '#35d07f' },
+    ];
+    const race = () => {
+      const seen = { links: [] as string[], left: [] as number[], failed: [] as string[] };
+      const client = new MultiplayerClient({
+        car: 'rb19',
+        name: 'Max',
+        url: 'wss://sim.example/ws',
+        WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
+        callbacks: {
+          onLinkState: (s) => seen.links.push(s),
+          onPeerLeave: (id) => seen.left.push(id),
+          onResumeFailed: (r) => seen.failed.push(r),
+        },
+      });
+      client.connect();
+      const ws = FakeWebSocket.instances[0];
+      ws.simulateOpen();
+      ws.simulateMessage({ t: 'welcome', id: 1, color: '#39c5ff', room: 'public', map: 'spa', collisions: true, resumeToken: 'tok-abcdef123456', players: [] });
+      ws.simulateMessage({ t: 'race_countdown', raceId: 'race-7', lights: 5, collisions: true, grid });
+      ws.simulateMessage({ t: 'race_go', raceStartAt: 50000 });
+      return { client, ws, seen };
+    };
+    const last = () => FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+
+    it('comes back to the same seat, with rivals and phase as they were', () => {
+      const { client, ws, seen } = race();
+      ws.simulateClose(1006);
+      expect(seen.links).toEqual(['lost']);
+      expect(client.getPhase()).toBe('racing');
+      vi.advanceTimersByTime(300);
+      // No luck the first time
+      last().simulateClose(1006);
+      vi.advanceTimersByTime(600);
+      last().simulateOpen();
+      expect(last().sent[0]).toMatchObject({ t: 'resume', token: 'tok-abcdef123456', raceId: 'race-7' });
+      last().simulateMessage({ t: 'resumed', phase: 'racing', id: 1, room: 'public', raceId: 'race-7', resumeToken: 'tok-abcdef123456', grid, players: grid, raceMs: 900 });
+      expect(seen).toEqual({ links: ['lost', 'restored'], left: [], failed: [] });
+      client.disconnect();
+    });
+
+    it('gives up once the server has let go of the seat, and does not slip into a lobby', () => {
+      const { client, ws, seen } = race();
+      ws.simulateClose(1006);
+      vi.advanceTimersByTime(300);
+      last().simulateOpen();
+      last().simulateMessage({ t: 'resume_failed', reason: 'session_expired' });
+      expect(seen.links).toEqual(['lost', 'failed']);
+      expect(seen.failed).toEqual(['session_expired']);
+      expect(client.getPhase()).toBe('offline');
+      const count = FakeWebSocket.instances.length;
+      vi.advanceTimersByTime(60_000);
+      expect(FakeWebSocket.instances).toHaveLength(count);
+    });
+
+    it('stops trying after about as long as the seat is kept', () => {
+      const { client, ws, seen } = race();
+      ws.simulateClose(1006);
+      let waited = 0;
+      while (client.getPhase() === 'racing' && waited < 60_000) {
+        const count = FakeWebSocket.instances.length;
+        vi.advanceTimersByTime(100);
+        waited += 100;
+        if (FakeWebSocket.instances.length > count) last().simulateClose(1006);
+      }
+      expect(waited).toBeGreaterThan(20_000);
+      expect(waited).toBeLessThan(31_000);
+      expect(seen.links).toEqual(['lost', 'failed']);
+    });
+
+    it('notices a line that is dead although nobody has closed it', () => {
+      const { client, ws, seen } = race();
+      for (let i = 0; i < 6; i++) {
+        vi.advanceTimersByTime(3000);
+        ws.simulateMessage({ t: 'pong', ts: 0 });
+      }
+      expect(seen.links).toEqual([]);
+      vi.advanceTimersByTime(3000 * 5 + 300);
+      expect(seen.links).toEqual(['lost']);
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      client.disconnect();
+    });
+  });
+
   it('stays offline without creating a WebSocket when url is explicitly null', () => {
     const onLobby = vi.fn();
     const client = new MultiplayerClient({

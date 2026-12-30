@@ -3,7 +3,7 @@ import { type Photo, photo, type PhotoOptions } from '../render/photo';
 import { enhanceTerrainMaterial, enhanceWaterMaterial } from '../render/shaders';
 import type { Finish } from './cityGround';
 import { noiseTexture } from './kit';
-import { ashlar, GLASS, IRON, Painter, pick, sash } from './painter';
+import { ashlar, GLASS, IRON, Painter, pick, roll, sash } from './painter';
 
 /** Village fronts: tinted render or bare rubble, louvred shutters, stone frames. */
 export const V = { bay: 2.7, floor: 2.8, ground: 3, attic: 1.5, variants: 4, church: { width: 5, height: 10 }, hall: { bay: 2.9, floor: 4 } };
@@ -16,9 +16,9 @@ function render(p: Painter) {
   p.part = 1;
   p.rect(0, 0, p.width, p.height, '#efece6', 0.96, 0.7);
   for (let i = 0; i < p.width * p.height * 2.2; i++) {
-    const v = 226 + Math.random() * 22;
-    const [x, y] = [Math.random() * p.width, Math.random() * p.height];
-    p.shape(`rgb(${v} ${v - 1} ${v - 4} / 0.35)`, 0.96, 0.68 + Math.random() * 0.05, (c) => c.ellipse(x, y, 0.2 + Math.random() * 0.5, 0.1 + Math.random() * 0.4, Math.random() * 3, 0, 7));
+    const v = 226 + roll() * 22;
+    const [x, y] = [roll() * p.width, roll() * p.height];
+    p.shape(`rgb(${v} ${v - 1} ${v - 4} / 0.35)`, 0.96, 0.68 + roll() * 0.05, (c) => c.ellipse(x, y, 0.2 + roll() * 0.5, 0.1 + roll() * 0.4, roll() * 3, 0, 7));
   }
 }
 
@@ -27,17 +27,17 @@ function rubble(p: Painter, tone = 0, part: 0 | 1 = 1) {
   p.part = part;
   p.rect(0, 0, p.width, p.height, '#9a9080', 0.98, 0.24);
   for (let y = 0; y < p.height - 0.02; ) {
-    const h = Math.min(0.14 + Math.random() * 0.14, p.height - y);
-    for (let x = -Math.random() * 0.22; x < p.width; ) {
-      const w = Math.random() < 0.2 ? 0.36 + Math.random() * 0.22 : 0.16 + Math.random() * 0.28;
-      const v = 114 + tone + Math.random() * 62;
+    const h = Math.min(0.14 + roll() * 0.14, p.height - y);
+    for (let x = -roll() * 0.22; x < p.width; ) {
+      const w = roll() < 0.2 ? 0.36 + roll() * 0.22 : 0.16 + roll() * 0.28;
+      const v = 114 + tone + roll() * 62;
       const warm = pick([0, 4, 9, 15, 22]);
-      const moss = Math.random() < 0.12 ? 1 : 0;
-      const j = () => (Math.random() - 0.5) * 0.045;
+      const moss = roll() < 0.12 ? 1 : 0;
+      const j = () => (roll() - 0.5) * 0.045;
       const r = Math.max(40, Math.min(240, v + warm - moss * 4));
       const g = Math.max(40, Math.min(240, v + moss * 4));
       const b = Math.max(40, Math.min(240, v - warm * 1.05 - moss * 14));
-      p.shape(`rgb(${r | 0} ${g | 0} ${b | 0})`, 0.91 + Math.random() * 0.06, 0.62 + Math.random() * 0.34, (c) => {
+      p.shape(`rgb(${r | 0} ${g | 0} ${b | 0})`, 0.91 + roll() * 0.06, 0.62 + roll() * 0.34, (c) => {
         c.moveTo(x + 0.03 + j(), y + 0.018);
         c.quadraticCurveTo(x + w / 2, y + 0.006 + j() * 0.6, x + w - 0.035 + j(), y + 0.022);
         c.quadraticCurveTo(x + w + 0.008, y + h / 2, x + w - 0.03 + j(), y + h - 0.018);
@@ -57,7 +57,7 @@ function quoins(p: Painter, x: number, y0: number, y1: number) {
   for (let y = y0; y < y1 - 0.05; row++) {
     const h = Math.min(0.28 + (row % 3) * 0.04, y1 - y);
     const w = row % 2 ? 0.22 : 0.32;
-    const v = 178 + Math.random() * 20;
+    const v = 178 + roll() * 20;
     p.rect(x, y + 0.014, w, h - 0.018, `rgb(${(v + 8) | 0} ${v | 0} ${(v - 14) | 0})`, 0.93, 0.9);
     p.rect(x, y, w, 0.014, '#8b8272', 0.96, 0.42);
     p.rect(x + w, y + 0.014, 0.016, h - 0.018, '#7f7667', 0.96, 0.38);
@@ -93,7 +93,7 @@ function stoneFrame(p: Painter, x: number, y: number, w: number, h: number, rust
   const bh = h / blocks;
   for (let k = 0; k < blocks; k++) {
     const by = y + k * bh;
-    const tone = (k % 2 ? 6 : -6) + (Math.random() - 0.5) * 10;
+    const tone = (k % 2 ? 6 : -6) + (roll() - 0.5) * 10;
     const base = rustic ? 190 + tone : 206 + tone;
     const jCol = `rgb(${(base + 8) | 0} ${base | 0} ${(base - 16) | 0})`;
     const ext = rustic && k % 2 ? 0.05 : 0;
@@ -103,7 +103,7 @@ function stoneFrame(p: Painter, x: number, y: number, w: number, h: number, rust
     p.rect(x + w, by, jamb + ext, 0.014, '#8f8674', 0.96, 0.45);
   }
   // Lintel header: weathered timber beam on rustic stone houses, dressed stone header otherwise
-  if (rustic && Math.random() < 0.6) {
+  if (rustic && roll() < 0.6) {
     timberLintel(p, x - jamb - 0.08, y + h, w + jamb * 2 + 0.16, 0.19);
   } else {
     const lw = w + jamb * 2 + (rustic ? 0.12 : 0.04);
@@ -138,7 +138,7 @@ function upper(wall: (p: Painter) => void) {
   const p = new Painter(B * N, F * N);
   wall(p);
   if (rustic) quoins(p, 0, 0, p.height);
-  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) windowAt(p, (i + 0.5) * B, j * F + 0.72, 0.94, 1.55, Math.random(), false, rustic);
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) windowAt(p, (i + 0.5) * B, j * F + 0.72, 0.94, 1.55, roll(), false, rustic);
   p.grain(12);
   return p.material();
 }
@@ -171,8 +171,8 @@ function ground(wall: (p: Painter) => void) {
   // Coursed granite/stone foundation plinth with subtle ground-contact darkening
   p.rect(0, 0, p.width, 0.4, '#9a9282', 0.96, 0.82);
   for (let bx = 0; bx < p.width; ) {
-    const bw = 0.42 + Math.random() * 0.36;
-    const bv = 148 + Math.random() * 24;
+    const bw = 0.42 + roll() * 0.36;
+    const bv = 148 + roll() * 24;
     p.rect(bx + 0.014, 0.02, bw - 0.018, 0.36, `rgb(${(bv + 5) | 0} ${bv | 0} ${(bv - 10) | 0})`, 0.95, 0.88);
     bx += bw;
   }
@@ -217,10 +217,10 @@ function shops() {
     p.rect(x, 2.4, w, 0.55, '#f6f6f6', 0.45, 1);
     p.part = 0;
     const ink = pick(['#2b2b2b', '#f3f1ea', '#6d1f22', '#d6b65a']);
-    for (let u = 0.35; u < w - 0.5; u += 0.17) if (Math.random() < 0.82) p.rect(x + u, 2.56, 0.1, 0.12 + Math.random() * 0.12, ink, 0.5, 1);
+    for (let u = 0.35; u < w - 0.5; u += 0.17) if (roll() < 0.82) p.rect(x + u, 2.56, 0.1, 0.12 + roll() * 0.12, ink, 0.5, 1);
     if (i % 2) p.rect(x + 0.12, 0.05, 0.85, 2.2, pick(GLASS), 0.06, 0.3);
     p.rect(x + (i % 2 ? 1.08 : 0.14), 0.5, i % 2 ? w - 1.2 : w - 0.28, 1.78, pick(GLASS), 0.06, 0.3);
-    for (let k = 0; k < 5; k++) p.rect(x + (i % 2 ? 1.15 : 0.25) + k * (i % 2 ? 0.24 : 0.4), 0.53, 0.14, 0.2 + Math.random() * 0.6, pick(['#b98b5a', '#c9c2ae', '#8a3f3a', '#6f8a6a', '#e4dcc8']), 0.4, 0.3);
+    for (let k = 0; k < 5; k++) p.rect(x + (i % 2 ? 1.15 : 0.25) + k * (i % 2 ? 0.24 : 0.4), 0.53, 0.14, 0.2 + roll() * 0.6, pick(['#b98b5a', '#c9c2ae', '#8a3f3a', '#6f8a6a', '#e4dcc8']), 0.4, 0.3);
   }
   p.rect(0, 0, p.width, 0.14, '#8f897d', 0.95, 0.9);
   p.grain(10);
@@ -241,7 +241,7 @@ function villa() {
       p.rect(cx - w / 2 - 0.06, y + sill - 0.07, w + 0.12, 0.07, '#e4e0d6', 0.9, 1);
       sash(p, cx - w / 2, y + sill, w, h, 1, '#f5f5f2');
       p.part = 2;
-      const down = Math.random() < 0.35 ? 0.4 + Math.random() * 0.5 : 0.14;
+      const down = roll() < 0.35 ? 0.4 + roll() * 0.5 : 0.14;
       p.rect(cx - w / 2, y + sill + h * (1 - down), w, h * down, '#f7f7f7', 0.6, 0.5);
       for (let k = h * (1 - down); k < h; k += 0.055) p.rect(cx - w / 2, y + sill + k, w, 0.012, '#bdbdbd', 0.7, 0.35);
     }
@@ -268,7 +268,7 @@ function church() {
   rubble(p, -6, 0);
   const cx = width / 2;
   const cut = (x: number, y: number, w: number, h: number) => {
-    for (let v = 0; v < h; v += 0.42) p.rect(x - (Math.round(v / 0.42) % 2) * 0.16, y + v, w + (Math.round(v / 0.42) % 2) * 0.32, 0.4, `rgb(${198 + Math.random() * 18} ${184 + Math.random() * 12} ${158 + Math.random() * 10})`, 0.92, 0.9);
+    for (let v = 0; v < h; v += 0.42) p.rect(x - (Math.round(v / 0.42) % 2) * 0.16, y + v, w + (Math.round(v / 0.42) % 2) * 0.32, 0.4, `rgb(${198 + roll() * 18} ${184 + roll() * 12} ${158 + roll() * 10})`, 0.92, 0.9);
   };
   cut(cx - 0.95, 2.6, 1.9, 4.6);
   p.arch(cx - 1, 2.6, 2, 5.5, 1.5, '#d2c5aa', 0.92, 0.92, true);
@@ -364,7 +364,7 @@ function tile() {
   const p = new Painter(2, 2, 256);
   p.rect(0, 0, 2, 2, '#6d5a50', 0.95, 0.1);
   for (let k = 0; k < 6; k++) for (let i = 0; i < 9; i++) {
-    const [x, y, v] = [(i * 2) / 9, k / 3, 200 + Math.random() * 46];
+    const [x, y, v] = [(i * 2) / 9, k / 3, 200 + roll() * 46];
     p.rect(x + 0.006, y + 0.012, 0.21, 0.32, `rgb(${v} ${v * 0.94} ${v * 0.9})`, 0.92, 0.55);
     for (const u of [0.03, 0.12]) p.rect(x + u, y + 0.03, 0.05, 0.3, `rgb(${v * 1.03} ${v * 0.97} ${v * 0.93})`, 0.92, 0.95);
   }

@@ -3,7 +3,8 @@ import type { Mesher, Point } from './city';
 import { randomFrom } from './city';
 import { type Building, type CityGround, type Finish, pairs, type Roof, type VillageStyle } from './cityGround';
 import type { CityMaterial } from './cityMaterials';
-import { PAINTS } from './painter';
+import { chanceAt } from '../random';
+import { paintByte, PAINTS } from './painter';
 import { V } from './villageMaterials';
 
 type VillageBuilding = Building & { s: VillageStyle };
@@ -25,7 +26,7 @@ export function addVillageBuilding(m: Mesher, b: VillageBuilding, ground: CityGr
   const tint = new THREE.Color(b.c ?? (b.s === 'rubble' || b.s === 'church' || b.s === 'wall' || b.s === 'hall' ? '#ffffff' : RENDERS[Math.floor(random() * RENDERS.length)]));
   const roofColor = b.rc ? new THREE.Color(b.rc) : WHITE;
   const some = Math.floor(random() * PAINTS.length);
-  const paint = b.sh ?? some;
+  const paint = paintByte(b.sh ?? some, chanceAt(b.p[0][0], b.p[0][1], 0.1));
   const bare: CityMaterial = b.s === 'rubble' || b.s === 'church' || b.s === 'wall' ? 'rubble' : b.s === 'shed' ? 'shed' : b.s === 'hall' ? 'stone' : dressed('render', b.f);
   const stone = b.s === 'rubble';
   const raised = b.y0 > ground.hump(b.p[0][0], b.p[0][1]) + 2;

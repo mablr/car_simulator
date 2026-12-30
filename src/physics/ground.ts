@@ -2,6 +2,9 @@ import { Vector3 } from 'three';
 
 export type GroundKind = 'asphalt' | 'cobbles' | 'grass' | 'dirt';
 
+/** Ground that gives way: a rolled road of earth and gravel, a meadow, a bed of sand or pebbles */
+export type SoilKind = 'track' | 'turf' | 'sand';
+
 export const SURFACE_ASPHALT = 0;
 export const SURFACE_COBBLES = 1;
 export const SURFACE_GRASS = 2;
@@ -29,13 +32,17 @@ export interface GroundSample {
   /** Rolling resistance multiplier */
   drag: number;
   kind: GroundKind;
+  /** Unevenness that `height` leaves out, as a multiple of a class A road (roughness.ts). Smooth if missing. */
+  rough?: number;
+  /** What it is made of where wheels sink in. Hard if missing. */
+  soil?: SoilKind;
   /** On hills, kerbs apart from the slope they stand on: how high, and how steep here */
   kerb?: { height: number; slope: number };
 }
 
 /** Allocate a reusable GroundSample buffer for zero-GC sampling via `ground.sample(x, z, out)`. */
 export function createGroundSample(): GroundSample {
-  return { height: 0, normal: new Vector3(0, 1, 0), grip: 1, drag: 1, kind: 'asphalt', kerb: undefined };
+  return { height: 0, normal: new Vector3(0, 1, 0), grip: 1, drag: 1, kind: 'asphalt', rough: undefined, soil: undefined, kerb: undefined };
 }
 
 /** The only thing the car knows about the world. Any future map just implements this. */
@@ -61,6 +68,8 @@ export const FLAT: Ground = {
       out.drag = 1;
       out.kind = 'asphalt';
       out.kerb = undefined;
+      out.rough = undefined;
+      out.soil = undefined;
       return out;
     }
     return { height: 0, normal: new Vector3(0, 1, 0), grip: 1, drag: 1, kind: 'asphalt' };

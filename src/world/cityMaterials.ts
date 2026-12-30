@@ -4,7 +4,7 @@ import { enhanceWaterMaterial } from '../render/shaders';
 import { drawn } from '../render/texture';
 import type { Finish } from './cityGround';
 import { noiseTexture } from './kit';
-import { ashlar, GLASS, IRON, Painter, pick, sash } from './painter';
+import { ashlar, GLASS, IRON, Painter, pick, roll, sash, seedPaint } from './painter';
 import { villageMaterials } from './villageMaterials';
 
 /** Everything here is drawn at start-up. Photographed grain and relief are laid over it later, see render/photo. */
@@ -39,7 +39,7 @@ function upper(style: 'haussmann' | 'old' | 'civic') {
         p.rect(0 + i * BAY, y, BAY, 0.1, '#faf4e6', 0.9, 0.95);
       } else if (style === 'old') {
         const w = 1.05;
-        const shut = Math.random() < 0.14;
+        const shut = roll() < 0.14;
         p.rect(cx - w / 2 - 0.1, y + 0.7, w + 0.2, 1.95, '#f4efe3', 0.92, 0.85);
         sash(p, cx - w / 2, y + 0.75, w, 1.8, 3);
         railing(p, cx - w / 2, y + 0.75, w, 0.45);
@@ -73,11 +73,11 @@ function street(style: 'shops' | 'old' | 'civic') {
       const paint = paints[(i * 3 + 1) % paints.length];
       p.rect(x + 0.12, 0, BAY - 0.24, 3.55, paint, 0.45, 0.95);
       p.rect(x + 0.12, 2.95, BAY - 0.24, 0.6, paint, 0.45, 1);
-      p.rect(x + 0.4, 3.18, BAY - 1.0 - Math.random() * 0.5, 0.14, paint === '#e4dfd2' ? '#6b1f1f' : '#d9c896', 0.5, 1);
+      p.rect(x + 0.4, 3.18, BAY - 1.0 - roll() * 0.5, 0.14, paint === '#e4dfd2' ? '#6b1f1f' : '#d9c896', 0.5, 1);
       const door = i === 2;
       p.rect(x + 0.32, door ? 0.05 : 0.65, BAY - 0.64, door ? 2.75 : 2.15, pick(GLASS), 0.06, 0.3);
       for (const u of door ? [0.9, 1.7] : [0.95, 1.6]) p.rect(x + u, 0.3, 0.05, 2.5, paint, 0.45, 0.8);
-      if (!door) for (let k = 0; k < 6; k++) p.rect(x + 0.4 + k * 0.3, 0.68, 0.16, 0.3 + Math.random() * 0.7, pick(['#8a7a5c', '#a05a42', '#c9c2ae', '#59685a']), 0.3, 0.3);
+      if (!door) for (let k = 0; k < 6; k++) p.rect(x + 0.4 + k * 0.3, 0.68, 0.16, 0.3 + roll() * 0.7, pick(['#8a7a5c', '#a05a42', '#c9c2ae', '#59685a']), 0.3, 0.3);
       p.rect(x + 0.12, 3.55, BAY - 0.24, 0.1, '#f4eddc', 0.9, 1);
     } else if (style === 'old') {
       if (i === 1) {
@@ -250,8 +250,8 @@ function slate() {
   p.rect(0, 0, 2, 2, '#5c636b', 0.55, 0.4);
   for (let k = 0; k < 16; k++) {
     for (let i = 0; i < 9; i++) {
-      const v = 92 + Math.random() * 26;
-      p.rect(i * 0.25 - (k % 2) * 0.125, k * 0.125 + 0.012, 0.24, 0.113, `rgb(${v} ${v + 6} ${v + 14})`, 0.42 + Math.random() * 0.2, 0.7);
+      const v = 92 + roll() * 26;
+      p.rect(i * 0.25 - (k % 2) * 0.125, k * 0.125 + 0.012, 0.24, 0.113, `rgb(${v} ${v + 6} ${v + 14})`, 0.42 + roll() * 0.2, 0.7);
     }
   }
   return p.material({}, 2);
@@ -261,7 +261,7 @@ function zinc() {
   const p = new Painter(4, 4, 128);
   p.rect(0, 0, 4, 4, '#a3abb1', 0.45, 0.5);
   for (let i = 0; i < 7; i++) {
-    const v = 158 + Math.random() * 16;
+    const v = 158 + roll() * 16;
     p.rect((i * 4) / 7, 0, 4 / 7, 4, `rgb(${v} ${v + 6} ${v + 11})`, 0.4, 0.5);
     p.rect((i * 4) / 7, 0, 0.05, 4, '#c2c9ce', 0.4, 1);
     p.rect((i * 4) / 7 + 0.05, 0, 0.03, 4, '#7b838a', 0.5, 0.4);
@@ -275,7 +275,7 @@ function tiles() {
   p.rect(0, 0, 2, 2, '#6d4a38', 0.95, 0.4);
   for (let k = 0; k < 16; k++) {
     for (let i = 0; i < 12; i++) {
-      const v = Math.random();
+      const v = roll();
       p.rect((i * 2) / 11 - (k % 2) * 0.09, k * 0.125 + 0.012, 0.17, 0.113, `rgb(${122 + v * 40} ${84 + v * 26} ${66 + v * 18})`, 0.95, 0.7);
     }
   }
@@ -287,13 +287,13 @@ function setts() {
   const p = new Painter(2.4, 2.4, 256);
   p.rect(0, 0, 2.4, 2.4, '#4d4a45', 0.95, 0.2);
   for (let k = 0; k < 16; k++) {
-    let x = -Math.random() * 0.1;
+    let x = -roll() * 0.1;
     const first = x;
     while (x < 2.4) {
-      const w = 0.13 + Math.random() * 0.07;
-      const v = 98 + Math.random() * 42;
+      const w = 0.13 + roll() * 0.07;
+      const v = 98 + roll() * 42;
       const y = k * 0.15 + 0.012;
-      const block = (at: number) => p.shape(`rgb(${v + 5} ${v} ${v - 7})`, 0.75, 0.6 + Math.random() * 0.25, (c) => c.roundRect(at, y, w - 0.018, 0.128, 0.03));
+      const block = (at: number) => p.shape(`rgb(${v + 5} ${v} ${v - 7})`, 0.75, 0.6 + roll() * 0.25, (c) => c.roundRect(at, y, w - 0.018, 0.128, 0.03));
       block(x);
       if (x < 0 || x === first) block(x + 2.4);
       x += w;
@@ -309,7 +309,7 @@ function slabs(w: number, h: number, tone: number, warm: number) {
   p.rect(0, 0, w * 4, h * 4, '#77736b', 0.95, 0.3);
   for (let k = 0; k < 4; k++) {
     for (let i = -1; i < 4; i++) {
-      const v = tone + Math.random() * 14;
+      const v = tone + roll() * 14;
       p.rect((i + (k % 2) * 0.5) * w + 0.006, k * h + 0.006, w - 0.012, h - 0.012, `rgb(${v + warm} ${v} ${v - warm * 1.4})`, 0.88, 0.7);
     }
   }
@@ -325,18 +325,18 @@ function verge() {
     // How far the grass reaches, never the same for long
     const reach = (x: number) => 0.42 + 0.16 * Math.sin((x / 1024) * 2 * Math.PI * 3) + 0.13 * Math.sin((x / 1024) * 2 * Math.PI * 7 + 1) + 0.08 * Math.sin((x / 1024) * 2 * Math.PI * 17 + 2);
     for (let i = 0; i < 2600; i++) {
-      const [x, t] = [Math.random() * 1024, Math.random()];
-      const v = 120 + Math.random() * 90;
+      const [x, t] = [roll() * 1024, roll()];
+      const v = 120 + roll() * 90;
       ctx.fillStyle = `rgb(${v} ${v * 0.93} ${v * 0.8} / ${0.75 * (1 - t)})`;
-      wrapped(x, (at) => { ctx.beginPath(); ctx.arc(at, 128 - t * (reach(x) + 0.3) * 128, 0.6 + Math.random() * 1.6, 0, 7); ctx.fill(); });
+      wrapped(x, (at) => { ctx.beginPath(); ctx.arc(at, 128 - t * (reach(x) + 0.3) * 128, 0.6 + roll() * 1.6, 0, 7); ctx.fill(); });
     }
     for (let i = 0; i < 9000; i++) {
-      const x = Math.random() * 1024;
-      const y = 128 - Math.random() ** 1.3 * reach(x) * 118;
-      const v = 150 + Math.random() * 100;
-      const [lean, tall] = [(Math.random() - 0.5) * 12, 4 + Math.random() * 11];
+      const x = roll() * 1024;
+      const y = 128 - roll() ** 1.3 * reach(x) * 118;
+      const v = 150 + roll() * 100;
+      const [lean, tall] = [(roll() - 0.5) * 12, 4 + roll() * 11];
       ctx.strokeStyle = `rgb(${v} ${v} ${v * 0.93})`;
-      ctx.lineWidth = 0.8 + Math.random() * 1.3;
+      ctx.lineWidth = 0.8 + roll() * 1.3;
       wrapped(x, (at) => { ctx.beginPath(); ctx.moveTo(at, y); ctx.lineTo(at + lean, y - tall); ctx.stroke(); });
     }
   }, 8);
@@ -422,11 +422,11 @@ interface SurfaceSpec {
   /** Bump scale for macro relief */
   bumpScale: number;
   /** Wrapped speckles/pebbles/flecks */
-  speckles: { count: number; palette: readonly { rgb: [number, number, number]; bump: number; rough: number; weight: number }[]; maxRadius: number };
+  speckles: { count: number; palette: readonly { rgb: [number, number, number]; bump: number; weight: number }[]; maxRadius: number };
 }
 
-/** Seamless multi-scale procedural PBR surface (map + bumpMap + optional roughnessMap) that stays rich past photo mip distance. */
-function seamlessSurface(spec: SurfaceSpec, withRoughness = false) {
+/** Seamless multi-scale procedural PBR surface (map + bumpMap). How rough it is the photo tells: a third picture would never be looked at. */
+function seamlessSurface(spec: SurfaceSpec) {
   const size = 512;
   const mask = size - 1;
   const k = (2 * Math.PI) / size;
@@ -449,18 +449,6 @@ function seamlessSurface(spec: SurfaceSpec, withRoughness = false) {
   const bmpCtx = bmpCanvas.getContext('2d')!;
   const bmpImg = bmpCtx.createImageData(size, size);
   const bmp = bmpImg.data;
-
-  let rghCanvas: HTMLCanvasElement | undefined;
-  let rghCtx: CanvasRenderingContext2D | undefined;
-  let rghImg: ImageData | undefined;
-  let rgh: Uint8ClampedArray | undefined;
-  if (withRoughness) {
-    rghCanvas = document.createElement('canvas');
-    rghCanvas.width = rghCanvas.height = size;
-    rghCtx = rghCanvas.getContext('2d')!;
-    rghImg = rghCtx.createImageData(size, size);
-    rgh = rghImg.data;
-  }
 
   let s = spec.seed | 0 || 1;
   const nextRand = () => { s ^= s << 13; s ^= s >>> 17; s ^= s << 5; return (s >>> 0) / 4294967296; };
@@ -516,11 +504,6 @@ function seamlessSurface(spec: SurfaceSpec, withRoughness = false) {
       bmp[idx] = bmp[idx + 1] = bmp[idx + 2] = hVal;
       bmp[idx + 3] = 255;
 
-      if (rgh) {
-        const rv = clamp255((rFirm + (rLoose - rFirm) * t + rnd * 0.05) * 255);
-        rgh[idx] = rgh[idx + 1] = rgh[idx + 2] = rv;
-        rgh[idx + 3] = 255;
-      }
     }
   }
 
@@ -549,10 +532,6 @@ function seamlessSurface(spec: SurfaceSpec, withRoughness = false) {
         col[o + 2] = clamp255(col[o + 2] + (sb - col[o + 2]) * f);
         const bv = clamp255(bmp[o] + item.bump * f);
         bmp[o] = bmp[o + 1] = bmp[o + 2] = bv;
-        if (rgh) {
-          const rv = clamp255(item.rough * 255);
-          rgh[o] = rgh[o + 1] = rgh[o + 2] = clamp255(rgh[o] + (rv - rgh[o]) * f);
-        }
       }
     }
   }
@@ -570,17 +549,11 @@ function seamlessSurface(spec: SurfaceSpec, withRoughness = false) {
   const map = setup(colCanvas, true);
   map.userData.tile = [spec.tile, spec.tile];
   const bumpMap = setup(bmpCanvas, false);
-  let roughnessMap: THREE.CanvasTexture | undefined;
-  if (rghCanvas && rghCtx && rghImg) {
-    rghCtx.putImageData(rghImg, 0, 0);
-    roughnessMap = setup(rghCanvas, false);
-  }
   return new THREE.MeshStandardMaterial({
     map,
     bumpMap,
     bumpScale: spec.bumpScale,
-    ...(roughnessMap ? { roughnessMap } : {}),
-    roughness: roughnessMap ? 1 : (rFirm + rLoose) * 0.5,
+    roughness: (rFirm + rLoose) * 0.5,
   });
 }
 
@@ -600,13 +573,13 @@ function dirtRoad() {
       count: 5400,
       maxRadius: 2,
       palette: [
-        { rgb: [204, 192, 170], bump: 38, rough: 0.85, weight: 0.36 }, // pale quartz-granite grit
-        { rgb: [154, 102, 62], bump: 32, rough: 0.9, weight: 0.28 },   // terracotta-ochre pebble
-        { rgb: [126, 120, 110], bump: 30, rough: 0.88, weight: 0.22 }, // weathered grey granite
-        { rgb: [92, 74, 54], bump: -36, rough: 0.98, weight: 0.14 },   // dark stone hollow / mica
+        { rgb: [204, 192, 170], bump: 38, weight: 0.36 }, // pale quartz-granite grit
+        { rgb: [154, 102, 62], bump: 32, weight: 0.28 },   // terracotta-ochre pebble
+        { rgb: [126, 120, 110], bump: 30, weight: 0.22 }, // weathered grey granite
+        { rgb: [92, 74, 54], bump: -36, weight: 0.14 },   // dark stone hollow / mica
       ],
     },
-  }, true);
+  });
 }
 
 /** Weathered Iberian grey-golden granite with mossy-ochre lichen & quartz-mica mineral grain. */
@@ -626,10 +599,10 @@ function graniteRockBase() {
       count: 3400,
       maxRadius: 2,
       palette: [
-        { rgb: [182, 178, 168], bump: 32, rough: 0.86, weight: 0.34 }, // pale quartz feldspar
-        { rgb: [156, 134, 92], bump: 24, rough: 0.92, weight: 0.26 },  // iron-ochre patina
-        { rgb: [108, 116, 72], bump: 18, rough: 0.96, weight: 0.16 },  // alpine olive lichen
-        { rgb: [72, 70, 66], bump: -38, rough: 0.95, weight: 0.24 },   // biotite mica / fissure
+        { rgb: [182, 178, 168], bump: 32, weight: 0.34 }, // pale quartz feldspar
+        { rgb: [156, 134, 92], bump: 24, weight: 0.26 },  // iron-ochre patina
+        { rgb: [108, 116, 72], bump: 18, weight: 0.16 },  // alpine olive lichen
+        { rgb: [72, 70, 66], bump: -38, weight: 0.24 },   // biotite mica / fissure
       ],
     },
   });
@@ -652,10 +625,10 @@ function pineFloorBase() {
       count: 3600,
       maxRadius: 2,
       palette: [
-        { rgb: [124, 98, 56], bump: 26, rough: 0.96, weight: 0.32 },  // weathered umber pine needles
-        { rgb: [132, 120, 68], bump: 22, rough: 0.95, weight: 0.28 }, // dry olive-gold bracken
-        { rgb: [70, 62, 40], bump: -30, rough: 0.99, weight: 0.24 },  // damp humus / bark
-        { rgb: [106, 106, 80], bump: 18, rough: 0.92, weight: 0.16 }, // lichen-flecked granite grit
+        { rgb: [124, 98, 56], bump: 26, weight: 0.32 },  // weathered umber pine needles
+        { rgb: [132, 120, 68], bump: 22, weight: 0.28 }, // dry olive-gold bracken
+        { rgb: [70, 62, 40], bump: -30, weight: 0.24 },  // damp humus / bark
+        { rgb: [106, 106, 80], bump: 18, weight: 0.16 }, // lichen-flecked granite grit
       ],
     },
   });
@@ -678,10 +651,10 @@ function mountainMeadowBase() {
       count: 3200,
       maxRadius: 2,
       palette: [
-        { rgb: [166, 152, 92], bump: 22, rough: 0.96, weight: 0.34 }, // sun-dried golden straw
-        { rgb: [98, 118, 54], bump: 24, rough: 0.94, weight: 0.34 },  // olive-green tuft
-        { rgb: [136, 114, 76], bump: -18, rough: 0.98, weight: 0.18 },// rocky soil fleck
-        { rgb: [72, 86, 42], bump: -24, rough: 0.98, weight: 0.14 },  // deep heath shade
+        { rgb: [166, 152, 92], bump: 22, weight: 0.34 }, // sun-dried golden straw
+        { rgb: [98, 118, 54], bump: 24, weight: 0.34 },  // olive-green tuft
+        { rgb: [136, 114, 76], bump: -18, weight: 0.18 },// rocky soil fleck
+        { rgb: [72, 86, 42], bump: -24, weight: 0.14 },  // deep heath shade
       ],
     },
   });
@@ -756,7 +729,7 @@ function ripples() {
   const heights = new Float32Array(size * size);
   const k = (2 * Math.PI) / size;
   for (const [a, b, s] of WAVES) {
-    const phase = Math.random() * 6;
+    const phase = roll() * 6;
     for (let y = 0, idx = 0; y < size; y++) {
       const yb = y * b * k + phase;
       const ak = a * k;
@@ -861,7 +834,12 @@ export function cityMaterials() {
   };
   const made: Record<string, THREE.MeshStandardMaterial> = {};
   /** Drawn when first asked for: no map needs them all */
-  const get = ((name: string) => (made[name] ??= yielding(name, name.includes(':') ? dressed(name) : make[name as keyof typeof make]()))) as ((name: keyof typeof make | `${keyof typeof make}:${Finish}`) => THREE.MeshStandardMaterial) & { dispose(): void };
+  const draw = (name: string) => {
+    // The same drawing every time, whatever was drawn before it
+    seedPaint(name.split(':')[0]);
+    return yielding(name, name.includes(':') ? dressed(name) : make[name as keyof typeof make]());
+  };
+  const get = ((name: string) => (made[name] ??= draw(name))) as ((name: keyof typeof make | `${keyof typeof make}:${Finish}`) => THREE.MeshStandardMaterial) & { dispose(): void };
   get.dispose = () => {
     const textures = new Set<THREE.Texture>();
     for (const mat of Object.values(made)) {

@@ -52,6 +52,7 @@ function makeCar(): Vehicle {
   return {
     position: new THREE.Vector3(0, 0.5, 0),
     orientation: new THREE.Quaternion(),
+    wheels: [1, 1, -1, -1].map((z) => ({ onGround: true, contact: new THREE.Vector3(0, 0, z) })),
     speed: 12,
     spec: { id: 'a110', cgHeight: 0.45 },
   } as unknown as Vehicle;

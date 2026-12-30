@@ -1,5 +1,6 @@
 import { F1_2023_CARS, type F1TeamMeta } from '../physics/carSpec';
 import type { CutoffInfo, F1CarId, RaceResults, RaceStanding } from './protocol';
+import { t } from '../ui/i18n';
 
 export interface RaceOverlayOptions {
   onLeave?: () => void;
@@ -109,26 +110,26 @@ export class RaceOverlay {
         </div>
         <div class="f1-lights-wait" hidden></div>
         <button type="button" id="f1-phone-wheel-btn" class="f1-phone-wheel-btn" hidden>
-          📱 Connecter un volant iPhone
+          📱 ${t('Connect an iPhone wheel')}
         </button>
-        <div class="f1-lights-go" hidden>LIGHTS OUT! GO!</div>
+        <div class="f1-lights-go" hidden>${t('LIGHTS OUT! GO!')}</div>
       </div>
 
-      <aside id="f1-tower" class="f1-tower glass" aria-label="Classement F1 en direct" hidden>
+      <aside id="f1-tower" class="f1-tower glass" aria-label="${t('Live F1 standings')}" hidden>
         <div class="f1-tower-head">
           <span class="f1-tower-pos" id="f1-pos">P1 / 1</span>
           <span class="f1-tower-clock" id="f1-clock">00:00.000</span>
-          <button type="button" id="f1-leave-btn" class="f1-leave-btn">Quitter</button>
+          <button type="button" id="f1-leave-btn" class="f1-leave-btn">${t('Leave')}</button>
         </div>
-        <div class="f1-sectors" aria-label="Secteurs">
+        <div class="f1-sectors" aria-label="${t('Sectors')}">
           <span data-sector="1">S1</span>
           <span data-sector="2">S2</span>
           <span data-sector="3">S3</span>
         </div>
         <ol class="f1-tower-list" id="f1-tower-list"></ol>
-        <button type="button" id="f1-recover-btn" class="f1-recover-btn" title="Réparer la voiture et la remettre sur la piste (R)">
+        <button type="button" id="f1-recover-btn" class="f1-recover-btn" title="${t('Repair the car and put it back on the track (R)')}">
           <span class="f1-recover-icon" aria-hidden="true">↻</span>
-          <span class="f1-recover-label">Réparer &amp; Piste</span>
+          <span class="f1-recover-label">${t('Repair & reset').replace('&', '&amp;')}</span>
           <kbd class="f1-recover-key">R</kbd>
         </button>
       </aside>
@@ -210,7 +211,7 @@ export class RaceOverlay {
     }
     const secs = Math.max(1, Math.ceil(remaining / 1000));
     this.recoverBtn.disabled = true;
-    this.recoverLabelEl.textContent = `Piste (${secs}s)`;
+    this.recoverLabelEl.textContent = t('Reset ({n} s)', { n: secs });
   }
 
   private clearRecoverCooldown(): void {
@@ -221,7 +222,7 @@ export class RaceOverlay {
     }
     if (!this.disposed) {
       this.recoverBtn.disabled = false;
-      this.recoverLabelEl.textContent = 'Réparer & Piste';
+      this.recoverLabelEl.textContent = t('Repair & reset');
     }
   }
 
@@ -229,7 +230,7 @@ export class RaceOverlay {
     if (this.disposed) return;
     if (!this.leaveConfirmArmed) {
       this.leaveConfirmArmed = true;
-      this.leaveBtn.textContent = 'Confirmer ?';
+      this.leaveBtn.textContent = t('Really leave?');
       this.leaveBtn.classList.add('armed');
       if (this.leaveConfirmTimer !== null) clearTimeout(this.leaveConfirmTimer);
       this.leaveConfirmTimer = setTimeout(() => {
@@ -256,7 +257,7 @@ export class RaceOverlay {
       this.leaveConfirmTimer = null;
     }
     if (!this.disposed) {
-      this.leaveBtn.textContent = 'Quitter';
+      this.leaveBtn.textContent = t('Leave');
       this.leaveBtn.classList.remove('armed');
     }
   }
@@ -325,14 +326,14 @@ export class RaceOverlay {
     const remaining = this.preStartEndsAt - Date.now();
     if (remaining <= 0) {
       this.clearPreStartTimer();
-      this.lightsWaitEl.textContent = 'Feux de départ…';
+      this.lightsWaitEl.textContent = t('Starting lights…');
       return;
     }
     const secs = Math.max(1, Math.ceil(remaining / 1000));
     const isTouch = typeof document !== 'undefined' && document.body.classList.contains('touch');
     this.lightsWaitEl.textContent = isTouch
-      ? `Départ dans ${secs} s — Préparez-vous`
-      : `Départ dans ${secs} s — Connectez votre volant iPhone`;
+      ? t('Start in {n} s — get ready', { n: secs })
+      : t('Start in {n} s — connect your iPhone wheel', { n: secs });
     this.lightsWaitEl.hidden = false;
   }
 
@@ -352,7 +353,7 @@ export class RaceOverlay {
     this.lightsGoEl.hidden = true;
     const total = Math.max(1, Math.floor(totalCount));
     const ready = Math.max(0, Math.min(total, Math.floor(readyCount)));
-    this.lightsWaitEl.textContent = `Grille de départ — ${ready}/${total} pilotes prêts…`;
+    this.lightsWaitEl.textContent = t('Starting grid — {n}/{all} drivers ready…', { n: ready, all: total });
     this.lightsWaitEl.hidden = false;
     this.phoneWheelBtn.hidden = !this.onPhoneWheel;
   }
@@ -504,11 +505,11 @@ export class RaceOverlay {
       const gap = document.createElement('span');
       gap.className = 'f1-t-gap';
       if (r.dnf) {
-        gap.textContent = 'DNF';
+        gap.textContent = t('DNF');
       } else if (r.finished) {
-        gap.textContent = r.pos === 1 ? 'FINI' : r.gapMs ? formatShortGap(r.gapMs) : 'FINI';
+        gap.textContent = r.pos === 1 ? t('DONE') : r.gapMs ? formatShortGap(r.gapMs) : t('DONE');
       } else if (r.pos === 1) {
-        gap.textContent = 'LEADER';
+        gap.textContent = t('LEADER');
       } else if (r.gapMs !== null && r.gapMs > 0) {
         gap.textContent = formatShortGap(r.gapMs);
       } else {
@@ -525,7 +526,7 @@ export class RaceOverlay {
     const sec = Math.ceil(remMs / 1000);
     if (this.cutoffEl.hidden) {
       if (!this.cutoffTextEl.textContent) {
-        this.cutoffTextEl.textContent = '🏁 Le vainqueur a franchi la ligne ! Fin de course dans';
+        this.cutoffTextEl.textContent = `🏁 ${t('The winner has crossed the line! The race ends in')}`;
       }
       this.cutoffEl.hidden = false;
     }
@@ -538,14 +539,14 @@ export class RaceOverlay {
 
   showSelfFinished(position: number, finishMs: number): void {
     if (this.disposed || this.resultsShown) return;
-    this.selfFinishedEl.textContent = `Arrivée P${position} — ${formatLapMs(finishMs)} · En attente des autres pilotes…`;
+    this.selfFinishedEl.textContent = t('Finished P{pos} — {time} · Waiting for the others…', { pos: position, time: formatLapMs(finishMs) });
     this.selfFinishedEl.hidden = false;
   }
 
   setCutoff(info: CutoffInfo): void {
     if (this.disposed || this.resultsShown) return;
     this.cutoffInfo = info;
-    this.cutoffTextEl.textContent = `🏁 ${info.winnerName} a franchi la ligne ! Fin de course dans`;
+    this.cutoffTextEl.textContent = `🏁 ${t('{name} has crossed the line! The race ends in', { name: info.winnerName })}`;
     this.lastCutoffSec = -1;
     this.renderCutoffTick(info.cutoffAt, Date.now());
 
@@ -595,26 +596,26 @@ export class RaceOverlay {
 
     const trophy = document.createElement('span');
     trophy.className = 'f1-winner-trophy';
-    trophy.textContent = '🏆 VAINQUEUR';
+    trophy.textContent = `🏆 ${t('WINNER')}`;
 
     const winnerLine = document.createElement('strong');
     winnerLine.className = 'f1-winner-name';
     if (winner) {
       winnerLine.textContent = `${winner.name} · ${winnerMeta.team} · ${formatLapMs(winner.finishMs)}`;
     } else {
-      winnerLine.textContent = 'Course terminée';
+      winnerLine.textContent = t('Race over');
     }
     banner.append(trophy, winnerLine);
 
     // 2. Scoreboard card (bottom on desktop, right side on short landscape phones)
     const card = document.createElement('section');
     card.className = 'f1-results-card glass';
-    card.setAttribute('aria-label', 'Tableau des scores');
+    card.setAttribute('aria-label', t('Results'));
 
     const head = document.createElement('div');
     head.className = 'f1-results-head';
     const title = document.createElement('h2');
-    title.textContent = 'Tableau des scores · Spa-Francorchamps';
+    title.textContent = `${t('Results')} · Spa-Francorchamps`;
     head.append(title);
 
     const tableWrap = document.createElement('div');
@@ -624,10 +625,10 @@ export class RaceOverlay {
     table.innerHTML = `
       <thead>
         <tr>
-          <th>Pos</th>
-          <th>Pilote</th>
-          <th>Formule 1</th>
-          <th>Temps / Écart</th>
+          <th>${t('Pos')}</th>
+          <th>${t('Driver')}</th>
+          <th>${t('Formula 1 car')}</th>
+          <th>${t('Time / gap')}</th>
         </tr>
       </thead>
       <tbody></tbody>
@@ -645,11 +646,11 @@ export class RaceOverlay {
 
       const tdPos = document.createElement('td');
       tdPos.className = 'f1-res-pos';
-      tdPos.textContent = r.dnf ? 'DNF' : `P${r.pos}`;
+      tdPos.textContent = r.dnf ? t('DNF') : `P${r.pos}`;
 
       const tdName = document.createElement('td');
       tdName.className = 'f1-res-name';
-      tdName.textContent = isSelf ? `${r.name} (vous)` : r.name;
+      tdName.textContent = isSelf ? t('{name} (you)', { name: r.name }) : r.name;
 
       const tdCar = document.createElement('td');
       tdCar.className = 'f1-res-car';
@@ -665,7 +666,7 @@ export class RaceOverlay {
       if (r.dnf) {
         const dnfBadge = document.createElement('span');
         dnfBadge.className = 'f1-dnf-badge';
-        dnfBadge.textContent = 'DNF';
+        dnfBadge.textContent = t('DNF');
         tdTime.append(dnfBadge);
       } else if (r.pos === 1 || !r.gapMs) {
         tdTime.textContent = formatLapMs(r.finishMs);
@@ -688,7 +689,7 @@ export class RaceOverlay {
 
       const stripLabel = document.createElement('span');
       stripLabel.className = 'f1-records-label';
-      stripLabel.textContent = 'Records Spa (Top 3)';
+      stripLabel.textContent = t('Spa records (top 3)');
       strip.append(stripLabel);
 
       const items = document.createElement('div');
@@ -716,7 +717,7 @@ export class RaceOverlay {
     backBtn.type = 'button';
     backBtn.id = 'f1-back-lobby-btn';
     backBtn.className = 'mp-ready-btn';
-    backBtn.textContent = 'Retour au lobby';
+    backBtn.textContent = t('Back to the lobby');
     backBtn.addEventListener('click', () => {
       if (!this.disposed) onBackToLobby();
     });

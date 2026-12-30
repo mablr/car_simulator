@@ -262,6 +262,9 @@ describe('2023 F1 RB19 performance telemetry', () => {
       const v0 = 50; // 180 km/h coasting in neutral (no crankshaft reaction)
       car.velocity.z = v0;
       car.drivetrain.gear = car.drivetrain.targetGear = 0;
+      // A turning crank is a gyroscope that knows left from right, so this one stands still
+      car.damage.engine = 0;
+      car.drivetrain.engine.omega = 0;
       for (let i = 0; i < 4; i++) {
         (car as unknown as { wheelSpeeds: number[] }).wheelSpeeds[i] = v0 / RED_BULL_RB19.front.tire.radius;
       }

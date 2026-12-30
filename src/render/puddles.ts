@@ -3,6 +3,7 @@ import { smoothstep } from '../physics/util';
 import type { Vehicle } from '../physics/vehicle';
 import { createGroundSample, type Ground } from '../physics/ground';
 import { CLIMATE } from './climate';
+import { dipField, noiseMap } from './noise';
 import { Pass } from './pass';
 
 /** Side of the piece of ground whose dips are drawn; beyond it they repeat, m */
@@ -37,8 +38,9 @@ export const PUDDLES = {
 /** The same as `brim` below */
 const brim = (wet: number) => 1 - SHARE * smoothstep(0.3, 0.95, wet);
 
+/** `uDips` comes from NOISE_PARS (noise.ts), which has to stand in front */
 export const PUDDLE_PARS = /* glsl */ `
-uniform sampler2D uDips, uRipple;
+uniform sampler2D uRipple;
 uniform vec3 uRippleAt;
 /** How far the ground at a point lies below the water that stands there; below zero there is none.
  *  A zero-mean fine-scale edge warp breaks up puddle rims organically along aggregate and stone joints. */
@@ -99,8 +101,7 @@ export function dips(dots = DOTS, seed = 5) {
 export class Puddles {
   /** How deep each wheel stands in one, m */
   readonly depth = [0, 0, 0, 0];
-  private readonly field = dips();
-  private readonly map: THREE.DataTexture;
+  private readonly field = dipField();
   private readonly sheets: [THREE.WebGLRenderTarget, THREE.WebGLRenderTarget];
   private readonly pass: Pass;
   private readonly at = new THREE.Vector2(NaN, NaN);
@@ -113,16 +114,7 @@ export class Puddles {
 
   /** @param size dots across the moving water */
   constructor(private readonly renderer: THREE.WebGLRenderer, private readonly ground: Ground, size: number) {
-    const half = new Uint16Array(this.field.length);
-    for (let k = 0; k < half.length; k++) half[k] = THREE.DataUtils.toHalfFloat(this.field[k]);
-    this.map = new THREE.DataTexture(half, DOTS, DOTS, THREE.RedFormat, THREE.HalfFloatType);
-    this.map.wrapS = this.map.wrapT = THREE.RepeatWrapping;
-    this.map.magFilter = THREE.LinearFilter;
-    this.map.minFilter = THREE.LinearMipmapLinearFilter;
-    this.map.generateMipmaps = true;
-    this.map.anisotropy = 4;
-    this.map.needsUpdate = true;
-    PUDDLES.uDips.value = this.map;
+    PUDDLES.uDips.value = noiseMap();
     const sheet = () => new THREE.WebGLRenderTarget(size, size, { type: THREE.HalfFloatType, depthBuffer: false, magFilter: THREE.LinearFilter, minFilter: THREE.LinearFilter });
     this.sheets = [sheet(), sheet()];
     PUDDLES.uRipple.value = this.sheets[0].texture;
@@ -248,8 +240,6 @@ void main() {
   }
 
   dispose() {
-    if (PUDDLES.uDips.value === this.map) PUDDLES.uDips.value = emptyDip;
-    this.map.dispose();
     for (const s of this.sheets) s.dispose();
     this.pass.dispose();
   }

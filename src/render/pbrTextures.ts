@@ -17,6 +17,13 @@ export interface PbrSet {
 const pbrCache = new Map<string, PbrSet>();
 const texCache = new Map<string, THREE.Texture>();
 
+/** Whether a texture is one of the kit's own handles, which nobody else may dispose of */
+export function isSharedTexture(texture: THREE.Texture): boolean {
+  for (const t of texCache.values()) if (t === texture) return true;
+  for (const set of pbrCache.values()) if (Object.values(set).includes(texture)) return true;
+  return false;
+}
+
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }

@@ -9,7 +9,8 @@ import * as THREE from 'three';
  */
 /** Sun x y z, falloff with height | horizon away from the sun, near | horizon at the sun, far | glow around the sun, flash */
 export const AERIAL = new Float32Array(16);
-const AERIAL_UNIFORM = { value: AERIAL };
+/** For shaders of our own that heed fog */
+export const AERIAL_UNIFORM = { value: AERIAL };
 
 /** Thinner air higher up, 1/m: peaks of some hundred metres stand out above the haze of the valley */
 export const DEFAULT_HEIGHT_FALLOFF = 0.0028;

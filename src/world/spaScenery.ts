@@ -10,8 +10,11 @@ import {
   paintedKerbPbr,
 } from '../render/pbrTextures';
 import { drawn, lettering } from '../render/texture';
+import { isHandheld } from '../render/quality';
+import { Crowd } from './crowd';
 import type { Fixture } from './fixtures';
 import { KERB_PROFILE, kerbWidth } from './kerbs';
+import { spectator, spectatorMaterial } from './spectators';
 import { awningPosts, booths, brakingBoards, flags, guardrails, lightPanels, type Stand, type Stretch, tecpro, tyreWalls } from './trackside';
 import {
   SPA_SCENERY_DATA,
@@ -28,8 +31,8 @@ import {
  * Dedicated 3D daylight Formula 1 Belgian Grand Prix (Circuit de Spa-Francorchamps)
  * scenery layer.
  *
- * Grounded directly onto `CityGround` / `Terrain`, rendered in ~18 draw calls via
- * `InstancedMesh` and merged static geometry, with strict road- and track-clearance
+ * Grounded directly onto `CityGround` / `Terrain`, cut into map squares that are skipped
+ * when out of view or too far to be made out, with strict road- and track-clearance
  * verification so zero solid obstacles can ever intrude on the 13 m GP circuit or
  * pit lane.
  */
@@ -47,11 +50,6 @@ function block(at: { x: number; y: number; z: number; heading: number }, lx: num
   const o = new Obstacle({ kind: 'box', half: new THREE.Vector3(hx, (high - low) / 2, hz) }, new THREE.Vector3(at.x + lx * cos + lz * sin, at.y + (low + high) / 2, at.z - lx * sin + lz * cos), { heading: at.heading, matter });
   if (matter === 'stone') o.stone = at.y + high;
   return o;
-}
-
-/** True when a map name / id refers to Circuit de Spa-Francorchamps. */
-export function isSpaMap(name?: string): boolean {
-  return /\bspa\b|francorchamps/i.test(name ?? '');
 }
 
 // ---------------------------------------------------------------------------
@@ -157,6 +155,7 @@ class MeshBuilder {
   private readonly norm: number[] = [];
   private readonly uv: number[] = [];
   private readonly col: number[] = [];
+  private readonly idx: number[] = [];
 
   constructor(private readonly colored: boolean) {}
 
@@ -185,12 +184,12 @@ class MeshBuilder {
     ny *= inv;
     nz *= inv;
 
+    const o = this.pos.length / 3;
     this.vert(ax, ay, az, nx, ny, nz, u0, v0, r, g, b);
     this.vert(bx, by, bz, nx, ny, nz, u1, v0, r, g, b);
     this.vert(cx, cy, cz, nx, ny, nz, u1, v1, r, g, b);
-    this.vert(ax, ay, az, nx, ny, nz, u0, v0, r, g, b);
-    this.vert(cx, cy, cz, nx, ny, nz, u1, v1, r, g, b);
     this.vert(dx, dy, dz, nx, ny, nz, u0, v1, r, g, b);
+    this.idx.push(o, o + 1, o + 2, o, o + 2, o + 3);
   }
 
   /** Push a single triangle (a, b, c in CCW order). */
@@ -211,6 +210,8 @@ class MeshBuilder {
     nx *= inv;
     ny *= inv;
     nz *= inv;
+    const o = this.pos.length / 3;
+    this.idx.push(o, o + 1, o + 2);
     this.vert(ax, ay, az, nx, ny, nz, 0, 0, r, g, b);
     this.vert(bx, by, bz, nx, ny, nz, 1, 0, r, g, b);
     this.vert(cx, cy, cz, nx, ny, nz, 0.5, 1, r, g, b);
@@ -343,14 +344,52 @@ class MeshBuilder {
     if (this.colored) this.col.push(r, g, b);
   }
 
+  /** All of it in one piece */
   build(): THREE.BufferGeometry {
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.Float32BufferAttribute(this.pos, 3));
-    geo.setAttribute('normal', new THREE.Float32BufferAttribute(this.norm, 3));
-    geo.setAttribute('uv', new THREE.Float32BufferAttribute(this.uv, 2));
-    if (this.colored) {
-      geo.setAttribute('color', new THREE.BufferAttribute(new Uint8Array(this.col), 3, true));
+    return this.pick(this.idx);
+  }
+
+  /** One piece for each map square of `side` metres, so that those out of view cost nothing */
+  cells(side: number): THREE.BufferGeometry[] {
+    const { pos, idx } = this;
+    const found = new Map<string, number[]>();
+    for (let i = 0; i < idx.length; i += 3) {
+      // Both halves of a quad begin at the same corner, and so stay together
+      const a = idx[i] * 3;
+      const key = `${Math.floor(pos[a] / side)}/${Math.floor(pos[a + 2] / side)}`;
+      let list = found.get(key);
+      if (!list) found.set(key, (list = []));
+      list.push(idx[i], idx[i + 1], idx[i + 2]);
     }
+    return [...found.values()].map((list) => this.pick(list));
+  }
+
+  private pick(idx: number[]): THREE.BufferGeometry {
+    const seen = new Map<number, number>();
+    const old: number[] = [];
+    const index = idx.map((i) => {
+      let k = seen.get(i);
+      if (k === undefined) seen.set(i, (k = old.push(i) - 1));
+      return k;
+    });
+    const n = old.length;
+    const pos = new Float32Array(n * 3), uv = new Float32Array(n * 2), norm = new Int8Array(n * 4), col = new Uint8Array(this.colored ? n * 4 : 0);
+    old.forEach((from, k) => {
+      for (let c = 0; c < 3; c++) {
+        pos[k * 3 + c] = this.pos[from * 3 + c];
+        norm[k * 4 + c] = Math.round(this.norm[from * 3 + c] * 127);
+        if (this.colored) col[k * 4 + c] = this.col[from * 3 + c];
+      }
+      uv[k * 2] = this.uv[from * 2];
+      uv[k * 2 + 1] = this.uv[from * 2 + 1];
+      if (this.colored) col[k * 4 + 3] = 255;
+    });
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('normal', new THREE.BufferAttribute(norm, 4, true));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    if (this.colored) geo.setAttribute('color', new THREE.BufferAttribute(col, 4, true));
+    geo.setIndex(new THREE.BufferAttribute(new (n > 65535 ? Uint32Array : Uint16Array)(index), 1));
     geo.computeBoundingBox();
     geo.computeBoundingSphere();
     return geo;
@@ -701,23 +740,6 @@ function makeCatchfenceTexture(): THREE.Texture {
 // Instanced Prop Geometries (Spectators, Ferris Wheel & Gondolas)
 // ---------------------------------------------------------------------------
 
-/** Seated spectator torso + legs + cap (36 tris; white base so `setColorAt` tints team jersey cleanly). */
-function buildSpectatorBodyGeometry(): THREE.BufferGeometry {
-  const parts: THREE.BufferGeometry[] = [];
-  // Seated legs/lap (neutral dark jeans)
-  parts.push(prepGeo(new THREE.BoxGeometry(0.40, 0.24, 0.34).translate(0, 0.14, 0.10), 0x8e9299));
-  // Torso & shoulders jacket (bright white so instanceColor controls team jersey color!)
-  parts.push(prepGeo(new THREE.BoxGeometry(0.48, 0.56, 0.25).translate(0, 0.52, -0.02), 0xffffff));
-  // Racing cap crown & brim
-  parts.push(prepGeo(new THREE.BoxGeometry(0.22, 0.08, 0.28).translate(0, 0.99, 0.03), 0xf0f0f0));
-  return safeMerge(parts);
-}
-
-/** Seated spectator head (20 tris, tinted with natural skin tones per instance). */
-function buildSpectatorHeadGeometry(): THREE.BufferGeometry {
-  return prepGeo(new THREE.IcosahedronGeometry(0.115, 0).translate(0, 0.88, 0.0), 0xffffff);
-}
-
 /** Rotating Spa Ferris wheel twin steel rims, radial tension spokes, and hub (centered at 0,0,0, spinning around +Z). */
 function buildFerrisWheelGeometry(radius: number, spokes: number): THREE.BufferGeometry {
   const mb = new MeshBuilder(true);
@@ -821,12 +843,21 @@ class SpruceExclusions {
   }
 }
 
+/** Side of the map squares that are skipped when out of view, m */
+const CELL = 240;
+/** Beyond this a kerb is thinner than a dot on the screen, m */
+const KERBS_SEEN = 520;
+
 export class SpaScenery {
   readonly group = new THREE.Group();
   /** Where spruces grow. The map plants them among its other trees. */
   readonly spruces: { x: number; y: number; z: number; height: number }[] = [];
   /** What gives way to a car. The map puts it up among everything else that does. */
   readonly fixtures: Fixture[] = [];
+  /** What stands still, square by square, with where it is, whether it throws a shadow, and how far off it shows, m */
+  readonly pieces: { mesh: THREE.Mesh; x0: number; x1: number; z0: number; z1: number; casts: boolean; seen: number }[] = [];
+  /** People in the stands */
+  audience?: Crowd;
 
   private readonly geometries: THREE.BufferGeometry[] = [];
   private readonly materials: THREE.Material[] = [];
@@ -926,7 +957,6 @@ export class SpaScenery {
     // Flush shared batched meshes (shared cached PBR textures are intentionally NOT tracked in `this.textures`)
     if (!steelBuilder.empty) {
       const steelPbr = armcoMetalPbr();
-      const geo = this.trackGeo(steelBuilder.build());
       const mat = this.trackMat(
         new THREE.MeshStandardMaterial({
           vertexColors: true,
@@ -938,18 +968,11 @@ export class SpaScenery {
           metalness: 0.85,
         }),
       );
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.name = 'spa-steel-structures';
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      mesh.matrixAutoUpdate = false;
-      mesh.updateMatrix();
-      this.group.add(mesh);
+      this.put('spa-steel-structures', steelBuilder.cells(CELL), mat, true);
     }
 
     if (!concreteBuilder.empty) {
       const concretePbr = concreteBarrierPbr();
-      const geo = this.trackGeo(concreteBuilder.build());
       const mat = this.trackMat(
         new THREE.MeshStandardMaterial({
           vertexColors: true,
@@ -961,19 +984,12 @@ export class SpaScenery {
           metalness: 0.04,
         }),
       );
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.name = 'spa-concrete-walls';
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      mesh.matrixAutoUpdate = false;
-      mesh.updateMatrix();
-      this.group.add(mesh);
+      this.put('spa-concrete-walls', concreteBuilder.cells(CELL * 3), mat, true);
     }
 
     if (!bannerBuilder.empty) {
       const metalPbr = brushedMetalPbr('aluminum');
       const tex = this.trackTex(makeBridgeBannerAtlas(bannerBands));
-      const geo = this.trackGeo(bannerBuilder.build());
       const mat = this.trackMat(
         new THREE.MeshStandardMaterial({
           map: tex,
@@ -984,34 +1000,20 @@ export class SpaScenery {
           metalness: 0.22,
         }),
       );
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.name = 'spa-bridge-banners';
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      mesh.matrixAutoUpdate = false;
-      mesh.updateMatrix();
-      this.group.add(mesh);
+      this.put('spa-bridge-banners', bannerBuilder.cells(CELL * 2), mat, true);
     }
 
     if (!emissiveBuilder.empty) {
-      const geo = this.trackGeo(emissiveBuilder.build());
       const mat = this.trackMat(
         new THREE.MeshBasicMaterial({
           vertexColors: true,
         }),
       );
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.name = 'spa-emissives';
-      mesh.castShadow = false;
-      mesh.receiveShadow = false;
-      mesh.matrixAutoUpdate = false;
-      mesh.updateMatrix();
-      this.group.add(mesh);
+      this.put('spa-emissives', emissiveBuilder.cells(CELL * 2), mat, false, false);
     }
 
     if (!paddockBuilder.empty) {
       const metalPbr = brushedMetalPbr('aluminum');
-      const geo = this.trackGeo(paddockBuilder.build());
       const mat = this.trackMat(
         new THREE.MeshStandardMaterial({
           vertexColors: true,
@@ -1022,13 +1024,22 @@ export class SpaScenery {
           metalness: 0.34,
         }),
       );
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.name = 'spa-paddock-props';
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
+      this.put('spa-paddock-props', paddockBuilder.cells(CELL), mat, true);
+    }
+  }
+
+  /** Pieces of one kind. `seen` is how far away they still show, m */
+  private put(name: string, pieces: THREE.BufferGeometry[], mat: THREE.Material, casts: boolean, receives = true, seen = Infinity): void {
+    for (const geo of pieces) {
+      const mesh = new THREE.Mesh(this.trackGeo(geo), mat);
+      mesh.name = name;
+      mesh.castShadow = casts;
+      mesh.receiveShadow = receives;
       mesh.matrixAutoUpdate = false;
       mesh.updateMatrix();
       this.group.add(mesh);
+      const { min, max } = geo.boundingBox!;
+      this.pieces.push({ mesh, x0: min.x, x1: max.x, z0: min.z, z1: max.z, casts, seen });
     }
   }
 
@@ -1163,7 +1174,6 @@ export class SpaScenery {
 
     if (mb.empty) return;
     const kerbPbr = paintedKerbPbr();
-    const geo = this.trackGeo(mb.build());
     const mat = this.trackMat(
       new THREE.MeshStandardMaterial({
         vertexColors: true,
@@ -1178,13 +1188,7 @@ export class SpaScenery {
         polygonOffsetUnits: -1,
       }),
     );
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.name = 'spa-kerbs';
-    mesh.castShadow = false;
-    mesh.receiveShadow = true;
-    mesh.matrixAutoUpdate = false;
-    mesh.updateMatrix();
-    this.group.add(mesh);
+    this.put('spa-kerbs', mb.cells(CELL), mat, false, true, KERBS_SEEN);
   }
 
   // ---- 2. Start/Finish Gantry + 5 Red Lights + Chequered Line + 20 Grid Boxes ----
@@ -1585,7 +1589,7 @@ export class SpaScenery {
     const rng = makeRng(0x5ba7f123);
 
     // Collect instanced spectators across all grandstands
-    const crowd: { x: number; y: number; z: number; yaw: number; sc: number; jacketHex: number; skinHex: number }[] = [];
+    const crowd: { x: number; y: number; z: number; yaw: number; sc: number; jacketHex: number }[] = [];
     const jacketPalette = [
       0x142246, // Red Bull midnight navy
       0xf5c818, // Belgian / Red Bull yellow
@@ -1598,7 +1602,6 @@ export class SpaScenery {
       0x1c6b42, // Aston Martin racing green
       0xbe2332, // Classic Belgian scarlet
     ];
-    const skinPalette = [0xf0c7a4, 0xe3b18a, 0xd49d74, 0xf5d4b7, 0xb67d56, 0x8d5a3b];
 
     const concreteLight = 0xa8acb0;
     const concreteDark = 0x74787d;
@@ -1708,7 +1711,6 @@ export class SpaScenery {
             yaw: gs.heading + (rng() - 0.5) * 0.26,
             sc: 0.92 + rng() * 0.18,
             jacketHex: jacketPalette[Math.floor(rng() * jacketPalette.length)],
-            skinHex: skinPalette[Math.floor(rng() * skinPalette.length)],
           });
         }
       }
@@ -1752,7 +1754,6 @@ export class SpaScenery {
 
     if (!struct.empty) {
       const concretePbr = concreteBarrierPbr();
-      const geo = this.trackGeo(struct.build());
       const mat = this.trackMat(
         new THREE.MeshStandardMaterial({
           vertexColors: true,
@@ -1763,50 +1764,23 @@ export class SpaScenery {
           metalness: 0.08,
         }),
       );
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.name = 'spa-grandstands';
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      mesh.matrixAutoUpdate = false;
-      mesh.updateMatrix();
-      this.group.add(mesh);
+      this.put('spa-grandstands', struct.cells(CELL), mat, true);
     }
 
     if (crowd.length) {
-      const n = crowd.length;
-      const bodyGeo = this.trackGeo(buildSpectatorBodyGeometry());
-      const headGeo = this.trackGeo(buildSpectatorHeadGeometry());
-      const crowdMat = this.trackMat(
-        new THREE.MeshStandardMaterial({
-          vertexColors: true,
-          roughness: 0.84,
-          metalness: 0.02,
-        }),
-      );
-      const bodyMesh = new THREE.InstancedMesh(bodyGeo, crowdMat, n);
-      const headMesh = new THREE.InstancedMesh(headGeo, crowdMat, n);
-      bodyMesh.name = 'spa-crowd-jackets';
-      headMesh.name = 'spa-crowd-heads';
-      bodyMesh.castShadow = false;
-      bodyMesh.receiveShadow = true;
-      headMesh.castShadow = false;
-      headMesh.receiveShadow = true;
-
-      const col = new THREE.Color();
-      for (let i = 0; i < n; i++) {
-        const fan = crowd[i];
-        this._qYaw.setFromAxisAngle(this._axisY, fan.yaw);
-        this._pos.set(fan.x, fan.y, fan.z);
-        this._scale.setScalar(fan.sc);
-        this._mat.compose(this._pos, this._qYaw, this._scale);
-        bodyMesh.setMatrixAt(i, this._mat);
-        headMesh.setMatrixAt(i, this._mat);
-        bodyMesh.setColorAt(i, col.setHex(fan.jacketHex));
-        headMesh.setColorAt(i, col.setHex(fan.skinHex));
-      }
-      finalizeInstanced(bodyMesh, 1.5);
-      finalizeInstanced(headMesh, 1.5);
-      this.group.add(bodyMesh, headMesh);
+      const mat = this.trackMat(spectatorMaterial());
+      const members = crowd.map((fan) => ({
+        at: new THREE.Matrix4().compose(this._pos.set(fan.x, fan.y, fan.z), this._qYaw.setFromAxisAngle(this._axisY, fan.yaw), this._scale.setScalar(fan.sc)),
+        color: new THREE.Color(fan.jacketHex),
+      }));
+      const level = (geometry: THREE.BufferGeometry, upTo: number, name: string) => ({ upTo, pieces: [{ geometry, material: mat, tinted: true, name }] });
+      const far = isHandheld() ? 0.6 : 1;
+      this.audience = new Crowd([
+        level(spectator(2), 26 * far, 'spa-crowd-near'),
+        level(spectator(1), 80 * far, 'spa-crowd'),
+        level(spectator(0), 1100 * far, 'spa-crowd-far'),
+      ], members);
+      this.group.add(this.audience.group);
     }
   }
 
@@ -2066,7 +2040,6 @@ export class SpaScenery {
     if (!catchWire.empty) {
       const grillePbr = meshGrillePbr();
       const tex = this.trackTex(makeCatchfenceTexture());
-      const geo = this.trackGeo(catchWire.build());
       const mat = this.trackMat(
         new THREE.MeshStandardMaterial({
           map: tex,
@@ -2079,13 +2052,7 @@ export class SpaScenery {
           side: THREE.DoubleSide,
         }),
       );
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.name = 'spa-catchfence-wire';
-      mesh.castShadow = false;
-      mesh.receiveShadow = false;
-      mesh.matrixAutoUpdate = false;
-      mesh.updateMatrix();
-      this.group.add(mesh);
+      this.put('spa-catchfence-wire', catchWire.cells(CELL * 2), mat, false, false, CELL * 4);
     }
   }
 
@@ -2304,6 +2271,8 @@ export class SpaScenery {
     for (let i = 0; i < this.geometries.length; i++) this.geometries[i].dispose();
     for (let i = 0; i < this.materials.length; i++) this.materials[i].dispose();
     for (let i = 0; i < this.textures.length; i++) this.textures[i].dispose();
+    this.audience?.dispose();
+    this.pieces.length = 0;
     this.geometries.length = 0;
     this.materials.length = 0;
     this.textures.length = 0;

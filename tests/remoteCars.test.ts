@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { loadCarKit } from '../src/render/car/kits';
 import { CAR_SPECS, type F1CarId } from '../src/physics/carSpec';
 import { FLAT } from '../src/physics/ground';
 import { Vehicle } from '../src/physics/vehicle';
@@ -23,6 +24,8 @@ function countMeshes(root: THREE.Object3D): number {
   });
   return count;
 }
+
+beforeAll(() => loadCarKit('rb19'));
 
 describe('CarModel F1 2023 support, remote mode, and dispose()', () => {
   it.each(ALL_F1_IDS)('builds, updates, and disposes remote CarModel cleanly for %s', (carId) => {

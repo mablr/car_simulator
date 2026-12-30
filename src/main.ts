@@ -1,3 +1,5 @@
+import { start } from './start';
+
 const params = new URLSearchParams(location.search);
 const wheelRoom = params.get('wheel');
 const isMultiplayer =
@@ -12,7 +14,7 @@ if (wheelRoom) {
 } else if (isMultiplayer) {
   void import('./multiplayer/spaMultiplayer').then(({ runSpaMultiplayer }) => runSpaMultiplayer());
 } else if (params.has('map')) {
-  void import('./game').then(({ startGame }) => startGame());
+  void start();
 } else {
   void import('./ui/home').then(({ showHome }) => showHome());
 }

@@ -115,6 +115,16 @@ export class SuspensionArms {
     }
   }
 
+  /** The same arms for another car */
+  twin() {
+    return new SuspensionArms(this.arms, this.mesh.material as THREE.Material, this.drop);
+  }
+
+  /** The arms of this car only: the material belongs to all of them */
+  dispose() {
+    for (const { geometry } of [this.mesh, ...this.stumps]) geometry.dispose();
+  }
+
   /** @param hub where that wheel is on the car. @param lost whether it has been torn off */
   follow(wheel: number, hub: THREE.Object3D, lost: boolean) {
     const { seen, to, from } = this;

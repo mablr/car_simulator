@@ -1,7 +1,7 @@
 import { Rail } from '../physics/rail';
 import type { Kerbs } from './kerbs';
 import { Vector3 } from 'three';
-import type { Ground, GroundSample } from '../physics/ground';
+import type { Ground, GroundSample, SoilKind } from '../physics/ground';
 import { Wall } from '../physics/wall';
 import { type Matter, Obstacle } from '../physics/obstacles';
 import { clamp, lerp } from '../physics/util';
@@ -127,49 +127,31 @@ const CELL_FINE = 0.25;
 const CELL_LARGE = 0.5;
 const KINDS: Record<SurfaceKind, number> = { base: 0, lower: 0, backdrop: 0, asphalt: 1, sett: 2, kerb: 3, walk: 3, plaza: 4, park: 5, grass: 6, fan: 2, stream: 8, river: 8, chippings: 1, flags: 4, cobble: 2, gravel: 5, earth: 5 };
 const FIELD = 7; // whatever a map with hills leaves uncovered
-const FEEL: [grip: number, drag: number, kind: GroundSample['kind'], rough: number][] = [
+/** The last two are what physics/roughness.ts and physics/soil.ts want to know: streets are of class B, setts and a well kept gravel road C */
+type Feel = [grip: number, drag: number, kind: GroundSample['kind'], rough: number, soil?: SoilKind];
+const FEEL: Feel[] = [
   [0.4, 20, 'grass', 0], // water, lower quay
-  [1, 1, 'asphalt', 0],
-  [0.86, 1.3, 'cobbles', 0.003],
-  [0.95, 1.1, 'asphalt', 0],
-  [0.88, 1.2, 'cobbles', 0.001],
-  [0.72, 2.1, 'dirt', 0.013],
-  [0.72, 1.7, 'grass', 0.008],
-  [0.76, 1.6, 'grass', 0.005],
-  [0.4, 30, 'grass', 0.01],
+  [1, 1, 'asphalt', 2],
+  [0.86, 1.3, 'cobbles', 4],
+  [0.95, 1.1, 'asphalt', 1.5],
+  [0.88, 1.2, 'cobbles', 2.5],
+  [0.72, 2.1, 'dirt', 4, 'track'],
+  [0.72, 1.7, 'grass', 4, 'turf'],
+  [0.76, 1.6, 'grass', 5, 'turf'],
+  [0.4, 30, 'grass', 8],
 ];
-const KERBSTONE: (typeof FEEL)[number] = [0.93, 1.05, 'asphalt', 0];
+const KERBSTONE: Feel = [0.93, 1.05, 'asphalt', 1];
+/** A race track is far smoother than a street */
+const RACE_TRACK: Feel = [1, 1, 'asphalt', 0.8];
+/** Gravel traps and beaches. A map only knows them by the colours carmap.ts paints them in. */
+const SAND: Feel = [0.72, 2.1, 'dirt', 4, 'sand'];
+const SANDY = ['#c0ab7c', '#b8a375'];
 
 const IS_CARR = new Uint8Array([0, 1, 1, 0, 0, 1, 0, 1, 1]);
 const IS_RAISED = new Uint8Array([1, 0, 0, 1, 1, 0, 1, 0, 0]);
 
 const SAMPLE_E = 0.08;
 const INV_2E = 1 / (2 * SAMPLE_E);
-
-// Precomputed trig constants for exact central-difference dirtBump & roughBump at SAMPLE_E = 0.08
-const S_136E = Math.sin(13.6 * SAMPLE_E);
-const S_32E = Math.sin(3.2 * SAMPLE_E);
-const S_06E = Math.sin(0.6 * SAMPLE_E);
-const S_140E = Math.sin(14.0 * SAMPLE_E);
-const S_35E_2 = 2 * Math.sin(3.5 * SAMPLE_E);
-const C_14E_M1 = Math.cos(1.4 * SAMPLE_E) - 1;
-const S_14E = Math.sin(1.4 * SAMPLE_E);
-const C_13E = Math.cos(1.3 * SAMPLE_E);
-const S_13E = Math.sin(1.3 * SAMPLE_E);
-const C_07E_M1 = Math.cos(0.7 * SAMPLE_E) - 1;
-const S_07E = Math.sin(0.7 * SAMPLE_E);
-const C_115E = Math.cos(1.15 * SAMPLE_E);
-const S_115E = Math.sin(1.15 * SAMPLE_E);
-const C_09E_M1 = Math.cos(0.9 * SAMPLE_E) - 1;
-const S_09E = Math.sin(0.9 * SAMPLE_E);
-const C_21E = Math.cos(21 * SAMPLE_E);
-const S_21E = Math.sin(21 * SAMPLE_E);
-const C_19E = Math.cos(19 * SAMPLE_E);
-const S_19E = Math.sin(19 * SAMPLE_E);
-const C_5E_M1 = Math.cos(5 * SAMPLE_E) - 1;
-const S_5E = Math.sin(5 * SAMPLE_E);
-const C_7E_M1 = Math.cos(7 * SAMPLE_E) - 1;
-const S_7E = Math.sin(7 * SAMPLE_E);
 
 /** Call `span(row, from, to)` for every run of cell centres inside a polygon. */
 function scan(rings: Rings, x0: number, z0: number, columns: number, lines: number, invCell: number, span: (row: number, from: number, to: number) => void) {
@@ -267,13 +249,15 @@ export class CityGround implements Ground {
   readonly horizon?: Terrain;
   readonly decks?: Decks;
   private readonly spans: { x: number; z: number; dx: number; dz: number; length: number; half: number; rise: number; minX: number; maxX: number; minZ: number; maxZ: number }[];
-  /** Highest that kerbs, roughness and bridges can stand above the hills, m */
+  /** Highest that kerbs and bridges can stand above the hills, m */
   private mostOnTop: number;
   private kerbs?: Kerbs;
   private readonly bridgeMinX: number;
   private readonly bridgeMaxX: number;
   private readonly bridgeMinZ: number;
   private readonly bridgeMaxZ: number;
+  /** For each point of the hills whether it is sand */
+  private readonly sandy?: Uint8Array;
   private readonly _terrainOut = new Float64Array(3);
   private readonly _bumpOut = new Float64Array(3);
 
@@ -312,6 +296,8 @@ export class CityGround implements Ground {
       if (map.horizon) this.horizon = new Terrain(map.horizon);
       if (map.decks?.length) this.decks = new Decks(map.decks);
       this.terrain = new Terrain(map.relief, this.horizon, this.decks);
+      const { palette, tints } = map.relief;
+      if (palette.some((c) => SANDY.includes(c))) this.sandy = Uint8Array.from(tints, (t) => Number(SANDY.includes(palette[t])));
     }
 
     let bMinX = Infinity, bMaxX = -Infinity, bMinZ = Infinity, bMaxZ = -Infinity;
@@ -379,6 +365,12 @@ export class CityGround implements Ground {
     const c = Math.floor((x - this.x0) * this.invCell);
     const r = Math.floor((z - this.z0) * this.invCell);
     return c < 0 || r < 0 || c >= this.columns || r >= this.lines ? -1 : r * this.columns + c;
+  }
+
+  private onSand(x: number, z: number) {
+    const { x0, z0, step, columns } = this.map.relief!;
+    const c = Math.round((x - x0) / step), r = Math.round((z - z0) / step);
+    return c >= 0 && r >= 0 && c < columns && this.sandy![r * columns + c] === 1;
   }
 
   /** 0 = off the streets (river, lower quay, beyond a flat map) */
@@ -560,111 +552,6 @@ export class CityGround implements Ground {
     out[2] = (this.kerbHeight(x, z - SAMPLE_E) - this.kerbHeight(x, z + SAMPLE_E)) * INV_2E;
   }
 
-  /** Multi-frequency Portuguese rally washboard & gravel undulations (exact 5-point stencil via angle addition). */
-  private sampleDirtBump(x: number, z: number, rough: number, out: Float64Array) {
-    const cz09 = Math.cos(z * 0.9);
-    const sz09 = Math.sin(z * 0.9);
-    const sx07 = Math.sin(x * 0.7);
-    const cx07 = Math.cos(x * 0.7);
-    const U = x * 1.3 + cz09;
-    const V = z * 1.15 - sx07;
-    const su = Math.sin(U), cu = Math.cos(U);
-    const cv = Math.cos(V), sv = Math.sin(V);
-
-    const macro0 = su * cv;
-    const dVBase = sx07 * C_07E_M1;
-    const dVHalf = cx07 * S_07E;
-    const dVm = dVBase - dVHalf;
-    const dVp = dVBase + dVHalf;
-    const dVm2 = dVm * dVm;
-    const dVp2 = dVp * dVp;
-    const cVm = 1 - dVm2 * (0.5 - dVm2 * (1 / 24));
-    const sVm = dVm * (1 - dVm2 * (1 / 6 - dVm2 * (1 / 120)));
-    const cVp = 1 - dVp2 * (0.5 - dVp2 * (1 / 24));
-    const sVp = dVp * (1 - dVp2 * (1 / 6 - dVp2 * (1 / 120)));
-    const suC13 = su * C_13E;
-    const cuS13 = cu * S_13E;
-    const macroDx = (suC13 - cuS13) * (cv * cVm + sv * sVm) - (suC13 + cuS13) * (cv * cVp + sv * sVp);
-
-    const dUBase = cz09 * C_09E_M1;
-    const dUHalf = sz09 * S_09E;
-    const dUm = dUBase + dUHalf;
-    const dUp = dUBase - dUHalf;
-    const dUm2 = dUm * dUm;
-    const dUp2 = dUp * dUp;
-    const cUm = 1 - dUm2 * (0.5 - dUm2 * (1 / 24 - dUm2 * (1 / 720)));
-    const sUm = dUm * (1 - dUm2 * (1 / 6 - dUm2 * (1 / 120)));
-    const cUp = 1 - dUp2 * (0.5 - dUp2 * (1 / 24 - dUp2 * (1 / 720)));
-    const sUp = dUp * (1 - dUp2 * (1 / 6 - dUp2 * (1 / 120)));
-    const cvC115 = cv * C_115E;
-    const svS115 = sv * S_115E;
-    const macroDz = (su * cUm + cu * sUm) * (cvC115 + svS115) - (su * cUp + cu * sUp) * (cvC115 - svS115);
-
-    const s14z = Math.sin(z * 1.4);
-    const c14z = Math.cos(z * 1.4);
-    const W = x * 3.5 + z * 2.1 + s14z * 0.8;
-    const sw = Math.sin(W), cw = Math.cos(W);
-    const washDx = -cw * S_35E_2;
-    const db = 0.8 * s14z * C_14E_M1;
-    const hw = 2.1 * SAMPLE_E + 0.8 * c14z * S_14E;
-    const hw2 = hw * hw;
-    const sinHw = hw * (1 - hw2 * (1 / 6 - hw2 * (1 / 120 - hw2 * (1 / 5040))));
-    const washDz = -2 * (cw * (1 - 0.5 * db * db) - sw * db) * sinHw;
-
-    const P = x * 13.6 + z * 0.6;
-    const Q = x * 3.2 - z * 14.0;
-    const fine0 = 0.5 * (Math.sin(P) + Math.sin(Q));
-    const cp = Math.cos(P), cq = Math.cos(Q);
-    const fineDx = -cp * S_136E - cq * S_32E;
-    const fineDz = -cp * S_06E + cq * S_140E;
-
-    out[0] = rough * (0.55 * macro0 + 0.3 * sw + 0.15 * fine0);
-    const rInv2e = rough * INV_2E;
-    out[1] = rInv2e * (0.55 * macroDx + 0.3 * washDx + 0.15 * fineDx);
-    out[2] = rInv2e * (0.55 * macroDz + 0.3 * washDz + 0.15 * fineDz);
-  }
-
-  /** Non-dirt rough surface bump (cobbles, grass, field): exact 5-point stencil via angle addition. */
-  private sampleRoughBump(x: number, z: number, rough: number, out: Float64Array) {
-    const sz7 = Math.sin(z * 7), cz7 = Math.cos(z * 7);
-    const sx5 = Math.sin(x * 5), cx5 = Math.cos(x * 5);
-    const A = x * 21 + sz7;
-    const B = z * 19 + sx5;
-    const sa = Math.sin(A), ca = Math.cos(A);
-    const sb = Math.sin(B), cb = Math.cos(B);
-
-    const dBBase = sx5 * C_5E_M1;
-    const dBHalf = cx5 * S_5E;
-    const dBm = dBBase - dBHalf;
-    const dBp = dBBase + dBHalf;
-    const dBm2 = dBm * dBm;
-    const dBp2 = dBp * dBp;
-    const cBm = 1 - dBm2 * (0.5 - dBm2 * (1 / 24 - dBm2 * (1 / 720 - dBm2 * (1 / 40320))));
-    const sBm = dBm * (1 - dBm2 * (1 / 6 - dBm2 * (1 / 120 - dBm2 * (1 / 5040 - dBm2 * (1 / 362880)))));
-    const cBp = 1 - dBp2 * (0.5 - dBp2 * (1 / 24 - dBp2 * (1 / 720 - dBp2 * (1 / 40320))));
-    const sBp = dBp * (1 - dBp2 * (1 / 6 - dBp2 * (1 / 120 - dBp2 * (1 / 5040 - dBp2 * (1 / 362880)))));
-    const saC21 = sa * C_21E, caS21 = ca * S_21E;
-    const rDx = (saC21 - caS21) * (sb * cBm + cb * sBm) - (saC21 + caS21) * (sb * cBp + cb * sBp);
-
-    const dABase = sz7 * C_7E_M1;
-    const dAHalf = cz7 * S_7E;
-    const dAm = dABase - dAHalf;
-    const dAp = dABase + dAHalf;
-    const dAm2 = dAm * dAm;
-    const dAp2 = dAp * dAp;
-    const cAm = 1 - dAm2 * (0.5 - dAm2 * (1 / 24 - dAm2 * (1 / 720 - dAm2 * (1 / 40320))));
-    const sAm = dAm * (1 - dAm2 * (1 / 6 - dAm2 * (1 / 120 - dAm2 * (1 / 5040 - dAm2 * (1 / 362880)))));
-    const cAp = 1 - dAp2 * (0.5 - dAp2 * (1 / 24 - dAp2 * (1 / 720 - dAp2 * (1 / 40320))));
-    const sAp = dAp * (1 - dAp2 * (1 / 6 - dAp2 * (1 / 120 - dAp2 * (1 / 5040 - dAp2 * (1 / 362880)))));
-    const sbC19 = sb * C_19E, cbS19 = cb * S_19E;
-    const rDz = (sa * cAm + ca * sAm) * (sbC19 - cbS19) - (sa * cAp + ca * sAp) * (sbC19 + cbS19);
-
-    out[0] = rough * sa * sb;
-    const rInv2e = rough * INV_2E;
-    out[1] = rInv2e * rDx;
-    out[2] = rInv2e * rDz;
-  }
-
   /** Stops as soon as the hills, and then kerbs and bridges, turn out to be too low to matter */
   level(x: number, z: number, above: number): number {
     const terrain = this.terrain;
@@ -673,17 +560,7 @@ export class CityGround implements Ground {
     if (kind === 0) return this.map.level.water - BED;
     const hills = terrain ? terrain.at(x, z) : 0;
     if (hills + this.mostOnTop < above) return hills;
-    let own = this.kerbAndArch(x, z);
-    const rough = FEEL[kind][3];
-    if (rough !== 0 && own + hills + rough + 1e-6 > above) {
-      if (kind === 5) {
-        const macro = Math.sin(x * 1.3 + Math.cos(z * 0.9)) * Math.cos(z * 1.15 - Math.sin(x * 0.7));
-        const wash = Math.sin(x * 3.5 + z * 2.1 + Math.sin(z * 1.4) * 0.8);
-        const fine = 0.5 * (Math.sin(x * 13.6 + z * 0.6) + Math.sin(x * 3.2 - z * 14.0));
-        own += rough * (0.55 * macro + 0.3 * wash + 0.15 * fine);
-      } else own += rough * Math.sin(x * 21 + Math.sin(z * 7)) * Math.sin(z * 19 + Math.sin(x * 5));
-    }
-    return own + hills;
+    return this.kerbAndArch(x, z) + hills;
   }
 
   sample(x: number, z: number, out?: GroundSample): GroundSample {
@@ -698,8 +575,8 @@ export class CityGround implements Ground {
     const kerbs = this.kerbs;
     const ridge = kerbs !== undefined && !below ? kerbs.at(x, z) : 0;
     // Painted concrete, whatever grows beside it
-    const feel = ridge > 0.02 ? KERBSTONE : FEEL[kind];
-    const grip = feel[0], drag = feel[1], name = feel[2], rough = feel[3];
+    const feel = ridge > 0.02 ? KERBSTONE : kind === FIELD && this.sandy !== undefined && this.onSand(x, z) ? SAND : kind === 1 && kerbs !== undefined ? RACE_TRACK : FEEL[kind];
+    const grip = feel[0], drag = feel[1], name = feel[2], rough = feel[3], soil = feel[4];
     if (kind === 0) {
       if (out) {
         out.height = this.map.level.water - BED;
@@ -707,10 +584,12 @@ export class CityGround implements Ground {
         out.grip = grip;
         out.drag = drag;
         out.kind = name;
+        out.rough = rough;
+        out.soil = soil;
         out.kerb = undefined;
         return out;
       }
-      return { height: this.map.level.water - BED, normal: new Vector3(0, 1, 0), grip, drag, kind: name };
+      return { height: this.map.level.water - BED, normal: new Vector3(0, 1, 0), grip, drag, kind: name, rough, soil };
     }
 
     let own = 0;
@@ -754,16 +633,6 @@ export class CityGround implements Ground {
         rx = (kerbs!.at(x - SAMPLE_E, z) - kerbs!.at(x + SAMPLE_E, z)) * INV_2E;
         rz = (kerbs!.at(x, z - SAMPLE_E) - kerbs!.at(x, z + SAMPLE_E)) * INV_2E;
       }
-
-      // 3. Surface micro-roughness (exact angle-addition 5-point stencil: 2.5x fewer trig calls)
-      if (rough !== 0) {
-        const b = this._bumpOut;
-        if (kind === 5) this.sampleDirtBump(x, z, rough, b);
-        else this.sampleRoughBump(x, z, rough, b);
-        own += b[0];
-        nx += b[1];
-        nz += b[2];
-      }
     }
 
     const kerbSlope = nx === 0 && nz === 0 ? 0 : Math.sqrt(nx * nx + nz * nz);
@@ -781,10 +650,12 @@ export class CityGround implements Ground {
         out.grip = grip;
         out.drag = drag;
         out.kind = name;
+        out.rough = rough;
+        out.soil = soil;
         out.kerb = undefined;
         return out;
       }
-      return { height: own, normal: new Vector3(nx * invLen, invLen, nz * invLen), grip, drag, kind: name };
+      return { height: own, normal: new Vector3(nx * invLen, invLen, nz * invLen), grip, drag, kind: name, rough, soil };
     }
     const tOut = this._terrainOut;
     terrain.sampleHeightSlope(x, z, SAMPLE_E, tOut);
@@ -797,6 +668,8 @@ export class CityGround implements Ground {
       out.grip = grip;
       out.drag = drag;
       out.kind = name;
+      out.rough = rough;
+      out.soil = soil;
       if (out.kerb) {
         out.kerb.height = edge;
         out.kerb.slope = kerbSlope;
@@ -806,7 +679,7 @@ export class CityGround implements Ground {
       return out;
     }
     return {
-      height: totalH, normal: new Vector3(nnx * invLen, invLen, nnz * invLen), grip, drag, kind: name,
+      height: totalH, normal: new Vector3(nnx * invLen, invLen, nnz * invLen), grip, drag, kind: name, rough, soil,
       kerb: { height: edge, slope: kerbSlope },
     };
   }

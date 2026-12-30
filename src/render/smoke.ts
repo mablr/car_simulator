@@ -1,9 +1,8 @@
 import * as THREE from 'three';
 import type { Vehicle } from '../physics/vehicle';
 import { clamp, smoothstep } from '../physics/util';
-import { CLIMATE } from './climate';
-import { CAR_SHADE } from './photo';
-import { chainOnBeforeCompile } from './shaders';
+import { disc, Haze, plumeMaterial } from './plume';
+import { createSoil, type Soil } from './soil';
 
 const SIZE = 128;
 
@@ -90,6 +89,10 @@ interface Puff {
   spinRate: number;
   quad: number;
   floor: number;
+  /** How the ground slopes there along x and z, and s until it is looked up again */
+  slopeX: number;
+  slopeZ: number;
+  look: number;
   /** Made by this car just now: it is behind the body, not in its way, s */
   own: number;
   r: number;
@@ -128,6 +131,7 @@ export class Smoke {
   private readonly at: THREE.InstancedBufferAttribute;
   private readonly look: THREE.InstancedBufferAttribute;
   private readonly tint: THREE.InstancedBufferAttribute;
+  private readonly foot: THREE.InstancedBufferAttribute;
   private readonly atArr: Float32Array;
   private readonly lookArr: Float32Array;
   private readonly tintArr: Float32Array;
@@ -135,8 +139,19 @@ export class Smoke {
   private readonly due = [0, 0, 0, 0];
   private readonly prevGround = [true, true, true, true];
   private steamDue = 0;
+  private readonly padsDue = new Float32Array(4);
   /** How wet the ground is, 0..1: no dust, hardly any smoke, but spray */
   wet = 0;
+  /** Where the wind goes near the ground, m/s */
+  readonly wind = new THREE.Vector2(0.45, 0.25);
+  /** What the ground is made of, for the colour of its dust */
+  soil?: (x: number, z: number, kind: string, out: Soil) => Soil;
+  private readonly haze: Haze;
+  private readonly under = createSoil();
+  /** m driven since a veil of dust was last left behind, and how thick the plume has been since */
+  private since = 0;
+  private plume = 0;
+  private readonly plumeTint = new THREE.Color();
   private next = 0;
   private readonly pos = new THREE.Vector3();
   private readonly vel = new THREE.Vector3();
@@ -150,163 +165,25 @@ export class Smoke {
 
   /** @param shadows whether the smoke lies in the shade of things */
   constructor(private readonly heightAt: (x: number, z: number) => number, private readonly max: number, shadows: boolean) {
-    this.puffs = Array.from({ length: max }, () => ({ p: new THREE.Vector3(), v: new THREE.Vector3(), age: 1, life: 0, from: 0, to: 0, size: 0, alpha: 0, heat: 0, seed: 0, spinBase: 0, spinRate: 0, quad: 0, floor: 0, own: 0, r: 1, g: 1, b: 1, far: 0 }));
-    const geo = new THREE.InstancedBufferGeometry();
-    const quad = new THREE.PlaneGeometry(2, 2);
-    geo.index = quad.index;
-    geo.setAttribute('position', quad.attributes.position);
-    geo.setAttribute('normal', quad.attributes.normal);
-    const attribute = (name: string) => {
-      const a = new THREE.InstancedBufferAttribute(new Float32Array(max * 4), 4).setUsage(THREE.DynamicDrawUsage);
+    this.puffs = Array.from({ length: max }, () => ({ p: new THREE.Vector3(), v: new THREE.Vector3(), age: 1, life: 0, from: 0, to: 0, size: 0, alpha: 0, heat: 0, seed: 0, spinBase: 0, spinRate: 0, quad: 0, floor: 0, slopeX: 0, slopeZ: 0, look: 0, own: 0, r: 1, g: 1, b: 1, far: 0 }));
+    const geo = disc();
+    const attribute = (name: string, size = 4) => {
+      const a = new THREE.InstancedBufferAttribute(new Float32Array(max * size), size).setUsage(THREE.DynamicDrawUsage);
       geo.setAttribute(name, a);
       return a;
     };
     this.at = attribute('puffAt');
     this.look = attribute('puffLook');
     this.tint = attribute('puffTint');
+    this.foot = attribute('puffFoot', 2);
     this.atArr = this.at.array as Float32Array;
     this.lookArr = this.look.array as Float32Array;
     this.tintArr = this.tint.array as Float32Array;
     this.geo = geo;
-    geo.instanceCount = 0;
-    const material = new THREE.MeshLambertMaterial({ transparent: true, depthWrite: false });
     const map = { value: puffs() };
-    const u = CLIMATE;
-    chainOnBeforeCompile(material, 'smoke', (shader) => {
-      shader.uniforms.uPuffs = map;
-      shader.uniforms.uCarShade = CAR_SHADE;
-      shader.uniforms.uSmokeSun = u.uSkySun;
-      shader.uniforms.uSmokeGlow = u.uSkyGlow;
-      shader.uniforms.uSmokeSunLight = u.uSunLight;
-      shader.uniforms.uSmokeHorizon = u.uSkyHorizon;
-      shader.uniforms.uSmokeNight = u.uNight;
-      shader.uniforms.uSmokeWet = u.uWet;
-      shader.uniforms.uSmokeFlash = u.uFlash;
-      shader.uniforms.uSmokeBeamAt = u.uBeamAt;
-      shader.uniforms.uSmokeBeamTurn = u.uBeamTurn;
-      shader.uniforms.uSmokeBeam = u.uBeam;
-      shader.vertexShader = /* glsl */ `attribute vec4 puffAt;
-attribute vec4 puffLook;
-attribute vec4 puffTint;
-varying vec3 vPuffAt;
-varying vec2 vPuffUv;
-varying vec4 vPuffLook;
-varying vec4 vPuffTint;
-${shader.vertexShader}`.replace('#include <begin_vertex>', /* glsl */ `
-	float turnCos = cos( puffLook.x ), turnSin = sin( puffLook.x );
-	vec2 turned = mat2( turnCos, turnSin, -turnSin, turnCos ) * position.xy * puffAt.w;
-	vec3 transformed = puffAt.xyz
-		+ vec3( viewMatrix[ 0 ][ 0 ], viewMatrix[ 1 ][ 0 ], viewMatrix[ 2 ][ 0 ] ) * turned.x
-		+ vec3( viewMatrix[ 0 ][ 1 ], viewMatrix[ 1 ][ 1 ], viewMatrix[ 2 ][ 1 ] ) * turned.y;
-	vPuffAt = transformed;
-	vPuffUv = vec2( ( puffLook.w + 0.01 + 0.98 * ( position.x * 0.5 + 0.5 ) ) * 0.25, position.y * 0.5 + 0.5 );
-	// Its turn goes along as cosine and sine
-	vPuffLook = vec4( turnCos, puffLook.yz, turnSin );
-	vPuffTint = puffTint;`);
-      shader.fragmentShader = /* glsl */ `uniform sampler2D uPuffs;
-uniform vec4 uCarShade;
-uniform vec3 uSmokeSun;
-uniform vec3 uSmokeGlow;
-uniform vec3 uSmokeSunLight;
-uniform vec3 uSmokeHorizon;
-uniform float uSmokeNight;
-uniform float uSmokeWet;
-uniform float uSmokeFlash;
-uniform vec3 uSmokeBeamAt;
-uniform mat3 uSmokeBeamTurn;
-uniform vec3 uSmokeBeam;
-varying vec3 vPuffAt;
-varying vec2 vPuffUv;
-varying vec4 vPuffLook;
-varying vec4 vPuffTint;
-${shader.fragmentShader}`
-        .replace('#include <map_fragment>', /* glsl */ `
-	vec4 puff = texture2D( uPuffs, vPuffUv );
-	// Organic curling erosion: outer wisps dissolve into turbulent filaments as the plume ages
-	float puffWisp = mix( puff.a, puff.a * ( 0.52 + 0.72 * puff.b ), smoothstep( 0.02, 0.42, vPuffLook.y ) );
-	float cover = smoothstep( vPuffLook.y, vPuffLook.y + 0.54, puffWisp );
-	float puffEdge = ( 1.0 - smoothstep( 0.16, 0.84, cover ) ) * smoothstep( 0.01, 0.24, cover );
-	// Soft ground-hugging melt, car body clearance, near-lens dissolve, and chase sightline clearing
-	cover *= smoothstep( 0.0, 0.28, vPuffAt.y - vPuffTint.w );
-	vec2 fromCar = vPuffAt.xz - uCarShade.xz;
-	vec2 carWay = vec2( sin( uCarShade.w ), cos( uCarShade.w ) );
-	vec3 outside = max( vec3( abs( dot( fromCar, vec2( carWay.y, -carWay.x ) ) ) - 0.80, abs( vPuffAt.y - uCarShade.y - 0.58 ) - 0.52, abs( dot( fromCar, carWay ) ) - 2.02 ), 0.0 );
-	cover *= smoothstep( 0.0, 0.32, length( outside ) );
-	float camDist = distance( vPuffAt, cameraPosition );
-	cover *= smoothstep( 0.6, 2.8, camDist );
-	// Thin puffs crossing directly between chase camera and car tail so bumper, wheels, and tracks stay readable
-	vec3 carTarget = vec3( uCarShade.x, uCarShade.y + 0.68, uCarShade.z );
-	vec3 camToCar = carTarget - cameraPosition;
-	float camToCarLen2 = dot( camToCar, camToCar );
-	if ( camToCarLen2 > 4.0 && camToCarLen2 < 144.0 ) {
-		float rayT = dot( vPuffAt - cameraPosition, camToCar ) / camToCarLen2;
-		if ( rayT > 0.04 && rayT < 0.96 ) {
-			vec3 closest = cameraPosition + camToCar * rayT;
-			float rayPerp = length( vPuffAt - closest );
-			float corridor = smoothstep( 0.04, 0.22, rayT ) * smoothstep( 0.96, 0.78, rayT );
-			cover *= mix( 1.0, mix( 0.26, 1.0, smoothstep( 0.32, 1.45, rayPerp ) ), corridor );
-		}
-	}
-	diffuseColor = vec4( vPuffTint.rgb, cover * vPuffLook.z );
-	if ( diffuseColor.a < 0.004 ) discard;`)
-        .replace('#include <normal_fragment_maps>', /* glsl */ `
-	vec2 bulge = puff.rg * 2.0 - 1.0;
-	normal = normalize( vec3( mat2( vPuffLook.x, vPuffLook.w, -vPuffLook.w, vPuffLook.x ) * bulge * 1.55, 0.62 ) );
-	#if NUM_DIR_LIGHTS > 0
-		// Light wraps softly through billowing curls so cores never crush to black
-		normal = normalize( normal + directionalLights[ 0 ].direction * 0.34 );
-	#endif`)
-        .replace('#include <lights_fragment_end>', /* glsl */ `
-	#include <lights_fragment_end>
-	{
-		// View-dependent Henyey-Greenstein forward scattering & backlit golden silver-lining
-		vec3 sView = normalize( vPuffAt - cameraPosition );
-		float sSunCos = dot( sView, uSmokeSun );
-		float sSunUp = smoothstep( - 0.08, 0.14, uSmokeSun.y );
-		// Dual-lobe HG phase (broad dust/smoke body g=0.58 + crisp forward silver-lining g=0.82)
-		float hgBroad = 0.0528 / pow( max( 1.3364 - 1.16 * sSunCos, 0.08 ), 1.5 );
-		float hgRim = 0.0261 / pow( max( 1.6724 - 1.64 * sSunCos, 0.06 ), 1.5 );
-		float sCoolMist = smoothstep( 0.01, 0.09, vPuffTint.b - vPuffTint.r ) * smoothstep( 0.56, 0.74, vPuffTint.b );
-		float sWarmDust = smoothstep( 0.08, 0.28, vPuffTint.r - vPuffTint.b );
-		float sLowSun = smoothstep( 0.55, 0.03, uSmokeSun.y );
-		float sThin = ( 0.34 + 0.66 * puffEdge + 0.22 * puff.b ) * ( 1.0 - 0.38 * cover );
-		vec3 sSunCol = uSmokeSunLight * ( 0.58 + 0.32 * sLowSun ) + uSmokeGlow * ( 0.22 + 0.24 * sLowSun );
-		// Warm golden-amber glow for backlit dust & drift smoke; crisp silvery-white for rain spray
-		vec3 sDustGlow = sSunCol * mix( vec3( 1.04, 0.96, 0.84 ), vec3( 1.24, 0.88, 0.44 ), sWarmDust * 0.7 + sLowSun * 0.45 );
-		vec3 sMistGlow = uSmokeHorizon * 0.72 + sSunCol * 0.45 + vec3( 0.18, 0.21, 0.24 ) * ( 1.0 - uSmokeNight );
-		vec3 sScatterCol = mix( sDustGlow, sMistGlow, sCoolMist * 0.78 );
-		float sPhase = min( hgBroad * 0.36 + hgRim * ( 0.18 + 0.28 * puffEdge ), 1.65 );
-		reflectedLight.directDiffuse += sScatterCol * sPhase * sThin * sSunUp * ( 0.45 + 0.55 * diffuseColor.rgb );
-		// Subtle sky-cool wrap lift for wet spray so mist stays luminous even under heavy overcast
-		reflectedLight.indirectDiffuse += ( uSmokeHorizon * 0.42 + uSmokeFlash * 0.85 ) * sCoolMist * ( 0.45 + 0.55 * puffEdge ) * ( 1.0 - 0.6 * uSmokeNight ) * diffuseColor.rgb;
-		// Red brake/taillight volumetric bounce right behind the rear wheels at dusk, night, and rain
-		if ( uSmokeBeam.y > 0.02 ) {
-			vec3 sOwn = ( vPuffAt - uSmokeBeamAt ) * uSmokeBeamTurn;
-			vec3 sTail = sOwn - vec3( 0.0, 0.06, - uSmokeBeam.z );
-			if ( sTail.z < 0.45 && sTail.z > - 9.5 && abs( sTail.x ) < 3.4 ) {
-				// Dual left/right lamp lobes behind the rear corners so plumes catch rich crimson bounce
-				vec2 sTailL = sTail.xz - vec2( - 0.64, 0.0 );
-				vec2 sTailR = sTail.xz - vec2( 0.64, 0.0 );
-				float sNear2 = min( dot( sTailL, sTailL ), dot( sTailR, sTailR ) ) + sTail.y * sTail.y * 1.4;
-				float sBehind = smoothstep( 0.45, - 0.45, sTail.z ) * smoothstep( - 9.5, - 2.2, sTail.z );
-				float sDuskMix = mix( 0.30, 1.05, clamp( uSmokeNight * 1.35 + uSmokeWet * 0.28, 0.0, 1.0 ) );
-				float sTailGlow = uSmokeBeam.y * sDuskMix * sBehind * ( 0.55 + 0.45 * puffEdge ) / ( 0.52 + sNear2 * 0.72 );
-				reflectedLight.directDiffuse += vec3( 1.25, 0.09, 0.03 ) * sTailGlow * ( 0.42 + 0.58 * diffuseColor.rgb );
-			}
-			// Forward headlight cone catch when driving through dust or spray at night/dusk
-			if ( uSmokeBeam.x > 0.02 && sOwn.z > 0.35 && sOwn.z < 28.0 && uSmokeNight > 0.04 ) {
-				float sSide = sOwn.x / sOwn.z;
-				float sHigh = sOwn.y / sOwn.z;
-				float sCone = exp( - sSide * sSide * 4.2 - ( sHigh + 0.04 ) * ( sHigh + 0.04 ) * 22.0 );
-				float sBeamLit = uSmokeBeam.x * uSmokeNight * sCone * 9.5 / ( 4.0 + sOwn.z * sOwn.z ) * smoothstep( 0.35, 1.4, sOwn.z );
-				reflectedLight.directDiffuse += vec3( 1.0, 0.92, 0.76 ) * sBeamLit * ( 0.5 + 0.5 * puffEdge ) * ( 0.4 + 0.6 * diffuseColor.rgb );
-			}
-		}
-	}`);
-    });
-    this.mesh = new THREE.Mesh(geo, material);
-    // Keep crisp PCF shadows on smoke on High; Low skips their overdraw
-    this.mesh.receiveShadow = shadows;
+    this.mesh = new THREE.Mesh(geo, plumeMaterial(map, shadows));
+    this.haze = new Haze(max >= 420 ? 384 : Math.round(max * 0.45), map, shadows, heightAt);
+    this.mesh.add(this.haze.mesh);
     this.mesh.frustumCulled = false;
     this.mesh.matrixAutoUpdate = false;
     this.mesh.renderOrder = 5;
@@ -326,10 +203,14 @@ ${shader.fragmentShader}`
     this.due[0] = this.due[1] = this.due[2] = this.due[3] = 0;
     this.prevGround[0] = this.prevGround[1] = this.prevGround[2] = this.prevGround[3] = true;
     this.steamDue = 0;
+    this.padsDue.fill(0);
     this.geo.instanceCount = 0;
     this.at.clearUpdateRanges();
     this.look.clearUpdateRanges();
     this.tint.clearUpdateRanges();
+    this.foot.clearUpdateRanges();
+    this.haze.clear();
+    this.since = this.plume = 0;
     this.mesh.visible = false;
   }
 
@@ -340,7 +221,9 @@ ${shader.fragmentShader}`
     p.p.copy(at);
     p.v.copy(v);
     p.floor = this.heightAt(at.x, at.z);
+    p.slopeX = p.slopeZ = 0;
     const seed = Math.random();
+    p.look = 0.15 + 0.3 * seed;
     p.age = 0;
     p.life = life;
     p.from = from;
@@ -390,6 +273,7 @@ ${shader.fragmentShader}`
         const slide = 0.66 * smoothstep(1.25, 8.6, tire.slideSpeed) * clamp(w.load / 2600, 0.35, 1.2) + 0.22 * car.gravelSpray;
         const thick = clamp(Math.max(roll, slide) + 0.18 * Math.min(roll, slide) + (landed ? 0.45 : 0), 0, 1);
         if (thick < 0.02) continue;
+        this.trail(thick * (0.35 + 0.65 * pace), GRAVEL_DUST);
         ahead.set(Math.sin(w.steerAngle), 0, Math.cos(w.steerAngle)).applyQuaternion(car.orientation);
         right.set(w.side, 0, 0).applyQuaternion(car.orientation);
         const spin = car.wheelSpeed(i) * tire.radius - car.velocity.dot(ahead);
@@ -421,9 +305,9 @@ ${shader.fragmentShader}`
             vel,
             this.dustTint,
             0.18 + 0.10 * thick,
-            0.62 + (0.62 + 0.54 * Math.random()) * thick * (0.55 + 0.45 * pace),
+            0.66 + (0.85 + 0.8 * Math.random()) * thick * (0.55 + 0.45 * pace),
             1.35 + (1.45 + 1.0 * Math.random()) * (0.35 + 0.65 * thick),
-            (0.11 + 0.14 * thick) * (0.62 + 0.38 * pace),
+            (0.17 + 0.29 * thick) * (0.62 + 0.38 * pace),
             0.06 + 0.10 * thick,
             0.8 * (1 - calm),
           );
@@ -433,8 +317,17 @@ ${shader.fragmentShader}`
       const soft = w.surface === 'grass';
       if (soft) {
         // Short earthy-olive turf/soil kickup on grass slides or brisk off-road bursts
-        const turfThick = clamp(0.42 * smoothstep(1.8, 8.5, tire.slideSpeed) + 0.16 * smoothstep(9, 26, car.speed), 0, 0.72);
+        const ground = this.soil?.(w.contact.x, w.contact.z, 'grass', this.under);
+        const sand = ground?.sand ?? 0;
+        // Bare sand gives off far more dust than turf
+        const turfThick = clamp((0.42 * smoothstep(1.8, 8.5, tire.slideSpeed) + 0.16 * smoothstep(9, 26, car.speed)) * (1 + 0.7 * sand), 0, 0.85);
         if (turfThick < 0.025) continue;
+        const dust = this.dustTint;
+        const { r: lr, g: lg, b: lb } = this.under.colour;
+        dust[0] = DUST[0] + (lr * 1.12 - DUST[0]) * sand;
+        dust[1] = DUST[1] + (lg * 1.12 - DUST[1]) * sand;
+        dust[2] = DUST[2] + (lb * 1.12 - DUST[2]) * sand;
+        this.trail(turfThick * (0.4 + 0.6 * sand), dust);
         this.due[i] = Math.min(this.due[i] + (7 + 26 * turfThick + 0.5 * car.speed * turfThick) * plenty * dt, 4);
         ahead.set(Math.sin(w.steerAngle), 0, Math.cos(w.steerAngle)).applyQuaternion(car.orientation);
         right.set(w.side, 0, 0).applyQuaternion(car.orientation);
@@ -448,9 +341,7 @@ ${shader.fragmentShader}`
           vel.addScaledVector(right, (0.28 + Math.random() * 0.75) * calm + about(0.45) * (1 - calm));
           vel.y += 0.30 + 0.35 * turfThick + Math.random() * 0.45;
           const mixEarth = Math.random() * 0.55;
-          this.turfTint[0] = TURF_DUST[0] + (DUST[0] - TURF_DUST[0]) * mixEarth;
-          this.turfTint[1] = TURF_DUST[1] + (DUST[1] - TURF_DUST[1]) * mixEarth;
-          this.turfTint[2] = TURF_DUST[2] + (DUST[2] - TURF_DUST[2]) * mixEarth;
+          for (let c = 0; c < 3; c++) this.turfTint[c] = TURF_DUST[c] + (dust[c] - TURF_DUST[c]) * Math.max(mixEarth, sand);
           this.emit(
             pos,
             vel,
@@ -458,7 +349,7 @@ ${shader.fragmentShader}`
             0.18 + 0.08 * turfThick,
             0.62 + (0.48 + 0.42 * Math.random()) * turfThick,
             0.95 + (0.85 + 0.55 * Math.random()) * turfThick,
-            0.17 + 0.22 * turfThick,
+            0.19 + 0.25 * turfThick,
             0,
             0.7 * (1 - calm),
           );
@@ -470,6 +361,7 @@ ${shader.fragmentShader}`
       const hot = smoothstep(45, 120, tire.surface);
       const thick = smoothstep(2500, 17000, power) * (0.3 + 0.7 * hot) + 0.12 * smoothstep(130, 190, tire.surface);
       if (thick < 0.02) continue;
+      this.trail(thick * 0.6, RUBBER_SMOKE);
       this.due[i] = Math.min(this.due[i] + (10 + 82 * thick + 1.65 * car.speed * Math.min(1, thick * 3)) * plenty * dt, 6);
       ahead.set(Math.sin(w.steerAngle), 0, Math.cos(w.steerAngle)).applyQuaternion(car.orientation);
       right.set(w.side, 0, 0).applyQuaternion(car.orientation);
@@ -496,6 +388,32 @@ ${shader.fragmentShader}`
         );
       }
     }
+  }
+
+  /** One wheel raises this much: some of it will hang about */
+  private trail(thick: number, tint: Tint) {
+    if (thick <= this.plume) return;
+    this.plume = thick;
+    this.plumeTint.setRGB(tint[0], tint[1], tint[2]);
+  }
+
+  /** Every few metres of a plume a thin veil stays behind, long after the puffs that hide it at first are gone */
+  private linger(car: Vehicle, dt: number) {
+    const { haze, plume, plumeTint: c } = this;
+    const step = haze.max >= 384 ? 1.7 : 3.4;
+    this.since += Math.max(car.speed, 2.5) * dt;
+    if (this.since < step) return;
+    this.since = Math.min(this.since - step, step);
+    this.plume = 0;
+    const dry = 1 - smoothstep(0.05, 0.4, this.wet);
+    if (plume * dry < 0.06) return;
+    this.ahead.set(0, 0, 1).applyQuaternion(car.orientation);
+    const rubber = c.b > c.r;
+    // As long as there are enough of them for the whole trail
+    const life = Math.min((haze.max * step * 0.95) / Math.max(car.speed, 6), rubber ? 3.5 + 3 * Math.random() : 11 + 13 * Math.random());
+    const back = 1.6 + Math.random();
+    haze.leave(car.position.x - this.ahead.x * back + about(1.5), car.position.z - this.ahead.z * back + about(1.5),
+      0.85 + 0.4 * Math.random() + 0.4 * plume, life, (0.16 + 0.44 * plume) * dry, c.r, c.g, c.b, this.wind);
   }
 
   /** Water torn into a haze by a wheel that goes through a puddle. @param side which way is out, 1 m long */
@@ -551,6 +469,24 @@ ${shader.fragmentShader}`
     return true;
   }
 
+  /** Pads too hot for their resin smoke, and it comes out through the wheel */
+  private pads(car: Vehicle, dt: number) {
+    const smoke = car.brakes?.smoke;
+    if (!smoke) return;
+    for (let i = 0; i < 4; i++) {
+      if (smoke[i] < 0.02 || car.damage.wheels[i].lost) { this.padsDue[i] = 0; continue; }
+      const w = car.wheels[i];
+      this.padsDue[i] += smoke[i] * 16 * Math.min(1, this.max / 250) * dt;
+      for (; this.padsDue[i] >= 1; this.padsDue[i]--) {
+        this.right.set(w.side, 0, 0).applyQuaternion(car.orientation);
+        this.pos.copy(w.contact).addScaledVector(this.right, 0.14);
+        this.pos.y += w.tire.radius * (1 + 0.5 * Math.random());
+        this.vel.set(about(0.25), 0.5 + 0.5 * Math.random(), about(0.25)).addScaledVector(car.velocity, 0.35).addScaledVector(this.right, 0.4);
+        this.emit(this.pos, this.vel, STEAM, 0.1, 0.5 + 0.5 * Math.random(), 0.9 + 0.8 * Math.random(), 0.08 + 0.16 * smoke[i], 0.9);
+      }
+    }
+  }
+
   private radiator(car: Vehicle, dt: number) {
     const d = car.damage;
     const steaming = d.leak > 0.05 && d.coolant > 0 ? 0.3 + d.leak : 0;
@@ -567,11 +503,16 @@ ${shader.fragmentShader}`
   update(car: Vehicle, camera: THREE.Vector3, dt: number) {
     this.tyres(car, dt);
     this.radiator(car, dt);
+    this.pads(car, dt);
+    this.linger(car, dt);
+    this.haze.update(dt, this.wind);
     const { live, ahead, right } = this;
     if (!live.length) {
-      this.mesh.visible = false;
+      this.geo.instanceCount = 0;
+      this.mesh.visible = this.haze.lively;
       return;
     }
+    const { x: windX, y: windZ } = this.wind;
     ahead.set(0, 0, 1).applyQuaternion(car.orientation);
     right.set(1, 0, 0).applyQuaternion(car.orientation);
     const road = car.position.y - car.spec.cgHeight;
@@ -587,9 +528,9 @@ ${shader.fragmentShader}`
       // Where the air around this puff is going: a light breeze, buoyant thermal rise + gentle turbulent curl for hot tire smoke
       const phase = p.age * 2.8 + p.seed * 31.4;
       const thermalCurl = p.heat > 0.35 ? Math.min(1, p.heat * 0.65) * (1 - Math.exp(-p.age * 1.8)) * 0.34 : 0;
-      let ax = 0.45 + Math.sin(phase) * thermalCurl;
+      let ax = windX + Math.sin(phase) * thermalCurl;
       let ay = p.heat > 0 ? p.heat * 0.78 * Math.exp(-p.age * 0.68) : -0.08 * Math.min(1, p.age * 0.5);
-      let az = 0.25 + Math.cos(phase * 0.87) * thermalCurl;
+      let az = windZ + Math.cos(phase * 0.87) * thermalCurl;
       let grip = 2.6;
       const dx = p.p.x - car.position.x;
       const dz = p.p.z - car.position.z;
@@ -633,6 +574,15 @@ ${shader.fragmentShader}`
       p.v.y += (ay - p.v.y) * k;
       p.v.z += (az - p.v.z) * k;
       p.p.addScaledVector(p.v, dt);
+      // The ground where it is now, not where it rose
+      if ((p.look -= dt) < 0) {
+        p.look = 0.35 + 0.3 * p.seed;
+        p.floor = this.heightAt(p.p.x, p.p.z);
+        if (size > 0.45) {
+          p.slopeX = clamp((this.heightAt(p.p.x + 0.8, p.p.z) - p.floor) * 1.25, -0.8, 0.8);
+          p.slopeZ = clamp((this.heightAt(p.p.x, p.p.z + 0.8) - p.floor) * 1.25, -0.8, 0.8);
+        }
+      }
       // Ground-hugging contact cushion: dust & spray roll low along the road while expanding horizontally
       const minY = p.floor + size * (p.heat > 0.35 ? 0.30 : 0.24);
       if (p.p.y < minY) {
@@ -646,7 +596,7 @@ ${shader.fragmentShader}`
     live.length = kept;
     if (kept === 0) {
       this.geo.instanceCount = 0;
-      this.mesh.visible = false;
+      this.mesh.visible = this.haze.lively;
       return;
     }
     live.sort(byFar);
@@ -667,6 +617,7 @@ ${shader.fragmentShader}`
       tint[j + 1] = p.g;
       tint[j + 2] = p.b;
       tint[j + 3] = p.floor;
+      this.foot.setXY(i, p.slopeX, p.slopeZ);
     }
     const floats = kept * 4;
     this.at.clearUpdateRanges();
@@ -678,6 +629,9 @@ ${shader.fragmentShader}`
     this.tint.clearUpdateRanges();
     this.tint.addUpdateRange(0, floats);
     this.tint.needsUpdate = true;
+    this.foot.clearUpdateRanges();
+    this.foot.addUpdateRange(0, kept * 2);
+    this.foot.needsUpdate = true;
     this.geo.instanceCount = kept;
     this.mesh.visible = true;
   }

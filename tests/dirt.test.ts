@@ -15,6 +15,7 @@ import {
   type GroundKind,
   type GroundSample,
 } from '../src/physics/ground';
+import { roughnessAt } from '../src/physics/roughness';
 import { Tire } from '../src/physics/tire';
 import { Vehicle, type Controls } from '../src/physics/vehicle';
 import type { Touch } from '../src/ui/touch';
@@ -332,36 +333,54 @@ describe('vehicle Scandinavian Flick, gravel drift stability & washboard feel', 
     expect(dirt.minSpeed).toBeGreaterThan(45);
   });
 
-  it('delivers subtle symmetric gravel washboard suspension feel on dirt', () => {
+  /** Uneven gravel, or its mirror image */
+  const uneven = (side: 1 | -1): Ground => {
+    const bump = new Float64Array(3);
+    return {
+      sample(x, z, out = createGroundSample()) {
+        FLAT_DIRT.sample(x, z, out);
+        roughnessAt(x * side, z, bump);
+        out.height = 4 * bump[0];
+        out.normal.set(-4 * bump[1] * side, 1, -4 * bump[2]).normalize();
+        return out;
+      },
+    };
+  };
+
+  it('works the suspension on uneven gravel, the same way round on its mirror image', () => {
     const cruise = (ground: Ground) => {
       const car = new Vehicle(ALPINE_A110, ground);
       car.velocity.z = 16;
       car.drivetrain.gear = car.drivetrain.targetGear = 0;
       for (let i = 0; i < 4; i++) (car as unknown as { wheelSpeeds: number[] }).wheelSpeeds[i] = 16 / car.wheels[i].axle.tire.radius;
       let maxTravelRate = 0;
+      let sum = 0;
       let allGrounded = true;
       for (let i = 0; i < 1000; i++) {
         car.step(idle, DT);
         if (i > 200) {
           for (const w of car.wheels) {
             maxTravelRate = Math.max(maxTravelRate, Math.abs(w.travelRate));
+            sum += w.travelRate ** 2 / 4 / 799;
             if (!w.onGround) allGrounded = false;
           }
         }
       }
-      return { maxTravelRate, allGrounded };
+      return { maxTravelRate, usual: Math.sqrt(sum), allGrounded };
     };
 
-    const dirt = cruise(FLAT_DIRT);
+    const dirt = cruise(uneven(1));
     const asphalt = cruise(FLAT);
     expect(dirt.allGrounded).toBe(true);
     expect(dirt.maxTravelRate).toBeGreaterThan(0.01);
-    expect(dirt.maxTravelRate).toBeLessThan(0.4);
+    // Real gravel has a rare big bump among many small ones, so a bound on the usual speed as well as on the highest
+    expect(dirt.usual).toBeLessThan(0.25);
+    expect(dirt.maxTravelRate).toBeLessThan(0.8);
     expect(dirt.maxTravelRate).toBeGreaterThan(asphalt.maxTravelRate * 5);
 
-    // Left and right turns on uniform dirt stay symmetric
-    const turn = (sign: number) => {
-      const car = new Vehicle(ALPINE_A110, FLAT_DIRT);
+    // Left and right turns stay symmetric
+    const turn = (sign: 1 | -1) => {
+      const car = new Vehicle(ALPINE_A110, uneven(sign));
       car.velocity.z = 18;
       car.drivetrain.gear = car.drivetrain.targetGear = 0;
       for (let i = 0; i < 4; i++) (car as unknown as { wheelSpeeds: number[] }).wheelSpeeds[i] = 18 / car.wheels[i].axle.tire.radius;

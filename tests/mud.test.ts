@@ -71,4 +71,24 @@ describe('ruts', () => {
     mud.update(1 / 60, road.body);
     expect(marked()).toBe(0);
   });
+
+  it('change as much in a second at 30 pictures as at 120', () => {
+    const left = (hertz: number) => {
+      const { uniforms: u } = (mud as unknown as { press: THREE.ShaderMaterial }).press;
+      const c = car('grass', 'grass', 9);
+      mud.clear();
+      let steep = 1, open = 1, dug = 0;
+      for (let i = 0; i <= hertz / 2; i++) {
+        c.to(i * (4 / hertz));
+        mud.update(1 / hertz, c.body);
+        if (!i) continue;
+        steep *= 1 - u.uSlump.value;
+        open *= 1 - u.uFill.value.x;
+        dug += u.uSoft.value[0].y;
+      }
+      return [Math.log(steep), Math.log(open), dug];
+    };
+    const [slow, fast] = [left(30), left(120)];
+    slow.forEach((v, i) => expect(v / fast[i]).toBeCloseTo(1, 3));
+  });
 });

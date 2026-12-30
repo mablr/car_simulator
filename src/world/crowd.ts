@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 
 /** One geometry of a thing, with its material. `tinted` takes the colour of each one, `marked` a number under that name. */
-export interface Piece { geometry: THREE.BufferGeometry; material: THREE.Material; casts?: boolean; tinted?: boolean; marked?: string }
+export interface Piece { geometry: THREE.BufferGeometry; material: THREE.Material; casts?: boolean; tinted?: boolean; marked?: string; name?: string }
 /** How a thing is drawn up to a distance, m. The last one counts for whole squares, so nothing blinks out one at a time. */
 export interface Level { upTo: number; pieces: Piece[] }
 export interface Member { at: THREE.Matrix4; color?: THREE.Color }
@@ -64,6 +64,7 @@ export class Crowd {
         this.geometries.add(geometry);
       }
       const mesh = new THREE.InstancedMesh(geometry, p.material, 0);
+      if (p.name) mesh.name = p.name;
       mesh.instanceMatrix = drawn.places;
       if (p.tinted) mesh.instanceColor = drawn.colors ??= room(3);
       mesh.boundingSphere = sphere;

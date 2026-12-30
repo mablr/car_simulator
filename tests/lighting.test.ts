@@ -184,7 +184,9 @@ describe('zero-cost material shader enhancers', () => {
       const { expandedVert, expandedFrag } = compileSimulated(mat, kind);
       assertValidGlsl(expandedVert, STOCK_EXPANDED[kind].vert, `terrain ${kind} vert`);
       assertValidGlsl(expandedFrag, STOCK_EXPANDED[kind].frag, `terrain ${kind} frag`);
-      assertVaryingsMatch(expandedVert, expandedFrag, ['vTerrainWorldPos', 'vTerrainWorldNormal']);
+      // Where it is and how it lies comes from what three.js hands over anyway
+      expect(expandedFrag).toContain('vec3 surfAt');
+      expect(expandedFrag.match(/uniform sampler2D uNoise;/g)).toHaveLength(1);
       expect(expandedFrag).toContain('terrainCliffMask');
       expect(expandedFrag).toContain('terrainWaterMask');
       if (kind === 'standard') expect(expandedFrag).toContain('roughnessFactor = mix( roughnessFactor, 0.18, terrainWaterMask )');
@@ -221,8 +223,20 @@ describe('zero-cost material shader enhancers', () => {
     const { expandedVert, expandedFrag } = compileSimulated(paint, 'physical');
     assertValidGlsl(expandedVert, STOCK_EXPANDED.physical.vert, 'car paint vert');
     assertValidGlsl(expandedFrag, STOCK_EXPANDED.physical.frag, 'car paint frag');
-    expect(expandedFrag).toContain('cpFresnel');
     expect(expandedFrag).toContain('cpFlop');
+    // `reflectivity` is another name for `ior`: whichever comes last wins
+    expect(paint.ior).toBeCloseTo(1.5, 5);
+  });
+
+  it('never shares a program between materials that differ in a number', () => {
+    const key = (o: Parameters<typeof enhanceWaterMaterial>[3]) => enhanceWaterMaterial(new THREE.MeshStandardMaterial(), undefined, undefined, o).customProgramCacheKey();
+    expect(key({ waveStrength: 0.45 })).not.toBe(key({}));
+    expect(key({ shallowColor: 0x4d4c36 })).not.toBe(key({}));
+    // One program for paints of every flop: the number is a uniform
+    const paints = [0.26, 0.44].map((flopStrength) => enhanceCarPaint(new THREE.MeshPhysicalMaterial(), { flopStrength }));
+    expect(paints[0].customProgramCacheKey()).toBe(paints[1].customProgramCacheKey());
+    const flops = paints.map((p) => compileSimulated(p, 'physical').shader.uniforms.uPaintFlop.value);
+    expect(flops[0]).toBeLessThan(flops[1]);
   });
 
   it('composes material enhancers with the air cleanly with unique cache keys', () => {

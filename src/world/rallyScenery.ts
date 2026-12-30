@@ -40,13 +40,6 @@ export interface RallySceneryHost {
   kindAt?(x: number, z: number): number;
 }
 
-/** True when a map name / id refers to the Rally de Portugal — Fafe stage. */
-export function isPortugalMap(name?: string): boolean {
-  if (!name) return false;
-  const s = name.toLowerCase();
-  return s.includes('portugal') || s.includes('fafe');
-}
-
 // ---------------------------------------------------------------------------
 // Geometry & Texture Helpers (strictly non-NaN, Node-safe, zero leaks)
 // ---------------------------------------------------------------------------

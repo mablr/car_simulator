@@ -1,6 +1,6 @@
-import type { CarSpec } from './carSpec';
+import { type CarSpec, yawInertia } from './carSpec';
 import type { Tire } from './tire';
-import { clamp, G, smoothstep } from './util';
+import { AIR_DENSITY, clamp, G, smoothstep } from './util';
 
 /**
  * Driving aids, layered like the ones in production cars: stability control sits on top and only
@@ -20,6 +20,8 @@ export class Abs {
   /** Brake torque applied to each wheel, Nm */
   readonly torque = new Float64Array(4);
   active = false;
+  /** What the pads have left of their friction, 0..1 */
+  bite: ArrayLike<number> = [1, 1, 1, 1];
   private readonly cap = new Float64Array(4);
 
   constructor(private readonly spec: CarSpec) {}
@@ -78,7 +80,7 @@ export class Abs {
     const ease = 1 - Math.exp(-dt / HYDRAULICS);
     let active = false;
     for (let i = 0; i < 4; i++) {
-      const foot = pedal * (i < 2 ? spec.front : spec.rear).brakeTorque;
+      const foot = pedal * (i < 2 ? spec.front : spec.rear).brakeTorque * this.bite[i];
       const extra = aids.brakes[i] + (i < 2 ? tc.frontBrakes[i] : tc.brakes[i - 2]);
       let want = foot + extra;
       if (regulating && want > cap[i]) {
@@ -215,6 +217,7 @@ export class TractionControl {
 /** Yaw error, rad/s, and sideslip error, rad, that are left to the driver */
 const YAW_MARGIN = 0.13;
 const SLIDE_MARGIN = 0.06;
+const WHOLE = [1, 1];
 
 /**
  * Stability control. Runs a small model of the same car on tyres that never let go, fed with the
@@ -233,8 +236,10 @@ export class StabilityControl {
   private slide = 0;
   private readonly front: number;
   private readonly rear: number;
+  private readonly inertia: number;
 
   constructor(private readonly spec: CarSpec) {
+    this.inertia = yawInertia(spec);
     // Cornering stiffness per unit of load: the slope of the tyre curve at the origin
     const slope = ({ tire: t }: CarSpec['front']) => (t.muY * t.shape * Math.tan(Math.PI / (2 * t.shape))) / t.peakSlipY;
     // less what load transfer, camber and roll take away, more at the front
@@ -255,10 +260,11 @@ export class StabilityControl {
   /**
    * @param buf    [0] = forward speed, m/s, [1] = dt, [2] = yaw rate, rad/s, positive left,
    *               [3] = angle from nose to travel, rad, positive = travelling left of the nose,
-   *               [4] = mean front wheel angle, rad, [5] = grip of the ground
+   *               [4] = mean front wheel angle, rad, [5] = grip the tyres find, water and all
    * @param onDirt true on loose gravel/dirt for generous rally drift leeway (+0.20 rad slide)
+   * @param wings  share of the downforce that is there, front and rear: the model must not corner on a wing that came off
    */
-  update(enabled: boolean, buf: Float64Array, onDirt = false, onGrass = false) {
+  update(enabled: boolean, buf: Float64Array, onDirt = false, onGrass = false, wings: ArrayLike<number> = WHOLE) {
     const speed = buf[0];
     const dt = buf[1];
     const yawRate = buf[2];
@@ -276,9 +282,9 @@ export class StabilityControl {
       const frontStiff = this.front * looseStiff;
       const rearStiff = this.rear * looseStiff;
       const load = this.spec.mass * G;
-      const qDyn = 0.5 * 1.225 * speed * speed;
-      const downF = Math.max(0, -this.spec.aero.liftAreaFront * qDyn);
-      const downR = Math.max(0, -this.spec.aero.liftAreaRear * qDyn);
+      const qDyn = 0.5 * AIR_DENSITY * speed * speed;
+      const downF = Math.max(0, -this.spec.aero.liftAreaFront * wings[0] * qDyn);
+      const downR = Math.max(0, -this.spec.aero.liftAreaRear * wings[1] * qDyn);
       const aeroScale = (load + downF + downR) / load;
       const most = buf[5] * aeroScale * ((G * (a + b)) / (speed * speed) + 1 / frontStiff - 1 / rearStiff);
       const steer = clamp(buf[4], -most, most);
@@ -287,7 +293,7 @@ export class StabilityControl {
       const rear = rearStiff * ((b * this.yaw) / speed - this.slide);
       const atFront = (load * b) / (a + b) + downF;
       const atRear = (load * a) / (a + b) + downR;
-      this.yaw += ((a * atFront * front - b * atRear * rear) / this.spec.inertia.y) * dt;
+      this.yaw += ((a * atFront * front - b * atRear * rear) / this.inertia) * dt;
       this.slide += ((atFront * front + atRear * rear) / (this.spec.mass * speed) - this.yaw) * dt;
 
       const turn = yawRate < 0 ? -1 : 1;

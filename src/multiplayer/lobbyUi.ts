@@ -10,6 +10,7 @@ import {
   type LobbyState,
   type RacePhase,
 } from './protocol';
+import { t } from '../ui/i18n';
 
 export interface LobbyUiCallbacks {
   onName(name: string): void;
@@ -80,74 +81,74 @@ export class LobbyUi {
     const root = document.createElement('div');
     root.id = 'mp-lobby';
     root.setAttribute('role', 'region');
-    root.setAttribute('aria-label', 'Lobby Spa-Francorchamps Grand Prix F1');
+    root.setAttribute('aria-label', t('Spa-Francorchamps F1 Grand Prix lobby'));
 
     root.innerHTML = `
       <header class="mp-header">
-        <button type="button" id="mp-back-btn" class="mp-pill-btn">← Accueil</button>
+        <button type="button" id="mp-back-btn" class="mp-pill-btn">${t('← Home')}</button>
         <div class="mp-title-wrap">
-          <h1>Spa-Francorchamps · Grand Prix F1 <span class="mp-lap-tag">1 Tour</span></h1>
+          <h1>Spa-Francorchamps · ${t('F1 Grand Prix')} <span class="mp-lap-tag">${t('1 Lap')}</span></h1>
         </div>
         <div class="mp-header-meta">
-          <span id="mp-room-badge" class="mp-room-badge">Salon public</span>
+          <span id="mp-room-badge" class="mp-room-badge">${t('Public lobby')}</span>
           <span id="mp-conn-status" class="mp-conn" data-state="connecting">
             <i class="mp-conn-dot" aria-hidden="true"></i>
-            <span class="mp-conn-text">Connexion…</span>
+            <span class="mp-conn-text">${t('Connecting…')}</span>
           </span>
         </div>
       </header>
 
       <div id="mp-notice" class="mp-notice" role="status" aria-live="polite" hidden>
         <span class="mp-notice-text"></span>
-        <button type="button" class="mp-notice-close" aria-label="Fermer">×</button>
+        <button type="button" class="mp-notice-close" aria-label="${t('Close')}">×</button>
       </div>
 
       <div class="mp-grid">
-        <section class="mp-col mp-col-left" aria-label="Choix de la Formule 1">
+        <section class="mp-col mp-col-left" aria-label="${t('Choice of Formula 1 car')}">
           <div class="mp-section-head">
-            <h2>Choisis ta Formule 1</h2>
-            <span class="mp-section-sub">Saison 2023 · Top 5 Constructeurs</span>
+            <h2>${t('Choose your Formula 1 car')}</h2>
+            <span class="mp-section-sub">${t('2023 season · top 5 constructors')}</span>
           </div>
           <div class="f1-cards" id="mp-f1-cards"></div>
         </section>
 
-        <section class="mp-col mp-col-right" aria-label="Salon et lancement">
+        <section class="mp-col mp-col-right" aria-label="${t('Lobby and start')}">
           <div class="mp-right-scroll">
             <div class="mp-panel mp-controls-panel">
               <div class="mp-field-row">
                 <label class="mp-field" for="mp-nick">
-                  <span>Pseudo</span>
-                  <input id="mp-nick" type="text" maxlength="18" autocomplete="nickname" spellcheck="false" placeholder="Pilote" />
+                  <span>${t('Nickname')}</span>
+                  <input id="mp-nick" type="text" maxlength="18" autocomplete="nickname" spellcheck="false" placeholder="${t('Driver')}" />
                 </label>
                 <button type="button" id="mp-collisions" class="option mp-switch" role="switch" aria-checked="true">
-                  <span>Collisions entre F1</span>
+                  <span>${t('Collisions between cars')}</span>
                   <i aria-hidden="true"></i>
                 </button>
               </div>
 
               <div class="mp-room-bar">
-                <button type="button" id="mp-room-public" class="mp-seg-btn" aria-pressed="true">Public</button>
-                <button type="button" id="mp-room-private" class="mp-seg-btn">Salon privé</button>
+                <button type="button" id="mp-room-public" class="mp-seg-btn" aria-pressed="true">${t('Public')}</button>
+                <button type="button" id="mp-room-private" class="mp-seg-btn">${t('Private lobby')}</button>
                 <div class="mp-room-join-wrap">
-                  <input id="mp-room-code" type="text" maxlength="8" autocomplete="off" spellcheck="false" placeholder="CODE" aria-label="Code du salon privé" />
-                  <button type="button" id="mp-room-join" class="mp-seg-btn">Rejoindre</button>
+                  <input id="mp-room-code" type="text" maxlength="8" autocomplete="off" spellcheck="false" placeholder="CODE" aria-label="${t('Code of the private lobby')}" />
+                  <button type="button" id="mp-room-join" class="mp-seg-btn">${t('Join')}</button>
                 </div>
-                <button type="button" id="mp-copy-invite" class="mp-seg-btn mp-copy-btn">Copier le lien</button>
+                <button type="button" id="mp-copy-invite" class="mp-seg-btn mp-copy-btn">${t('Copy link')}</button>
               </div>
             </div>
 
             <div class="mp-panel mp-roster-panel">
               <div class="mp-section-head">
-                <h2>Grille du salon</h2>
-                <span id="mp-roster-count" class="mp-section-sub">0 pilote</span>
+                <h2>${t('Drivers here')}</h2>
+                <span id="mp-roster-count" class="mp-section-sub">${t('{n} drivers', { n: 0 })}</span>
               </div>
               <ul class="mp-roster" id="mp-roster"></ul>
             </div>
 
             <div class="mp-panel mp-records-panel">
               <div class="mp-section-head">
-                <h2>Top 5 Records Spa</h2>
-                <span class="mp-section-sub">Redis · Meilleur tour</span>
+                <h2>${t('Top 5 lap records')}</h2>
+                <span class="mp-section-sub">${t('Best lap')}</span>
               </div>
               <ol class="mp-leaderboard" id="mp-leaderboard"></ol>
             </div>
@@ -157,13 +158,13 @@ export class LobbyUi {
             <div id="mp-launch-banner" class="mp-launch-banner" hidden></div>
             <div class="mp-progress">
               <div class="mp-progress-head">
-                <span id="mp-progress-text">0 / 1 prêts (50 % requis)</span>
+                <span id="mp-progress-text">${t('{n} / {all} ready (50% needed)', { n: 0, all: 1 })}</span>
               </div>
               <div class="mp-progress-track">
                 <i id="mp-progress-fill"></i>
               </div>
             </div>
-            <button type="button" id="mp-ready-btn" class="mp-ready-btn" aria-pressed="false">Valider / Prêt</button>
+            <button type="button" id="mp-ready-btn" class="mp-ready-btn" aria-pressed="false">${t('Ready')}</button>
           </div>
         </section>
       </div>
@@ -232,9 +233,9 @@ export class LobbyUi {
             <small>${car.team}</small>
           </div>
           <div class="f1-stats">
-            ${statRow('Vitesse', car.stats.speed, car.accentHex)}
-            ${statRow('Appui', car.stats.aero, car.accentHex)}
-            ${statRow('Motricité', car.stats.traction, car.accentHex)}
+            ${statRow(t('Speed'), car.stats.speed, car.accentHex)}
+            ${statRow(t('Downforce'), car.stats.aero, car.accentHex)}
+            ${statRow(t('Traction'), car.stats.traction, car.accentHex)}
           </div>
         </div>
       `;
@@ -306,13 +307,13 @@ export class LobbyUi {
     this.copyBtn.addEventListener('click', () => {
       if (this.disposed) return;
       this.callbacks.onCopyInvite();
-      this.copyBtn.textContent = 'Lien copié !';
+      this.copyBtn.textContent = t('Link copied!');
       this.copyBtn.classList.add('copied');
       if (this.copyResetTimer !== null) clearTimeout(this.copyResetTimer);
       this.copyResetTimer = setTimeout(() => {
         this.copyResetTimer = null;
         if (!this.disposed) {
-          this.copyBtn.textContent = 'Copier le lien';
+          this.copyBtn.textContent = t('Copy link');
           this.copyBtn.classList.remove('copied');
         }
       }, 2200);
@@ -348,13 +349,13 @@ export class LobbyUi {
     this.readyBtn.setAttribute('aria-pressed', String(this.currentReady));
     this.readyBtn.classList.toggle('is-ready', this.currentReady);
     if (!canToggle && this.currentPhase === 'connecting') {
-      this.readyBtn.textContent = 'Connexion au serveur…';
+      this.readyBtn.textContent = t('Connecting to the server…');
     } else if (!canToggle && this.currentPhase === 'offline') {
-      this.readyBtn.textContent = 'Serveur hors ligne';
+      this.readyBtn.textContent = t('Server offline');
     } else if (this.currentReady) {
-      this.readyBtn.textContent = 'Annuler (Prêt ✓)';
+      this.readyBtn.textContent = t('Not ready after all (Ready ✓)');
     } else {
-      this.readyBtn.textContent = 'Valider / Prêt';
+      this.readyBtn.textContent = t('Ready');
     }
   }
 
@@ -370,8 +371,8 @@ export class LobbyUi {
     this.launchBannerEl.hidden = false;
     this.launchBannerEl.textContent =
       remSec > 0
-        ? `Départ sur la grille dans ${remSec}s…`
-        : 'Départ sur la grille…';
+        ? t('To the grid in {n} s…', { n: remSec })
+        : t('To the grid…');
   }
 
   private startLaunchTimer(): void {
@@ -427,7 +428,7 @@ export class LobbyUi {
     if (top5.length === 0) {
       const li = document.createElement('li');
       li.className = 'mp-lb-empty';
-      li.textContent = 'Aucun record enregistré — soyez le premier !';
+      li.textContent = t('No record yet. Be the first!');
       this.leaderboardEl.append(li);
       return;
     }
@@ -473,19 +474,19 @@ export class LobbyUi {
 
     // Header room badge
     const isPublic = state.room === 'public';
-    this.roomBadgeEl.textContent = isPublic ? 'Salon public' : `Salon ${state.room}`;
+    this.roomBadgeEl.textContent = isPublic ? t('Public lobby') : t('Lobby {room}', { room: state.room });
     this.publicBtn.setAttribute('aria-pressed', String(isPublic));
     this.privateBtn.setAttribute('aria-pressed', String(!isPublic));
 
     // Connection status & ping
     this.connEl.dataset.state = phase;
     if (phase === 'offline') {
-      this.connTextEl.textContent = 'Hors ligne';
+      this.connTextEl.textContent = t('Offline');
     } else if (phase === 'connecting') {
-      this.connTextEl.textContent = 'Connexion…';
+      this.connTextEl.textContent = t('Connecting…');
     } else {
       this.connTextEl.textContent =
-        state.pingMs > 0 ? `En ligne · ${Math.round(state.pingMs)} ms` : 'En ligne';
+        state.pingMs > 0 ? t('Online · {n} ms', { n: Math.round(state.pingMs) }) : t('Online');
     }
     this.connDotEl.setAttribute('aria-hidden', 'true');
 
@@ -501,15 +502,15 @@ export class LobbyUi {
     this.rosterEl.replaceChildren();
     const players = state.players;
     const count = players.length;
-    this.rosterCountEl.textContent = count === 1 ? '1 pilote' : `${count} pilotes`;
+    this.rosterCountEl.textContent = t(count === 1 ? '{n} driver' : '{n} drivers', { n: count });
 
     if (count === 0) {
       const li = document.createElement('li');
       li.className = 'mp-roster-empty';
       li.textContent =
         phase === 'offline'
-          ? 'Serveur multijoueur indisponible.'
-          : 'En attente des pilotes sur la grille…';
+          ? t('The multiplayer server cannot be reached.')
+          : t('Waiting for drivers…');
       this.rosterEl.append(li);
     } else {
       for (const p of players) {
@@ -524,7 +525,7 @@ export class LobbyUi {
 
         const nameWrap = document.createElement('span');
         nameWrap.className = 'mp-roster-name';
-        nameWrap.textContent = isSelf ? `${p.name} (vous)` : p.name;
+        nameWrap.textContent = isSelf ? t('{name} (you)', { name: p.name }) : p.name;
 
         const carMeta = F1_BY_ID.get(p.car) ?? F1_2023_CARS[0];
         const carEl = document.createElement('span');
@@ -533,7 +534,7 @@ export class LobbyUi {
 
         const pill = document.createElement('span');
         pill.className = p.ready ? 'mp-ready-pill is-ready' : 'mp-ready-pill';
-        pill.textContent = p.ready ? 'Prêt ✓' : 'En attente';
+        pill.textContent = t(p.ready ? 'Ready ✓' : 'Waiting');
 
         li.append(dot, nameWrap, carEl, pill);
         this.rosterEl.append(li);
@@ -543,7 +544,7 @@ export class LobbyUi {
     // 50% Launch Progress Bar
     const needed = Math.max(1, state.neededCount);
     const pct = Math.max(0, Math.min(100, (state.readyCount / needed) * 100));
-    this.progressTextEl.textContent = `${state.readyCount} / ${needed} prêts (50 % requis)`;
+    this.progressTextEl.textContent = t('{n} / {all} ready (50% needed)', { n: state.readyCount, all: needed });
     this.progressFillEl.style.width = `${pct}%`;
     this.progressFillEl.classList.toggle('is-full', state.readyCount >= needed && count > 0);
 

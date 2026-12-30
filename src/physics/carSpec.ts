@@ -23,6 +23,14 @@ export interface SuspensionSpec {
   /** Static camber (negative = top leaning in), rad, and change per metre of bump, rad/m */
   camber: number;
   camberGain: number;
+  /** Static toe of each wheel, rad, + = pointing inwards, and how much of it a metre of bump adds, rad/m */
+  toe: number;
+  bumpToe: number;
+  /** What the rubber bushes give under load: steering away from a side force, and toe-out from braking, rad/N */
+  sideCompliance: number;
+  brakeCompliance: number;
+  /** Lean of the steering axis, rad: on lock the outer wheel leans into the bend, the inner one out of it */
+  caster: number;
 }
 
 export interface TireSpec {
@@ -48,6 +56,65 @@ export interface TireSpec {
   relaxationY: number;
   rollingResistance: number;
   pneumaticTrail: number;
+  /** Air inside, Pa */
+  pressure: number;
+  /** Depth of the grooves when new, mm; 0 for a slick */
+  tread: number;
+  rubber: RubberSpec;
+  /** What goes on instead when it rains */
+  rain?: { tread: number; grip: number; rubber: RubberSpec };
+}
+
+/** How a compound likes its heat, °C */
+export interface RubberSpec {
+  /** Grip at air temperature, where 1 is what muX and muY say. At its best it has a tenth more. */
+  cold: number;
+  /** Grip is best between these two, */
+  low: number;
+  high: number;
+  /** and gone by `fade` here, greasy or blistered */
+  burnt: number;
+  fade: number;
+  /** Heat made by flexing, as a share of what rolling costs */
+  flex: number;
+  /** Out of the garage: from the air, or from heated blankets */
+  start: number;
+}
+
+export interface BrakeSpec {
+  /** Heat capacity of one disc, J/K, and its surface that glows, m² */
+  heat: number;
+  area: number;
+  /** Cooling standing still, W/K, and what each m/s of speed adds, W/K per m/s */
+  airStill: number;
+  airFlow: number;
+  /** °C: pads are cold below the first, best between the next two, and have lost `fade` of their friction at the last */
+  window: [cold: number, warm: number, hot: number, faded: number];
+  coldBite: number;
+  fade: number;
+  start: number;
+  carbon: boolean;
+}
+
+export interface AeroSpec {
+  dragArea: number;
+  /** Lift areas (positive = lift) at each axle */
+  liftAreaFront: number;
+  liftAreaRear: number;
+  height: number;
+  /** Side force: area seen from the side times its coefficient, m², and how far ahead of the centre of gravity it acts, m */
+  sideArea: number;
+  sideCentre: number;
+  /** A floor that sucks the car down, and depends on its height for that */
+  floor?: {
+    /** Share of the downforce at each axle that it makes */
+    share: number;
+    length: number;
+    /** Height at rest, the height at which it works best front and rear, and the one at speed that the lift areas are given for, m */
+    static: number;
+    best: [number, number];
+    design: [number, number];
+  };
 }
 
 export interface AxleSpec {
@@ -63,6 +130,7 @@ export interface AxleSpec {
   /** Maximum brake torque per wheel at full pedal */
   brakeTorque: number;
   handbrakeTorque: number;
+  brake: BrakeSpec;
 }
 
 export type F1CarId = 'rb19' | 'w14' | 'sf23' | 'mcl60' | 'amr23';
@@ -105,13 +173,7 @@ export interface CarSpec {
   steering: { maxAngle: number };
   /** Electronically limited top speed, m/s */
   topSpeed?: number;
-  aero: {
-    dragArea: number;
-    /** Lift areas (positive = lift) at each axle */
-    liftAreaFront: number;
-    liftAreaRear: number;
-    height: number;
-  };
+  aero: AeroSpec;
   engine: {
     /** Full-throttle crank torque: [rpm, Nm] */
     torqueCurve: [number, number][];
@@ -151,6 +213,35 @@ export interface CarSpec {
 
 const deg = Math.PI / 180;
 
+/** Some 55 % of the downforce of a 2022-23 car comes from below. Heights estimated from the 60 mm this car stands off the ground. */
+const F1_FLOOR: NonNullable<AeroSpec['floor']> = { share: 0.55, length: 3.2, static: 0.06, best: [0.026, 0.032], design: [0.04, 0.04] };
+
+/** About the vertical through the centre of gravity, wheels included: they go round with the body, kg m² */
+export const yawInertia = ({ inertia, front, rear }: Pick<CarSpec, 'inertia' | 'front' | 'rear'>) =>
+  inertia.y +
+  2 * front.unsprungMass * (front.z ** 2 + front.halfTrack ** 2) +
+  2 * rear.unsprungMass * (rear.z ** 2 + rear.halfTrack ** 2);
+
+/** Road and rally rubber works from the first metre and only dislikes being cooked */
+const ROAD_RUBBER: RubberSpec = { cold: 1, low: 80, high: 115, burnt: 230, fade: 0.35, flex: 0.6, start: 30 };
+/** Pirelli's soft slick of 2023: works at 85 to 115 °C (its published window), blankets at 70 °C, slippery when cold */
+const F1_SOFT: RubberSpec = { cold: 0.78, low: 92, high: 122, burnt: 190, fade: 0.4, flex: 1.6, start: 70 };
+/** Its intermediate: softer, and at home in cooler water */
+const F1_INTER: RubberSpec = { cold: 0.88, low: 60, high: 95, burnt: 160, fade: 0.45, flex: 1.6, start: 60 };
+
+/** Grooves of 3 mm or so, on a car that would float off on slicks */
+const F1_RAIN = { tread: 3.5, grip: 0.93, rubber: F1_INTER };
+
+/** Vented iron disc, by its mass. Iron takes 500 J/kg K when warm. Loses half its heat in some three minutes at 100 km/h. */
+const iron = (mass: number, pads: Pick<BrakeSpec, 'window' | 'coldBite' | 'fade'>, ducts = 1): BrakeSpec =>
+  ({ heat: 500 * mass, area: 0.11, airStill: 3, airFlow: 0.55 * ducts, start: 25, carbon: false, ...pads });
+/** Road pads are at their best from the start and fade past some 350 °C; rally pads want warmth and stand more */
+const ROAD_PADS = { window: [0, 60, 340, 680] as BrakeSpec['window'], coldBite: 0.94, fade: 0.5 };
+const RALLY_PADS = { window: [20, 180, 520, 820] as BrakeSpec['window'], coldBite: 0.9, fade: 0.4 };
+/** Carbon disc and pads: light (the part that takes the heat of one stop is counted, not the whole disc), bites from 350 °C on and lives up to 1000 °C, burning away above that (Brembo). Big ducts. */
+const carbon = (mass: number): BrakeSpec =>
+  ({ heat: 1700 * mass, area: 0.07, airStill: 8, airFlow: 1.5, window: [80, 400, 950, 1300], coldBite: 0.6, fade: 0.3, start: 350, carbon: true });
+
 /**
  * Alpine A110 (2017), 252 hp, with driver.
  *
@@ -186,6 +277,12 @@ export const ALPINE_A110: CarSpec = {
       antiPitch: 0.07,
       camber: -1.0 * deg,
       camberGain: -0.5,
+      // Alignment and elastokinematics: estimated, typical of double wishbones (Milliken, Race Car Vehicle Dynamics, ch. 17 and 23)
+      toe: 0.05 * deg,
+      bumpToe: -0.06,
+      sideCompliance: 1.2e-6,
+      brakeCompliance: 0.4e-6,
+      caster: 7 * deg,
     },
     tire: {
       radius: 0.311,
@@ -194,7 +291,7 @@ export const ALPINE_A110: CarSpec = {
       verticalStiffness: 215000,
       verticalDamping: 450,
       muX: 1.25,
-      muY: 1.02,
+      muY: 1.05,
       nominalLoad: 2540,
       loadSensitivity: 0.09,
       peakSlipX: 0.1,
@@ -204,9 +301,13 @@ export const ALPINE_A110: CarSpec = {
       relaxationY: 0.4,
       rollingResistance: 0.012,
       pneumaticTrail: 0.032,
+      pressure: 215e3,
+      tread: 7,
+      rubber: ROAD_RUBBER,
     },
     brakeTorque: 1800,
     handbrakeTorque: 0,
+    brake: iron(8.6, ROAD_PADS),
   },
   rear: {
     z: -1.064,
@@ -227,6 +328,11 @@ export const ALPINE_A110: CarSpec = {
       antiPitch: -0.07,
       camber: -1.6 * deg,
       camberGain: -0.45,
+      toe: 0.12 * deg,
+      bumpToe: 0.04,
+      sideCompliance: -0.4e-6,
+      brakeCompliance: -0.3e-6,
+      caster: 0,
     },
     tire: {
       radius: 0.323,
@@ -235,7 +341,7 @@ export const ALPINE_A110: CarSpec = {
       verticalStiffness: 240000,
       verticalDamping: 450,
       muX: 1.28,
-      muY: 1.08,
+      muY: 1.11,
       nominalLoad: 3240,
       loadSensitivity: 0.08,
       peakSlipX: 0.1,
@@ -245,13 +351,17 @@ export const ALPINE_A110: CarSpec = {
       relaxationY: 0.42,
       rollingResistance: 0.012,
       pneumaticTrail: 0.034,
+      pressure: 225e3,
+      tread: 7,
+      rubber: ROAD_RUBBER,
     },
     brakeTorque: 1300,
     handbrakeTorque: 1900,
+    brake: iron(7.6, ROAD_PADS),
   },
   steering: { maxAngle: 34 * deg },
   topSpeed: 250 / 3.6,
-  aero: { dragArea: 0.62, liftAreaFront: 0.05, liftAreaRear: 0.02, height: 0.5 },
+  aero: { dragArea: 0.62, liftAreaFront: 0.05, liftAreaRear: 0.02, height: 0.5, sideArea: 3.6, sideCentre: 0.35 },
   engine: {
     torqueCurve: [
       [0, 80], [1000, 165], [1500, 250], [2000, 320], [5000, 320],
@@ -321,6 +431,12 @@ export const AUDI_QUATTRO: CarSpec = {
       antiPitch: 0.06,
       camber: -1.5 * deg,
       camberGain: -0.45,
+      // Rally set-up on struts: a little toe-out to turn in on gravel, stiff joints instead of rubber
+      toe: -0.1 * deg,
+      bumpToe: -0.05,
+      sideCompliance: 0.8e-6,
+      brakeCompliance: 0.3e-6,
+      caster: 3 * deg,
     },
     tire: {
       radius: 0.325,
@@ -339,9 +455,13 @@ export const AUDI_QUATTRO: CarSpec = {
       relaxationY: 0.36,
       rollingResistance: 0.015,
       pneumaticTrail: 0.036,
+      pressure: 180e3,
+      tread: 9,
+      rubber: ROAD_RUBBER,
     },
     brakeTorque: 2150,
     handbrakeTorque: 0,
+    brake: iron(8.2, RALLY_PADS, 1.6),
   },
   rear: {
     z: -1.201,
@@ -355,13 +475,18 @@ export const AUDI_QUATTRO: CarSpec = {
       reboundSlow: 3450,
       reboundFast: 2600,
       kneeVelocity: 0.18,
-      antiRollRate: 9600,
+      antiRollRate: 9100,
       bumpTravel: 0.14,
       droopTravel: 0.15,
       rollCentreHeight: 0.12,
       antiPitch: -0.08,
       camber: -1.4 * deg,
       camberGain: -0.4,
+      toe: 0.25 * deg,
+      bumpToe: 0.03,
+      sideCompliance: -0.6e-6,
+      brakeCompliance: -0.2e-6,
+      caster: 0,
     },
     tire: {
       radius: 0.325,
@@ -380,13 +505,17 @@ export const AUDI_QUATTRO: CarSpec = {
       relaxationY: 0.48,
       rollingResistance: 0.015,
       pneumaticTrail: 0.036,
+      pressure: 180e3,
+      tread: 9,
+      rubber: ROAD_RUBBER,
     },
     brakeTorque: 1550,
     handbrakeTorque: 2750,
+    brake: iron(7, RALLY_PADS, 1.4),
   },
   steering: { maxAngle: 39 * deg },
   topSpeed: 225 / 3.6,
-  aero: { dragArea: 0.88, liftAreaFront: -0.22, liftAreaRear: -0.34, height: 0.58 },
+  aero: { dragArea: 0.88, liftAreaFront: -0.22, liftAreaRear: -0.34, height: 0.58, sideArea: 4.2, sideCentre: 0.12 },
   engine: {
     // 2.1L 20V Inline-5 KKK K27 Turbo: modest off-boost low end, ferocious surge 3500-5500 rpm (480 Nm),
     // holding hard to 7500 rpm (~350 kW / 476 PS).
@@ -458,6 +587,12 @@ export const RED_BULL_RB19: CarSpec = {
       antiPitch: 0.09,
       camber: -3.0 * deg,
       camberGain: -0.35,
+      // Rigid arms, no rubber. Toe-out in front and toe-in behind, as Pirelli's camber and toe sheets show for every team
+      toe: -0.1 * deg,
+      bumpToe: -0.01,
+      sideCompliance: 0.12e-6,
+      brakeCompliance: 0.05e-6,
+      caster: 9 * deg,
     },
     tire: {
       radius: 0.36,
@@ -476,9 +611,14 @@ export const RED_BULL_RB19: CarSpec = {
       relaxationY: 0.26,
       rollingResistance: 0.011,
       pneumaticTrail: 0.028,
+      pressure: 160e3,
+      tread: 0,
+      rubber: F1_SOFT,
+      rain: F1_RAIN,
     },
     brakeTorque: 3600,
     handbrakeTorque: 0,
+    brake: carbon(1.1),
   },
   rear: {
     z: -1.64,
@@ -499,6 +639,11 @@ export const RED_BULL_RB19: CarSpec = {
       antiPitch: -0.09,
       camber: -1.8 * deg,
       camberGain: -0.35,
+      toe: 0.15 * deg,
+      bumpToe: 0.01,
+      sideCompliance: -0.05e-6,
+      brakeCompliance: -0.05e-6,
+      caster: 0,
     },
     tire: {
       radius: 0.36,
@@ -517,13 +662,21 @@ export const RED_BULL_RB19: CarSpec = {
       relaxationY: 0.26,
       rollingResistance: 0.011,
       pneumaticTrail: 0.028,
+      pressure: 145e3,
+      tread: 0,
+      rubber: F1_SOFT,
+      rain: F1_RAIN,
     },
     brakeTorque: 2400,
     handbrakeTorque: 2400,
+    brake: carbon(0.8),
   },
   steering: { maxAngle: 23 * deg },
   topSpeed: 355 / 3.6,
-  aero: { dragArea: 1.18, liftAreaFront: -1.55, liftAreaRear: -2.05, height: 0.36 },
+  aero: {
+    dragArea: 1.18, liftAreaFront: -1.55, liftAreaRear: -2.05, height: 0.36, sideArea: 3, sideCentre: -0.2,
+    floor: F1_FLOOR,
+  },
   engine: {
     // Honda RBPT 1.6L V6 Turbo-Hybrid + 120 kW MGU-K ERS:
     // ~640 Nm mid-range torque peak, ~540-580 Nm at 11,500-13,000 rpm (~735 kW / 1000 hp).
@@ -556,13 +709,16 @@ export const RED_BULL_RB19: CarSpec = {
   },
 };
 
+/** The floors of the five teams differ in how low they like to run and how badly they take leaving that height. All estimated. */
+const floorOf = (front: number, rear: number, share: number): AeroSpec['floor'] => ({ ...F1_FLOOR, share, best: [front, rear] });
+
 function deriveF1Spec(
   base: CarSpec,
   overrides: {
     id: F1CarId;
     name: string;
     topSpeed: number;
-    aero: CarSpec['aero'];
+    aero: Omit<AeroSpec, 'sideArea' | 'sideCentre'>;
     torqueCurve: [number, number][];
     redlineRpm?: number;
     limiterRpm?: number;
@@ -605,7 +761,7 @@ function deriveF1Spec(
     },
     steering: { ...base.steering },
     topSpeed: overrides.topSpeed,
-    aero: { ...overrides.aero },
+    aero: { ...base.aero, ...overrides.aero },
     engine: {
       ...base.engine,
       torqueCurve: overrides.torqueCurve,
@@ -631,7 +787,7 @@ export const MERCEDES_W14: CarSpec = deriveF1Spec(RED_BULL_RB19, {
   id: 'w14',
   name: 'Mercedes-AMG W14 (F1)',
   topSpeed: 353 / 3.6,
-  aero: { dragArea: 1.20, liftAreaFront: -1.56, liftAreaRear: -2.09, height: 0.36 },
+  aero: { dragArea: 1.20, liftAreaFront: -1.56, liftAreaRear: -2.09, height: 0.36, floor: floorOf(0.027, 0.036, 0.52) },
   torqueCurve: [
     [0, 120], [3000, 315], [4200, 418], [5500, 526], [7000, 606], [8500, 642],
     [9500, 636], [10500, 618], [11500, 588], [12000, 580], [12500, 560],
@@ -649,7 +805,7 @@ export const FERRARI_SF23: CarSpec = deriveF1Spec(RED_BULL_RB19, {
   id: 'sf23',
   name: 'Ferrari SF-23 (F1)',
   topSpeed: 358 / 3.6,
-  aero: { dragArea: 1.155, liftAreaFront: -1.52, liftAreaRear: -2.00, height: 0.36 },
+  aero: { dragArea: 1.155, liftAreaFront: -1.52, liftAreaRear: -2.00, height: 0.36, floor: floorOf(0.024, 0.03, 0.57) },
   torqueCurve: [
     [0, 120], [3000, 308], [4200, 408], [5500, 518], [7000, 598], [8500, 638],
     [9500, 638], [10500, 622], [11500, 594], [12000, 588], [12500, 570],
@@ -669,7 +825,7 @@ export const MCLAREN_MCL60: CarSpec = deriveF1Spec(RED_BULL_RB19, {
   id: 'mcl60',
   name: 'McLaren MCL60 (F1)',
   topSpeed: 352 / 3.6,
-  aero: { dragArea: 1.21, liftAreaFront: -1.61, liftAreaRear: -2.11, height: 0.36 },
+  aero: { dragArea: 1.21, liftAreaFront: -1.61, liftAreaRear: -2.11, height: 0.36, floor: floorOf(0.025, 0.031, 0.58) },
   torqueCurve: [
     [0, 120], [3000, 312], [4200, 414], [5500, 524], [7000, 604], [8500, 640],
     [9500, 636], [10500, 617], [11500, 587], [12000, 581], [12500, 562],
@@ -688,7 +844,7 @@ export const ASTON_AMR23: CarSpec = deriveF1Spec(RED_BULL_RB19, {
   id: 'amr23',
   name: 'Aston Martin AMR23 (F1)',
   topSpeed: 352 / 3.6,
-  aero: { dragArea: 1.20, liftAreaFront: -1.58, liftAreaRear: -2.07, height: 0.36 },
+  aero: { dragArea: 1.20, liftAreaFront: -1.58, liftAreaRear: -2.07, height: 0.36, floor: floorOf(0.028, 0.034, 0.53) },
   torqueCurve: [
     [0, 122], [3000, 320], [4200, 424], [5500, 532], [7000, 610], [8500, 646],
     [9500, 637], [10500, 615], [11500, 584], [12000, 578], [12500, 558],

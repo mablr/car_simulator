@@ -1,7 +1,7 @@
 import { Quaternion, Vector3 } from 'three';
 import { AutoShifter } from './physics/automatic';
 import type { Controls, Vehicle } from './physics/vehicle';
-import { clamp, smoothstep } from './physics/util';
+import { AIR_DENSITY, clamp, smoothstep } from './physics/util';
 import type { Touch } from './ui/touch';
 
 const approach = (v: number, target: number, step: number) => v + clamp(target - v, -step, step);
@@ -159,10 +159,12 @@ export class Driver {
     let latG = awdDirt ? 6.2 : offRoad ? 7.0 : 9.5;
     if (highAero) {
       const staticLoad = car.spec.mass * 9.81;
-      const downforce = 0.5 * 1.225 * downforceArea * v * v;
+      const downforce = 0.5 * AIR_DENSITY * downforceArea * v * v;
       const mu = 0.5 * (front.tire.muY + rear.tire.muY);
       latG = clamp(9.81 * mu * ((staticLoad + downforce) / staticLoad), 12, 46);
     }
+    // A soaked road bends the car less, and a wheel turned for a dry one would only scrub. The numbers off the road are its own already.
+    if (!offRoad) latG *= Math.min(1, car.footing);
     const limit = Math.min(steering.maxAngle, Math.atan((wheelbase * latG) / Math.max(v * v, 1)) + front.tire.peakSlipY * slipMargin);
     const slideCap = awdDirt ? 0.78 : offRoad ? 0.62 : 0.5;
     const slide = offRoad

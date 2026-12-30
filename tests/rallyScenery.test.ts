@@ -6,7 +6,8 @@ import { Vehicle } from '../src/physics/vehicle';
 import { readCity } from '../src/world/cityFile';
 import { CityGround, cityWalls, pairs } from '../src/world/cityGround';
 import { FAFE_SCENERY_DATA, type FafeSceneryData } from '../src/world/fafeSceneryData';
-import { isPortugalMap, RallyScenery, type RallySceneryHost } from '../src/world/rallyScenery';
+import { isPortugalMap } from '../src/world/catalog';
+import { RallyScenery, type RallySceneryHost } from '../src/world/rallyScenery';
 
 // @ts-expect-error node types are not installed; tests run in node
 const { readFileSync, statSync } = await import('node:fs');

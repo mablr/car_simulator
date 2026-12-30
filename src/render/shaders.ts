@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { CLIMATE } from './climate';
+import { NOISE_PARS, SURFACE, useNoise } from './noise';
 
 export { SHARED_FOG_UNIFORMS } from './aerial';
 
@@ -35,7 +36,7 @@ export interface CarPaintOptions {
   roughness?: number;
   clearcoatRoughness?: number;
   envMapIntensity?: number;
-  /** Strength of metallic two-tone flop & grazing Fresnel clearcoat sheen (default 1.0) */
+  /** Strength of the metallic two-tone flop (default 1.0) */
   flopStrength?: number;
 }
 
@@ -64,7 +65,20 @@ type PatchableMaterial = Pick<THREE.Material, 'onBeforeCompile' | 'customProgram
 
 const appliedTags = new WeakMap<PatchableMaterial, Set<string>>();
 
-export function chainOnBeforeCompile<T extends PatchableMaterial>(mat: T, tag: string, hook: CompileHook): T {
+/** Whether a patch with a tag that begins like this is in it */
+export const isPatched = (mat: PatchableMaterial, tag: string) => [...(appliedTags.get(mat) ?? [])].some((t) => t.startsWith(tag));
+
+/** A copy of its own with all the patches of the first, which know that they are in it already */
+export function copyMaterial<T extends THREE.Material>(from: T): T {
+  const copy = from.clone() as T;
+  copy.onBeforeCompile = from.onBeforeCompile;
+  copy.customProgramCacheKey = from.customProgramCacheKey;
+  appliedTags.set(copy, new Set(appliedTags.get(from)));
+  return copy;
+}
+
+/** @param baked whatever the hook writes into the shader as plain numbers: two materials that differ in it need two programs */
+export function chainOnBeforeCompile<T extends PatchableMaterial>(mat: T, tag: string, hook: CompileHook, baked = ''): T {
   let tags = appliedTags.get(mat);
   if (!tags) {
     tags = new Set<string>();
@@ -82,7 +96,7 @@ export function chainOnBeforeCompile<T extends PatchableMaterial>(mat: T, tag: s
   // The default key is the hook's own text, which is the same for every chained hook
   const before = `${prevCompile}`;
   const prevKey = mat.customProgramCacheKey.bind(mat);
-  mat.customProgramCacheKey = () => `${prevKey()}|${before.length}|${tag}`;
+  mat.customProgramCacheKey = () => `${prevKey()}|${before.length}|${tag}${baked && `(${baked})`}`;
   mat.needsUpdate = true;
   return mat;
 }
@@ -116,10 +130,14 @@ export function enhanceWaterMaterial<T extends THREE.MeshStandardMaterial>(
   const sparkle = options.sparkleIntensity ?? 1.0;
   const waveAmp = options.waveStrength ?? 1.0;
   const sunUniform = { value: sunDirection };
+  const baked = [shallowCol.getHex(), deepCol.getHex(), sparkle, waveAmp].join();
 
   return chainOnBeforeCompile<T>(mat, 'water-coastal-v1', (shader) => {
     shader.uniforms.uWaterTime = timeUniform;
     shader.uniforms.uWaterSunDir = sunUniform;
+    shader.uniforms.uWaterSun = CLIMATE.uSunLight;
+    shader.uniforms.uWaterHorizon = CLIMATE.uSkyHorizon;
+    shader.uniforms.uWaterZenith = CLIMATE.uSkyZenith;
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -150,7 +168,7 @@ vWaterWorldPos = ( modelMatrix * waterWp ).xyz;
         /* glsl */ `
 #include <common>
 uniform float uWaterTime;
-uniform vec3 uWaterSunDir;
+uniform vec3 uWaterSunDir, uWaterSun, uWaterHorizon, uWaterZenith;
 varying vec3 vWaterWorldPos;
 `,
       )
@@ -205,7 +223,7 @@ varying vec3 vWaterWorldPos;
 
 	// Grazing Fresnel coastal sky reflection
 	vec3 wR = reflect( -wV, wN );
-	vec3 wSkyRefl = mix( vec3( 0.42, 0.62, 0.78 ), vec3( 0.10, 0.27, 0.58 ), pow( clamp( wR.y, 0.0, 1.0 ), 0.55 ) );
+	vec3 wSkyRefl = mix( uWaterHorizon * 0.48, uWaterZenith * 0.7, pow( clamp( wR.y, 0.0, 1.0 ), 0.55 ) );
 	outgoingLight = mix( outgoingLight, max( outgoingLight, wSkyRefl * 0.92 ), wFresnel * 0.68 );
 
 	// Crisp sunlit wave sparkle & shimmer path (softened gently inside cast shadows)
@@ -214,12 +232,12 @@ varying vec3 vWaterWorldPos;
 	float wNdotH = max( 0.0, dot( wN, wH ) );
 	float wGlintTight = pow( wNdotH, 240.0 );
 	float wGlintBroad = pow( wNdotH, 28.0 );
-	outgoingLight += vec3( 1.0, 0.93, 0.78 ) * wSunVis * ( wGlintTight * ${(3.6 * sparkle).toFixed(3)} + wGlintBroad * ${(0.24 * sparkle).toFixed(3)} );
+	outgoingLight += uWaterSun * wSunVis * ( wGlintTight * ${(3.6 * sparkle).toFixed(3)} + wGlintBroad * ${(0.24 * sparkle).toFixed(3)} );
 }
 #include <opaque_fragment>
 `,
       );
-  });
+  }, baked);
 }
 
 // ---------------------------------------------------------------------------
@@ -239,98 +257,49 @@ export function enhanceTerrainMaterial<T extends THREE.MeshStandardMaterial | TH
   const cliffCol = new THREE.Color(options.cliffColor ?? 0x7d776d);
   const detail = options.detailStrength ?? 1.0;
   const waterSheen = options.waterSheen !== false;
+  const baked = [cliffCol.getHex(), detail, waterSheen].join();
 
   return chainOnBeforeCompile<T>(mat, 'terrain-relief-v1', (shader) => {
-    shader.vertexShader = shader.vertexShader
-      .replace(
-        '#include <common>',
-        /* glsl */ `
-#include <common>
-varying vec3 vTerrainWorldPos;
-varying vec3 vTerrainWorldNormal;
-`,
-      )
-      .replace(
-        '#include <project_vertex>',
-        /* glsl */ `
-#include <project_vertex>
-vec4 terrainWp = vec4( transformed, 1.0 );
-vec3 terrainWn = objectNormal;
-#ifdef USE_BATCHING
-	terrainWp = batchingMatrix * terrainWp;
-	terrainWn = mat3( batchingMatrix ) * terrainWn;
-#endif
-#ifdef USE_INSTANCING
-	terrainWp = instanceMatrix * terrainWp;
-	terrainWn = mat3( instanceMatrix ) * terrainWn;
-#endif
-vTerrainWorldPos = ( modelMatrix * terrainWp ).xyz;
-vTerrainWorldNormal = normalize( mat3( modelMatrix ) * terrainWn );
-`,
-      );
-
+    useNoise(shader);
+    shader.uniforms.uTerrainSky = CLIMATE.uSkyHorizon;
     shader.fragmentShader = shader.fragmentShader
-      .replace(
-        '#include <common>',
-        /* glsl */ `
-#include <common>
-varying vec3 vTerrainWorldPos;
-varying vec3 vTerrainWorldNormal;
-float terrainHash( vec2 p ) {
-	vec3 q = fract( vec3( p.xyx ) * 0.1031 );
-	q += dot( q, q.yzx + 33.33 );
-	return fract( ( q.x + q.y ) * q.z );
-}
-float terrainNoise( vec2 p ) {
-	vec2 i = floor( p );
-	vec2 f = p - i;
-	vec2 u = f * f * ( 3.0 - 2.0 * f );
-	float a = terrainHash( i );
-	float b = terrainHash( i + vec2( 1.0, 0.0 ) );
-	float c = terrainHash( i + vec2( 0.0, 1.0 ) );
-	float d = terrainHash( i + vec2( 1.0, 1.0 ) );
-	return mix( mix( a, b, u.x ), mix( c, d, u.x ), u.y );
-}
-`,
-      )
+      .replace('#include <common>', `#include <common>\nuniform vec3 uTerrainSky;\n${NOISE_PARS}`)
       .replace(
         '#include <color_fragment>',
         /* glsl */ `
 #include <color_fragment>
+${SURFACE}
 float terrainWaterMask = 0.0;
 float terrainCliffMask = 0.0;
 float terrainStrataCrevice = 0.0;
 float terrainSoilGrain = 0.5;
 {
-	vec3 tN = normalize( vTerrainWorldNormal );
-	vec2 tp = vTerrainWorldPos.xz;
 	${
     waterSheen
       ? /* glsl */ `
 	// Sea-level blue-tinted horizon triangles represent Atlantic Ocean / Guanabara Bay / Lagoa
 	float tBlueDominance = diffuseColor.b - max( diffuseColor.r, diffuseColor.g * 0.85 );
-	terrainWaterMask = smoothstep( 1.6, 0.35, vTerrainWorldPos.y ) * smoothstep( 0.01, 0.055, tBlueDominance );
+	terrainWaterMask = smoothstep( 1.6, 0.35, surfAt.y ) * smoothstep( 0.01, 0.055, tBlueDominance );
 	`
       : ''
   }
 	float tLandMask = 1.0 - terrainWaterMask;
-	float tDist = length( vTerrainWorldPos - cameraPosition );
-	float nFineFade = 1.0 / ( 1.0 + tDist * 0.0028 );
+	float nFineFade = 1.0 / ( 1.0 + surfAway * 0.0028 );
 
-	// Multi-scale domain-warped FBM anti-tiling (macro ~55m ridges, mid ~14m patches, close ~3m micro-grain)
-	float wWarp = terrainNoise( tp * 0.014 + vec2( 3.1, 7.4 ) );
-	float nMacro = terrainNoise( tp * 0.022 + vec2( wWarp * 1.8, -wWarp * 1.4 ) ) * 2.0 - 1.0;
-	float nMid = terrainNoise( tp * 0.085 + vec2( nMacro * 0.9, 5.3 ) ) * 2.0 - 1.0;
-	float nFine = ( terrainNoise( tp * 0.34 - vec2( 2.1, 8.7 ) ) * 2.0 - 1.0 ) * nFineFade;
+	// Patches of 80 m, 25 m and 2 m. The first two come from a look of their own: hills are seen from afar.
+	vec4 tFar = texture2D( uNoise, surfAt.xz * 0.0014 + 0.17 );
+	float nMacro = tFar.r * 2.0 - 1.0;
+	float nMid = surfWide.r * 1.4 - 0.7;
+	float nFine = ( surfWide.g * 2.0 - 1.0 ) * nFineFade;
 	terrainSoilGrain = clamp( 0.5 + nMid * 0.25 + nFine * 0.25, 0.0, 1.0 );
 
-	float tSlope = 1.0 - clamp( tN.y, 0.0, 1.0 );
+	float tSlope = 1.0 - clamp( surfN.y, 0.0, 1.0 );
 	terrainCliffMask = smoothstep( 0.14, 0.42, tSlope + nMacro * 0.055 ) * tLandMask;
 	float screeApron = smoothstep( 0.09, 0.24, tSlope ) * ( 1.0 - smoothstep( 0.28, 0.48, tSlope ) ) * tLandMask;
 
 	// Layered geological rock strata & mineral cleavage on steep hillsides (Sugarloaf, Corcovado, Fafe ridges)
-	float strataWave = sin( vTerrainWorldPos.y * 0.32 + nMacro * 2.8 + nMid * 1.1 );
-	float fineStrata = sin( vTerrainWorldPos.y * 1.45 + nMid * 2.4 + nFine * 1.2 ) * nFineFade;
+	float strataWave = sin( surfAt.y * 0.32 + nMacro * 2.8 + nMid * 1.1 );
+	float fineStrata = sin( surfAt.y * 1.45 + nMid * 2.4 + nFine * 1.2 ) * nFineFade;
 	float strata = 0.84 + 0.12 * strataWave + 0.06 * fineStrata;
 	terrainStrataCrevice = clamp( ( 0.5 - 0.5 * strataWave ) * terrainCliffMask * 0.65 + ( 0.5 - 0.5 * fineStrata ) * terrainCliffMask * 0.25, 0.0, 1.0 );
 	vec3 granite = ${glslColorLinear(cliffCol)} * mix( vec3( 0.88, 0.87, 0.84 ), vec3( 1.08, 1.03, 0.96 ), 0.5 + 0.5 * nMid ) * strata;
@@ -368,16 +337,11 @@ roughnessFactor = mix( roughnessFactor, 0.18, terrainWaterMask );
         /* glsl */ `
 #include <normal_fragment_maps>
 {
-	float tnDist = length( vTerrainWorldPos - cameraPosition );
-	float tnFade = ( 1.0 - smoothstep( 45.0, 260.0, tnDist ) ) * ( 1.0 - terrainWaterMask );
+	float tnFade = ( 1.0 - smoothstep( 45.0, 260.0, surfAway ) ) * ( 1.0 - terrainWaterMask );
 	if ( tnFade > 0.005 ) {
-		vec2 tnp = vTerrainWorldPos.xz;
-		float eps = 0.25;
-		float h0 = terrainNoise( tnp * 0.42 );
-		float hx = terrainNoise( ( tnp + vec2( eps, 0.0 ) ) * 0.42 );
-		float hz = terrainNoise( ( tnp + vec2( 0.0, eps ) ) * 0.42 );
-		float strataStep = cos( vTerrainWorldPos.y * 1.45 ) * terrainCliffMask * 0.18;
-		vec3 tMicroN = ( viewMatrix * vec4( ( h0 - hx ) * 0.55, strataStep, ( h0 - hz ) * 0.55, 0.0 ) ).xyz;
+		vec2 tilt = ( transpose( SURF_TURN_WIDE ) * noiseSlope( surfWide ) ) * 0.10;
+		float strataStep = cos( surfAt.y * 1.45 ) * terrainCliffMask * 0.18;
+		vec3 tMicroN = ( viewMatrix * vec4( - surfT * tilt.x - surfB * tilt.y + vec3( 0.0, strataStep, 0.0 ), 0.0 ) ).xyz;
 		normal = normalize( normal + tMicroN * tnFade );
 	}
 }
@@ -404,16 +368,15 @@ if ( terrainStrataCrevice > 0.01 ) {
         '#include <opaque_fragment>',
         /* glsl */ `
 if ( terrainWaterMask > 0.01 ) {
-	vec3 hwV = normalize( cameraPosition - vTerrainWorldPos );
-	float hwFresnel = pow4( 1.0 - clamp( hwV.y, 0.0, 1.0 ) );
-	vec3 hwSky = vec3( 0.26, 0.48, 0.72 );
+	float hwFresnel = pow4( 1.0 - clamp( ( cameraPosition.y - surfAt.y ) / max( surfAway, 1e-3 ), 0.0, 1.0 ) );
+	vec3 hwSky = uTerrainSky * 0.42;
 	outgoingLight = mix( outgoingLight, max( outgoingLight, hwSky ), hwFresnel * 0.45 * terrainWaterMask );
 }
 #include <opaque_fragment>
 `,
       );
     }
-  });
+  }, baked);
 }
 
 // ---------------------------------------------------------------------------
@@ -432,9 +395,10 @@ export function enhanceBackdropMaterial<T extends THREE.MeshLambertMaterial | TH
   options: BackdropShaderOptions = {},
 ): T {
   const sunUniform = { value: options.sunDirection ?? sunDirection };
-  const detail = options.facadeDetail ?? 1.0;
+  const detail = { value: options.facadeDetail ?? 1.0 };
 
   return chainOnBeforeCompile<T>(mat, 'backdrop-skyline-v1', (shader) => {
+    shader.uniforms.uBackdropDetail = detail;
     shader.uniforms.uBackdropSunDir = sunUniform;
     shader.uniforms.uDusk = CLIMATE.uNight;
 
@@ -472,7 +436,7 @@ vBackdropWorldNormal = normalize( mat3( modelMatrix ) * backdropWn );
         /* glsl */ `
 #include <common>
 uniform vec3 uBackdropSunDir;
-uniform float uDusk;
+uniform float uDusk, uBackdropDetail;
 varying vec3 vBackdropWorldPos;
 varying vec3 vBackdropWorldNormal;
 `,
@@ -494,7 +458,7 @@ varying vec3 vBackdropWorldNormal;
 
 	// Distance-faded architectural storey/window micro-rhythm (~3m floors) + grounded base/cornice AO on vertical walls
 	float bDist = length( vBackdropWorldPos - cameraPosition );
-	float bDetailFade = ( 1.0 - smoothstep( 900.0, 2600.0, bDist ) ) * bWall * ${detail.toFixed(3)};
+	float bDetailFade = ( 1.0 - smoothstep( 900.0, 2600.0, bDist ) ) * bWall * uBackdropDetail;
 	if ( bDetailFade > 0.005 ) {
 		float bFloorBand = sin( vBackdropWorldPos.y * 2.05 );
 		float bBayBand = sin( ( vBackdropWorldPos.x * bN.z - vBackdropWorldPos.z * bN.x ) * 1.45 );
@@ -536,9 +500,8 @@ if ( uDusk > 0.02 ) {
 // ---------------------------------------------------------------------------
 
 /**
- * Enhances automotive paint (`MeshPhysicalMaterial` or `MeshStandardMaterial`) with refined
- * metallic clearcoat response, subtle two-tone metallic flop, and crisp grazing Fresnel sky
- * sheen — 0 extra draw calls, 0 extra render passes, 0 extra varyings.
+ * Car paint: a clear coat over a base full of metal flakes. The flakes lie flat, so the colour is bright when looked at
+ * straight and deeper on flanks that curve away. What the coat mirrors, and more so at a glance, three.js works out.
  */
 export function enhanceCarPaint<T extends THREE.MeshPhysicalMaterial | THREE.MeshStandardMaterial>(
   mat: T,
@@ -550,25 +513,22 @@ export function enhanceCarPaint<T extends THREE.MeshPhysicalMaterial | THREE.Mes
   if ('clearcoat' in mat) {
     mat.clearcoat = 1.0;
     mat.clearcoatRoughness = options.clearcoatRoughness ?? 0.035;
-    mat.ior = 1.55;
-    mat.reflectivity = 0.92;
+    // Not `reflectivity` as well: that is another name for the same thing, and would undo this
+    mat.ior = 1.5;
   }
+  const flop = { value: 0.85 * (options.flopStrength ?? 1.0) };
 
-  const flop = options.flopStrength ?? 1.0;
-
-  return chainOnBeforeCompile<T>(mat, 'car-paint-clearcoat-v1', (shader) => {
-    shader.fragmentShader = shader.fragmentShader.replace(
-      '#include <opaque_fragment>',
+  return chainOnBeforeCompile<T>(mat, 'car-paint-clearcoat-v2', (shader) => {
+    shader.uniforms.uPaintFlop = flop;
+    shader.fragmentShader = `uniform float uPaintFlop;\n${shader.fragmentShader}`.replace(
+      '#include <lights_physical_fragment>',
       /* glsl */ `
 {
-	float cpNdotV = saturate( dot( geometryNormal, geometryViewDir ) );
-	float cpFresnel = pow4( 1.0 - cpNdotV );
-	// Automotive metallic flop: deeper saturated tone on curving flanks, luminous clearcoat sky sheen at grazing angles
+	float cpNdotV = saturate( dot( normal, normalize( vViewPosition ) ) );
 	vec3 cpFlop = mix( vec3( 0.84, 0.90, 1.05 ), vec3( 1.04, 1.05, 1.06 ), cpNdotV );
-	outgoingLight = mix( outgoingLight, outgoingLight * cpFlop, ${(0.85 * flop).toFixed(3)} );
-	outgoingLight += vec3( 0.05, 0.07, 0.1 ) * cpFresnel * ${flop.toFixed(3)};
+	diffuseColor.rgb *= mix( vec3( 1.0 ), cpFlop, uPaintFlop );
 }
-#include <opaque_fragment>
+#include <lights_physical_fragment>
 `,
     );
   });

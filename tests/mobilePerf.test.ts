@@ -244,7 +244,7 @@ describe('mobile GPU geometry and shader optimizations', () => {
     emptyGrass.dispose();
   });
 
-  it('skips optional PHOTO_LOOSE and PHOTO_ROAD fragment loops on handheld low only', () => {
+  it('skips optional PHOTO_HEX and PHOTO_ROAD fragment loops on handheld low only', () => {
     const compileShader = (mat: THREE.Material) => {
       const lib = THREE.ShaderLib.standard;
       const shader = {
@@ -262,15 +262,15 @@ describe('mobile GPU geometry and shader optimizations', () => {
       return new THREE.MeshStandardMaterial({ map });
     };
 
-    // Desktop keeps both PHOTO_LOOSE and PHOTO_ROAD
+    // Desktop keeps both PHOTO_HEX and PHOTO_ROAD
     const desktopFrag = compileShader(photo(makeMat(), 'asphalt', { replace: true, loose: true, ground: true, road: true }));
-    expect(desktopFrag).toContain('#define PHOTO_LOOSE');
+    expect(desktopFrag).toContain('#define PHOTO_HEX');
     expect(desktopFrag).toContain('#define PHOTO_ROAD');
 
     // Handheld Low skips both for mobile fillrate while keeping PHOTO_GROUND and PHOTO_REPLACE
     stubBrowser({ coarse: true, maxTouchPoints: 5, width: 390, height: 844 });
     const mobileFrag = compileShader(photo(makeMat(), 'asphalt', { replace: true, loose: true, ground: true, road: true }));
-    expect(mobileFrag).not.toContain('#define PHOTO_LOOSE');
+    expect(mobileFrag).not.toContain('#define PHOTO_HEX');
     expect(mobileFrag).not.toContain('#define PHOTO_ROAD');
     expect(mobileFrag).toContain('#define PHOTO_GROUND');
     expect(mobileFrag).toContain('#define PHOTO_REPLACE');
