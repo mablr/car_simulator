@@ -584,11 +584,12 @@ describe('MultiplayerClient (Spa F1 GP)', () => {
     ws.simulateMessage({ t: 'meta', id: 2, name: 'Hamilton', car: 'mcl60' });
     expect(metas).toEqual([{ id: 2, name: 'Hamilton', car: 'mcl60', color: '#35d07f' }]);
 
-    // Countdown begins (5 F1 red lights)
+    // Countdown begins (15s pre-start wait + 5 F1 red lights)
     ws.simulateMessage({
       t: 'race_countdown',
       raceId: 'race-42',
       lights: 0,
+      preStartMs: 15_000,
       collisions: true,
       grid: [
         { id: 7, slot: 0, x: 251.5, z: 810.9, heading: 0.515, name: 'Charles', car: 'sf23', color: '#39c5ff' },
@@ -597,7 +598,7 @@ describe('MultiplayerClient (Spa F1 GP)', () => {
     });
     expect(client.getPhase()).toBe('countdown');
     expect(countdowns).toHaveLength(1);
-    expect(countdowns[0]).toMatchObject({ raceId: 'race-42', lights: 0, collisions: true, selfId: 7 });
+    expect(countdowns[0]).toMatchObject({ raceId: 'race-42', lights: 0, preStartMs: 15_000, collisions: true, selfId: 7 });
     expect(countdowns[0].grid).toHaveLength(2);
 
     // Lights 1..5

@@ -51,6 +51,7 @@ function createHarness(opts: Record<string, unknown> = {}) {
     now: () => clock,
     store,
     launchDelayMs: 3000,
+    preStartDelayMs: 0,
     lightStepMs: 900,
     lightsOutHoldMs: 600,
     cutoffMs: 60_000,
@@ -636,6 +637,7 @@ describe('createAppServer live HTTP + WebSocket Spa F1 GP E2E', () => {
       redisUrl: '',
       roomOptions: {
         launchDelayMs: 60,
+        preStartDelayMs: 0,
         lightStepMs: 30,
         lightsOutHoldMs: 30,
         cutoffMs: 2000,
@@ -783,6 +785,7 @@ describe('createAppServer live HTTP + WebSocket Spa F1 GP E2E', () => {
 
     const roomOptions = {
       launchDelayMs: 40,
+      preStartDelayMs: 0,
       lightStepMs: 20,
       lightsOutHoldMs: 20,
       cutoffMs: 4000,
@@ -926,5 +929,48 @@ describe('createAppServer live HTTP + WebSocket Spa F1 GP E2E', () => {
     expect(failed.t).toBe('resume_failed');
 
     await Promise.all([r1.close(), r2.close(), quitter.close()]);
+  });
+
+  it('holds on the starting grid for 15 seconds by default so players can connect a phone wheel before light 1', () => {
+    let clock = 50_000;
+    const manager = new RoomManager({ now: () => clock, lightsOutHoldMs: 600 });
+    expect(manager.preStartDelayMs).toBe(15_000);
+
+    const inbox: Msg[] = [];
+    const c1 = manager.attach((m: Msg) => inbox.push(m));
+    manager.handleMessage(c1, { t: 'join', room: 'WAIT1', car: 'rb19', name: 'Max' }, clock);
+    manager.handleMessage(c1, { t: 'ready', ready: true }, clock);
+
+    clock += 3000;
+    manager.flushTick(clock);
+    expect(inbox.some((m) => m.t === 'race_loading')).toBe(true);
+
+    inbox.length = 0;
+    manager.handleMessage(c1, { t: 'grid_ready' }, clock);
+    const cd = inbox.find((m) => m.t === 'race_countdown');
+    expect(cd).toBeDefined();
+    expect(cd!.lights).toBe(0);
+    expect(cd!.preStartMs).toBe(15_000);
+    expect(cd!.preStartEndsAt).toBe(clock + 15_000);
+
+    // Still 0 lights after 14,999 ms
+    clock += 14_999;
+    manager.flushTick(clock);
+    expect(inbox.filter((m) => m.t === 'lights')).toHaveLength(0);
+
+    // Exactly at 15,000 ms, Light 1 illuminates
+    clock += 1;
+    manager.flushTick(clock);
+    expect(inbox.filter((m) => m.t === 'lights').map((m) => m.lights)).toEqual([1]);
+
+    // Lights 2..5 and race_go follow on standard 900 ms cadence
+    for (let i = 2; i <= 5; i++) {
+      clock += 900;
+      manager.flushTick(clock);
+    }
+    expect(inbox.filter((m) => m.t === 'lights').map((m) => m.lights)).toEqual([1, 2, 3, 4, 5]);
+    clock += 600;
+    manager.flushTick(clock);
+    expect(inbox.some((m) => m.t === 'race_go')).toBe(true);
   });
 });

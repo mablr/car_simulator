@@ -1305,6 +1305,29 @@ html.portrait-blocked #view {
   white-space: nowrap;
   box-shadow: 0 6px 20px rgb(0 0 0 / 0.45);
 }
+.f1-phone-wheel-btn {
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, rgb(57 197 255 / 0.24), rgb(34 139 230 / 0.2));
+  border: 1px solid rgb(96 205 255 / 0.6);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: #eaf7ff;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  box-shadow: 0 6px 20px rgb(0 0 0 / 0.42);
+  transition: background 120ms ease, border-color 120ms ease, transform 90ms ease;
+}
+.f1-phone-wheel-btn:hover {
+  background: linear-gradient(180deg, rgb(57 197 255 / 0.36), rgb(34 139 230 / 0.3));
+  border-color: rgb(140 220 255 / 0.88);
+  color: #fff;
+}
+.f1-phone-wheel-btn:active {
+  transform: scale(0.98);
+}
 .f1-lights-go {
   padding: 6px 18px;
   border-radius: 999px;
@@ -1736,6 +1759,9 @@ body.touch .f1-pod i {
 body.touch .f1-lights-wait {
   font-size: 11px;
   padding: 3px 11px;
+}
+body.touch .f1-phone-wheel-btn {
+  display: none;
 }
 body.touch .f1-lights-go {
   font-size: 12.5px;

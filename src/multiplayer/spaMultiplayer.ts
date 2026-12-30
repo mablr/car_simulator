@@ -59,6 +59,7 @@ export interface SpaRaceSession {
   gridReadyCount: number;
   gridTotalCount: number;
   initialLights: number;
+  initialPreStartEndsAt: number | null;
   startedAt: number | null;
   onReturnToLobby: () => void;
   bufferedStandings?: StandingsInfo | null;
@@ -159,6 +160,7 @@ export function runSpaMultiplayer(): void {
     gridReadyCount: number;
     gridTotalCount: number;
     initialLights: number;
+    initialPreStartMs?: number;
   }) => {
     raceLaunched = true;
 
@@ -180,6 +182,10 @@ export function runSpaMultiplayer(): void {
       gridReadyCount: params.gridReadyCount,
       gridTotalCount: params.gridTotalCount,
       initialLights: params.initialLights,
+      initialPreStartEndsAt:
+        params.initialPreStartMs && params.initialPreStartMs > 0
+          ? Date.now() + params.initialPreStartMs
+          : null,
       startedAt: null,
       bufferedStandings: null,
       bufferedCutoff: null,
@@ -269,6 +275,7 @@ export function runSpaMultiplayer(): void {
             gridReadyCount: info.grid.length,
             gridTotalCount: info.grid.length,
             initialLights: info.lights,
+            initialPreStartMs: info.preStartMs,
           });
           return;
         }
@@ -277,6 +284,8 @@ export function runSpaMultiplayer(): void {
         } else if (activeSession) {
           activeSession.initialPhase = 'countdown';
           activeSession.initialLights = info.lights;
+          activeSession.initialPreStartEndsAt =
+            info.preStartMs > 0 ? Date.now() + info.preStartMs : null;
           activeSession.grid = info.grid;
         }
       },
@@ -331,6 +340,8 @@ export function runSpaMultiplayer(): void {
           if (info.phase === 'countdown') {
             activeSession.initialPhase = 'countdown';
             activeSession.initialLights = info.lights;
+            activeSession.initialPreStartEndsAt =
+              info.preStartMs > 0 ? Date.now() + info.preStartMs : null;
           } else if (info.phase === 'loading') {
             activeSession.gridReadyCount = info.readyCount;
             activeSession.gridTotalCount = info.totalCount;

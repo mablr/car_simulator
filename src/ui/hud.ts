@@ -687,6 +687,16 @@ export class Hud {
     }
   }
 
+  /** Open the Menu pane scrolled directly to the iPhone steering wheel pairing section. */
+  openPhoneWheel() {
+    if (this.pane !== 'menu') {
+      this.pane = 'menu';
+      this.minimap.large = false;
+      this.show();
+    }
+    this.el<HTMLElement>('phone-wheel').scrollIntoView?.({ block: 'nearest' });
+  }
+
   /** Update the iPhone steering wheel pairing panel inside the Menu pane. */
   setPhoneWheelStatus(status: WheelHostStatus, qrSvgHtml?: string, reconnecting = false) {
     if (status.state === 'closed') {

@@ -649,6 +649,15 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
         mpSession.onReturnToLobby();
       },
       onRecover: recoverToTrack,
+      onPhoneWheel: () => {
+        hud.openPhoneWheel();
+        if (!wheelHost && !wheelStarting) {
+          const saved = readSavedWheel();
+          void startPhoneWheel(
+            saved?.paired ? { room: saved.room, brokerIdx: saved.brokerIdx } : undefined,
+          );
+        }
+      },
     });
 
     const initialStandings: RaceStanding[] = [...mpSession.grid]
@@ -723,7 +732,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
       onCountdown: (info) => {
         if (rt.phase === 'loading') {
           rt.phase = 'countdown';
-          rt.raceOverlay.setLights(info.lights);
+          rt.raceOverlay.setLights(info.lights, info.preStartMs);
         }
       },
       onLights: (lights) => {
@@ -775,7 +784,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
           }
         } else if (info.phase === 'countdown') {
           rt.phase = 'countdown';
-          rt.raceOverlay.setLights(info.lights);
+          rt.raceOverlay.setLights(info.lights, info.preStartMs);
         } else if (info.phase === 'loading') {
           rt.phase = 'loading';
           rt.raceOverlay.setWaitingForGrid(info.readyCount, info.totalCount);
@@ -834,7 +843,11 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     } else {
       car.drivetrain.gear = 0;
       car.drivetrain.targetGear = 0;
-      rt.raceOverlay.setLights(mpSession.initialLights);
+      const preStartMs =
+        mpSession.initialPreStartEndsAt !== null
+          ? Math.max(0, mpSession.initialPreStartEndsAt - Date.now())
+          : 0;
+      rt.raceOverlay.setLights(mpSession.initialLights, preStartMs);
     }
 
     hud.setRemotePlayers(rt.remoteCars.getMinimapPeers());

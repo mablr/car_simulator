@@ -68,6 +68,10 @@ export class RoomManager {
       typeof options.gridReadyGraceMs === 'number'
         ? options.gridReadyGraceMs
         : Math.min(25_000, this.gridReadyTimeoutMs);
+    this.preStartDelayMs =
+      typeof options.preStartDelayMs === 'number'
+        ? Math.max(0, options.preStartDelayMs)
+        : 15_000;
     this.lightStepMs =
       typeof options.lightStepMs === 'number' ? options.lightStepMs : 900;
     this.lightsOutHoldMs =
@@ -343,6 +347,7 @@ export class RoomManager {
         dirty: new Set(),
         launchingAt: null,
         gridReadyDeadlineAt: null,
+        preStartEndsAt: null,
         lights: 0,
         nextLightAt: null,
         lightsOutAt: null,
@@ -548,6 +553,7 @@ export class RoomManager {
     room.raceId = raceId;
     room.launchingAt = null;
     room.gridReadyDeadlineAt = now + this.gridReadyTimeoutMs;
+    room.preStartEndsAt = null;
     room.lights = 0;
     room.nextLightAt = null;
     room.lightsOutAt = null;
@@ -641,16 +647,22 @@ export class RoomManager {
     room.phase = 'countdown';
     room.launchingAt = null;
     room.gridReadyDeadlineAt = null;
+    room.preStartEndsAt = this.preStartDelayMs > 0 ? now + this.preStartDelayMs : null;
     room.lights = 0;
-    room.nextLightAt = now + this.lightStepMs;
+    room.nextLightAt =
+      room.preStartEndsAt !== null ? room.preStartEndsAt : now + this.lightStepMs;
     room.lightsOutAt = null;
     room.dirty.clear();
 
+    const preStartMs =
+      room.preStartEndsAt !== null ? Math.max(0, room.preStartEndsAt - now) : 0;
     const countdownMsg = {
       t: 'race_countdown',
       raceId: room.raceId,
       grid: room.grid,
       lights: 0,
+      preStartMs,
+      preStartEndsAt: room.preStartEndsAt,
       collisions: room.collisions,
     };
     for (const peer of room.peers.values()) {
@@ -662,6 +674,7 @@ export class RoomManager {
   _tickCountdown(room, now) {
     if (room.lights < 5 && room.nextLightAt !== null && now >= room.nextLightAt) {
       room.lights += 1;
+      room.preStartEndsAt = null;
       const lightsMsg = { t: 'lights', lights: room.lights };
       for (const peer of room.peers.values()) {
         this._sendToPeer(peer, lightsMsg);
@@ -1111,6 +1124,7 @@ export class RoomManager {
       collisions: room.collisions,
       launchingAt: room.launchingAt,
       gridReadyDeadlineAt: room.gridReadyDeadlineAt,
+      preStartEndsAt: room.preStartEndsAt ?? null,
       lights: room.lights,
       nextLightAt: room.nextLightAt,
       lightsOutAt: room.lightsOutAt,
@@ -1214,6 +1228,8 @@ export class RoomManager {
         launchingAt: null,
         gridReadyDeadlineAt:
           typeof snapshot.gridReadyDeadlineAt === 'number' ? snapshot.gridReadyDeadlineAt : null,
+        preStartEndsAt:
+          typeof snapshot.preStartEndsAt === 'number' ? snapshot.preStartEndsAt : null,
         lights: typeof snapshot.lights === 'number' ? snapshot.lights : 0,
         nextLightAt: typeof snapshot.nextLightAt === 'number' ? snapshot.nextLightAt : null,
         lightsOutAt: typeof snapshot.lightsOutAt === 'number' ? snapshot.lightsOutAt : null,
@@ -1276,6 +1292,7 @@ export class RoomManager {
       dirty: new Set(),
       launchingAt: typeof snapshot.launchingAt === 'number' ? snapshot.launchingAt : null,
       gridReadyDeadlineAt: null,
+      preStartEndsAt: null,
       lights: 0,
       nextLightAt: null,
       lightsOutAt: null,
@@ -1471,6 +1488,11 @@ export class RoomManager {
     } else {
       payload.grid = room.grid;
       payload.lights = room.lights;
+      payload.preStartEndsAt = room.preStartEndsAt ?? null;
+      payload.preStartMs =
+        room.phase === 'countdown' && room.lights === 0 && room.preStartEndsAt !== null
+          ? Math.max(0, room.preStartEndsAt - now)
+          : 0;
       payload.readyCount = this._countGridReady(room);
       payload.totalCount = room.peers.size;
       payload.raceStartAt = room.raceStartAt;

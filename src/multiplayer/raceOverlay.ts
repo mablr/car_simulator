@@ -4,6 +4,7 @@ import type { CutoffInfo, F1CarId, RaceResults, RaceStanding } from './protocol'
 export interface RaceOverlayOptions {
   onLeave?: () => void;
   onRecover?: () => boolean | void;
+  onPhoneWheel?: () => void;
 }
 
 const F1_BY_ID = new Map<F1CarId, F1TeamMeta>(F1_2023_CARS.map((c) => [c.id, c]));
@@ -45,6 +46,7 @@ export class RaceOverlay {
   private readonly lightsEl: HTMLDivElement;
   private readonly lightPods: HTMLElement[] = [];
   private readonly lightsWaitEl: HTMLElement;
+  private readonly phoneWheelBtn: HTMLButtonElement;
   private readonly lightsGoEl: HTMLElement;
   private readonly towerEl: HTMLElement;
   private readonly posEl: HTMLElement;
@@ -62,10 +64,13 @@ export class RaceOverlay {
 
   private onLeave?: () => void;
   private onRecover?: () => boolean | void;
+  private onPhoneWheel?: () => void;
   private audioCtx: AudioContext | null = null;
   private lastLights = 0;
   private lightsFadeTimer: ReturnType<typeof setTimeout> | null = null;
   private lightsHideTimer: ReturnType<typeof setTimeout> | null = null;
+  private preStartEndsAt = 0;
+  private preStartTimer: ReturnType<typeof setInterval> | null = null;
   private leaveConfirmArmed = false;
   private leaveConfirmTimer: ReturnType<typeof setTimeout> | null = null;
   private recoverCooldownUntil = 0;
@@ -86,6 +91,7 @@ export class RaceOverlay {
     } else if (options) {
       if (options.onLeave) this.onLeave = options.onLeave;
       if (options.onRecover) this.onRecover = options.onRecover;
+      if (options.onPhoneWheel) this.onPhoneWheel = options.onPhoneWheel;
     }
 
     document.getElementById('f1-race-overlay')?.remove();
@@ -102,6 +108,9 @@ export class RaceOverlay {
           <div class="f1-pod" data-light="5"><i></i><i></i></div>
         </div>
         <div class="f1-lights-wait" hidden></div>
+        <button type="button" id="f1-phone-wheel-btn" class="f1-phone-wheel-btn" hidden>
+          📱 Connecter un volant iPhone
+        </button>
         <div class="f1-lights-go" hidden>LIGHTS OUT! GO!</div>
       </div>
 
@@ -138,6 +147,7 @@ export class RaceOverlay {
     this.lightsEl = root.querySelector<HTMLDivElement>('#f1-lights')!;
     this.lightPods = Array.from(root.querySelectorAll<HTMLElement>('.f1-pod'));
     this.lightsWaitEl = root.querySelector<HTMLElement>('.f1-lights-wait')!;
+    this.phoneWheelBtn = root.querySelector<HTMLButtonElement>('#f1-phone-wheel-btn')!;
     this.lightsGoEl = root.querySelector<HTMLElement>('.f1-lights-go')!;
     this.towerEl = root.querySelector<HTMLElement>('#f1-tower')!;
     this.posEl = root.querySelector<HTMLElement>('#f1-pos')!;
@@ -157,6 +167,10 @@ export class RaceOverlay {
     this.recoverBtn.addEventListener('click', () => {
       this.recoverBtn.blur();
       this.triggerRecover();
+    });
+    this.phoneWheelBtn.addEventListener('click', () => {
+      this.phoneWheelBtn.blur();
+      this.onPhoneWheel?.();
     });
 
     document.body.append(root);
@@ -298,9 +312,34 @@ export class RaceOverlay {
     }
   }
 
+  private clearPreStartTimer(): void {
+    this.preStartEndsAt = 0;
+    if (this.preStartTimer !== null) {
+      clearInterval(this.preStartTimer);
+      this.preStartTimer = null;
+    }
+  }
+
+  private updatePreStartUi(): void {
+    if (this.disposed) return;
+    const remaining = this.preStartEndsAt - Date.now();
+    if (remaining <= 0) {
+      this.clearPreStartTimer();
+      this.lightsWaitEl.textContent = 'Feux de départ…';
+      return;
+    }
+    const secs = Math.max(1, Math.ceil(remaining / 1000));
+    const isTouch = typeof document !== 'undefined' && document.body.classList.contains('touch');
+    this.lightsWaitEl.textContent = isTouch
+      ? `Départ dans ${secs} s — Préparez-vous`
+      : `Départ dans ${secs} s — Connectez votre volant iPhone`;
+    this.lightsWaitEl.hidden = false;
+  }
+
   setWaitingForGrid(readyCount: number, totalCount: number): void {
     if (this.disposed) return;
     this.clearLightsTimers();
+    this.clearPreStartTimer();
     this.resultsShown = false;
     this.resultsEl.hidden = true;
 
@@ -315,9 +354,10 @@ export class RaceOverlay {
     const ready = Math.max(0, Math.min(total, Math.floor(readyCount)));
     this.lightsWaitEl.textContent = `Grille de départ — ${ready}/${total} pilotes prêts…`;
     this.lightsWaitEl.hidden = false;
+    this.phoneWheelBtn.hidden = !this.onPhoneWheel;
   }
 
-  setLights(n: number): void {
+  setLights(n: number, preStartMs = 0): void {
     if (this.disposed) return;
     this.clearLightsTimers();
     this.resultsShown = false;
@@ -326,11 +366,22 @@ export class RaceOverlay {
     const count = Math.max(0, Math.min(5, Math.floor(n)));
     this.lightsEl.hidden = false;
     this.lightsEl.classList.remove('go', 'fading');
-    this.lightsWaitEl.hidden = true;
     this.lightsGoEl.hidden = true;
 
     for (let i = 0; i < this.lightPods.length; i++) {
       this.lightPods[i].classList.toggle('lit', i < count);
+    }
+
+    if (count === 0 && preStartMs > 0) {
+      this.clearPreStartTimer();
+      this.preStartEndsAt = Date.now() + preStartMs;
+      this.updatePreStartUi();
+      this.phoneWheelBtn.hidden = !this.onPhoneWheel;
+      this.preStartTimer = setInterval(() => this.updatePreStartUi(), 200);
+    } else {
+      this.clearPreStartTimer();
+      this.lightsWaitEl.hidden = true;
+      this.phoneWheelBtn.hidden = true;
     }
 
     if (count >= 1 && count <= 5 && count !== this.lastLights) {
@@ -342,11 +393,13 @@ export class RaceOverlay {
   showLightsOut(): void {
     if (this.disposed) return;
     this.clearLightsTimers();
+    this.clearPreStartTimer();
 
     this.lightsEl.hidden = false;
     this.lightsEl.classList.remove('fading');
     this.lightsEl.classList.add('go');
     this.lightsWaitEl.hidden = true;
+    this.phoneWheelBtn.hidden = true;
     this.lightsGoEl.hidden = false;
     for (let i = 0; i < this.lightPods.length; i++) {
       this.lightPods[i].classList.remove('lit');
@@ -514,12 +567,14 @@ export class RaceOverlay {
     if (this.disposed) return;
     this.resultsShown = true;
     this.clearLightsTimers();
+    this.clearPreStartTimer();
     this.stopCutoffFallback();
     this.resetLeaveConfirm();
     this.clearRecoverCooldown();
 
     this.lightsEl.hidden = true;
     this.lightsWaitEl.hidden = true;
+    this.phoneWheelBtn.hidden = true;
     this.towerEl.hidden = true;
     this.cutoffEl.hidden = true;
     this.selfFinishedEl.hidden = true;
@@ -676,6 +731,7 @@ export class RaceOverlay {
     if (this.disposed) return;
     this.disposed = true;
     this.clearLightsTimers();
+    this.clearPreStartTimer();
     this.stopCutoffFallback();
     this.clearRecoverCooldown();
     if (this.leaveConfirmTimer !== null) {

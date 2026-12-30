@@ -51,6 +51,7 @@ export interface CountdownInfo {
   raceId: string;
   grid: GridAssignment[];
   lights: number;
+  preStartMs: number;
   collisions: boolean;
   selfId: number;
 }
@@ -77,6 +78,7 @@ export interface ResumedSessionInfo {
   collisions: boolean;
   grid: GridAssignment[];
   lights: number;
+  preStartMs: number;
   readyCount: number;
   totalCount: number;
   raceStartAt: number | null;
@@ -981,6 +983,10 @@ export class MultiplayerClient {
     const raceId = typeof msg.raceId === 'string' ? msg.raceId : '';
     if (raceId) this.activeRaceId = raceId;
     const lights = typeof msg.lights === 'number' && Number.isFinite(msg.lights) ? msg.lights : 0;
+    const preStartMs =
+      typeof msg.preStartMs === 'number' && Number.isFinite(msg.preStartMs)
+        ? Math.max(0, msg.preStartMs)
+        : 0;
 
     const prevCollisions = this.collisions;
     if (msg.collisions !== undefined) {
@@ -1008,6 +1014,7 @@ export class MultiplayerClient {
       raceId,
       grid,
       lights,
+      preStartMs,
       collisions: this.collisions,
       selfId: this.selfId ?? 0,
     });
@@ -1364,6 +1371,10 @@ export class MultiplayerClient {
       collisions: this.collisions,
       grid,
       lights: typeof msg.lights === 'number' && Number.isFinite(msg.lights) ? msg.lights : 0,
+      preStartMs:
+        typeof msg.preStartMs === 'number' && Number.isFinite(msg.preStartMs)
+          ? Math.max(0, msg.preStartMs)
+          : 0,
       readyCount:
         typeof msg.readyCount === 'number' && Number.isFinite(msg.readyCount)
           ? msg.readyCount
