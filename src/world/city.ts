@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { chance, chanceAt, HASH_GLSL } from '../random';
 import { railing, railingFar } from './railing';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { loosened, type Matter, Obstacle, ObstacleSet } from '../physics/obstacles';
@@ -22,17 +23,16 @@ import { Crowd, type Level, type Member } from './crowd';
 import { type Decks, outline } from './decks';
 import { type Spot, Terrain } from './relief';
 import { PowerLines } from './powerLines';
-import { halfSize, type Kind, kindOf, parkedCar, parkedCarFar } from './parkedCar';
+import { halfSize, type Kind, kindOf, parkedCar, parkedCarAcross, parkedCarFar, parkedCarOutline } from './parkedCar';
 import { isPortugalMap, isSpaMap } from './catalog';
 import type { RallyScenery } from './rallyScenery';
 import { paintByte } from './painter';
-import { chanceAt } from '../random';
 import { colorGeo, openBox, welded } from './shapes';
 import { Kerbs } from './kerbs';
 import type { SpaScenery } from './spaScenery';
 import { type Fixture, standing } from './fixtures';
 import { type Planted, Trees } from './trees';
-import { Thin } from './thin';
+import { callThinner, Thin } from './thin';
 import { addVillageBuilding, isVillage } from './village';
 
 export type Point = [x: number, y: number, z: number];
@@ -93,7 +93,7 @@ class Part {
     }
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(position, 3));
-    g.setAttribute('normal', new THREE.BufferAttribute(normal, 4, true));
+    layNormals(g, parts[0].material, normal);
     g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
     if (tinted) g.setAttribute('color', new THREE.BufferAttribute(color, 4, true));
     g.setIndex(new THREE.BufferAttribute(index, 1));
@@ -102,8 +102,8 @@ class Part {
     return g;
   }
 
-  /** Returns the corner's number */
-  corner(x: number, y: number, z: number, nx: number, ny: number, nz: number, u: number, v: number, tint: THREE.Color, shade = 1, paint = 255) {
+  /** Returns the corner's number. Up to a corner that is `bare` this ground peters out, and what lies below shows. */
+  corner(x: number, y: number, z: number, nx: number, ny: number, nz: number, u: number, v: number, tint: THREE.Color, shade = 1, paint = 255, bare = false) {
     if (this.count === this.size) {
       this.size *= 2;
       this.position = larger(this.position);
@@ -124,6 +124,7 @@ class Part {
     normal[c4] = Math.round(nx * 127);
     normal[c4 + 1] = Math.round(ny * 127);
     normal[c4 + 2] = Math.round(nz * 127);
+    normal[c4 + 3] = bare ? 127 : 0;
     const s255 = shade * 255;
     color[c4] = Math.round(tint.r * s255);
     color[c4 + 1] = Math.round(tint.g * s255);
@@ -188,7 +189,7 @@ class Part {
     const g = new THREE.BufferGeometry();
     const n = this.count;
     g.setAttribute('position', new THREE.BufferAttribute(this.position.slice(0, n * 3), 3));
-    g.setAttribute('normal', new THREE.BufferAttribute(this.normal.slice(0, n * 4), 4, true));
+    layNormals(g, this.material, this.normal.slice(0, n * 4));
     g.setAttribute('uv', new THREE.BufferAttribute(this.uv.slice(0, n * 2), 2));
     if (tinted) g.setAttribute('color', new THREE.BufferAttribute(this.color.slice(0, n * 4), 4, true));
     if (n <= 65535) {
@@ -202,6 +203,17 @@ class Part {
     g.computeBoundingSphere();
     return g;
   }
+}
+
+/** Kinds of hillside, each lying over those before it */
+const HILL_LAYERS: readonly CityMaterial[] = ['pineFloor', 'mountainMeadow', 'graniteRock'];
+
+/** The fourth byte of a normal says where the ground is bare */
+function layNormals(g: THREE.BufferGeometry, material: CityMaterial, normal: Int8Array) {
+  if (HILL_LAYERS.indexOf(material) < 1) return void g.setAttribute('normal', new THREE.BufferAttribute(normal, 4, true));
+  const both = new THREE.InterleavedBuffer(normal, 4);
+  g.setAttribute('normal', new THREE.InterleavedBufferAttribute(both, 3, 0, true));
+  g.setAttribute('aBare', new THREE.InterleavedBufferAttribute(both, 1, 3, true));
 }
 
 const FLAT_MATERIALS = new Set<CityMaterial>([
@@ -476,7 +488,7 @@ export class Mesher {
   }
 
   /** Fast grid-vertex lay using direct array height & central differences (avoids 5x terrain.at per vertex) */
-  private layGrid(part: Part, i: number, j: number, terrain: Terrain, tint: THREE.Color) {
+  private layGrid(part: Part, i: number, j: number, terrain: Terrain, tint: THREE.Color, bare = false) {
     const cols = terrain.columns;
     const rows = terrain.rows;
     const h = terrain.h;
@@ -491,7 +503,7 @@ export class Mesher {
     const gx = (h[j * cols + i1] - h[j * cols + i0]) / ((i1 - i0 || 1) * step);
     const gz = (h[j1 * cols + i] - h[j0 * cols + i]) / ((j1 - j0 || 1) * step);
     const invL = 1 / Math.hypot(gx, 1, gz);
-    return part.corner(x, y, z, -gx * invL, invL, -gz * invL, x, -z, tint);
+    return part.corner(x, y, z, -gx * invL, invL, -gz * invL, x, -z, tint, 1, 255, bare);
   }
 
   /** The hills themselves, except where `hidden` holds all over a triangle */
@@ -579,6 +591,25 @@ export class Mesher {
         const m1 = biomeMats[tints[k1]];
         const m2 = biomeMats[tints[k2]];
         mat = m0 === m1 || m0 === m2 ? m0 : m1 === m2 ? m1 : m0;
+        if (mat !== 'field' && (m0 !== m1 || m1 !== m2) && !(step >= 10 && ny < 0.8)) {
+          // Where kinds of ground meet, the lowest lies everywhere and the others over it, each up to a ragged edge of its own
+          const ranks = [m0, m1, m2].map((m) => HILL_LAYERS.indexOf(m));
+          const least = Math.min(...ranks.filter((r) => r >= 0));
+          for (const layer of new Set(ranks.map((r) => Math.max(r, least)))) {
+            const over = this.part(HILL_LAYERS[layer], mx, mz);
+            let known = corners.get(over);
+            if (!known) corners.set(over, (known = new Map()));
+            const [v0, v1, v2] = [[i0, j0, k0], [i1, j1, k1], [i2, j2, k2]].map(([i, j, k], n) => {
+              const bare = Math.max(ranks[n], least) < layer;
+              const key = bare ? -1 - k : k;
+              let v = known.get(key);
+              if (v === undefined) known.set(key, (v = this.layGrid(over, i, j, terrain, colors[tints[k]], bare)));
+              return v;
+            });
+            over.tri(v0, v1, v2);
+          }
+          return;
+        }
       }
       const part = this.part(mat, mx, mz, isHorizon);
       // On coarse horizon hills, blend granite cliff rock on steep faces (n.y < 0.80)
@@ -664,7 +695,7 @@ export class Mesher {
       const { material, isHorizon, trim } = parts[0];
       const mat = materials(material);
       const casts = !isHorizon && !FLAT_MATERIALS.has(material) && material !== 'rail';
-      for (const square of gather(parts, isHorizon ? 16000 : casts ? 6000 : 13500, trim ? 1 : 3)) {
+      for (const square of gather(parts, isHorizon ? 16000 : casts ? 9000 : 13500, trim ? 2 : 3)) {
         const geo = Part.merge(square, mat.vertexColors);
         const mesh = new THREE.Mesh(geo, mat);
         mesh.name = `city:${material}${trim ? ':trim' : isHorizon ? ':far' : ''}`;
@@ -683,7 +714,7 @@ export class Mesher {
         }
         if (casts) casters.push({ ...box, mesh });
         if (trim) trims.push({ ...box, mesh });
-        else thin?.add(mesh, box);
+        else thin?.add(mesh, box, !isHorizon && FLAT_MATERIALS.has(material));
       }
     }
     this.parts.clear();
@@ -700,6 +731,51 @@ function portugalHillMaterial(c: THREE.Color): CityMaterial {
   const sat = Math.max(c.r, c.g, c.b) - Math.min(c.r, c.g, c.b);
   if (sat < 0.095) return 'graniteRock';
   return 'mountainMeadow';
+}
+
+const WARM = new THREE.Color(0xb8a184);
+
+/** Some cars were washed yesterday, others have stood in the street for months: dust from the sills up and on all that lies flat */
+function weathered(mat: THREE.MeshPhysicalMaterial) {
+  chainOnBeforeCompile(mat, 'weathered-car', (shader) => {
+    shader.vertexShader = `varying vec4 vDust;\n${HASH_GLSL}\n${shader.vertexShader}`.replace('#include <begin_vertex>', `#include <begin_vertex>
+	#ifdef USE_INSTANCING_COLOR
+		float months = luck( ivec3( instanceColor * 8191.0 ) );
+		vDust = vec4( position, months * months );
+	#else
+		vDust = vec4( 0.0 );
+	#endif`);
+    shader.fragmentShader = `varying vec4 vDust;\n${HASH_GLSL}\n${shader.fragmentShader}`
+      .replace('#include <color_fragment>', `#include <color_fragment>
+	vec3 dustAt = vDust.xyz * vec3( 5.0, 9.0, 5.0 );
+	float cloudy = 0.5 + 0.25 * ( sin( dustAt.x + 1.7 * sin( dustAt.z * 0.7 + vDust.w * 40.0 ) ) + sin( dustAt.z * 1.3 + dustAt.y + vDust.w * 90.0 ) );
+	float dusty = vDust.w * clamp( 0.24 * cloudy + 0.85 - 0.85 * smoothstep( 0.2, 0.62 + 0.16 * cloudy, vDust.y ), 0.0, 0.85 );
+	diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.25, 0.205, 0.15 ), dusty );`)
+      .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n\troughnessFactor = mix( roughnessFactor, 0.92, dusty );')
+      .replace('#include <lights_physical_fragment>', '#include <lights_physical_fragment>\n\t#ifdef USE_CLEARCOAT\n\t\tmaterial.clearcoat *= 1.0 - dusty;\n\t#endif');
+  });
+}
+
+/** Grass and rock give way to what lies below them in tufts and tongues, not along the sides of triangles */
+function raggedEdge(mat: THREE.Material) {
+  chainOnBeforeCompile(mat, 'ragged-edge', (shader) => {
+    shader.vertexShader = `attribute float aBare;\nvarying vec3 vBare;\n${shader.vertexShader}`
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\n\tvBare = vec3( aBare, position.xz );');
+    shader.fragmentShader = `varying vec3 vBare;
+${HASH_GLSL}
+float raggedNoise( vec2 p ) {
+	ivec2 i = ivec2( floor( p ) );
+	vec2 f = fract( p );
+	f *= f * ( 3.0 - 2.0 * f );
+	return mix( mix( luck( i ), luck( i + ivec2( 1, 0 ) ), f.x ), mix( luck( i + ivec2( 0, 1 ) ), luck( i + ivec2( 1, 1 ) ), f.x ), f.y );
+}
+${shader.fragmentShader}`.replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>
+	// Too far away to tell, and drawn from larger triangles
+	if ( vBare.x > 0.02 && vViewPosition.z < 700.0 ) {
+		float ragged = 0.5 * raggedNoise( vBare.yz * 0.37 ) + 0.28 * raggedNoise( vBare.yz * 1.3 + 7.0 ) + 0.22 * raggedNoise( vBare.yz * 6.0 );
+		if ( vBare.x > 0.04 + 0.92 * smoothstep( 0.15, 0.85, ragged ) ) discard;
+	}`);
+  });
 }
 
 /** Ground covered by something, and how far a spot is from it */
@@ -1139,6 +1215,7 @@ export class City implements World {
   private readonly casters: Caster[] = [];
   private readonly trims: (Caster & { seen?: number })[] = [];
   private readonly thin = new Thin();
+  private readonly stones: Member[] = [];
   /** Where the car was when distances were last looked at */
   private readonly sorted = new THREE.Vector2(Infinity, Infinity);
   private readonly crowds: Crowd[] = [];
@@ -1157,6 +1234,7 @@ export class City implements World {
   private readonly _one = new THREE.Vector3(1, 1, 1);
 
   static async open(file: Blob, name: string) {
+    if (!isHandheld()) callThinner();
     const [map] = await Promise.all([readCity(file), loadLeaves(isSpaMap(name)), sceneryOf(name)]);
     // The name in the file counts, and is nearly always the same
     const own = map.name || name;
@@ -1186,12 +1264,14 @@ export class City implements World {
     const materials = this.materials;
     if (this.portugal) {
       // Match `field` polygonOffset so draped y = 0 rally dirt/asphalt tracks never z-fight at hillside edges
-      for (const key of ['pineFloor', 'mountainMeadow', 'graniteRock'] as const) {
+      HILL_LAYERS.forEach((key, layer) => {
         const mat = materials(key);
         mat.polygonOffset = true;
-        mat.polygonOffsetFactor = 2;
-        mat.polygonOffsetUnits = 12;
-      }
+        // What lies over the others is a little nearer
+        mat.polygonOffsetFactor = 2 - layer * 0.3;
+        mat.polygonOffsetUnits = 12 - layer * 3;
+        if (layer) raggedEdge(mat);
+      });
     }
     const m = new Mesher();
     this.surfaces(m);
@@ -1223,6 +1303,7 @@ export class City implements World {
       this.breakage.wall(wall, { skin: materials(b.f ? `render:${b.f}` : 'rubble'), tint: new THREE.Color(b.c ?? '#ffffff') }, (on) => t.show(on));
     }
     this.furniture(materials);
+    this.strew();
     this.parked();
     if (rally) {
       this.rallyScenery = new rally.RallyScenery({
@@ -1263,6 +1344,7 @@ export class City implements World {
 
     // Initialize LOD and distance culling around start pose so frame 1 is already optimal
     this.updateLOD(map.start.x, map.start.z);
+    if (!this.handheld) this.thin.start(map.start.x, map.start.z);
     // Everything stands on the ground beneath them
     if (spa) this.ground.lay(new Kerbs(spa.SPA_SCENERY_DATA.kerbs));
   }
@@ -1339,12 +1421,41 @@ export class City implements World {
           }
           const lift = (s.k === 'asphalt' || s.k === 'chippings' || s.k === 'park' || s.k === 'gravel' || s.k === 'earth' ? 0 : KERB) + 0.018;
           const spot = (o: Spot, out: number): Point => { const [x, z] = [o[0] + n[0] * out, o[1] + n[1] * out]; return [x, terrain.at(x, z) + (out > 0 ? 0.03 : lift), z]; };
-m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q, 0.12), spot(q, -0.55)], [run / 4, (run + l / parts) / 4], 1, tint, follows);
+          m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q, 0.12), spot(q, -0.55)], [run / 4, (run + l / parts) / 4], 1, tint, follows);
           follows = true;
+          // Stones that wheels and rain have carried there, in heaps and gaps
+          const [here, there] = [Math.round(mid[0] * 8), Math.round(mid[1] * 8)];
+          const many = (dirtRoad ? 3.4 : 0.8) * chanceAt(mid[0], mid[1], 9, 31) ** 2;
+          for (let c = 0; c < 4 && chance(here, there, 40 + c) < many - c; c++) {
+            const draw = (of: number) => chance(here, there, 50 + c * 10 + of);
+            const [x, z] = at(draw(0)).map((v, axis) => v + n[axis] * (0.05 + 1.1 * draw(1) ** 1.6));
+            if (ground.kindAt(x, z) !== 7) continue;
+            const size = (dirtRoad ? 0.035 : 0.02) * (1 + 2.4 * draw(2) ** 4);
+            const lie = new THREE.Matrix4().makeRotationY(draw(3) * 6.283).scale(new THREE.Vector3(size * (0.8 + 0.7 * draw(4)), size * (0.5 + 0.4 * draw(5)), size));
+            this.stones.push({ at: lie.setPosition(x, terrain.at(x, z) + size * 0.15, z), color: new THREE.Color(0x8a8175).lerp(tint, 0.15 + 0.3 * draw(6)).multiplyScalar(0.7 + 0.6 * draw(7)) });
+          }
         }
       });
     }
     m.trim = false;
+  }
+
+  /** Small stones by the roadside, only drawn close to the car */
+  private strew() {
+    if (!this.stones.length) return;
+    const geometry = new THREE.IcosahedronGeometry(1, 0);
+    const { position } = geometry.attributes;
+    for (let i = 0; i < position.count; i++) {
+      // The same corner of each face moves the same way
+      const own = (k: number) => 0.78 + 0.44 * chance(Math.round(position.getX(i) * 50), Math.round(position.getY(i) * 50), Math.round(position.getZ(i) * 50) + k * 1000);
+      position.setXYZ(i, position.getX(i) * own(1), position.getY(i) * own(2), position.getZ(i) * own(3));
+    }
+    geometry.computeVertexNormals();
+    const material = new THREE.MeshStandardMaterial({ roughness: 0.95 });
+    this.extraMaterials.push(material);
+    const reach = this.handheld ? 26 : 48;
+    this.crowd([{ upTo: reach, pieces: [{ geometry, material, tinted: true, name: 'verge-stones' }] }, { upTo: reach + 1, pieces: [] }], this.stones);
+    this.stones.length = 0;
   }
 
   /** Decks over a valley: what carries them, and the parapets */
@@ -1624,6 +1735,7 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
     }
     // Spatially chunked frustum-culled markings for flat maps
     const paint = new THREE.MeshStandardMaterial(PAINT);
+    paint.userData.retro = 1;
     const quad = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
     quad.computeBoundingBox();
     quad.computeBoundingSphere();
@@ -1855,10 +1967,15 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
       shader.fragmentShader = shader.fragmentShader.replace('#include <roughnessmap_fragment>', 'float roughnessFactor = mix( 0.8, 0.22, smoothstep( 0.1, 0.35, max( vColor.r, vColor.g ) ) );');
     });
     this.extraMaterials.push(paint, whole, glass, trim);
+    for (const mat of [paint, whole]) weathered(mat);
     // The body's shadow holds those of the glass and the wheels
-    const level = (kind: Kind, detail: 1 | 2, upTo: number): Level => {
-      const shape = parkedCar(kind, detail);
+    const close = (kind: Kind, upTo: number): Level => {
+      const shape = parkedCar(kind, 2);
       return { upTo, pieces: [{ geometry: shape.paint, material: paint, casts: true, tinted: true }, { geometry: shape.glass, material: glass, marked: 'aSmashed' }, { geometry: shape.trim, material: trim }] };
+    };
+    const across = (kind: Kind, upTo: number): Level => {
+      const shape = parkedCarAcross(kind);
+      return { upTo, pieces: [{ geometry: shape.whole, material: whole, casts: true, tinted: true }, { geometry: shape.glass, material: glass, marked: 'aSmashed' }] };
     };
     // Mostly white, black and greys, as on any street
     const colors = [0xe9e9e6, 0xe9e9e6, 0x141517, 0x141517, 0x8c9196, 0x8c9196, 0x4a4e53, 0x4a4e53, 0xb9bcbe, 0x1f3560, 0x2f5d8c, 0x7a1717, 0xa8231c, 0x33473a, 0xb5a78c, 0xc46a1f].map((c) => new THREE.Color(c));
@@ -1878,11 +1995,15 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
       this.obstacles.items.push(obstacle);
       let same = members.get(kind);
       if (!same) members.set(kind, (same = []));
-      const color = colors[kind === 'van' && chance(i, 2) < 0.7 ? 0 : Math.floor(chance(i, 3) * colors.length)];
+      const paintwork = colors[kind === 'van' && chance(i, 2) < 0.7 ? 0 : Math.floor(chance(i, 3) * colors.length)];
+      // No two of the same shade, and from the shade follows how dusty a car is, see `weathered`
+      const color = paintwork.clone().multiplyScalar(0.86 + 0.2 * chance(i, 4)).lerp(WARM, 0.05 * chance(i, 5));
       return { x, z, obstacle, kind, index: same.push({ at: this.carAt(obstacle).clone(), color }) - 1 };
     });
     const h = this.handheld;
-    for (const [kind, same] of members) this.cars.set(kind, this.crowd([level(kind, 2, h ? 16 : 24), level(kind, 1, h ? 48 : 70), { upTo: h ? 340 : 560, pieces: [{ geometry: parkedCarFar(kind), material: whole, casts: true, tinted: true }] }], same));
+    for (const [kind, same] of members) this.cars.set(kind, this.crowd([close(kind, h ? 14 : 22), across(kind, h ? 36 : 54),
+      { upTo: h ? 90 : 150, pieces: [{ geometry: parkedCarFar(kind), material: whole, casts: true, tinted: true }] },
+      { upTo: h ? 340 : 560, pieces: [{ geometry: parkedCarOutline(kind), material: whole, casts: true, tinted: true }] }], same));
     this.parks.push(...squares(cars, (c) => c, 2.5));
   }
 
@@ -1905,7 +2026,10 @@ m.band(dirtRoad ? 'dirtVerge' : 'verge', [spot(p, 0.12), spot(p, -0.55), spot(q,
   }
 
   /** The map is open and on the screen */
-  opened() { this.thin.start(this.sorted.x || 0, this.sorted.y || 0); }
+  opened() {
+    this.thin.shown = true;
+    this.thin.start(this.sorted.x || 0, this.sorted.y || 0);
+  }
 
   update(carPos: THREE.Vector3, carRot: THREE.Quaternion, carVel: THREE.Vector3, dt: number) {
     const px = carPos.x, pz = carPos.z;

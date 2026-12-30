@@ -1,19 +1,35 @@
 import * as THREE from 'three';
 import { smoothstep } from '../../physics/util';
 import type { Vehicle } from '../../physics/vehicle';
-import { copyMaterial } from '../shaders';
+import { chainOnBeforeCompile, copyMaterial } from '../shaders';
 
 /** The shade a car leaves on the road right beneath it */
 export class ContactShade {
   private opacity: number;
 
-  constructor(readonly mesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>, readonly lift: number, readonly maxY: number, readonly base: number) {
+  /** 1 for each wheel that has gone, and with it the dark spot under it */
+  private readonly gone = { value: new THREE.Vector4() };
+
+  /** @param axles half track, place along the shade, and half size of a wheel's spot, front and rear; only for a car that can lose wheels */
+  constructor(readonly mesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>, readonly lift: number, readonly maxY: number, readonly base: number, axles?: [THREE.Vector4, THREE.Vector4]) {
     this.opacity = base;
+    if (!axles) return;
+    chainOnBeforeCompile(mesh.material, 'wheel-spots', (shader) => {
+      Object.assign(shader.uniforms, { uGoneWheels: this.gone, uWheelSpots: { value: axles } });
+      shader.vertexShader = `varying vec2 vShadeAt;\n${shader.vertexShader}`.replace('#include <begin_vertex>', '#include <begin_vertex>\n	vShadeAt = position.xz;');
+      shader.fragmentShader = `uniform vec4 uGoneWheels, uWheelSpots[ 2 ];\nvarying vec2 vShadeAt;\n${shader.fragmentShader}`.replace('#include <map_fragment>', /* glsl */ `#include <map_fragment>
+	for ( int i = 0; i < 4; i ++ ) {
+		vec4 spot = uWheelSpots[ i >> 1 ];
+		vec2 off = ( vShadeAt - vec2( ( i & 1 ) == 0 ? spot.x : - spot.x, spot.y ) ) / spot.zw;
+		diffuseColor.a *= 1.0 - uGoneWheels[ i ] * 0.9 * ( 1.0 - smoothstep( 0.35, 1.1, length( off ) ) );
+	}`);
+    });
   }
 
   /** @param bottom height of the wheels' lowest points on the car, m. @param grounded how many wheels stand on something */
   follow(car: Vehicle, bottom: number, grounded: number) {
-    const { mesh, base } = this;
+    const { mesh, base } = this, { wheels } = car.damage;
+    this.gone.value.set(+wheels[0].lost, +wheels[1].lost, +wheels[2].lost, +wheels[3].lost);
     mesh.position.y = Math.min(bottom + this.lift, -car.spec.cgHeight + this.maxY);
     const q = car.orientation;
     const upY = 1 - 2 * (q.x * q.x + q.z * q.z);

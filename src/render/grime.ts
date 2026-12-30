@@ -14,13 +14,24 @@ const PARTS = 4;
 /** m to one repeat of the pattern of the dirt */
 const REPEAT = 1.15;
 
+/** m rolled, and m slid, after which a road has worn a third off what is left on a tread; and the same on soft ground, until it is covered */
+const ROLLED = 320;
+const SLID = 16;
+const COVERED = 22;
+
 const PARS = /* glsl */ `
 uniform sampler2D uGrimeMap, uGrimeGrain;
 uniform vec3 uGrimeAt, uGrimeDust, uGrimeMud;
 uniform mat3 uGrimeTurn;
 uniform vec4 uGrimeMean;
+/** 0: spotless, nothing to work out */
+uniform float uGrimeOn;
 #ifdef GRIME_WHEEL
 	uniform vec4 uGrimeWheels[ 4 ];
+	// Dust and mud on the middle of each tread, and the same on its shoulders
+	uniform vec4 uGrimeTreads[ 4 ];
+	// Radius and half the width of the front and rear tyres, m, and whether they have grooves
+	uniform vec3 uGrimeTyres[ 2 ];
 	varying vec3 vGrimeAt;
 #endif
 `;
@@ -32,7 +43,7 @@ uniform vec4 uGrimeMean;
 const LOOK = /* glsl */ `
 float grimeHides = 0.0;
 vec2 grimeWet = vec2( 0.0 );
-{
+if ( uGrimeOn > 0.0 ) {
 	vec3 grimeP = cameraPosition - uGrimeAt + ( vec4( - vViewPosition, 0.0 ) * viewMatrix ).xyz;
 	grimeP = grimeP * uGrimeTurn;
 	#ifdef GRIME_WHEEL
@@ -41,6 +52,14 @@ vec2 grimeWet = vec2( 0.0 );
 		vec4 grain = texture2D( uGrimeGrain, ( vGrimeAt.yz + vGrimeAt.x * vec2( 0.8, 0.6 ) ) * ${(1.6 / REPEAT).toFixed(3)} );
 		// Most of it sticks where the wheel meets the ground
 		coat.xy *= 0.55 + 0.6 * smoothstep( 0.16, 0.33, grimeRim );
+		#ifdef GRIME_TYRE
+			// The road wears the tread clean while the wall stays as it is, first the middle and last what sits in the grooves
+			vec3 form = uGrimeTyres[ grimeP.z > 0.0 ? 0 : 1 ];
+			vec4 trod = uGrimeTreads[ ( grimeP.z > 0.0 ? 0 : 2 ) + ( grimeP.x > 0.0 ? 0 : 1 ) ];
+			vec2 left = mix( trod.xy, trod.zw, smoothstep( 0.5, 0.95, abs( vGrimeAt.x ) / form.y ) );
+			left = mix( left, sqrt( left ), form.z * smoothstep( 0.0085, 0.0055, diffuseColor.g ) );
+			coat.xy = mix( coat.xy, left, smoothstep( form.x - 0.034, form.x - 0.014, grimeRim ) );
+		#endif
 		grain.g = 0.5;
 	#else
 		vec3 grimeQ = grimeP / vec3( ${HALF.x}, ${HALF.y}, ${HALF.z} );
@@ -55,7 +74,11 @@ vec2 grimeWet = vec2( 0.0 );
 		float grimeSide = smoothstep( - 0.16, 0.16, max( grimeN.x, grimeN.z ) - grimeN.y );
 		vec2 grimeWall = grimeN.x > grimeN.z ? grimeS.zy : grimeS.xy + vec2( 0.37, 0.0 );
 		vec2 wallX = grimeN.x > grimeN.z ? dFdx( grimeS.zy ) : dFdx( grimeS.xy ), wallY = grimeN.x > grimeN.z ? dFdy( grimeS.zy ) : dFdy( grimeS.xy );
-		vec4 grain = mix( textureGrad( uGrimeGrain, grimeS.xz + vec2( 0.0, 0.61 ), dFdx( grimeS.xz ), dFdy( grimeS.xz ) ), textureGrad( uGrimeGrain, grimeWall, wallX, wallY ), grimeSide );
+		vec2 roofX = dFdx( grimeS.xz ), roofY = dFdy( grimeS.xz );
+		vec4 grain = vec4( 0.0 );
+		// Nearly everywhere one of the two is enough
+		if ( grimeSide > 0.0 ) grain += grimeSide * textureGrad( uGrimeGrain, grimeWall, wallX, wallY );
+		if ( grimeSide < 1.0 ) grain += ( 1.0 - grimeSide ) * textureGrad( uGrimeGrain, grimeS.xz + vec2( 0.0, 0.61 ), roofX, roofY );
 		grain.g = mix( 0.5, grain.g, grimeSide );
 	#endif
 	#ifdef GRIME_GLASS
@@ -66,12 +89,12 @@ vec2 grimeWet = vec2( 0.0 );
 	float dust = 1.0 - exp( - coat.r * coat.r * ( 0.35 + 1.5 * grain.r + 0.5 * grain.a ) * 1.7 );
 	dust *= ( 1.0 - 0.85 * ran ) * ( 1.0 - 0.55 * coat.b );
 	// Mud sits in splashes with an edge. More of it: more of them, until they run into each other
-	float pile = 0.62 * grain.b + 0.5 * grain.r + 0.2 * ( grain.a - 0.5 ) + 0.22 * ( grain.g - 0.5 ) * ( 0.4 + coat.a );
+	float pile = 0.56 * grain.b + 0.42 * grain.r + 0.34 * ( grain.a - 0.5 ) + 0.4 * ( grain.g - 0.5 ) * ( 0.4 + coat.a );
 	float line = 1.02 - 0.95 * pow( coat.g, 0.7 );
-	float mud = smoothstep( line, line + 0.09, pile );
+	float mud = smoothstep( line - 0.06, line + 0.2, pile );
 	float thick = clamp( ( pile - line ) * 2.6, 0.0, 1.0 ) * mud;
 	// Around the splashes a thin brown film
-	dust = max( dust, coat.g * ( 0.25 + 0.4 * grain.r ) );
+	dust = max( dust, coat.g * ( 0.4 + 0.7 * grain.r ) * ( 0.7 + 0.6 * grain.a ) );
 	grimeHides = 1.0 - ( 1.0 - dust * 0.86 ) * ( 1.0 - mud );
 	vec3 dirt = mix( mix( uGrimeDust, uGrimeMud, clamp( coat.g * 2.0 - coat.r, 0.0, 0.85 ) ), uGrimeMud * ( 0.8 + 0.4 * grain.a ), mud );
 	// It dries from the thin edges inwards, and gets lighter
@@ -121,8 +144,8 @@ function grainTexture(size: number) {
   // Splashes: many small, few large, each drawn out a little downwards
   const spots = new Float32Array(size * size);
   const next = stream('splashes');
-  for (let n = 0; n < 900; n++) {
-    const x = next() * size, y = next() * size, r = (0.0035 + 0.032 * next() ** 5) * size, long = 1 + 0.7 * next(), full = 0.55 + 0.45 * next(), turn = next() * 6.283;
+  for (let n = 0; n < 2600; n++) {
+    const x = next() * size, y = next() * size, r = (0.0022 + 0.026 * next() ** 7) * size, long = 1 + 0.7 * next(), full = 0.55 + 0.45 * next(), turn = next() * 6.283;
     for (let j = -Math.ceil(r * long); j <= r * long; j++) for (let i = -Math.ceil(r); i <= r; i++) {
       const a = Math.atan2(j, i), rim = r * (1 + 0.16 * Math.sin(a * 5 + turn) + 0.1 * Math.sin(a * 9 - turn));
       const d = Math.hypot(i, j / long) / rim;
@@ -147,7 +170,6 @@ function grainTexture(size: number) {
   texture.magFilter = THREE.LinearFilter;
   texture.minFilter = THREE.LinearMipmapLinearFilter;
   texture.generateMipmaps = true;
-  texture.anisotropy = 4;
   texture.needsUpdate = true;
   return texture;
 }
@@ -174,7 +196,9 @@ export class Grime {
   /** Dust, mud, water, dampness of the mud, for each spot, 0..1 */
   readonly coat: Float32Array;
   /** The same for each wheel */
-  readonly wheels = [0, 1, 2, 3].map(() => new THREE.Vector4());
+  readonly wheels = [0, 1, 2, 3].map(() => new THREE.Vector4(0, 0, 0, 0));
+  /** What the ground touches of each tyre: dust and mud on its middle, dust and mud on its shoulders, 0..1 */
+  readonly treads = [0, 1, 2, 3].map(() => new THREE.Vector4(0, 0, 0, 0));
   /** Where each spot is from the middle of the car, m, and how far it faces up */
   private readonly spot: Float32Array;
   /** What dust in the wake settles on, and what falls from above */
@@ -190,6 +214,11 @@ export class Grime {
   private dusty = 0;
   private spray = 0;
   private touched = true;
+  /** Something landed on it since the last round, and something looks different since the last upload */
+  private struck = false;
+  private changed = false;
+  /** All that lies on it, as counted in the last round */
+  private heap = 0;
 
   constructor(model: Pick<CarModel, 'root' | 'interior' | 'glazing' | 'wheelMaterials'>, size: number) {
     this.size = size;
@@ -217,7 +246,8 @@ export class Grime {
     this.uniforms = {
       uGrimeMap: { value: this.map }, uGrimeGrain: { value: this.grain }, uGrimeAt: { value: new THREE.Vector3() }, uGrimeTurn: { value: new THREE.Matrix3() },
       uGrimeDust: { value: new THREE.Color(0.42, 0.31, 0.19) }, uGrimeMud: { value: new THREE.Color(0.13, 0.085, 0.045) },
-      uGrimeMean: { value: new THREE.Vector4() }, uGrimeWheels: { value: this.wheels },
+      uGrimeMean: { value: new THREE.Vector4(0, 0, 0, 0) }, uGrimeOn: { value: 0 }, uGrimeWheels: { value: this.wheels },
+      uGrimeTreads: { value: this.treads }, uGrimeTyres: { value: [new THREE.Vector3(0.33, 0.12, 0), new THREE.Vector3(0.33, 0.12, 0)] },
     };
     this.wear(model);
   }
@@ -234,16 +264,16 @@ export class Grime {
         const pane = panes.get(mat);
         if (pane === undefined && mat.transparent) continue;
         // The wipers keep most of the windscreen clear
-        this.dress(mat as THREE.MeshStandardMaterial, pane === undefined ? 0 : pane ? 0.75 : 0.34, wheels.has(mat));
+        this.dress(mat as THREE.MeshStandardMaterial, pane === undefined ? 0 : pane ? 0.75 : 0.34, wheels.has(mat), mat === model.wheelMaterials.rubber);
       }
       o.children.forEach(visit);
     };
     visit(model.root);
   }
 
-  private dress(mat: THREE.MeshStandardMaterial, glass: number, wheel: boolean) {
-    const defines = wheel ? '#define GRIME_WHEEL\n' : glass ? `#define GRIME_GLASS ${glass.toFixed(2)}\n` : '';
-    chainOnBeforeCompile(mat, `grime-${wheel ? 'wheel' : glass}`, (shader) => {
+  private dress(mat: THREE.MeshStandardMaterial, glass: number, wheel: boolean, tyre: boolean) {
+    const defines = wheel ? `#define GRIME_WHEEL\n${tyre ? '#define GRIME_TYRE\n' : ''}` : glass ? `#define GRIME_GLASS ${glass.toFixed(2)}\n` : '';
+    chainOnBeforeCompile(mat, `grime-${tyre ? 'tyre' : wheel ? 'wheel' : glass}`, (shader) => {
       Object.assign(shader.uniforms, this.uniforms);
       if (wheel) {
         shader.vertexShader = `varying vec3 vGrimeAt;\n${shader.vertexShader}`.replace('#include <begin_vertex>', '#include <begin_vertex>\n	vGrimeAt = position;');
@@ -260,16 +290,20 @@ export class Grime {
   clean() {
     this.coat.fill(0);
     this.bytes.fill(0);
-    for (const w of this.wheels) w.set(0, 0, 0, 0);
+    for (const w of [...this.wheels, ...this.treads]) w.set(0, 0, 0, 0);
     this.uniforms.uGrimeMean.value.set(0, 0, 0, 0);
     this.due.fill(0);
     this.dusty = this.spray = 0;
+    this.struck = false;
+    this.heap = 0;
+    this.uniforms.uGrimeOn.value = 0;
     this.map.needsUpdate = true;
   }
 
   /** Something wet lands on it. All in m from the middle of the car. @param mud 0: clear water, which washes */
   splash(x: number, y: number, z: number, wide: number, mud: number) {
     const { coat, spot } = this;
+    this.struck = true;
     for (let k = 0; k < coat.length; k += PARTS) {
       const d = ((spot[k] - x) ** 2 + (spot[k + 1] - y) ** 2 + (spot[k + 2] - z) ** 2) / (wide * wide);
       if (d >= 1) continue;
@@ -296,6 +330,8 @@ export class Grime {
       const w = car.wheels[i], own = this.wheels[i];
       if (car.damage.wheels[i].lost) continue;
       const depth = puddles[i] ?? 0;
+      const { radius, width, tread } = w.axle.tire;
+      this.uniforms.uGrimeTyres.value[w.axle.z > 0 ? 0 : 1].set(radius, width / 2, tread > 0 ? 1 : 0);
       const earth = w.onGround && (w.groundKind === 'dirt' || w.surface === 'grass');
       const slip = clamp((w.tire.slideSpeed - 0.8) / 6, 0, 1), rolls = Math.min(1, Math.abs(car.wheelSpeed(i) * w.tire.radius) / 14);
       if (earth && (rolls > 0.05 || slip > 0)) {
@@ -335,6 +371,7 @@ export class Grime {
         own.x *= off;
         own.y *= off;
       }
+      this.trample(i, dt, car, earth, wet, depth);
       if (depth > 0.004) {
         own.x *= 1 - Math.min(1, dt * 3);
         own.z = 1;
@@ -349,12 +386,46 @@ export class Grime {
     this.dusty += (loud / 4 - this.dusty) * Math.min(1, dt * 3);
     this.spray += (Math.min(1, spray) - this.spray) * Math.min(1, dt * 3);
     this.since += dt;
-    if (this.slice === 0) this.touched = this.dusty > 0.002 || rain > 0 || around.depth > 0 || this.spray > 0.01 || this.uniforms.uGrimeMean.value.lengthSq() > 0 || this.coat.some((v) => v > 0);
+    if (this.slice === 0) {
+      this.touched = this.dusty > 0.002 || rain > 0 || around.depth > 0 || this.spray > 0.01 || this.heap > 0 || this.struck;
+      this.struck = false;
+      this.heap = 0;
+      if (!this.touched) this.uniforms.uGrimeMean.value.set(0, 0, 0, 0);
+    }
     if (this.touched) this.settle(this.since, rain, around.depth, cgHeight);
     this.slice = (this.slice + 1) % SLICES;
     if (this.slice) return;
     this.since = 0;
-    if (this.touched) this.map.needsUpdate = true;
+    if (this.changed) this.map.needsUpdate = true;
+    this.changed = false;
+    this.uniforms.uGrimeOn.value = this.touched || this.wheels.some((w) => w.x + w.y + w.z > 0.004) || this.treads.some((t) => t.x + t.y + t.z + t.w > 0.004) ? 1 : 0;
+  }
+
+  /** The tread takes on the ground it rolls over within a few turns, and a road wears it off again: slowly rolling, soon sliding */
+  private trample(i: number, dt: number, car: Vehicle, earth: boolean, wet: number, depth: number) {
+    const w = car.wheels[i], t = this.treads[i];
+    const spins = Math.abs(car.wheelSpeed(i) * w.tire.radius);
+    // What is thick does not hold on against its own weight at speed
+    const thick = dt * 0.9 * Math.min(4, (spins / 18) ** 2);
+    if (t.y > 0.4) t.y -= (t.y - 0.4) * Math.min(1, thick);
+    if (t.w > 0.4) t.w -= (t.w - 0.4) * Math.min(1, thick * 0.6);
+    if (!w.onGround || w.load <= 0) return;
+    const rolled = Math.hypot(car.velocity.x, car.velocity.z) * dt, slid = w.tire.slideSpeed * dt;
+    if (earth) {
+      const soggy = Math.max(smoothstep(0.15, 0.7, wet), depth > 0.004 ? 0.8 : 0), much = 1 - Math.exp(-(rolled + 2 * slid) / COVERED);
+      const dust = (w.groundKind === 'dirt' ? 0.95 : 0.6) * (1 - soggy);
+      t.x += (dust - t.x) * much; t.z += (dust - t.z) * much;
+      t.y += (Math.max(t.y, 0.95 * soggy) - t.y) * much; t.w += (Math.max(t.w, soggy) - t.w) * much;
+      return;
+    }
+    const press = clamp(w.load / w.sprungLoad, 0.3, 2.5);
+    // Water on the road loosens it
+    const worn = press * (rolled / ROLLED + slid / SLID) * (1 + 1.5 * wet) + (depth > 0.004 ? rolled / 60 : 0);
+    const middle = Math.exp(-worn), shoulder = Math.exp(-worn * (0.3 + 0.5 * clamp(w.tire.slideSpeed / 4, 0, 1)));
+    t.x *= middle; t.y *= middle;
+    t.z *= shoulder; t.w *= shoulder;
+    // Nothing that anybody could see
+    if (t.x + t.y + t.z + t.w < 0.004) t.set(0, 0, 0, 0);
   }
 
   /** One slice of the coat, as it changes over all of the slices together */
@@ -363,11 +434,11 @@ export class Grime {
     // The first slices know only part of the time that a round takes
     const dt = (step * SLICES) / (slice + 1), mean = this.uniforms.uGrimeMean.value;
     const from = Math.floor((size * slice) / SLICES) * size * PARTS, to = Math.floor((size * (slice + 1)) / SLICES) * size * PARTS;
-    const sums = [0, 0, 0, 0];
+    let s0 = 0, s1 = 0, s2 = 0, s3 = 0;
     for (let k = from; k < to; k += PARTS) {
       const up = spot[k + 3], y = spot[k + 1] + cgHeight, all = wake[k / PARTS];
       const low = clamp(1 - y / 0.7, 0, 1);
-      let [dust, mud, water, damp] = [coat[k], coat[k + 1], coat[k + 2], coat[k + 3]];
+      let dust = coat[k], mud = coat[k + 1], water = coat[k + 2], damp = coat[k + 3];
       dust += (1 - dust) * dusty * all * 0.09 * dt;
       const pours = Math.min(1, rain * (0.55 + 0.45 * up) + spray * (low * 0.8 + 0.5 * all));
       const drowned = depth > 0 && y < depth ? 1 : 0;
@@ -380,13 +451,20 @@ export class Grime {
       if (mud < 1e-3) mud = 0;
       if (water < 2e-3) water = 0;
       coat[k] = dust; coat[k + 1] = mud; coat[k + 2] = water; coat[k + 3] = mud ? damp : 0;
-      for (let c = 0; c < PARTS; c++) { bytes[k + c] = coat[k + c] * 255; sums[c] += coat[k + c]; }
+      for (let c = 0; c < PARTS; c++) {
+        const byte = Math.floor(coat[k + c] * 255);
+        if (bytes[k + c] === byte) continue;
+        bytes[k + c] = byte;
+        this.changed = true;
+      }
+      s0 += dust; s1 += mud; s2 += water; s3 += coat[k + 3];
     }
+    this.heap += s0 + s1 + s2;
     const many = Math.max((to - from) / PARTS, 1);
-    mean.x += (sums[0] / many - mean.x) / SLICES;
-    mean.y += (sums[1] / many - mean.y) / SLICES;
-    mean.z += (sums[2] / many - mean.z) / SLICES;
-    mean.w += (sums[3] / many - mean.w) / SLICES;
+    mean.x += (s0 / many - mean.x) / SLICES;
+    mean.y += (s1 / many - mean.y) / SLICES;
+    mean.z += (s2 / many - mean.z) / SLICES;
+    mean.w += (s3 / many - mean.w) / SLICES;
   }
 
   /** Where the car is in the picture about to be drawn */

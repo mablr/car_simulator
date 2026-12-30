@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import { CLIMATE } from './climate';
+import { CLIMATE, CLOUD_EDGE, CLOUD_HIGH, CLOUD_TILE } from './climate';
+import { HEADLIGHT, HEADLIGHT_GLSL } from './headlight';
 import { MUD, MUD_LOOK, MUD_PARS } from './mud';
 import { NOISE_PARS, RELIEF, SMOOTH_SHINE, SURFACE, useNoise } from './noise';
 import { PUDDLE_PARS, PUDDLES } from './puddles';
@@ -31,6 +32,8 @@ vec2 rainRings( vec2 p, float clock ) {
 
 /** Street lamps whose reflections are worked out one by one */
 const NEAR_LAMPS = 6;
+/** Worth no reflection from here on: 140 m straight ahead, 75 m to the side, 50 m behind */
+const WORTH = 98;
 /** Those nearest to the eye: where, and how bright */
 export const SHINING = { uNearLamps: { value: Array.from({ length: NEAR_LAMPS }, () => new THREE.Vector4()) } };
 
@@ -170,8 +173,8 @@ const LIGHTS = /* glsl */ `
 	vec3 lampSpot = ( vec4( - vViewPosition, 0.0 ) * viewMatrix ).xyz + cameraPosition;
 	if ( uCloudDrift.z > 0.0 ) {
 		// Up along the sun's rays to where the clouds hang
-		vec2 up = ( lampSpot.xz + uCloudSun.xz / max( uCloudSun.y, 0.12 ) * 420.0 ) * 0.00042 + uCloudDrift.xy;
-		float over = smoothstep( 1.0 - uCloudShare, 1.18 - uCloudShare, texture2D( uCloudField, up ).r );
+		vec2 up = ( lampSpot.xz + uCloudSun.xz / max( uCloudSun.y, 0.12 ) * ${CLOUD_HIGH.toFixed(1)} ) * ${(1 / CLOUD_TILE).toExponential(5)} + uCloudDrift.xy;
+		float over = smoothstep( 1.0 - uCloudShare, ${(1 + CLOUD_EDGE).toFixed(2)} - uCloudShare, texture2D( uCloudField, up ).r );
 		float shine = 1.0 - over * uCloudDrift.z;
 		reflectedLight.directDiffuse *= shine;
 		reflectedLight.directSpecular *= shine;
@@ -180,13 +183,13 @@ const LIGHTS = /* glsl */ `
 		reflectedLight.directDiffuse *= mudShade;
 		reflectedLight.directSpecular *= mudShade;
 	#endif
-	if ( uArc.w > 0.0 ) {
-		// An electric arc lights up all around it, by day as well
+	if ( uArc.w != 0.0 ) {
+		// An electric arc lights up all around it, by day as well; below 0 it is a shower of sparks, and warm
 		vec3 toArc = uArc.xyz - lampSpot;
 		float near2 = dot( toArc, toArc );
 		if ( near2 < 900.0 ) {
 			vec3 turned = ( vec4( geometryNormal, 0.0 ) * viewMatrix ).xyz;
-			reflectedLight.directDiffuse += vec3( 0.62, 0.78, 1.0 ) * uArc.w * ( 0.15 + 0.85 * max( dot( turned, toArc ) / sqrt( near2 + 0.01 ), 0.0 ) ) / ( 0.6 + near2 ) * ( 1.0 - near2 / 900.0 ) * diffuseColor.rgb;
+			reflectedLight.directDiffuse += ( uArc.w > 0.0 ? vec3( 0.62, 0.78, 1.0 ) : vec3( 1.0, 0.55, 0.2 ) ) * abs( uArc.w ) * ( 0.15 + 0.85 * max( dot( turned, toArc ) / sqrt( near2 + 0.01 ), 0.0 ) ) / ( 0.6 + near2 ) * ( 1.0 - near2 / 900.0 ) * diffuseColor.rgb;
 		}
 	}
 	if ( uNight > 0.02 ) {
@@ -205,15 +208,12 @@ const LIGHTS = /* glsl */ `
 		if ( uBeam.x + uBeam.y > 0.0 ) {
 			vec3 ray = lampSpot - uBeamAt;
 			vec3 own = ray * uBeamTurn;
-			if ( own.z > 0.35 && uBeam.x > 0.0 && own.z < 130.0 ) {
-				float side = own.x / own.z, high = own.y / own.z;
-				float away2 = dot( own, own );
-				// Dipped beams: wide and even close by, a bright patch further out, dark above the horizon
-				float wide = exp( - side * side * 3.2 ) * smoothstep( 0.05, - 0.035, high ) * smoothstep( - 1.5, - 0.12, high );
-				float spot = exp( - side * side * 30.0 - ( high + 0.03 ) * ( high + 0.03 ) * 420.0 );
-				float strayed = 0.02 * exp( - side * side * 1.5 );
-				float hits = 0.22 + 0.78 * max( - dot( facing, ray ) / sqrt( away2 ), 0.0 );
-				glow += vec3( 1.0, 0.93, 0.8 ) * uBeam.x * hits * ( ( wide + strayed ) * 950.0 / ( 40.0 + away2 ) + spot * 7000.0 / ( 700.0 + away2 ) ) * smoothstep( 0.35, 1.1, own.z );
+			if ( own.z > 0.35 && uBeam.x > 0.0 && own.z < 170.0 ) {
+				vec3 head = headLight( own ) * uBeam.x;
+				glow += head * ( 0.18 + 0.82 * max( - dot( facing, ray ) / length( own ), 0.0 ) );
+				#ifdef WEATHER_RETRO
+					reflectedLight.directDiffuse += head * uNight * diffuseColor.rgb * headBack( WEATHER_RETRO, cameraPosition - lampSpot, - ray ) * ( 1.0 - 0.75 * uWet * step( WEATHER_RETRO, 1.5 ) );
+				#endif
 			}
 			// The tail lamps redden what is close behind
 			vec3 tail = own - vec3( 0.0, 0.1, - uBeam.z );
@@ -268,11 +268,9 @@ void nightShine( vec3 spot, vec3 geometryPosition, vec3 geometryNormal, vec3 geo
 	if ( uBeam.x > 0.0 ) {
 		vec3 ray = spot - uBeamAt;
 		vec3 own = ray * uBeamTurn;
-		if ( own.z > 0.35 && own.z < 130.0 ) {
-			float side = own.x / own.z, high = own.y / own.z, away2 = dot( own, own );
-			float wide = exp( - side * side * 3.2 ) * smoothstep( 0.05, - 0.035, high );
+		if ( own.z > 0.35 && own.z < 170.0 ) {
 			lamp.direction = normalize( ( viewMatrix * vec4( - ray, 0.0 ) ).xyz );
-			lamp.color = vec3( 1.0, 0.93, 0.8 ) * ( 3.14 * gloss * uNight * uBeam.x * ( wide + 0.02 ) * 950.0 / ( 40.0 + away2 ) * smoothstep( 0.35, 1.1, own.z ) );
+			lamp.color = headLight( own ) * ( 3.14 * gloss * uNight * uBeam.x );
 			RE_Direct( lamp, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
 		}
 	}
@@ -289,6 +287,8 @@ export interface Exposed {
   leaf?: boolean;
   /** Takes ruts. 'grown': there is grass or litter on top, and earth below */
   soft?: 'bare' | 'grown';
+  /** Throws the light of the headlamps back. 1: painted lines, 2: signs */
+  retro?: number;
   /** Mirrors the street once it is wet */
   mirrors?: boolean;
 }
@@ -298,23 +298,23 @@ const lit = (m: THREE.Material): m is Lit => (m as THREE.MeshStandardMaterial).i
 const seen = new WeakSet<THREE.Material>();
 
 /** Hand a material over to the weather and the hour. Each only once, and before it is first drawn. */
-export function expose(mat: THREE.Material, { soaks = false, puddles = false, leaf = false, soft, mirrors = false }: Exposed = {}) {
+export function expose(mat: THREE.Material, { soaks = false, puddles = false, leaf = false, soft, retro, mirrors = false }: Exposed = {}) {
   if (seen.has(mat)) return;
   seen.add(mat);
   if ((mat as THREE.ShaderMaterial).isShaderMaterial) return;
   if (!lit(mat) || isPatched(mat, 'weather-')) return;
   const standard = (mat as THREE.MeshStandardMaterial).isMeshStandardMaterial;
   const wet = soaks && standard;
-  const defines = [wet && 'WEATHER_SOAKS', wet && puddles && 'WEATHER_PUDDLES', leaf && 'WEATHER_LEAF', wet && soft && 'WEATHER_MUD', soft === 'grown' && 'MUD_GROWN', `WEATHER_FILM ${soft ? '0.45 * ( 1.0 - 0.8 * mudBare )' : '0.45'}`].filter(Boolean).map((d) => `#define ${d}\n`).join('');
-  chainOnBeforeCompile(mat, `weather-${defines.length}-${soft}-${mirrors}`, (shader) => {
-    Object.assign(shader.uniforms, SHINING);
+  const defines = [wet && 'WEATHER_SOAKS', wet && puddles && 'WEATHER_PUDDLES', leaf && 'WEATHER_LEAF', retro && `WEATHER_RETRO ${retro.toFixed(1)}`, wet && soft && 'WEATHER_MUD', soft === 'grown' && 'MUD_GROWN', `WEATHER_FILM ${soft ? '0.45 * ( 1.0 - 0.8 * mudBare )' : '0.45'}`].filter(Boolean).map((d) => `#define ${d}\n`).join('');
+  chainOnBeforeCompile(mat, `weather-${defines.length}-${soft}-${mirrors}-${retro}`, (shader) => {
+    Object.assign(shader.uniforms, SHINING, HEADLIGHT);
     const u = CLIMATE;
     Object.assign(shader.uniforms, {
       uArc: u.uArc, uNight: u.uNight, uWet: u.uWet, uRain: u.uRain, uWeatherClock: u.uClock, uShore: u.uShore, uCloudDrift: u.uCloudAt, uCloudSun: u.uSkySun, uCloudShare: u.uCloudCover, uCloudField: u.uCloudMap,
       uLampMap: u.uLampMap, uLampBox: u.uLampBox, uBeamAt: u.uBeamAt, uBeam: u.uBeam, uBeamTurn: u.uBeamTurn,
     });
     shader.fragmentShader = defines + shader.fragmentShader
-      .replace('#include <common>', `#include <common>\n${PARS}`)
+      .replace('#include <common>', `#include <common>\n${PARS}${HEADLIGHT_GLSL}`)
       .replace('#include <lights_physical_pars_fragment>', `#include <lights_physical_pars_fragment>\n${SHINE}`)
       .replace('#include <lights_fragment_end>', `#include <lights_fragment_end>\n${LIGHTS}`);
     if (standard ) shader.fragmentShader = shader.fragmentShader.replace('#include <lights_physical_fragment>', `#include <lights_physical_fragment>\n${SMOOTH_SHINE}`);
@@ -425,20 +425,21 @@ export class LampMap {
     const near = SHINING.uNearLamps.value;
     order.length = 0;
     for (let i = 0; i < this.lamps.length; i++) {
-      const dx = this.lamps[i][0] - eye.x, dz = this.lamps[i][1] - eye.z, away = Math.hypot(dx, dz);
-      score[i] = away * 1.3 - 0.6 * (dx * ahead.x + dz * ahead.z);
-      if (away > 140 || this.shine[i] <= 0) continue;
+      const dx = this.lamps[i][0] - eye.x, dz = this.lamps[i][1] - eye.z;
+      score[i] = Math.hypot(dx, dz) * 1.3 - 0.6 * (dx * ahead.x + dz * ahead.z);
+      if (score[i] >= WORTH || this.shine[i] <= 0) continue;
       // The best few, in order, and the first that does not make it
       let k = order.length;
       if (k > NEAR_LAMPS) { if (score[i] >= score[order[k - 1]]) continue; k--; }
       while (k > 0 && score[order[k - 1]] > score[i]) { order[k] = order[k - 1]; k--; }
       order[k] = i;
     }
-    const last = order.length > NEAR_LAMPS ? score[order[NEAR_LAMPS]] : Infinity;
+    // Where lamps are few there may be no such one: then the limit itself, or they would pop in there
+    const last = order.length > NEAR_LAMPS ? score[order[NEAR_LAMPS]] : WORTH;
     for (let k = 0; k < NEAR_LAMPS; k++) {
       if (k >= order.length) { near[k].w = 0; continue; }
-      const i = order[k], s = score[i];
-      const seen = Math.min(1, Math.max(0, (last - s) / (0.3 * last))) * Math.min(1, Math.max(0, (140 - s / 1.9) / 30));
+      const i = order[k];
+      const seen = last > 0 ? Math.min(1, (last - score[i]) / (0.3 * last)) : 0;
       near[k].set(this.lamps[i][0], this.tops[i], this.lamps[i][1], this.shine[i] * seen);
     }
   }

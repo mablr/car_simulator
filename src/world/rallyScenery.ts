@@ -1742,6 +1742,7 @@ export class RallyScenery {
           metalness: 0.28,
         }),
       );
+      mat.userData.retro = 2;
       const [mesh] = this.addStatic('fafe-rally-signs', [geo], mat, { casts: false });
       this.boards = mesh.geometry;
       const { position, normal } = geo.attributes;

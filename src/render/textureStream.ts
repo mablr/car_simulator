@@ -1,0 +1,330 @@
+import * as THREE from 'three';
+import type { Blocks, Holds, Level, Packed, Packing } from './blockEncoder';
+import { isHeavyShadowFrame, markPhotoUpload } from './quality';
+import type { Answer, Job } from './texture.worker';
+
+/**
+ * Textures on their way to the graphics card: fetched, decoded and packed in a worker, then handed to the card a few at a
+ * time between two pictures. Packed ones take a quarter of the memory, and as much less has to be read for every pixel.
+ * Where the card or the browser cannot do this, everything stays as it was.
+ */
+
+export const nextFrame = () => new Promise<void>((resolve) => {
+  let done = false;
+  let raf = 0;
+  let timer = 0;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    if (typeof cancelAnimationFrame !== 'undefined') cancelAnimationFrame(raf);
+    resolve();
+  };
+  if (typeof requestAnimationFrame !== 'undefined') raf = requestAnimationFrame(finish);
+  timer = setTimeout(finish, 100) as unknown as number; // fallback while the page is hidden
+});
+
+/** Hands work to the graphics card between pictures, so much per picture and no more */
+export class Doorman {
+  private readonly waiting: { bytes: number; work: () => void; done: () => void; failed: (e: unknown) => void }[] = [];
+  private running = false;
+  /** Milliseconds for a megabyte, learnt on the way */
+  private pace = 1;
+
+  /** @param budget most time spent per picture, ms */
+  constructor(private readonly budget: number, private readonly frame = nextFrame, private readonly clock = () => performance.now()) {}
+
+  admit(bytes: number, work: () => void) {
+    return new Promise<void>((done, failed) => {
+      this.waiting.push({ bytes, work, done, failed });
+      if (!this.running) void this.run();
+    });
+  }
+
+  private async run() {
+    this.running = true;
+    while (this.waiting.length) {
+      await this.frame();
+      // Never on top of a rebuilt wide shadow map
+      if (isHeavyShadowFrame()) await this.frame();
+      const began = this.clock();
+      let spent = 0;
+      // One at least gets through, whatever it takes. More only if there seems to be time
+      do {
+        const next = this.waiting.shift()!;
+        const megabytes = next.bytes / 1048576;
+        // One that goes wrong must not keep the others waiting for ever
+        try {
+          next.work();
+          next.done();
+        } catch (e) {
+          next.failed(e);
+        }
+        const now = this.clock() - began;
+        this.pace += (Math.min(20, (now - spent) / Math.max(megabytes, 0.05)) - this.pace) * 0.3;
+        spent = now;
+      } while (this.waiting.length && spent + (this.waiting[0].bytes / 1048576) * this.pace <= this.budget);
+      markPhotoUpload();
+      // After a slow one the next picture is left alone
+      if (spent > this.budget * 1.5 && this.waiting.length) await this.frame();
+    }
+    this.running = false;
+  }
+}
+
+const FORMAT: Record<Blocks, THREE.CompressedPixelFormat> = { bc7: THREE.RGBA_BPTC_Format, astc: THREE.RGBA_ASTC_4x4_Format };
+
+/** Which blocks this card reads, best first */
+export function blocksFor(has: (extension: string) => boolean): Blocks | undefined {
+  return has('EXT_texture_compression_bptc') ? 'bc7' : has('WEBGL_compressed_texture_astc') ? 'astc' : undefined;
+}
+
+const STOPPED = 'Packing textures has stopped';
+/** Longest silence of the worker, ms. Whatever holds it up for longer, a driver say, must not cost the game its photos */
+const PATIENCE = 60000;
+
+export class TextureStream {
+  private readonly jobs = new Map<number, { done: (p: Packed) => void; failed: (e: Error) => void }>();
+  private count = 0;
+  private closed = false;
+  private silence?: ReturnType<typeof setTimeout>;
+
+  /** Use open() */
+  constructor(private readonly worker: Worker, readonly blocks: Blocks, private readonly pairs: number, private readonly patience = PATIENCE) {
+    worker.onmessage = ({ data }: MessageEvent<Answer>) => {
+      if ('ready' in data) return;
+      const job = this.jobs.get(data.id);
+      this.jobs.delete(data.id);
+      this.listen();
+      if ('error' in data) job?.failed(new Error(data.error));
+      else job?.done(data);
+    };
+    worker.onerror = () => this.close();
+  }
+
+  /** @returns undefined where textures have to stay as they are */
+  static async open(renderer: THREE.WebGLRenderer, handheld: boolean): Promise<TextureStream | undefined> {
+    const blocks = blocksFor((e) => renderer.extensions.has(e));
+    if (!blocks || typeof Worker === 'undefined' || typeof OffscreenCanvas === 'undefined' || typeof createImageBitmap === 'undefined') return;
+    let software = false;
+    try { software = localStorage.getItem('car-simulator-pack') === 'always'; } catch { /* private window */ }
+    try {
+      const worker = new Worker(new URL('./texture.worker.ts', import.meta.url), { type: 'module' });
+      const ready = await new Promise<boolean>((done) => {
+        worker.onmessage = ({ data }: MessageEvent<Answer>) => done('ready' in data && data.ready);
+        worker.onerror = () => done(false);
+        setTimeout(() => done(false), 30000);
+        worker.postMessage({ software });
+      });
+      if (ready) return new TextureStream(worker, blocks, handheld ? 0 : 16, software ? Infinity : undefined);
+      worker.terminate();
+    } catch { /* no workers here */ }
+  }
+
+  private ask(job: Omit<Job, 'id' | 'packing'>, packing: Omit<Packing, 'blocks'>, transfer: Transferable[] = []) {
+    const id = this.count++;
+    return new Promise<Packed>((done, failed) => {
+      // Nobody would ever answer
+      if (this.closed) return failed(new Error(STOPPED));
+      this.jobs.set(id, { done, failed });
+      if (this.jobs.size === 1) this.listen();
+      this.worker.postMessage({ id, ...job, packing: { pairs: this.pairs, ...packing, blocks: this.blocks } } satisfies Job, transfer);
+    });
+  }
+
+  /** A picture from the server, as a texture that has yet to be uploaded */
+  async fetch(url: string, holds: Holds) {
+    const { levels, mean } = await this.ask({ url: new URL(url, location.href).href }, { holds, flip: true });
+    const texture = new THREE.CompressedTexture(levels, levels[0].width, levels[0].height, FORMAT[this.blocks]);
+    texture.minFilter = THREE.LinearMipmapLinearFilter;
+    texture.magFilter = THREE.LinearFilter;
+    if (holds === 'colour') texture.colorSpace = THREE.SRGBColorSpace;
+    texture.needsUpdate = true;
+    return { texture, mean };
+  }
+
+  /** Pack what a texture that is already in use shows */
+  async pack(texture: THREE.Texture, holds: Holds) {
+    const image = texture.image as HTMLCanvasElement | HTMLImageElement | { data: Uint8Array; width: number; height: number };
+    const flip = texture.flipY;
+    if ('data' in image) {
+      // Copied bit by bit: sixteen megabytes in one go would be felt
+      const { data, width, height } = image;
+      const copy = new Uint8Array(data.length);
+      for (let i = 0; i < data.length; i += 2097152) {
+        if (i) await nextFrame();
+        copy.set(data.subarray(i, i + 2097152), i);
+      }
+      return this.ask({ data: { data: copy, width, height } }, { holds, flip }, [copy.buffer]);
+    }
+    if ('src' in image) return this.ask({ url: image.src }, { holds, flip });
+    // Turning it over or undoing its alpha would be done here and now, dot by dot: milliseconds out of a picture.
+    // Left as it is the canvas is hardly touched. The worker refuses one that is not opaque
+    const bitmap = await createImageBitmap(image, { colorSpaceConversion: 'none', premultiplyAlpha: 'default' });
+    return this.ask({ bitmap }, { holds, flip }, [bitmap]);
+  }
+
+  /** Start counting the silence anew, as long as there is something to wait for */
+  private listen() {
+    clearTimeout(this.silence);
+    if (this.jobs.size && this.patience < Infinity) this.silence = setTimeout(() => this.close(), this.patience);
+  }
+
+  close() {
+    this.closed = true;
+    clearTimeout(this.silence);
+    this.worker.terminate();
+    for (const { failed } of this.jobs.values()) failed(new Error(STOPPED));
+    this.jobs.clear();
+  }
+}
+
+/** Bytes of a finished texture */
+export const heft = (levels: readonly Level[]) => levels.reduce((sum, l) => sum + l.data.length, 0);
+
+/**
+ * Put packed blocks in the place of what a texture showed. The object stays the same, as materials and shaders hold on to it.
+ * Should somebody draw on its canvas again after all, the texture goes back to that canvas.
+ */
+export function swap(textures: Iterable<THREE.Texture>, levels: Level[], format: THREE.CompressedPixelFormat) {
+  let source: THREE.Texture['source'] | undefined;
+  for (const t of textures) {
+    const was = { source: t.source, format: t.format, flipY: t.flipY, generateMipmaps: t.generateMipmaps, data: 'isDataTexture' in t };
+    // Whoever may draw on it again has hold of the canvas. If nobody has, its memory can go
+    const image = t.image as object;
+    const drawing = typeof HTMLCanvasElement !== 'undefined' && image instanceof HTMLCanvasElement ? new WeakRef(image) : undefined;
+    t.dispose();
+    source ??= new THREE.TextureSource({ width: levels[0].width, height: levels[0].height } as unknown as HTMLCanvasElement);
+    t.source = source;
+    const it = t as unknown as { mipmaps: Level[]; format: number; isCompressedTexture?: boolean; isDataTexture?: boolean };
+    it.mipmaps = levels;
+    it.format = format;
+    it.isCompressedTexture = true;
+    if (was.data) it.isDataTexture = false;
+    t.flipY = false;
+    t.generateMipmaps = false;
+    (t as { version: number }).version++;
+    // A copy has to know as well
+    t.clone = () => {
+      const copy = new THREE.Texture().copy(t);
+      (copy as unknown as { isCompressedTexture: boolean }).isCompressedTexture = true;
+      return copy as typeof t;
+    };
+    if (!drawing) continue;
+    Object.defineProperty(t, 'needsUpdate', {
+      configurable: true,
+      set(value: boolean) {
+        const canvas = drawing.deref();
+        if (!value || !canvas) return;
+        delete (t as { needsUpdate?: boolean }).needsUpdate;
+        delete (t as { clone?: unknown }).clone;
+        t.dispose();
+        t.source = new THREE.TextureSource(canvas);
+        it.mipmaps = [];
+        it.isCompressedTexture = false;
+        Object.assign(t, { format: was.format, flipY: was.flipY, generateMipmaps: was.generateMipmaps });
+        t.userData.live = true;
+        t.needsUpdate = true;
+      },
+    });
+  }
+}
+
+const SLOTS = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'bumpMap', 'alphaMap', 'aoMap', 'emissiveMap', 'clearcoatNormalMap', 'clearcoatRoughnessMap'] as const;
+const powerOfTwo = (n: number) => (n & (n - 1)) === 0;
+
+export interface Find { textures: Set<THREE.Texture>; holds: Holds; bytes: number }
+
+/** The drawn textures worth packing, by picture: large, opaque, and drawn once. Set userData.live on one that will be drawn again */
+export function candidates(roots: readonly THREE.Object3D[]): Find[] {
+  const found = new Map<THREE.Texture['source'], Find | null>();
+  const seen = new Set<THREE.Material>();
+  const look = (m: THREE.Material) => {
+    if (seen.has(m)) return;
+    seen.add(m);
+    for (const slot of SLOTS) {
+      const t = (m as unknown as Record<string, THREE.Texture | null | undefined>)[slot];
+      if (!t?.isTexture || found.get(t.source) === null) continue;
+      const image = t.image as { width?: number; height?: number; data?: unknown; getContext?: unknown; src?: unknown } | null;
+      const [w, h] = [image?.width ?? 0, image?.height ?? 0];
+      const drawn = image && (image.getContext || image.src || image.data instanceof Uint8Array || image.data instanceof Uint8ClampedArray);
+      if (!drawn || (t as THREE.CompressedTexture).isCompressedTexture || t.format !== THREE.RGBAFormat || t.type !== THREE.UnsignedByteType || t.userData.live
+        // Instruments and signs of odd sizes are redrawn, or too small to matter
+        || w * h < 262144 || h < 256 || !powerOfTwo(h) || w % 4 || (image.getContext && !powerOfTwo(w))) {
+        found.set(t.source, null);
+        continue;
+      }
+      let f = found.get(t.source);
+      const holds: Holds = t.userData.holds ?? (t.colorSpace === THREE.SRGBColorSpace ? 'colour' : 'data');
+      if (!f) found.set(t.source, (f = { textures: new Set(), holds, bytes: w * h * 4 }));
+      f.textures.add(t);
+      const seeThrough = slot === 'map' && (m.transparent || m.alphaTest > 0 || m.alphaToCoverage) && !(m as THREE.MeshStandardMaterial).alphaMap;
+      const [first] = f.textures;
+      // Used in two ways, or see-through: blocks would leave steps in the soft edge of a shadow, to save a megabyte
+      if (f.holds !== holds || first.flipY !== t.flipY || first.colorSpace !== t.colorSpace || seeThrough) found.set(t.source, null);
+    }
+  };
+  for (const root of roots) root.traverse((o) => { const m = (o as THREE.Mesh).material; if (Array.isArray(m)) m.forEach(look); else if (m) look(m); });
+  return [...found.values()].filter((f) => f !== null).sort((a, b) => b.bytes - a.bytes);
+}
+
+/** Pack the textures the game drew itself, one after the other while it runs */
+export async function condense(renderer: THREE.WebGLRenderer, roots: readonly THREE.Object3D[], stream: TextureStream, doorman: Doorman) {
+  for (const { textures, holds } of candidates(roots)) {
+    const [first] = textures;
+    const version = first.source.version;
+    await nextFrame();
+    try {
+      const { levels } = await stream.pack(first, holds);
+      await doorman.admit(heft(levels), () => {
+        // Drawn on while it was being packed: then it is one that moves
+        if (first.source.version !== version) return;
+        swap(textures, levels, FORMAT[stream.blocks]);
+        for (const t of textures) renderer.initTexture(t);
+      });
+    } catch { /* stays as it is */ }
+  }
+}
+
+/**
+ * How much of the view each material takes up around a point, roughly: its area over the squared distance.
+ * Looked up from a dozen or so triangles of each object.
+ */
+export function prominence(scene: THREE.Object3D, eye: THREE.Vector3, matters: (m: THREE.Material) => boolean = () => true) {
+  const seen = new Map<THREE.Material, number>();
+  const [a, b, c] = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
+  scene.traverse((o) => {
+    const mesh = o as THREE.Mesh;
+    if (!mesh.isMesh || Array.isArray(mesh.material) || !matters(mesh.material)) return;
+    const { index, attributes: { position } } = mesh.geometry;
+    const triangles = position ? Math.floor((index ?? position).count / 3) : 0;
+    if (!triangles) return;
+    const step = Math.max(1, Math.floor(triangles / 12));
+    let sum = 0;
+    for (let i = 0; i < triangles; i += step) {
+      [a, b, c].forEach((v, k) => v.fromBufferAttribute(position as THREE.BufferAttribute, index ? index.getX(i * 3 + k) : i * 3 + k).applyMatrix4(mesh.matrixWorld));
+      const near = 9 + Math.min(a.distanceToSquared(eye), b.distanceToSquared(eye), c.distanceToSquared(eye));
+      sum += Math.min(b.sub(a).cross(c.sub(a)).length() / near, 4);
+    }
+    seen.set(mesh.material, (seen.get(mesh.material) ?? 0) + sum * step);
+  });
+  return seen;
+}
+
+/**
+ * A shadow map is all depth, yet three.js gives it a colour sheet of four bytes a dot that nobody looks at: make that one byte.
+ * On a map of 2048 dots across this saves 12 MB, and as much writing each time it is drawn.
+ */
+export function slimShadow(shadow: THREE.LightShadow) {
+  let { map } = shadow;
+  Object.defineProperty(shadow, 'map', {
+    configurable: true,
+    enumerable: true,
+    get: () => map,
+    set(made: THREE.WebGLRenderTarget | null) {
+      // Its depth is only added after this. Kinds of shadow that do look at their colours use fractions
+      if (made?.texture.type === THREE.UnsignedByteType) made.texture.format = THREE.RedFormat;
+      map = made;
+    },
+  });
+}

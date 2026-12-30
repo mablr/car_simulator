@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { BOUNCE_MIRROR } from './bounce';
 import { asSheet, SHEET } from './grade';
 import { consumeGpuBusyForReflection, effectiveCost, isHeavyShadowFrame } from './quality';
 import { chainOnBeforeCompile } from './shaders';
@@ -6,10 +7,17 @@ import { chainOnBeforeCompile } from './shaders';
 /**
  * The street as seen from the car, in the paint and the panes around it.
  * One of the six sides is drawn on a paced cadence (and skipped while parked), with mipmaps
- * generated only once per 6-face cycle so reflections cost a fraction of a millisecond.
+ * generated only once per sweep so reflections cost a fraction of a millisecond.
  */
 const none = new THREE.CubeTexture();
-export const STREET_UNIFORMS = { uStreet: { value: none as THREE.Texture }, uStreetOn: { value: 0 }, uStreetAt: { value: new THREE.Vector3() }, uStreetMips: { value: 1 } };
+export const STREET_UNIFORMS = {
+  uStreet: { value: none as THREE.Texture }, uStreetOn: { value: 0 },
+  /** Where the car is now */
+  uStreetAt: { value: new THREE.Vector3() },
+  /** Where it was when each side was drawn: right, left, up, down, front, back */
+  uStreetFrom: { value: Array.from({ length: 6 }, () => new THREE.Vector3()) },
+  uStreetMips: { value: 1 },
+};
 
 export const STREET = /* glsl */ `
 uniform samplerCube uStreet;
@@ -18,21 +26,29 @@ uniform vec3 uStreetAt;
 uniform float uStreetMips;
 ${SHEET}`;
 
+/** The street laid over the sky where the car is near */
+export const STREET_LOOK = /* glsl */ `
+uniform vec3 uStreetFrom[ 6 ];
+/** Seen from beside the car the houses stand elsewhere: where the ray meets a drum of 70 m around them */
+vec3 streetDrum( vec3 off, vec3 way ) {
+	float b = dot( off, way );
+	return off + way * ( sqrt( max( b * b - dot( off, off ) + 4900.0, 0.0 ) ) - b );
+}
+vec3 streetLook( vec3 spot, vec3 way, float rough, vec3 sky ) {
+	if ( uStreetOn <= 0.0 || rough >= 0.6 ) return sky;
+	float near = uStreetOn * ( 1.0 - smoothstep( 25.0, 70.0, distance( spot, uStreetAt ) ) ) * ( 1.0 - smoothstep( 0.35, 0.6, rough ) );
+	if ( near <= 0.0 ) return sky;
+	vec3 to = streetDrum( spot - uStreetAt, way ), far = abs( to );
+	// Each side was drawn some metres before the next. Once it is known which one is met, again from where that one was seen.
+	int side = far.x >= far.y && far.x >= far.z ? ( to.x > 0.0 ? 0 : 1 ) : far.y >= far.z ? ( to.y > 0.0 ? 2 : 3 ) : ( to.z > 0.0 ? 4 : 5 );
+	to = streetDrum( spot - uStreetFrom[ side ], way );
+	return mix( sky, min( fromSheet( textureLod( uStreet, to, rough * uStreetMips ).rgb ), vec3( 40.0 ) ) * 1.3, near );
+}`;
+
 const LINE = 'vec4 envMapColor = textureLod( envMap, envMapRotation * reflectVec, roughnessToMip( roughness ) );';
-/** three.js's own lookup, with the street laid over the sky where the car is near */
-export const STREET_RADIANCE = THREE.ShaderChunk.envmap_physical_pars_fragment.replace(LINE, /* glsl */ `${LINE}
-	if ( uStreetOn > 0.0 && roughness < 0.6 ) {
-		vec3 streetSpot = ( vec4( - vViewPosition, 0.0 ) * viewMatrix ).xyz + cameraPosition;
-		float streetNear = uStreetOn * ( 1.0 - smoothstep( 25.0, 70.0, distance( streetSpot, uStreetAt ) ) ) * ( 1.0 - smoothstep( 0.35, 0.6, roughness ) );
-		if ( streetNear > 0.0 ) {
-			// Seen from beside the car the houses stand elsewhere: look where the ray meets a drum around them
-			vec3 streetOff = streetSpot - uStreetAt;
-			float streetB = dot( streetOff, reflectVec );
-			float streetT = - streetB + sqrt( max( streetB * streetB - dot( streetOff, streetOff ) + 4900.0, 0.0 ) );
-			vec3 streetWay = streetOff + reflectVec * streetT;
-			envMapColor.rgb = mix( envMapColor.rgb, min( fromSheet( textureLod( uStreet, streetWay, roughness * uStreetMips ).rgb ), vec3( 40.0 ) ) * 1.3, streetNear );
-		}
-	}`);
+/** three.js's own lookup, with the light of the place and the street in front */
+export const STREET_RADIANCE = `${STREET_LOOK}\n${THREE.ShaderChunk.envmap_physical_pars_fragment.replace(LINE, /* glsl */ `${LINE}${BOUNCE_MIRROR}
+	if ( uStreetOn > 0.0 && roughness < 0.6 ) envMapColor.rgb = streetLook( ( vec4( - vViewPosition, 0.0 ) * viewMatrix ).xyz + cameraPosition, reflectVec, roughness, envMapColor.rgb );`)}`;
 
 /** Let a material show the street */
 export function mirrorStreet<T extends THREE.Material>(mat: T): T {
@@ -44,6 +60,11 @@ export function mirrorStreet<T extends THREE.Material>(mat: T): T {
 
 /** Minimum squared travel distance (m²) before starting a new 6-face environment sweep. */
 const RECAPTURE_DIST_SQ = 3.5 * 3.5;
+/** In which order the sides are drawn: what stands around first. The road below comes last, and only now and then */
+const ORDER = [4, 0, 5, 1, 2, 3];
+const BELOW = 3;
+/** Sweeps for each new picture of the road below */
+const BELOW_EVERY = 4;
 
 export class StreetMirror {
   private readonly target: THREE.WebGLCubeRenderTarget;
@@ -58,6 +79,7 @@ export class StreetMirror {
   private cadence = 0;
   private deferred = false;
   private lastDrawn = 0;
+  private sweeps = 0;
 
   // STREET_RADIANCE fades out completely by 70 m, and Sky renders at z = w regardless of `far`.
   // Culling beyond 110 m skips far terrain chunks & distant `trees:far` (> 168 m) from every reflection pass!
@@ -69,6 +91,10 @@ export class StreetMirror {
     this.camera = new THREE.CubeCamera(0.4, far, this.target);
     this.camera.coordinateSystem = renderer.coordinateSystem;
     this.camera.updateCoordinateSystem();
+    // Below there is nothing but the road close by
+    const below = this.camera.children[BELOW] as THREE.PerspectiveCamera;
+    below.far = 12;
+    below.updateProjectionMatrix();
     this.interval = effectiveCost().reflectionInterval;
     STREET_UNIFORMS.uStreetMips.value = Math.log2(size);
   }
@@ -140,9 +166,10 @@ export class StreetMirror {
     renderer.shadowMap.autoUpdate = false;
     renderer.shadowMap.needsUpdate = false;
 
-    const isFinalFace = this.side === 5;
+    const side = ORDER[this.side];
+    const isFinalFace = this.side === (this.initialized && this.sweeps % BELOW_EVERY ? 4 : 5);
     target.texture.mipmapsAutoUpdate = isFinalFace;
-    renderer.setRenderTarget(target, this.side);
+    renderer.setRenderTarget(target, side);
     renderer.clear();
     // Everything stands where the picture itself has just drawn it
     const prevMatrixAuto = scene.matrixWorldAutoUpdate;
@@ -150,7 +177,7 @@ export class StreetMirror {
     // Light as it is; the eye opens or closes only once, in front of the finished picture
     const { toneMappingExposure } = renderer;
     renderer.toneMappingExposure = 1;
-    renderer.render(scene, camera.children[this.side] as THREE.PerspectiveCamera);
+    renderer.render(scene, camera.children[side] as THREE.PerspectiveCamera);
     renderer.toneMappingExposure = toneMappingExposure;
     scene.matrixWorldAutoUpdate = prevMatrixAuto;
     this.lastDrawn = performance.now();
@@ -162,9 +189,11 @@ export class StreetMirror {
     if (sun) sun.value = 1;
     for (let i = 0; i < hideLen; i++) hide[i].visible = seen[i];
 
+    u.uStreetFrom.value[side].copy(camera.position);
     this.side++;
-    if (this.side >= 6) {
+    if (isFinalFace) {
       this.side = 0;
+      this.sweeps++;
       this.initialized = true;
       this.sweeping = false;
     }
@@ -174,6 +203,9 @@ export class StreetMirror {
     u.uStreetAt.value.copy(at);
     u.uStreetOn.value = this.initialized ? prevOn : 0;
   }
+
+  /** The light around has changed: look again, even if the car stands still */
+  renew() { this.lastSweepAt.setScalar(NaN); }
 
   dispose() {
     this.target.dispose();

@@ -607,6 +607,8 @@ export class RemoteCarsManager {
         nametagMat.opacity = nearFade * farFade * (silent ? SILENT_NAMETAG : 0.94);
       }
 
+      if (opts.smoke && peer.hasState) opts.smoke.behind(vehicle, safeDt, cameraPos);
+
       // Dual rear-wheel tire smoke / gravel dust trail for slipping or off-track remote F1 cars
       if (opts.smoke && peer.hasState && (peer.lastSlip > 0.5 || (peer.lastOnDirt && peer.lastSpeed > 8))) {
         peer.smokeTimer += safeDt;

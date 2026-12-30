@@ -699,24 +699,24 @@ function makeFlagTexture(): THREE.Texture {
   return tex;
 }
 
-/** 256×256 alpha-mapped galvanized diamond wire FIA debris catch-fencing texture. */
+/** 256×256 galvanized diamond wire FIA debris catch-fencing: how much of each dot is wire. Its colour is the same all over, and gaps have none that could bleed into it from afar. */
 function makeCatchfenceTexture(): THREE.Texture {
   if (typeof document === 'undefined') {
     const tex = new THREE.DataTexture(new Uint8Array([165, 170, 174, 180]), 1, 1);
-    tex.colorSpace = THREE.SRGBColorSpace;
     tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
     tex.needsUpdate = true;
     return tex;
   }
   const tex = safeDrawn(256, 256, (ctx) => {
-    ctx.clearRect(0, 0, 256, 256);
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, 256, 256);
     // Horizontal tension steel cables (FIA debris catch cables)
-    ctx.fillStyle = 'rgba(182, 188, 194, 0.96)';
+    ctx.fillStyle = '#fff';
     for (const cy of [12, 86, 170, 244]) {
       ctx.fillRect(0, cy - 3, 256, 6);
     }
     // Fine diagonal chainlink diamond wire mesh
-    ctx.strokeStyle = 'rgba(155, 162, 168, 0.85)';
+    ctx.strokeStyle = '#fff';
     ctx.lineWidth = 3.2;
     const step = 32;
     for (let i = -256; i <= 512; i += step) {
@@ -733,6 +733,7 @@ function makeCatchfenceTexture(): THREE.Texture {
   }, 4);
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.NoColorSpace;
   return tex;
 }
 
@@ -1296,6 +1297,7 @@ export class SpaScenery {
         }),
       );
       const mesh = new THREE.Mesh(geo, mat);
+      mat.userData.retro = 1;
       mesh.name = 'spa-grid-markings';
       mesh.castShadow = false;
       mesh.receiveShadow = true;
@@ -2042,16 +2044,19 @@ export class SpaScenery {
       const tex = this.trackTex(makeCatchfenceTexture());
       const mat = this.trackMat(
         new THREE.MeshStandardMaterial({
-          map: tex,
+          color: 0x9ea5ab,
+          alphaMap: tex,
           normalMap: grillePbr.normalMap,
           normalScale: new THREE.Vector2(0.85, 0.85),
           roughnessMap: grillePbr.roughnessMap,
           roughness: 0.85,
-          alphaTest: 0.32,
+          // Wires thinner than a dot cover part of it: from afar they fade instead of flickering
+          alphaToCoverage: true,
           metalness: 0.78,
           side: THREE.DoubleSide,
         }),
       );
+      mat.userData.wire = true;
       this.put('spa-catchfence-wire', catchWire.cells(CELL * 2), mat, false, false, CELL * 4);
     }
   }

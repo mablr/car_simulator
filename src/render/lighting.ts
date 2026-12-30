@@ -1,10 +1,12 @@
 import * as THREE from 'three';
 import { CLIMATE, Climate } from './climate';
 import { installGrade } from './grade';
-import { installNearShadow, NearShadow } from './nearShadow';
-import { beginGpuFrame, chosenQuality, effectiveCost, isHandheld, markHeavyShadowFrame } from './quality';
-import { drawClouds, SkyDome } from './sky';
+import { beginGpuFrame, chosenQuality, type Cost, effectiveCost, isHandheld, markHeavyShadowFrame } from './quality';
+import { Clouds } from './clouds';
+import { SkyDome } from './sky';
+import { installBounce } from './bounce';
 import { installSoftShadows } from './softShadows';
+import { type ShadowSizes, SunShadows } from './sunShadows';
 import { AERIAL, DEFAULT_HEIGHT_FALLOFF, installAerialPerspective, setAir } from './aerial';
 import { SHARED_SUN_DIRECTION, SHARED_TIME_UNIFORM } from './shaders';
 
@@ -20,14 +22,12 @@ export const DEFAULT_HEMI_GROUND = 0xb59a78;
 export const DEFAULT_SUN_COLOR = 0xffeed6;
 
 export interface LightingOptions {
-  /** Half-extent of the shadow frustum in metres (from `world.shadowReach`, default 110). */
+  /** Half the width of the wide shadow map, m (from `world.shadowReach`); never less than 110 */
   shadowReach?: number;
   /** Haze [near, far] in metres (from `world.haze`, default [1500, 7500]). */
   haze?: readonly [number, number];
-  /** True on mobile/touch devices (uses 1024² shadow map instead of 2048²). */
+  /** Phones and tablets */
   handheld?: boolean;
-  /** Dots across the fine shadow around the car; 0 for none. */
-  nearShadow?: number;
   /** The hour and the weather; as last chosen if missing */
   climate?: Climate;
   /** Reuse an existing DirectionalLight instead of creating a new one. */
@@ -48,9 +48,11 @@ export interface LightingRig {
   readonly hemi: THREE.HemisphereLight;
   readonly sky: SkyDome;
   readonly climate: Climate;
+  readonly clouds: Clouds;
   readonly envTexture: THREE.Texture;
   readonly fog: THREE.Fog;
   readonly timeUniform: { value: number };
+  readonly shadows: SunShadows;
   /** Update haze distances on map load (zero allocations). */
   setHaze(haze: readonly [number, number]): void;
   /** Force a shadow map refresh on the next `update()` call (e.g. after restart/repair/teleport). */
@@ -59,10 +61,9 @@ export interface LightingRig {
    * Zero-allocation per-frame update:
    * - Advances shared water/sky time
    * - Centers sky dome on camera (or car)
-   * - Snaps directional shadow frustum to texel grid ahead of camera
-   * - `dynamicCastersActive`: something but the car moves near it. `farCastersActive`: something moves that may
-   *   throw its shadow beyond the fine map; the wide map is then renewed every third frame, and once more at the end
-   * - Flags `renderer.shadowMap.needsUpdate = true` only when shadow casters/frustum moved
+   * - Decides which shadows are to be drawn again in this frame
+   * - `dynamicCastersActive`: something but the car moves near it. `farCastersActive`: something large moves
+   * @returns whether that is a lot of work
    */
   update(
     dt: number,
@@ -72,6 +73,10 @@ export interface LightingRig {
     dynamicCastersActive?: boolean,
     farCastersActive?: boolean,
   ): boolean;
+  /** Draws every cloud at once instead of a little each frame, for photographs */
+  settle(eye: THREE.Vector3): void;
+  /** Draws again what is only drawn once, after the graphics card has lost it */
+  restore(eye: THREE.Vector3): void;
   /** Release GPU resources owned by the rig (PMREM environment texture & Sky noise target). */
   dispose(): void;
 }
@@ -108,36 +113,22 @@ export function createHemisphereLight(): THREE.HemisphereLight {
   return hemi;
 }
 
-/** Configures the single shadow-casting sun DirectionalLight with sharp acne-free bias settings. */
-export function configureSunLight(
-  sun: THREE.DirectionalLight,
-  shadowReach: number,
-  handheld: boolean,
-  shadowResOverride?: number,
-): { shadowRes: number; wide: boolean; sunDistance: number } {
-  const wide = shadowReach > 50;
-  // 2048² desktop / 1024² handheld keeps 4x lower fillrate than 4096² with sharp ~10 cm texels
-  const shadowRes = shadowResOverride ?? (handheld ? 1024 : 2048);
-  const sunDistance = wide ? 240 : 45;
-
+/** The one lamp that throws shadows */
+export function configureSunLight(sun: THREE.DirectionalLight) {
   sun.color.setHex(DEFAULT_SUN_COLOR);
   sun.intensity = 9.2;
   sun.castShadow = true;
   // The sky and the ground light the shade; hardly any sun gets there
   sun.shadow.intensity = 0.9;
-  sun.shadow.mapSize.setScalar(shadowRes);
-  sun.shadow.camera.left = -shadowReach;
-  sun.shadow.camera.right = shadowReach;
-  sun.shadow.camera.top = shadowReach;
-  sun.shadow.camera.bottom = -shadowReach;
-  sun.shadow.camera.near = wide ? 15 : 1;
-  sun.shadow.camera.far = wide ? 440 : 90;
-  sun.shadow.camera.updateProjectionMatrix();
-  sun.shadow.radius = wide ? (shadowRes <= 1024 ? 1.85 : 2.6) : (shadowRes <= 1024 ? 1.65 : 2.2);
-  sun.shadow.bias = wide ? -0.00028 : -0.0002;
-  sun.shadow.normalBias = wide ? (shadowRes <= 1024 ? 0.095 : 0.075) : 0.028;
+}
 
-  return { shadowRes, wide, sunDistance };
+/**
+ * How many dots the shadow maps get. Phones and Low go without the fine map of the surroundings and without the one of
+ * the distance; the car has a map of its own everywhere, as that costs less than drawing a wide one again for it.
+ */
+export function shadowSizes(cost: Pick<Cost, 'nearShadow' | 'fineSurroundings' | 'farShadow'>, handheld: boolean, reach = 110): ShadowSizes {
+  const all = cost.fineSurroundings && !handheld;
+  return { car: all ? 640 : cost.nearShadow || 256, fine: all ? cost.nearShadow : 0, wide: cost.farShadow, far: all ? cost.nearShadow : 0, reach: Math.max(110, reach) };
 }
 
 /**
@@ -166,7 +157,6 @@ export function setupLighting(
       ? { ...maybeOptions, sun: sunOrOptions }
       : (sunOrOptions ?? {});
 
-  const shadowReach = opts.shadowReach ?? 110;
   const haze = opts.haze ?? ([1500, 7500] as const);
   const handheld = opts.handheld ?? isHandheld();
   const skyScale = opts.skyScale ?? DEFAULT_SKY_SCALE;
@@ -175,6 +165,7 @@ export function setupLighting(
   // --- Tone mapping & soft shadow renderer setup
   installGrade(renderer, opts.exposure ?? DEFAULT_EXPOSURE, opts.sheet);
   installSoftShadows(handheld);
+  installBounce(!effectiveCost(chosenQuality(), handheld).fineSurroundings);
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFShadowMap;
 
@@ -189,8 +180,9 @@ export function setupLighting(
   installAerialPerspective();
 
   // --- Sky dome, and what it lights things with: a small filtered picture of it, taken again when the hour changes
-  const clouds = drawClouds(renderer);
-  CLIMATE.uCloudMap.value = clouds.texture;
+  const fineSky = !handheld && effectiveCost(chosenQuality(), handheld).air > 0;
+  const clouds = new Clouds(renderer, fineSky ? 1024 : 512, fineSky ? 64 : 32);
+  clouds.finish(new THREE.Vector3());
   const sky = new SkyDome(skyScale);
   const { showSunDisc } = sky.material.uniforms;
   const envScene = new THREE.Scene();
@@ -198,6 +190,7 @@ export function setupLighting(
   const pmrem = new THREE.PMREMGenerator(renderer);
   let environment: THREE.WebGLRenderTarget | undefined;
   const mirrorSky = () => {
+    sky.prepare(renderer);
     // The sun itself is left out: its highlight comes from the lamp
     showSunDisc.value = 0;
     const { parent } = sky;
@@ -223,14 +216,11 @@ export function setupLighting(
   const hemi = createHemisphereLight();
   scene.add(hemi);
 
-  // --- Single shadow-casting directional sun key light
-  const qualityCost = effectiveCost(chosenQuality(), handheld);
-  // Drawn anew only every few metres, so a phone can afford it as well
-  const sunShadowRes = qualityCost.farShadow;
+  // --- The sun, and its shadows
   const sun = opts.sun ?? new THREE.DirectionalLight();
-  const { shadowRes, wide, sunDistance } = configureSunLight(sun, shadowReach, handheld, sunShadowRes);
-  sun.shadow.autoUpdate = false;
+  configureSunLight(sun);
   scene.add(sun, sun.target);
+  const shadows = new SunShadows(renderer, sun, shadowSizes(effectiveCost(chosenQuality(), handheld), handheld, opts.shadowReach), sunDirection);
   /** Haze of the map, before the weather comes into it */
   let clearHaze = haze;
   const relight = () => {
@@ -243,59 +233,25 @@ export function setupLighting(
     renderer.toneMappingExposure = light.exposure * ((opts.exposure ?? DEFAULT_EXPOSURE) / DEFAULT_EXPOSURE);
     fog.near = clearHaze[0] * light.near;
     fog.far = Math.min(clearHaze[1], 5200) * light.far + (clearHaze[1] - Math.min(clearHaze[1], 5200)) * light.far ** 2;
-    setAir({ sun: CLIMATE.uSkySun.value, away: CLIMATE.uSkyAway.value, horizon: CLIMATE.uSkyHorizon.value, glow: CLIMATE.uSkyGlow.value, flash: CLIMATE.uFlash.value }, fog.near, fog.far, heightFalloff);
+    // Haze throws the light of the sun about: the edges of shadows get softer
+    shadows.haze(1 + 1.6 * (1 - Math.min(1, light.far)));
+    setAir({ sun: CLIMATE.uSkySun.value, away: CLIMATE.uSkyAway.value, horizon: CLIMATE.uSkyHorizon.value, side: CLIMATE.uSkySide.value, glow: CLIMATE.uSkyDust.value, flash: CLIMATE.uFlash.value }, fog.near, fog.far, heightFalloff);
   };
   relight();
-  const nearShadowRes = opts.nearShadow ?? 0;
-  let near: NearShadow | undefined;
-  if (nearShadowRes > 0) {
-    // Houses and trees stand still, so on a phone, or with Low graphics, the wide map does for them
-    const carOnly = handheld || !qualityCost.fineSurroundings;
-    installNearShadow(carOnly);
-    near = new NearShadow(sun, sunDirection, sunDistance, nearShadowRes, carOnly);
-    near.light.shadow.autoUpdate = false;
-    scene.add(near.light, near.light.target);
-  }
-
-  // --- Precomputed constant basis & scratch vectors (ZERO per-frame heap allocations!)
-  const sunTurn = new THREE.Quaternion();
-  const sunTurnInv = new THREE.Quaternion();
-  const turnMatrix = new THREE.Matrix4();
-  const [origin, upward] = [new THREE.Vector3(), new THREE.Vector3(0, 1, 0)];
-  const aim = () => {
-    sunTurn.setFromRotationMatrix(turnMatrix.lookAt(sunDirection, origin, upward));
-    sunTurnInv.copy(sunTurn).invert();
-    near?.aim();
-  };
-  aim();
-  const sunTexel = (2 * shadowReach) / shadowRes;
   const camAhead = new THREE.Vector3();
-  const desiredFar = new THREE.Vector3();
-  const prevFarTarget = new THREE.Vector3(NaN, NaN, NaN);
-  const prevShadowCarPos = new THREE.Vector3(NaN, NaN, NaN);
-  const prevShadowCarRot = new THREE.Quaternion(NaN, NaN, NaN, NaN);
-  // When NearShadow covers the car & immediate ±15 m at 60 FPS, the wide 220 m far shadow map
-  // only contains static buildings/terrain/trees and only needs to re-center after moving ~18%
-  // of shadowReach (still leaving >130 m of shadows ahead while eliminating periodic frame spikes).
-  const farMoveThresh = wide ? Math.max(sunTexel * 2, shadowReach * Math.max(0.18, qualityCost.farShadowStep)) : 0;
-  const farMoveThreshSq = farMoveThresh * farMoveThresh;
-  const farHardThreshSq = wide ? (shadowReach * 0.34) ** 2 : 0;
-  const FAR_SHADOW_MIN_INTERVAL_MS = 180;
-  const carMoveDeadzoneSq = handheld ? Math.max(4e-4, (sunTexel * 0.4) ** 2) : 4e-4;
-  let dynamicFarTick = 0;
-  let singleShadowTick = 0;
-  let farWasActive = false;
-  let shadowDirty = true;
-  let lastFarRebuildAt = -Infinity;
+  const prevCarPos = new THREE.Vector3(NaN, NaN, NaN);
+  const prevCarRot = new THREE.Quaternion(NaN, NaN, NaN, NaN);
+  // It hangs there for the light and the gleam of it only
+  const aim = () => { sun.position.copy(sunDirection).multiplyScalar(240); };
+  const aimed = sunDirection.clone();
+  aim();
 
   const setHaze = (nextHaze: readonly [number, number]) => {
     clearHaze = nextHaze;
     relight();
   };
 
-  const markShadowDirty = () => {
-    shadowDirty = true;
-  };
+  const markShadowDirty = () => shadows.renew();
 
   /** Seconds since the last picture of the sky, and the flash of lightning last shown */
   let sinceSky = 0;
@@ -316,12 +272,21 @@ export function setupLighting(
       sinceSky += dt;
       if (climate.update(dt)) {
         relight();
-        aim();
-        shadowDirty = true;
+        // Another weather alone moves no shadow
+        if (!aimed.equals(sunDirection)) {
+          aimed.copy(sunDirection);
+          aim();
+          shadows.aim();
+        }
+        clouds.touch();
         if (sinceSky > (handheld ? 0.6 : 0.3) || !climate.changing) {
           mirrorSky();
           sinceSky = 0;
         }
+      }
+      if (clouds.update(dt, camera ? camera.position : carPos)) {
+        mirrorSky();
+        sinceSky = 0;
       }
       if (flash > 0 || pictured > 0) {
         // Lightning lights everything from above, without a shadow
@@ -340,124 +305,25 @@ export function setupLighting(
       }
     }
 
-    // Compute desired snapped far-shadow center into scratch vector without moving `sun`
-    // until we actually schedule a far-shadow render (keeps world shadows 100% pixel-locked!).
-    desiredFar.copy(carPos);
-    if (wide) {
-      if (hasAhead) desiredFar.addScaledVector(camAhead, shadowReach * 0.42);
-      desiredFar.applyQuaternion(sunTurnInv);
-      desiredFar.set(
-        Math.round(desiredFar.x / sunTexel) * sunTexel,
-        Math.round(desiredFar.y / sunTexel) * sunTexel,
-        desiredFar.z,
-      ).applyQuaternion(sunTurn);
-    }
-
     sky.position.copy(camera ? camera.position : carPos);
 
-    const rotChanged = carRot ? Math.abs(carRot.dot(prevShadowCarRot)) < 0.99996 : false;
-    let farUpdated = false;
-    let farRecenter = false;
-    let nearUpdated = false;
-
-    if (near) {
-      const nearTargetMoved = near.update(carPos, hasAhead ? camAhead : undefined);
-      const carMoved = carPos.distanceToSquared(prevShadowCarPos) > 4e-4; // 2 cm deadzone absorbs parked gravel suspension jitter
-      nearUpdated =
-        shadowDirty ||
-        near.light.shadow.map === null ||
-        nearTargetMoved ||
-        carMoved ||
-        rotChanged ||
-        dynamicCastersActive;
-
-      // Wide far shadow: rebuild on init/teleport, when desired frustum drifted >= farMoveThresh,
-      // or staggered every 3rd frame while falling walls/trees are active.
-      const farDistSq = desiredFar.distanceToSquared(prevFarTarget);
-      let farDynamicDue = false;
-      if (farCastersActive) {
-        farDynamicDue = dynamicFarTick === 0;
-        dynamicFarTick = (dynamicFarTick + 1) % 3;
-      } else {
-        farDynamicDue = farWasActive;
-        dynamicFarTick = 0;
-      }
-      farWasActive = farCastersActive;
-      const nowMs = performance.now();
-      const farMoved = !(farDistSq <= farMoveThreshSq);
-      const farDue = farMoved && (nowMs - lastFarRebuildAt >= FAR_SHADOW_MIN_INTERVAL_MS || !(farDistSq <= farHardThreshSq));
-      farUpdated =
-        shadowDirty ||
-        sun.shadow.map === null ||
-        farDue ||
-        farDynamicDue;
-      farRecenter = farUpdated;
-
-      if (nearUpdated) {
-        near.light.shadow.needsUpdate = true;
-        prevShadowCarPos.copy(carPos);
-        if (carRot) prevShadowCarRot.copy(carRot);
-      }
-    } else if (handheld) {
-      // Single shadow map on handheld (nearShadow === 0): keep frustum texel-locked until
-      // drifting >= farMoveThresh and pace dynamic car shadow refreshes to 30 Hz (2x savings).
-      const farDistSq = desiredFar.distanceToSquared(prevFarTarget);
-      const mustRefresh = shadowDirty || sun.shadow.map === null || !(farDistSq <= farMoveThreshSq);
-      const carDirty =
-        carPos.distanceToSquared(prevShadowCarPos) > carMoveDeadzoneSq ||
-        rotChanged ||
-        dynamicCastersActive;
-      if (mustRefresh) {
-        farUpdated = true;
-        farRecenter = true;
-        singleShadowTick = 0;
-      } else if (carDirty) {
-        singleShadowTick ^= 1;
-        farUpdated = singleShadowTick === 1;
-      }
-      if (farUpdated) {
-        prevShadowCarPos.copy(carPos);
-        if (carRot) prevShadowCarRot.copy(carRot);
-      }
-    } else {
-      // Single shadow map (desktop Low): must track the car itself.
-      const farDistSq = desiredFar.distanceToSquared(prevFarTarget);
-      farUpdated =
-        shadowDirty ||
-        sun.shadow.map === null ||
-        !(farDistSq <= 1e-6) ||
-        carPos.distanceToSquared(prevShadowCarPos) > 4e-4 || // 2 cm deadzone on Low
-        rotChanged ||
-        dynamicCastersActive;
-      farRecenter = farUpdated;
-      if (farUpdated) {
-        prevShadowCarPos.copy(carPos);
-        if (carRot) prevShadowCarRot.copy(carRot);
-      }
+    // Two centimetres: a car parked on gravel never quite lies still
+    const carMoved = !(carPos.distanceToSquared(prevCarPos) <= 4e-4) || (!!carRot && !(Math.abs(carRot.dot(prevCarRot)) >= 0.99996));
+    if (carMoved) {
+      prevCarPos.copy(carPos);
+      if (carRot) prevCarRot.copy(carRot);
     }
-
-    if (farUpdated) {
-      lastFarRebuildAt = performance.now();
-      if (farRecenter) {
-        sun.target.position.copy(desiredFar);
-        sun.position.copy(desiredFar).addScaledVector(sunDirection, sunDistance);
-        prevFarTarget.copy(desiredFar);
-      }
-      sun.shadow.needsUpdate = true;
-      if (wide) markHeavyShadowFrame();
-    }
-
-    const anyUpdated = farUpdated || nearUpdated;
-    if (anyUpdated) {
-      if (!renderer.shadowMap.autoUpdate) renderer.shadowMap.needsUpdate = true;
-      shadowDirty = false;
-    }
-    return anyUpdated;
+    const much = shadows.update(carPos, hasAhead ? camAhead : undefined, carMoved, dynamicCastersActive, farCastersActive);
+    if (much) markHeavyShadowFrame();
+    // Even if nothing has to be drawn: the shaders are told where the car is now
+    renderer.shadowMap.needsUpdate = true;
+    return much;
   };
 
+  const settle = (eye: THREE.Vector3) => { clouds.finish(eye); mirrorSky(); };
+
   const dispose = () => {
-    sun.shadow.map?.dispose();
-    near?.light.shadow.map?.dispose();
+    shadows.dispose();
     environment?.dispose();
     pmrem.dispose();
     envGround.geometry.dispose();
@@ -475,9 +341,13 @@ export function setupLighting(
     get envTexture() { return environment!.texture; },
     fog,
     timeUniform: SHARED_TIME_UNIFORM,
+    shadows,
     setHaze,
     markShadowDirty,
     update,
+    clouds,
+    settle,
+    restore: (eye) => { clouds.paint(); sky.forget(); settle(eye); },
     dispose,
   };
 }

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { stream } from '../random';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Ground, GroundSample } from '../physics/ground';
 import { loosened, type Matter, Obstacle, ObstacleSet } from '../physics/obstacles';
@@ -231,6 +232,7 @@ export class ProvingGround implements World {
 
     // Painted markings
     const paint = new THREE.MeshStandardMaterial({ color: 0xe9e8e2, roughness: 0.7, ...layer(2) });
+    paint.userData.retro = 1;
     for (const x of [-59.4, 59.4, -5.5, 5.5]) add(flat(0.2, 1596, x, 600), paint);
     const dash = new THREE.InstancedMesh(flat(0.15, 3, 0, 0), paint, 178);
     const dashMat = new THREE.Matrix4();
@@ -281,6 +283,7 @@ export class ProvingGround implements World {
 
   private sign(text: string, x: number, z: number, w: number, h: number, color: string, post: THREE.Material) {
     const face = new THREE.MeshStandardMaterial({ map: label(text, w, h, color), roughness: 0.6 });
+    face.userData.retro = 2;
     const board = new THREE.Mesh(twoSided(new THREE.BoxGeometry(w, h, 0.05), 5), [post, face]);
     board.position.set(0, 1.6, 0);
     const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 1.3), post);
@@ -408,11 +411,12 @@ export class ProvingGround implements World {
 
   private plant() {
     const planted: Planted[] = [];
+    const random = stream('proving ground trees');
     while (planted.length < 1100) {
-      const x = -420 + Math.random() * 1000;
-      const z = -480 + Math.random() * 2200;
+      const x = -420 + random() * 1000;
+      const z = -480 + random() * 2200;
       if (offRoad(x, z) < 35) continue;
-      const height = 5 + Math.random() ** 1.6 * 13;
+      const height = 5 + random() ** 1.6 * 13;
       const obstacle = new Obstacle({ kind: 'cylinder', radius: Math.max(SLENDER, trunkRadius(height)), half: 2 }, new THREE.Vector3(x, 2, z), { breakForce: treeStrength(height), matter: 'wood' });
       this.obstacles.items.push(obstacle);
       planted.push({ x, z, y: 0, height, obstacle, soil: true });

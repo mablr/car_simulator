@@ -196,7 +196,7 @@ describe('buildF12023Exterior & Rb19Interior in headless Node', () => {
 
     // VolumetricBeams uses F1 layout and toggles cleanly
     const beams = new VolumetricBeams(CAR_SPECS[carId]);
-    expect(beams.group.children).toHaveLength(4);
+    expect(beams.group.children).toHaveLength(2); // the pair ahead, the pair behind
     beams.update(0, 0, airThickness(1), 0, false);
     expect(beams.group.visible).toBe(false);
     beams.update(0.8, 0.5, airThickness(0.2), 1, true);

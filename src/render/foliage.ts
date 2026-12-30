@@ -5,11 +5,17 @@ import { photo } from './photo';
 import { chosenQuality, COST } from './quality';
 import { chainOnBeforeCompile, SHARED_FOG_UNIFORMS } from './shaders';
 import { drawn } from './texture';
+import { stream } from '../random';
+import { FORM_GLSL } from './treeForm';
 
 /** Shared by everything that moves in the wind, s */
 export const WIND_TIME = { value: 0 };
-/** Seen from this spot (x, z), trees are drawn in full up to z metres, and as a mere outline beyond w metres */
+/** Seen from this spot (x, z), trees are drawn with leaves of their own up to z metres, and as a mere outline beyond w metres */
 export const TREE_FOCUS = { value: new THREE.Vector4(0, 0, 0, 200) };
+/** One way of drawing a tree turns into the next over the last part of its reach. In a short stretch, so that few trees are half one and half the other. */
+export const TREE_FADE = 0.82;
+/** Up to here every twig is drawn, m */
+export const TREE_CLOSE = { value: 0 };
 
 interface Pictures { map: THREE.Texture; relief?: THREE.Texture }
 let pictures: Pictures | undefined;
@@ -27,6 +33,8 @@ export async function loadLeaves(needles = false) {
     const t = new THREE.Texture(image);
     t.colorSpace = colour ? THREE.SRGBColorSpace : THREE.NoColorSpace;
     t.anisotropy = 4;
+    // Far off, leaves must cover as much of the sky as they do close by
+    if (!colour) t.userData.holds = 'cover';
     t.needsUpdate = true;
     return t;
   };
@@ -46,12 +54,13 @@ export async function loadLeaves(needles = false) {
 }
 
 function drawnLeaves() {
+  const random = stream('leaves');
   const map = drawn(256, 256, (ctx) => {
     for (let i = 0; i < 900; i++) {
-      const a = Math.random() * 6.3, r = Math.sqrt(Math.random()) * 104, v = 0.5 + (i / 900) * 0.5;
+      const a = random() * 6.3, r = Math.sqrt(random()) * 104, v = 0.5 + (i / 900) * 0.5;
       ctx.fillStyle = `rgb(${88 * v} ${116 * v} ${50 * v})`;
       ctx.beginPath();
-      ctx.ellipse(128 + Math.cos(a) * r, 128 + Math.sin(a) * r, 10, 5, Math.random() * 6.3, 0, 7);
+      ctx.ellipse(128 + Math.cos(a) * r, 128 + Math.sin(a) * r, 10, 5, random() * 6.3, 0, 7);
       ctx.fill();
     }
   }, 4);
@@ -62,6 +71,7 @@ function drawnLeaves() {
 const SWAY = /* glsl */ `
 uniform float uWind;
 uniform vec4 uTreeFocus;
+uniform float uTreeClose;
 #ifdef TREE_FADES
 	varying vec2 vShown;
 #endif
@@ -76,12 +86,13 @@ attribute vec4 aSway;
 #endif
 #ifdef TREE_PARTS
 	attribute float aParts;
+	attribute vec2 aHome;
 #endif
 #ifdef TREE_CUT
 	attribute float aCut;
 	varying vec3 vCut;
 #endif
-`;
+${FORM_GLSL}`;
 
 /** Trunks lean with the gusts, limbs swing at their own rhythm, leaves flutter; a blow bends and shakes the lot */
 const MOVE = /* glsl */ `
@@ -94,6 +105,11 @@ const MOVE = /* glsl */ `
 	vec3 size = max( vec3( dot( grown[ 0 ], grown[ 0 ] ), dot( grown[ 1 ], grown[ 1 ] ), dot( grown[ 2 ], grown[ 2 ] ) ), 1e-9 );
 	vec2 stands = instanceMatrix[ 3 ].xz;
 	float up = max( position.y, 0.0 ) * sqrt( size.y );
+	#ifdef TREE_PARTS
+		transformed = bent( transformed, aHome, aSway );
+	#elif ! defined( TREE_LOOSE )
+		transformed = bent( transformed, stands, aSway );
+	#endif
 	#ifdef TREE_LEAVES
 		vec3 crownUp = grown * objectNormal;
 		float crownY = crownUp.y / max( length( crownUp ), 1e-5 );
@@ -127,11 +143,14 @@ const MOVE = /* glsl */ `
 	transformed += ( moved + shake ) * grown / size;
 	#ifdef TREE_PARTS
 		if ( ( ( int( aParts ) >> int( aSway.w + 0.5 ) ) & 1 ) == 0 ) transformed = vec3( 0.0 );
+	#elif ! defined( TREE_STILL )
+		if ( limbGone( stands, aSway ) ) transformed = vec3( 0.0 );
 	#endif
 	#ifdef TREE_FADES
 		// One way of drawing a tree melts into the next: each gets the share of pixels the other leaves
 		float away = distance( stands, uTreeFocus.xy );
-		float close = 1.0 - smoothstep( uTreeFocus.z * 0.62, uTreeFocus.z, away );
+		float close = 1.0 - smoothstep( uTreeFocus.z * ${TREE_FADE}, uTreeFocus.z, away );
+		float whole = min( close, 1.0 - smoothstep( uTreeClose * ${TREE_FADE}, uTreeClose, away ) );
 		#ifdef TREE_LEAVES
 			float remote = smoothstep( uTreeFocus.w * 0.72, uTreeFocus.w, away );
 		#else
@@ -141,22 +160,25 @@ const MOVE = /* glsl */ `
 			vShown = vec2( close, 1.0 - remote );
 		#elif defined( TREE_STILL )
 			vShown = vec2( 1.0 - remote, 1.0 );
+		#elif defined( TREE_MID )
+			vShown = vec2( whole, close );
 		#else
-			vShown = vec2( 0.0, close );
+			vShown = vec2( 0.0, whole );
 		#endif
 		if ( vShown.x >= vShown.y ) transformed = vec3( 0.0 );
 	#endif
 }
 `;
 
-type Part = 'full' | 'light' | 'far' | 'felled' | 'loose';
+type Part = 'full' | 'mid' | 'light' | 'far' | 'felled' | 'loose';
 
 function sway<T extends THREE.MeshStandardMaterial>(mat: T, part: Part, leaves: boolean): T {
-  const flags = [leaves && 'TREE_LEAVES', (part === 'full' || part === 'felled') && 'TREE_PUSHED', part === 'light' && 'TREE_LIGHT', (part === 'far' || part === 'loose') && 'TREE_STILL', part !== 'felled' && part !== 'loose' && 'TREE_FADES', part === 'felled' && 'TREE_PARTS', part === 'felled' && !leaves && 'TREE_CUT'].filter(Boolean) as string[];
+  const flags = [leaves && 'TREE_LEAVES', (part === 'full' || part === 'felled') && 'TREE_PUSHED', part === 'light' && 'TREE_LIGHT', part === 'mid' && 'TREE_MID', part === 'loose' && 'TREE_LOOSE', (part === 'far' || part === 'loose') && 'TREE_STILL', part !== 'felled' && part !== 'loose' && 'TREE_FADES', part === 'felled' && 'TREE_PARTS', part === 'felled' && !leaves && 'TREE_CUT'].filter(Boolean) as string[];
   const defines = flags.map((f) => `#define ${f}\n`).join('');
   return chainOnBeforeCompile<T>(mat, `tree-${flags.join('-')}`, (shader) => {
     shader.uniforms.uWind = WIND_TIME;
     shader.uniforms.uTreeFocus = TREE_FOCUS;
+    shader.uniforms.uTreeClose = TREE_CLOSE;
     shader.vertexShader = defines + shader.vertexShader
       .replace('#include <common>', `#include <common>\n${SWAY}${leaves ? 'attribute float aKind;\n' : ''}`)
       .replace('#include <begin_vertex>', MOVE)
@@ -368,12 +390,26 @@ export function piecesDepth(leaves: boolean) {
   const mat = new THREE.MeshDepthMaterial({ side: THREE.DoubleSide });
   mat.onBeforeCompile = (shader) => {
     shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', `#include <common>\nattribute vec4 aSway;\nattribute float aParts;\nattribute float ${leaves ? 'aKind' : 'aCut'};`)
+      .replace('#include <common>', `#include <common>\nattribute vec4 aSway;\nattribute float aParts;\nattribute vec2 aHome;\nattribute float ${leaves ? 'aKind' : 'aCut'};\n${FORM_GLSL}`)
       .replace('#include <uv_vertex>', leaves ? '#include <uv_vertex>\n#ifdef USE_MAP\nvMapUv = ( mapTransform * vec3( uv + vec2( aKind * 0.2, 0.0 ), 1.0 ) ).xy;\n#endif\n#ifdef USE_ALPHAMAP\nvAlphaMapUv = vMapUv;\n#endif' : '#include <uv_vertex>')
       .replace('#include <begin_vertex>', `#include <begin_vertex>
+transformed = bent( transformed, aHome, aSway );
 ${leaves ? '' : 'if ( aCut > 0.0 ) transformed.y = max( transformed.y, aCut );\nif ( aCut < 0.0 ) transformed.y = min( transformed.y, - aCut );'}
 if ( ( ( int( aParts ) >> int( aSway.w + 0.5 ) ) & 1 ) == 0 ) transformed = vec3( 0.0 );`);
   };
   mat.customProgramCacheKey = () => `tree-pieces-${leaves}`;
+  return mat;
+}
+
+/** Shadows of trees that stand: as bent, and with as many limbs, as the trees themselves */
+export function standingDepth() {
+  const mat = new THREE.MeshDepthMaterial();
+  mat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', `#include <common>\nattribute vec4 aSway;\n${FORM_GLSL}`)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+transformed = limbGone( instanceMatrix[ 3 ].xz, aSway ) ? vec3( 0.0 ) : bent( transformed, instanceMatrix[ 3 ].xz, aSway );`);
+  };
+  mat.customProgramCacheKey = () => 'tree-stands';
   return mat;
 }

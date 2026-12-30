@@ -1,98 +1,65 @@
 import * as THREE from 'three';
-import { CLIMATE, SKY_PARS } from './climate';
+import { HASH_GLSL } from '../random';
+import { CLIMATE, SKY_PARS, SKY_UNIFORMS } from './climate';
+import { Pass } from './pass';
 
-/** Side of the drawn field of clouds, px */
-const CLOUDS = 1024;
+/** Side of the picture of the Milky Way, dots; and of the squares, each with room for one bright star */
+const NIGHT = 1024, STARS = 110;
 
-const FULLSCREEN = 'varying vec2 vAt; void main() { vAt = uv; gl_Position = vec4( position.xy * 2.0, 0.0, 1.0 ); }';
+/** From a way up to a place on a square, and back: an octahedron folded open. No turning functions, and nowhere a seam. */
+const UNFOLD = /* glsl */ `
+vec2 unfold( vec3 d ) { vec2 p = d.xz / ( abs( d.x ) + abs( d.z ) + d.y ); return vec2( p.x + p.y, p.x - p.y ); }
+vec3 folded( vec2 at ) { vec2 p = vec2( at.x + at.y, at.x - at.y ) * 0.5; return normalize( vec3( p.x, 1.0 - abs( p.x ) - abs( p.y ), p.y ) ); }
+`;
 
-/** Draws once into a texture */
-export function paintOnce(renderer: THREE.WebGLRenderer, target: THREE.WebGLRenderTarget, material: THREE.ShaderMaterial) {
-  const quad = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), material);
-  quad.frustumCulled = false;
-  const before = renderer.getRenderTarget();
-  renderer.setRenderTarget(target);
-  renderer.render(quad, new THREE.Camera());
-  renderer.setRenderTarget(before);
-  quad.geometry.dispose();
-}
-
-/**
- * Clouds, drawn once at the start as a field that repeats without a seam.
- * Red: where cumulus stand (also sampled for ground cloud shadows).
- * Green: crisp multi-scale Worley cauliflower billows.
- * Blue: high-altitude wind-streaked cirrus filaments.
- * Alpha: secondary feathered cross-cirrus veil for dual-layer atmospheric skies.
- */
-export function drawClouds(renderer: THREE.WebGLRenderer) {
-  const target = new THREE.WebGLRenderTarget(CLOUDS, CLOUDS, { depthBuffer: false, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, wrapS: THREE.RepeatWrapping, wrapT: THREE.RepeatWrapping });
-  target.texture.anisotropy = 4;
-  const material = new THREE.ShaderMaterial({
-    depthTest: false,
-    vertexShader: FULLSCREEN,
-    fragmentShader: /* glsl */ `
+/** The Milky Way: a bright belt with a hub, torn by lanes of dust, and all the stars too faint to be told apart. Written as roots. */
+const MILKY = /* glsl */ `
 varying vec2 vAt;
-float hash( vec2 p, float s ) { vec3 q = fract( vec3( p.xyx ) * 0.1031 + s * 0.137 ); q += dot( q, q.yzx + 33.33 ); return fract( ( q.x + q.y ) * q.z ); }
-float noise( vec2 p, float n, float s ) {
-	vec2 i = floor( p ), f = fract( p );
-	f = f * f * f * ( f * ( f * 6.0 - 15.0 ) + 10.0 );
-	vec2 j = mod( i + 1.0, n ); i = mod( i, n );
-	return mix( mix( hash( i, s ), hash( vec2( j.x, i.y ), s ), f.x ), mix( hash( vec2( i.x, j.y ), s ), hash( j, s ), f.x ), f.y );
+${HASH_GLSL}
+${UNFOLD}
+float soft( vec3 p ) {
+	ivec3 i = ivec3( floor( p ) );
+	vec3 f = fract( p );
+	f = f * f * ( 3.0 - 2.0 * f );
+	vec4 a = vec4( luck( i ), luck( i + ivec3( 1, 0, 0 ) ), luck( i + ivec3( 0, 1, 0 ) ), luck( i + ivec3( 1, 1, 0 ) ) );
+	i.z ++;
+	vec4 b = vec4( luck( i ), luck( i + ivec3( 1, 0, 0 ) ), luck( i + ivec3( 0, 1, 0 ) ), luck( i + ivec3( 1, 1, 0 ) ) );
+	a = mix( a, b, f.z );
+	vec2 c = mix( a.xz, a.yw, f.x );
+	return mix( c.x, c.y, f.y );
 }
-float cells( vec2 p, float n, float s ) {
-	vec2 i = floor( p ), f = fract( p );
-	float d = 2.0;
-	for ( int y = -1; y <= 1; y ++ ) for ( int x = -1; x <= 1; x ++ ) {
-		vec2 o = vec2( x, y ), c = mod( i + o, n );
-		vec2 r = o + vec2( hash( c, s ), hash( c, s + 3.0 ) ) - f;
-		d = min( d, dot( r, r ) );
-	}
-	return 1.0 - sqrt( d );
-}
-float fbm( vec2 p, float n, float s ) {
-	float v = 0.0, a = 0.5;
-	for ( int o = 0; o < 6; o ++ ) { v += a * noise( p * n, n, s + float( o ) ); n *= 2.0; a *= 0.5; }
-	return v;
-}
+float fbm( vec3 p ) { float v = 0.0, a = 0.5; for ( int o = 0; o < 6; o ++ ) { v += a * soft( p ); p = p * 2.03 + 17.1; a *= 0.5; } return v; }
 void main() {
-	// Gently domain-warped cumulus coverage so cloud banks flow organically without grid bias
-	vec2 warp = vec2( fbm( vAt, 3.0, 41.0 ), fbm( vAt, 3.0, 47.0 ) ) - 0.5;
-	vec2 p = vAt + warp * 0.045;
-	float large = fbm( p, 5.0, 1.0 );
-	float billow = cells( p * 12.0, 12.0, 2.0 ) * 0.56 + cells( p * 26.0, 26.0, 5.0 ) * 0.30 + cells( p * 54.0, 54.0, 7.0 ) * 0.14;
-	float stand = smoothstep( 0.15, 0.85, large * 0.84 + ( billow - 0.5 ) * 0.34 + 0.05 );
-	// Crisp cauliflower puff relief for 3D sunlit rims & eroded cloud edges
-	float fine = cells( vAt * 22.0, 22.0, 11.0 ) * 0.48 + cells( vAt * 48.0, 48.0, 12.0 ) * 0.32 + noise( vAt * 112.0, 112.0, 13.0 ) * 0.20;
-	// High-altitude mare's-tail cirrus streaks: strongly sheared along wind with silky curl warp
-	vec2 bent = vAt + 0.065 * vec2( fbm( vAt, 3.0, 21.0 ) - 0.5, fbm( vAt, 3.0, 22.0 ) - 0.5 );
-	float streak = fbm( vec2( bent.x * 1.0, bent.y * 5.0 ), 4.0, 31.0 );
-	float patchMask = smoothstep( 0.28, 0.78, fbm( bent, 3.0, 33.0 ) );
-	float wisp = clamp( streak * streak * patchMask * 2.5, 0.0, 1.0 );
-	// Secondary fine feathered cross-cirrus streaks (stored in alpha)
-	vec2 bent2 = vAt + 0.05 * vec2( fbm( vAt, 4.0, 53.0 ) - 0.5, fbm( vAt, 4.0, 59.0 ) - 0.5 );
-	float fineStreak = fbm( vec2( bent2.x * 2.0 + bent2.y * 1.0, bent2.y * 6.0 - bent2.x * 1.0 ), 4.0, 61.0 );
-	float wisp2 = clamp( smoothstep( 0.34, 0.82, fineStreak ) * smoothstep( 0.30, 0.80, fbm( bent2, 4.0, 67.0 ) ) * 1.35, 0.0, 1.0 );
-	gl_FragColor = vec4( stand, fine, wisp, wisp2 );
-}`,
-  });
-  paintOnce(renderer, target, material);
-  material.dispose();
-  return target;
-}
+	vec3 d = folded( vAt * 2.0 - 1.0 );
+	// Its pole, and the hub, low in the south
+	vec3 pole = normalize( vec3( 0.52, 0.36, -0.77 ) ), hub = normalize( cross( pole, normalize( vec3( 0.6, -0.75, -0.2 ) ) ) );
+	float off = dot( d, pole ), near = dot( d, hub );
+	float bend = ( fbm( d * 3.0 ) - 0.5 ) * 0.16, wide = mix( 0.11, 0.23, smoothstep( 0.2, 1.0, near ) );
+	float belt = exp( - pow( ( off + bend * 0.5 ) / wide, 2.0 ) ) * ( 0.45 + 0.75 * smoothstep( -0.6, 1.0, near ) );
+	belt *= 0.45 + 1.1 * fbm( d * 7.0 + 3.0 );
+	float lanes = smoothstep( 0.43, 0.62, fbm( d * vec3( 5.0 ) + 9.0 ) + 0.1 * fbm( d * 23.0 ) ) * exp( - pow( ( off + bend ) / ( wide * 0.55 ), 2.0 ) );
+	belt *= 1.0 - 0.82 * lanes;
+	vec3 light = belt * mix( vec3( 0.62, 0.76, 1.0 ), vec3( 1.0, 0.8, 0.6 ), smoothstep( 0.3, 1.0, near ) * exp( - off * off * 40.0 ) );
+	// A pink cloud of glowing gas here and there
+	light += vec3( 0.5, 0.14, 0.2 ) * belt * smoothstep( 0.66, 0.8, fbm( d * 11.0 + 31.0 ) );
+	// One dot in thirty is a star, and more where the belt is
+	ivec2 dot1 = ivec2( gl_FragCoord.xy );
+	float is = luck( ivec3( dot1, 5 ) ), much = luck( ivec3( dot1, 6 ) );
+	if ( is < 0.02 + 0.07 * belt ) light += mix( vec3( 1.0, 0.86, 0.7 ), vec3( 0.75, 0.86, 1.0 ), luck( ivec3( dot1, 7 ) ) ) * 0.3 * pow( much, 5.0 );
+	gl_FragColor = vec4( sqrt( clamp( light * 0.6, 0.0, 1.0 ) ), 1.0 );
+}`;
 
 /** The dome over everything. It is always furthest away, whatever its size. */
 export class SkyDome extends THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial> {
+  private milky?: THREE.WebGLRenderTarget;
+
   constructor(scale: number) {
     const u = CLIMATE;
     super(new THREE.SphereGeometry(1, 32, 20), new THREE.ShaderMaterial({
       name: 'SkyDome',
       side: THREE.BackSide,
       depthWrite: false,
-      uniforms: {
-        uSkyZenith: u.uSkyZenith, uSkyHorizon: u.uSkyHorizon, uSkyAway: u.uSkyAway, uSkyGlow: u.uSkyGlow, uSkySun: u.uSkySun, uSkyMoon: u.uSkyMoon,
-        uCloudLit: u.uCloudLit, uCloudShade: u.uCloudShade, uCloudAt: u.uCloudAt, uCloudCover: u.uCloudCover, uCloudMap: u.uCloudMap, uFlash: u.uFlash,
-        uNight: u.uNight, uClock: u.uClock, showSunDisc: { value: 1 },
-      },
+      uniforms: { ...SKY_UNIFORMS, uSkyMoon: u.uSkyMoon, uSunDisc: u.uSunDisc, uNight: u.uNight, uClock: u.uClock, uMilky: { value: null }, showSunDisc: { value: 1 } },
       vertexShader: /* glsl */ `
 varying vec3 vWay;
 void main() {
@@ -102,68 +69,93 @@ void main() {
 }`,
       fragmentShader: /* glsl */ `
 varying vec3 vWay;
-uniform vec3 uSkyMoon;
+uniform vec3 uSkyMoon, uSunDisc;
 uniform float uNight, uClock, showSunDisc;
+uniform sampler2D uMilky;
 ${SKY_PARS}
-float starHash( vec3 p ) { p = fract( p * 0.3183099 + 0.1 ); p *= 17.0; return fract( p.x * p.y * p.z * ( p.x + p.y + p.z ) ); }
+${HASH_GLSL}
+${UNFOLD}
+/** Stars, by day unseen: many faint ones and few bright, ten times as many for each two and a half times less light */
+vec3 stars( vec3 d, float wide ) {
+	vec3 c = textureLod( uMilky, unfold( d ) * 0.5 + 0.5, 0.0 ).rgb;
+	c *= c * 0.11;
+	vec2 at = ( unfold( d ) * 0.5 + 0.5 ) * ${STARS.toFixed(1)};
+	ivec2 cell = ivec2( floor( at ) );
+	float is = luck( ivec3( cell, 1 ) );
+	if ( is < 0.62 ) {
+		// Never nearer to the edge of its square than its own light reaches
+		vec2 spot = ( vec2( cell ) + 0.22 + 0.56 * vec2( luck( ivec3( cell, 2 ) ), luck( ivec3( cell, 3 ) ) ) ) / ${STARS.toFixed(1)};
+		vec3 off = d - folded( spot * 2.0 - 1.0 );
+		float bright = min( pow( is / 0.62 + 2e-4, -0.85 ), 90.0 );
+		// As small as a dot of the picture allows, with the same light on however many dots it falls; bright ones dazzle a little
+		float size = max( wide * 0.75, 0.00055 ) * ( 1.0 + 0.012 * bright );
+		float shine = exp( - dot( off, off ) / ( size * size ) ) * min( 0.0011 / wide, 1.6 ) * ( 1.0 - smoothstep( 0.0022, 0.0036, length( off ) ) );
+		// Blue giants, white, yellow and orange stars
+		float warm = luck( ivec3( cell, 4 ) );
+		vec3 tint = warm < 0.55 ? mix( vec3( 0.66, 0.8, 1.25 ), vec3( 1.0 ), warm / 0.55 ) : mix( vec3( 1.0 ), vec3( 1.3, 0.82, 0.5 ), ( warm - 0.55 ) / 0.45 );
+		// Low ones look through more unquiet air
+		float quiver = min( 0.12 / ( d.y + 0.12 ), 0.75 );
+		c += tint * shine * bright * 0.016 * ( 1.0 + quiver * sin( uClock * ( 5.0 + 9.0 * warm ) + is * 900.0 ) * sin( uClock * 3.1 + warm * 700.0 ) );
+	}
+	return c;
+}
+/** The moon, some days before it is full, with its seas. Dust on it throws light straight back: it is no darker towards the edge. */
+vec4 moon( vec3 d ) {
+	const float R = 0.0165;
+	vec3 right = normalize( vec3( uSkyMoon.z, 0.0, - uSkyMoon.x ) ), above = cross( uSkyMoon, right );
+	vec2 p = vec2( dot( d, right ), dot( d, above ) ) / R;
+	float rr = dot( p, p );
+	if ( rr > 1.3 || dot( d, uSkyMoon ) < 0.0 ) return vec4( 0.0 );
+	vec3 n = vec3( p, sqrt( max( 1.0 - rr, 0.0 ) ) );
+	const vec3 sun = vec3( 0.72, 0.3, 0.6262 );
+	float mu0 = max( dot( n, sun ), 0.0 );
+	float lit = 1.6 * mu0 / ( mu0 + n.z + 1e-3 );
+	vec3 q = n * 2.3 + 4.0;
+	float seas = 0.0, a = 0.6;
+	for ( int o = 0; o < 4; o ++ ) {
+		ivec3 i = ivec3( floor( q ) );
+		vec3 f = fract( q );
+		f = f * f * ( 3.0 - 2.0 * f );
+		seas += a * mix( mix( mix( luck( i ), luck( i + ivec3( 1, 0, 0 ) ), f.x ), mix( luck( i + ivec3( 0, 1, 0 ) ), luck( i + ivec3( 1, 1, 0 ) ), f.x ), f.y ),
+			mix( mix( luck( i + ivec3( 0, 0, 1 ) ), luck( i + ivec3( 1, 0, 1 ) ), f.x ), mix( luck( i + ivec3( 0, 1, 1 ) ), luck( i + 1 ), f.x ), f.y ), f.z );
+		q *= 2.1;
+		a *= 0.48;
+	}
+	float white = mix( 1.0, 0.42, smoothstep( 0.5, 0.68, seas ) );
+	float edge = 1.0 - smoothstep( 1.0 - fwidth( sqrt( rr ) ) * 1.5, 1.0, sqrt( rr ) );
+	// The dark side is not black: the earth shines on it
+	return vec4( ( vec3( 1.0, 0.96, 0.88 ) * lit * 2.6 + vec3( 0.006, 0.008, 0.012 ) ) * white, edge );
+}
 void main() {
 	vec3 d = normalize( vWay );
+	float wide = length( fwidth( d ) );
 	vec3 c = skyBare( d );
-	float moon = 0.0;
-	if ( uNight > 0.02 && d.y > 0.0 ) {
-		float airFade = smoothstep( 0.02, 0.30, d.y );
-		float n2 = uNight * uNight;
-		// Primary bright stars with natural color temperature variation (warm amber to blue-white)
-		vec3 p1 = d * 190.0;
-		float luck1 = starHash( floor( p1 ) );
-		if ( luck1 > 0.9905 ) {
-			vec3 off = fract( p1 ) - 0.5;
-			float mag = ( luck1 - 0.9905 ) * 165.0;
-			float twinkle = 0.74 + 0.26 * sin( uClock * ( 1.8 + fract( luck1 * 713.0 ) * 4.5 ) + luck1 * 4000.0 );
-			float tint = fract( luck1 * 431.7 );
-			vec3 starCol = mix( vec3( 1.08, 0.92, 0.76 ), vec3( 0.78, 0.90, 1.15 ), tint );
-			c += starCol * ( 1.0 - smoothstep( 0.0, 0.28, length( off ) ) ) * mag * twinkle * n2 * airFade;
-		}
-		// Secondary crisp dimmer star layer for deep celestial sky
-		vec3 p2 = d * 340.0 + 13.7;
-		float luck2 = starHash( floor( p2 ) );
-		if ( luck2 > 0.9935 ) {
-			vec3 off2 = fract( p2 ) - 0.5;
-			c += vec3( 0.82, 0.88, 1.02 ) * ( 1.0 - smoothstep( 0.0, 0.26, length( off2 ) ) ) * ( luck2 - 0.9935 ) * 90.0 * n2 * airFade;
-		}
-		// Subtle Milky Way / high-altitude night airglow band on clear nights
-		float band = abs( dot( d, normalize( vec3( 0.34, 0.62, -0.71 ) ) ) );
-		float milky = exp( - band * band * 18.0 ) * airFade * ( 1.0 - smoothstep( 0.55, 0.95, uCloudCover ) );
-		c += vec3( 0.012, 0.016, 0.028 ) * milky * n2;
-		// Atmospheric moon with lunar maria and soft cool Mie moonlight halo
-		moon = dot( d, uSkyMoon );
-		vec3 spot = d - uSkyMoon;
-		float seas = 0.76 + 0.24 * sin( spot.x * 260.0 + 1.0 ) * sin( spot.y * 310.0 );
-		float moonDisc = smoothstep( 0.99972, 0.99978, moon );
-		float moonHalo = skyHg( moon, 0.92 ) * 0.11 + skyHg( moon, 0.68 ) * 0.024;
-		c += uNight * ( vec3( 2.2, 2.26, 2.38 ) * seas * moonDisc + vec3( 0.42, 0.54, 0.78 ) * moonHalo );
-	}
-	float toSun = dot( d, uSkySun );
-	float sunAbove = smoothstep( -0.008, 0.012, d.y );
-	// Main viewport: crisp luminous HDR solar disc with limb darkening & incandescent core
-	// PMREM / reflection pass (showSunDisc == 0): smooth alias-free HDR corona lift for gleaming car & water glints
-	float discRim = smoothstep( 0.99983, 0.99991, toSun );
-	float discCore = smoothstep( 0.99990, 0.99997, toSun );
-	float innerGlow = pow( max( toSun, 0.0 ), 1800.0 );
-	vec3 sunRimCol = uSkyGlow * vec3( 1.12, 0.90, 0.70 );
-	vec3 sunCoreCol = mix( uSkyGlow, vec3( max( uSkyGlow.r, max( uSkyGlow.g, uSkyGlow.b ) ) ), 0.55 );
-	vec3 solarDisc = ( sunRimCol * discRim * 6.5 + sunCoreCol * discCore * 11.5 + uSkyGlow * innerGlow * 3.6 ) * sunAbove;
-	vec3 envCorona = uSkyGlow * ( smoothstep( 0.9955, 0.9995, toSun ) * 2.2 ) * sunAbove * smoothstep( -0.03, 0.02, uSkySun.y );
-	c += mix( envCorona, solarDisc, showSunDisc );
-
 	vec4 k = skyClouds( d );
-	if ( uNight > 0.02 && d.y > 0.0 ) {
-		// Subtle cool silver moonlight along thin cloud rims near the moon
-		float moonRim = pow( max( moon, 0.0 ), 16.0 ) * ( 1.0 - k.a * 0.55 ) * smoothstep( 0.02, 0.40, k.a );
-		k.rgb += uNight * vec3( 0.16, 0.20, 0.30 ) * moonRim;
-	}
 	c = mix( c, k.rgb, k.a );
-	// Interleaved gradient noise dither prevents banding rings in deep twilight cobalt gradients
+	// What shines behind the clouds, where they let anything through
+	if ( k.a < 0.995 && d.y > -0.01 ) {
+		vec3 beyond = vec3( 0.0 );
+		if ( uNight > 0.35 && d.y > 0.0 ) {
+			float air = exp( - 0.11 / ( d.y + 0.02 ) );
+			vec4 m = moon( d );
+			beyond = stars( d, wide ) * ( 1.0 - m.a ) * smoothstep( 0.35, 1.0, uNight ) * showSunDisc + m.rgb * m.a * smoothstep( 0.35, 0.8, uNight );
+			float near = dot( d, uSkyMoon );
+			beyond += smoothstep( 0.5, 1.0, uNight ) * vec3( 0.52, 0.62, 0.8 ) * ( 0.16 * skyHg( near, 0.96 ) + 0.035 * skyHg( near, 0.8 ) );
+			beyond *= air;
+		}
+		float toSun = dot( d, uSkySun ), above = smoothstep( -0.006, 0.003, d.y );
+		if ( toSun > 0.99 ) {
+			// Darker and redder towards the edge, where one looks less deep into it. Mirrors get the same light, smeared out.
+			float r = sqrt( max( 1.0 - toSun, 0.0 ) * 2.0 ) / 0.0085;
+			float in1 = 1.0 - smoothstep( 1.0 - wide / 0.0085, 1.0 + 0.5 * wide / 0.0085, r );
+			vec3 disc = uSunDisc * in1 * pow( vec3( sqrt( max( 1.0 - r * r, 0.0 ) ) * 0.98 + 0.02 ), vec3( 0.35, 0.5, 0.65 ) );
+			beyond += mix( uSunDisc * 0.05 * smoothstep( 0.9945, 0.9995, toSun ), disc, showSunDisc ) * above;
+		}
+		// The air before a far cloud makes it pale, but lets no star through
+		c += beyond * ( 1.0 - min( k.a * exp( 0.045 / max( d.y, 0.02 ) ), 1.0 ) );
+	}
+	c = skyVeiled( c, d );
+	// Fine grain against steps in the long shades of dusk
 	float ign = fract( 52.9829189 * fract( dot( gl_FragCoord.xy, vec2( 0.06711056, 0.00583715 ) ) ) );
 	c += ( ign - 0.5 ) * 0.0055 * ( 0.15 + c );
 	gl_FragColor = vec4( max( c, 0.0 ), 1.0 );
@@ -175,8 +167,28 @@ void main() {
     this.frustumCulled = false;
   }
 
+  /** The graphics card has lost the stars: draws them anew when they are next wanted */
+  forget() {
+    this.milky?.dispose();
+    this.milky = undefined;
+  }
+
+  /** Draws the stars once, when it first gets dark */
+  prepare(renderer: THREE.WebGLRenderer) {
+    if (this.milky || CLIMATE.uNight.value <= 0.3) return;
+    this.milky = new THREE.WebGLRenderTarget(NIGHT, NIGHT, { depthBuffer: false, minFilter: THREE.LinearFilter, generateMipmaps: false });
+    const pass = new Pass(new THREE.ShaderMaterial({
+      depthTest: false, depthWrite: false, blending: THREE.NoBlending,
+      vertexShader: 'varying vec2 vAt; void main() { vAt = uv; gl_Position = vec4( position.xy * 2.0, 0.0, 1.0 ); }', fragmentShader: MILKY,
+    }));
+    pass.run(renderer, this.milky);
+    pass.dispose();
+    this.material.uniforms.uMilky.value = this.milky.texture;
+  }
+
   dispose() {
     this.geometry.dispose();
     this.material.dispose();
+    this.milky?.dispose();
   }
 }

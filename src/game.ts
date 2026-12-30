@@ -8,9 +8,11 @@ import type { Obstacle } from './physics/obstacles';
 import { Timber } from './physics/timber';
 import { Vehicle } from './physics/vehicle';
 import { Arcs } from './render/arcs';
+import { Bounce } from './render/bounce';
 import { CameraRig } from './render/cameras';
 import { CarModel } from './render/carModel';
 import { CLIMATE } from './render/climate';
+import { CarShape } from './render/carShape';
 import { Debris, Sparks } from './render/debris';
 import { ForceArrows } from './render/forceArrows';
 import { setupLighting } from './render/lighting';
@@ -18,10 +20,11 @@ import { takeLate } from './render/late';
 import { airThickness, Lens } from './render/lens';
 import { GpuClock } from './render/gpuQueries';
 import { Living } from './render/living';
-import { CAR_SHADE, loadPhotos, reglaze, shatter } from './render/photo';
+import { CAR_SHADE, expectPhotos, loadPhotos, reglaze, shatter, texturesSettled } from './render/photo';
 import { chosenQuality, effectiveCost, isHandheld, type Quality, saveQuality, Sharpness, Thrift } from './render/quality';
 import { StreetMirror } from './render/reflections';
 import { SkidMarks } from './render/skidMarks';
+import { slimShadow } from './render/textureStream';
 import { CHAFF, DUST, Smoke } from './render/smoke';
 import { Straw } from './render/straw';
 import { VolumetricBeams } from './render/volumetricBeams';
@@ -37,6 +40,7 @@ import type { WinnerCinematic } from './multiplayer/raceCinematic';
 import type { Break } from './world/breakage';
 import type { Pose } from './world/landing';
 import { chosenCar, chosenMap, openMap } from './world/maps';
+import { sightline } from './world/sightline';
 
 /** What three.js puts in order before it draws */
 interface RenderItem { groupOrder: number; renderOrder: number; z: number; id: number }
@@ -70,16 +74,18 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     canvas,
     // The lens smooths edges on a sheet of its own. On high-DPI mobile screens, skip WebGL MSAA to cut GPU fill cost.
     antialias: !handheld && !cost.air,
+    // and has a depth of its own
+    depth: !cost.air,
     powerPreference: 'high-performance',
     stencil: false,
   });
   const maxDpr = Math.min(devicePixelRatio || 1, handheld ? 1.5 : 2);
   // The lens draws a smaller picture larger, along its edges. Without it the browser does, and that is not pretty.
-  const minDpr = handheld ? 0.7 : cost.air ? maxDpr * 0.55 : 1;
+  const minDpr = handheld ? 0.7 : cost.air ? maxDpr * (cost.steady ? 0.5 : 0.55) : 1;
   const thrift = new Thrift(handheld);
   // A phone begins a little below its best, and gets there once it has shown that it can
-  // and a huge screen starts with about as many dots as a common one
-  const startDpr = handheld ? Math.min(maxDpr, 1.15) : cost.air ? Math.max(minDpr, maxDpr * Math.min(1, Math.sqrt(4.2e6 / (innerWidth * innerHeight * maxDpr ** 2 || 1)))) : maxDpr;
+  // and a huge screen starts with about as many dots as a common one. A picture that adds up over time starts with half the dots.
+  const startDpr = handheld ? Math.min(maxDpr, 1.15) : cost.air ? Math.max(minDpr, maxDpr * Math.min(cost.steady ? 0.7 : 1, Math.sqrt((cost.steady ? 2.6e6 : 4.2e6) / (innerWidth * innerHeight * maxDpr ** 2 || 1)))) : maxDpr;
   const sharpness = new Sharpness(startDpr, minDpr, maxDpr, handheld);
   const clock = new GpuClock(renderer);
   renderer.setPixelRatio(cost.air ? maxDpr : sharpness.ratio);
@@ -142,6 +148,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     wakeLock = null;
     void current?.release().catch(() => {});
   }
+  expectPhotos(renderer);
   if (handheld) addEventListener('pagehide', releaseWakeLock);
 
   const scene = new THREE.Scene();
@@ -183,17 +190,19 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     shadowReach: world.shadowReach,
     haze: world.haze,
     handheld,
-    nearShadow: cost.nearShadow,
     sheet: cost.air > 0,
   });
+  scene.traverse((o) => { if (o instanceof THREE.DirectionalLight && o.castShadow) slimShadow(o.shadow); });
   const mirror = cost.reflections ? new StreetMirror(renderer, scene, cost.reflections) : undefined;
   let blur = readBlur();
   let bloomPref = readBloom();
-  const lens = cost.air ? new Lens(renderer, lighting.sun, 4, handheld ? 8 : cost.air, handheld ? 5 : cost.blur, cost.bloom && bloomPref, cost.shade) : undefined;
+  const lens = cost.air ? new Lens(renderer, lighting.sun, 4, handheld ? 8 : cost.air, handheld ? 5 : cost.blur, cost.bloom && bloomPref, cost.shade, cost.steady) : undefined;
   if (lens) {
     lens.blur = blur;
     lens.scale = sharpness.ratio / maxDpr;
   }
+  // Starts now, so that it is done by the time the first picture is shown
+  const bounce = new Bounce(renderer, world, { spots: cost.bounceSpots, rays: cost.bounceRays });
   let shadowHold = 0;
 
   // --- World and car
@@ -225,13 +234,35 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
   const arcs = new Arcs(cost.arcs, sparks);
   const straw = world.bales ? new Straw(cost.straw, world.ground, heightAt, world.obstacles, cost.fineSurroundings) : undefined;
   const smoke = new Smoke(heightAt, cost.smoke, cost.fineSurroundings);
+  // What flies about meets the car as it is at that moment
+  const shape = new CarShape(car);
+  shape.follow(car, 0);
+  debris.shape = sparks.shape = shape;
+  if (straw) straw.shape = shape;
+  debris.dress(carId);
+  debris.rehearse(car);
   scene.add(world.group, model.root, model.loose, skids.mesh, arrows.group, debris.group, sparks.mesh, smoke.mesh, arcs.mesh);
   if (straw) scene.add(straw.group);
 
-  const living = new Living(renderer, scene, world, car, model, lighting.climate, smoke, heightAt, cost);
+  if (lens) {
+    lens.movers.car = model.root;
+    lens.movers.heaps.push(model.loose);
+    debris.tell(lens.movers);
+    sparks.tell(lens.movers);
+    world.breakage?.tell(lens.movers);
+    lens.waterLevel = world.water?.level;
+    if (world.lamps) lens.lamps = { ...world.lamps, heightAt, shine: world.breakage?.shine, clear: sightline(world.obstacles) };
+  }
+  const living = new Living(renderer, scene, world, car, model, lighting.climate, smoke, heightAt, cost, shape);
 
   const rig = new CameraRig(canvas, model.eye);
   const audio = new CarAudio();
+  smoke.shape = shape;
+  const { churn } = debris;
+  churn.meet(shape);
+  churn.dust = (at, v, much, colour) => smoke.strike(at, v, much, colour);
+  churn.stick = (x, y, z, wide, much) => living.grime.splash(x, y, z, wide, much);
+  churn.knock = (strength, light) => audio.play('metal', 0.35 * strength, { pitch: 1.5 + 1.1 * light });
   const touch = new Touch();
   // Unlock Web Audio & request Screen Wake Lock on the very first touch/gesture (iOS Safari & Android Chrome)
   const unlockGesture = () => {
@@ -423,6 +454,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     model.root.remove(beams.group);
     beams.dispose();
     living.dispose();
+    bounce.dispose();
   }
   addEventListener('beforeunload', teardownRender);
 
@@ -537,6 +569,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     if (car.damage.wheels.some((w) => w.lost)) car.repair();
     car.reset(to.x, to.z, to.heading);
     living.afloat?.dry();
+    living.shower.clear();
     rig.snap(car);
     skids.clear();
     debris.clear();
@@ -601,6 +634,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
       scene.add(rt.winnerCinematic.group);
     }
     rt.winnerCinematic.start(pose.position, pose.heading, accentHex);
+    rig.take++;
     rt.raceOverlay.showResults(results, mpSession!.selfId, () => {
       teardownRender();
       mpSession!.onReturnToLobby();
@@ -618,6 +652,8 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
 
     const remoteCars = new RemoteCarsManager(heightAt);
     scene.add(remoteCars.group);
+    lighting.shadows.company = remoteCars.group;
+    lens?.movers.others.push(remoteCars.group);
     for (const peer of mpSession.grid) {
       if (peer.id === mpSession.selfId) continue;
       remoteCars.addOrUpdatePeer(peer, { x: peer.x, z: peer.z, heading: peer.heading });
@@ -966,6 +1002,8 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
       driver.update(dt);
       if (!living.afloat?.floating) car.update(driver.controls, dt);
     }
+    shape.follow(car, dt, model.sink);
+    shape.publish();
     living.tick(dt, audio);
     if (car.crash.frameG > 2) {
       const strength = Math.min(car.crash.frameG / 35, 1);
@@ -993,7 +1031,8 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     for (const b of car.blows) {
       const { on } = b;
       if (on.matter === 'stone' || on.matter === 'metal') audio.rub(b.rub / dt);
-      if (b.work > 40) audio.strike(on.matter, Math.min(1, Math.cbrt(b.work / 1000) / 4), on.hy * 2);
+      sparks.grind(b, car, dt);
+      if (b.work > 40 && car.speed > 0.15) audio.strike(on.matter, Math.min(1, Math.cbrt(b.work / 1000) / 4), on.hy * 2);
       if (!world.trees?.bruise(b) && !world.lines?.some((l) => l.bruise(b))) world.breakage.feed(b);
     }
     car.blows.length = 0;
@@ -1049,6 +1088,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     // Small bits only matter in the fine shadow map; large ones also in the wide one
     const heavy = !!world.stirring || car.parts.loose.some((p) => p.body.awake);
     lighting.update(dt, car.position, rig.camera, car.orientation, shadowHold > 0 || debris.moving || heavy, heavy);
+    if (bounce.update(rig.camera.position, lighting.climate.light, dt, lighting.sun)) mirror?.renew();
   }
 
   // Pre-compile all shader programs behind the loading screen (including initially hidden effects & LOD chunks)
@@ -1068,12 +1108,17 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
   living.settle();
   if (!contextLost) {
     // Made for the target they will be used on
+    lens?.warm();
     if (lens) renderer.setRenderTarget(lens.prepare());
-    renderer.compile(scene, rig.camera);
+    // Drivers that can, build the programs side by side while the page stays alive. Asking for one too early waits for it alone
+    if (renderer.extensions.has('KHR_parallel_shader_compile')) await Promise.race([renderer.compileAsync(scene, rig.camera), new Promise((r) => setTimeout(r, 20000))]);
+    else renderer.compile(scene, rig.camera);
+    if (lens) renderer.setRenderTarget(lens.prepare());
     // Shadows have programs of their own, made at the first drawing
     renderer.shadowMap.needsUpdate = true;
     renderer.render(scene, rig.camera);
     renderer.setRenderTarget(null);
+    lens?.compile(rig.camera);
   }
   scene.remove(backstage);
   for (let i = 0; i < hiddenDuringCompile.length; i++) hiddenDuringCompile[i].visible = false;
@@ -1127,6 +1172,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     clock.reset();
     last = performance.now();
     resize();
+    lighting.restore(rig.camera.position);
     lighting.markShadowDirty();
     renderer.shadowMap.needsUpdate = true;
     hud.toast('Graphics restored', 2.4);
@@ -1268,20 +1314,17 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     shade();
     clock.begin();
     living.updateReflections(rig.camera, thrift.level);
-    if (lens) lens.render(scene, rig.camera, car, lighting.climate.light, rig.view, dt);
+    if (lens) lens.render(scene, rig.camera, car, lighting.climate.light, rig.take, dt);
     else renderer.render(scene, rig.camera);
     if (thrift.level < 2) mirror?.update(car.position, unseen, lighting.sky);
     clock.end();
     scheduleFrame();
   }
-  // Whoever looks, be it the driver, the mirror or a reflection, gets the trees in view;
-  // secondary reflection cameras skip heavy full-LOD trees and never clobber shadow casters.
-  const lamps = [lighting.sun, scene.children.find((o): o is THREE.DirectionalLight => o instanceof THREE.DirectionalLight && o !== lighting.sun)];
-  const noLamps: readonly THREE.DirectionalLight[] = [];
-  scene.onBeforeRender = (_renderer, _scene, camera) => {
-    const isMain = camera === rig.camera;
-    world.trees?.view(camera, isMain ? lamps : noLamps, !isMain);
-  };
+  // Whoever looks, be it the driver, the mirror or a reflection, gets the trees in view
+  const { lamps } = lighting.shadows;
+  scene.onBeforeRender = (_renderer, _scene, camera) => world.trees?.view(camera, lamps);
+  // While the shaders were made, all that is usually hidden was in the picture and the trees were not: draw the shadows again
+  lighting.markShadowDirty();
   // How fast the screen is can only be seen while there is nothing to draw
   const beat = await new Promise<number>((done) => {
     const gaps: number[] = [];
@@ -1307,10 +1350,10 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
       mpSession.client.sendGridReady();
     }
     setTimeout(() => loading.remove(), 600);
-    void loadPhotos(renderer);
+    void loadPhotos(renderer, scene, rig.camera.position);
     world.opened?.();
   });
 
   // Handle for poking at the simulation from the console during development
-  if (import.meta.env.DEV) Object.assign(window, { game: { hud, car, carId, driver, rig, tick, world, renderer, scene, restart, lighting, smoke, debris, skids, model, beams, audio, mirror, living, thrift, lens, sharpness } });
+  if (import.meta.env.DEV) Object.assign(window, { game: { bounce, hud, car, carId, driver, rig, tick, world, renderer, scene, restart, lighting, smoke, debris, skids, model, beams, audio, mirror, living, thrift, lens, sharpness, texturesSettled } });
 }

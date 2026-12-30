@@ -14,16 +14,20 @@ import { atSea, Boats, berthsAlong } from '../world/boats';
 import { Birds } from './birds';
 import { Grass } from './grass';
 import { Grime, type Surroundings } from './grime';
-import { Rain, Spray } from './rain';
+import { Rain } from './rain';
 import { Mud, MUD } from './mud';
 import { Puddles } from './puddles';
 import type { Smoke } from './smoke';
 import { soilAt } from './soil';
+import type { CarShape } from './carShape';
+import { Shower } from './shower';
 import { STREET_UNIFORMS } from './reflections';
 import { WetScreen } from './wipers';
 import { Water } from './water';
-import { type Exposed, exposeAll, LampGlow, LampMap } from './weathered';
+import { HEADLIGHT } from './headlight';
+import { type Exposed, exposeAll, LampGlow, LampMap, SHINING } from './weathered';
 
+const NONE = [0, 0, 0, 0];
 /** Things in the world that water runs off without leaving a trace */
 const DRY = new Set(['MeshBasicMaterial', 'ShaderMaterial']);
 
@@ -47,16 +51,14 @@ export class Living {
   /** Dust, mud and water on the car */
   readonly grime: Grime;
   private readonly weather: Surroundings;
-  /** For each wheel: drops still owed, and how deep it stood in water a moment ago, m */
-  private readonly gush = [0, 0, 0, 0];
+  /** For each wheel: how deep it stood in water a moment ago, m, and how brown what it throws up is, 0..1 */
   private readonly stood = [0, 0, 0, 0];
-  private readonly haze = [0, 0, 0, 0];
+  private readonly brown = [0, 0, 0, 0];
   private sinceSlap = 0;
-  private brown = 0;
   private readonly rain: Rain;
-  private readonly spray: Spray;
+  /** All water in the air but the rain itself */
+  readonly shower: Shower;
   private readonly screen: WetScreen;
-  private readonly drip = [0, 0, 0, 0];
   private readonly around: Parameters<Ambience['update']>[1] = { wind: 0, rain: 0, surf: 0, night: 0, green: 0, speed: 0 };
   private trimmed = 0;
   private planarInitialized = false;
@@ -66,10 +68,12 @@ export class Living {
   private readonly side = new THREE.Vector3();
   private readonly up = new THREE.Vector3();
   private readonly ahead = new THREE.Vector3();
+  private readonly spot = new THREE.Vector3();
+  private readonly goes = new THREE.Vector3();
 
   constructor(
     renderer: THREE.WebGLRenderer, private readonly scene: THREE.Scene, private readonly world: World, private readonly car: Vehicle, private readonly model: CarModel,
-    private readonly climate: Climate, private readonly smoke: Smoke, heightAt: (x: number, z: number) => number, cost: Cost,
+    private readonly climate: Climate, private readonly smoke: Smoke, heightAt: (x: number, z: number) => number, cost: Cost, shape: CarShape,
   ) {
     const lamps = world.lamps;
     this.lampMap = new LampMap(lamps?.at ?? [], heightAt, cost.lampMap, lamps?.tall);
@@ -83,11 +87,12 @@ export class Living {
     PLANAR_UNIFORMS.uPlanarOn.value = 0;
     if (world.water) {
       if (world.water.kind === 'sea') CLIMATE.uShore.value = world.water.level;
-      this.water = new Water(renderer, world.water, cost.waves, cost.waves > 128);
+      this.water = new Water(renderer, world.water, cost.waves, cost.waves > 128, world.covered && { covers: (x, z) => world.covered!(x, z), bounds: world.chart.bounds });
       scene.add(this.water.mesh);
       this.unmirrored.push(this.water.mesh);
       if (cost.planarReflection > 0) {
         this.planarReflection = new PlanarReflection(renderer, world.water.level, cost.planarReflection);
+        this.planarReflection.mover = { root: model.root, reach: 3.4 };
         this.waterSeen = new Seen(renderer, this.water.mesh);
       }
       const { water } = this;
@@ -96,7 +101,7 @@ export class Living {
       const covers = (x: number, z: number) => world.covered?.(x, z) ?? false;
       const { bounds } = world.chart;
       const berths = world.water.kind === 'sea' ? atSea(covers, bounds, 9) : berthsAlong(covers, bounds, 14);
-      if (berths.length) scene.add((this.boats = new Boats(world.water.kind === 'sea', berths, level, (x, z) => water.heightAt(x, z), covers)).mesh);
+      if (berths.length) scene.add((this.boats = new Boats(world.water.kind === 'sea', berths, level, (x, z) => water.heightAt(x, z), covers, water.sails)).mesh);
       this.afloat = new Afloat(car, {
         surface: (x, z) => level + water.heightAt(x, z),
         covers: (x, z) => world.covered?.(x, z) ?? false,
@@ -117,24 +122,27 @@ export class Living {
     const handheld = isHandheld();
     this.puddles = new Puddles(renderer, world.ground, cost.puddles);
     this.rain = new Rain(cost.drops);
-    this.spray = new Spray(Math.max(handheld ? 256 : 1000, Math.round(cost.drops * (handheld ? 0.8 : 1.8))));
-    scene.add(this.rain.mesh, this.spray.mesh);
-    this.unmirrored.push(this.rain.mesh, this.spray.mesh);
+    this.shower = new Shower(car, shape, handheld ? Math.round(Math.max(256, cost.drops * 0.6)) : cost.drops, heightAt, smoke);
+    smoke.shape = shape;
+    scene.add(this.rain.mesh, this.shower.spray.mesh, this.shower.sheets.mesh);
+    this.unmirrored.push(this.rain.mesh, this.shower.spray.mesh, this.shower.sheets.mesh);
     this.screen = new WetScreen(model.glazing.panes[0]);
     const mirrors = cost.reflections > 0;
     const puddlesOn = cost.puddles > 0;
     let yields = false;
     exposeAll(world.group, (mat): Exposed | undefined => {
       const standard = mat as THREE.MeshStandardMaterial;
-      const leaf = standard.alphaTest > 0.2;
+      const leaf = standard.alphaTest > 0.2 || !!mat.userData.wire;
+      // Nothing is looked at more than once a dot there, and it would be a wall: blend it instead
+      if (mat.alphaToCoverage && handheld && !cost.air) { mat.alphaToCoverage = false; mat.transparent = true; mat.alphaTest = 0.03; mat.depthWrite = false; }
       const soft = cost.mud ? (mat.userData.soft as Exposed['soft']) : undefined;
       yields ||= !!soft;
       // Earth mirrors nothing, and has enough pictures to look at as it is
-      return { soaks: !DRY.has(mat.type), leaf, soft, puddles: puddlesOn && !leaf && !mat.transparent, mirrors: mirrors && !leaf && !soft };
+      return { retro: mat.userData.retro as number | undefined, soaks: !DRY.has(mat.type), leaf, soft, puddles: puddlesOn && !leaf && !mat.transparent, mirrors: mirrors && !leaf && !soft };
     });
     // A phone has less memory: it remembers half as far
     if (yields) this.mud = new Mud(renderer, handheld ? Math.min(cost.mud, 1024) : cost.mud);
-    exposeAll(model.root, () => ({}));
+    exposeAll(model.root, (mat) => ({ retro: mat.userData.retro as number | undefined }));
     this.grime = new Grime(model, cost.fineSurroundings ? 96 : 64);
     this.weather = { wet: 0, rain: 0, depth: 0, puddles: this.puddles.depth, soil: (x, z, kind, out) => soilAt(world.ground, x, z, kind, 0.3, out) };
   }
@@ -152,18 +160,20 @@ export class Living {
     }
     if (level > 2) {
       if (this.birds) this.birds.mesh.visible = false;
-      this.spray.mesh.visible = false;
+      // Its mist stays, as cheap as any smoke
+      this.shower.clear();
+      this.shower.fine = false;
     }
   }
 
   /** Whatever else is in the scene takes the light of the hour, but does not get wet */
   settle() {
-    exposeAll(this.scene, () => ({}));
+    exposeAll(this.scene, (mat) => ({ retro: mat.userData.retro as number | undefined }));
   }
 
   /** What happens to the car: wet roads and open water. Before the picture, with each step of the car. */
   tick(dt: number, audio: CarAudio) {
-    const { car, smoke, afloat, water, spray } = this;
+    const { car, smoke, afloat, water, shower } = this;
     const wet = CLIMATE.uWet.value;
     car.wet = wet;
     // Slower down here than up where the clouds go
@@ -177,7 +187,7 @@ export class Living {
       if (afloat.hit > 0) {
         const hit = afloat.hit;
         if (hit > 0.8) {
-          spray.splash(car.position, level, Math.min(hit, 14), 1.6);
+          shower.plunge(level, Math.min(hit, 14));
           water.push(1, x, z, -Math.min(0.55, hit * 0.05), 3);
           audio.play('splash', Math.min(1, hit / 9));
         }
@@ -194,8 +204,9 @@ export class Living {
           const side = Math.random() < 0.5 ? -1 : 1, up = afloat.floating ? 0.5 + Math.random() : 0.12 * flat + Math.random();
           this.side.set(1, 0, 0).applyQuaternion(car.orientation).multiplyScalar(side);
           const along = 1.9 * (afloat.floating ? Math.random() * 2 - 1 : Math.sign(way));
-          spray.throw(x + this.side.x * 0.9 + this.ahead.x * along, level + 0.05, z + this.side.z * 0.9 + this.ahead.z * along,
-            this.side.x * (0.6 + 0.25 * flat) + car.velocity.x * 0.5, up, this.side.z * (0.6 + 0.25 * flat) + car.velocity.z * 0.5, 12 + 40 * Math.random() ** 2, 0.5 + 0.5 * Math.random());
+          this.spot.set(x + this.side.x * 0.95 + this.ahead.x * along, level + 0.05, z + this.side.z * 0.95 + this.ahead.z * along);
+          this.goes.set(this.side.x * (0.6 + 0.25 * flat) + car.velocity.x * 0.5, up, this.side.z * (0.6 + 0.25 * flat) + car.velocity.z * 0.5);
+          shower.gush(this.spot, this.goes, 0.02 + 0.03 * Math.random());
         }
       } else water.push(0, x, z, 0, 3);
       if (y < level - 30) afloat.gone = true;
@@ -205,13 +216,12 @@ export class Living {
       birds.update(dt, car.position, car.velocity);
       if (birds.startled > 2) { audio.play('wings', Math.min(1, birds.startled / 8), { away: 8 }); birds.startled = 0; }
     }
-    this.wade(dt, audio);
+    this.wade(dt, audio, wet);
     const { weather } = this;
     weather.wet = wet;
     weather.rain = this.climate.rain;
     weather.depth = afloat?.depth ?? 0;
     this.grime.tick(dt, car, weather);
-    if (wet > 0.3 && car.speed > 3 && this.trimmed < 3) this.tyres(dt, wet);
     const { thunder } = this.climate;
     for (let i = thunder.length - 1; i >= 0; i--) {
       thunder[i] -= dt;
@@ -222,72 +232,30 @@ export class Living {
     this.listen(dt, audio);
   }
 
-  /** Through standing water: each tyre throws up a wing of it. What it does to the car is worked out in physics/standing.ts. */
-  private wade(dt: number, audio: CarAudio) {
-    const { car, spray, side, ahead, puddles, gush, stood } = this;
+  /** Water on the road and in puddles, and what the tyres do with it. What it does to the car is worked out in physics/standing.ts. */
+  private wade(dt: number, audio: CarAudio, wet: number) {
+    const { car, puddles, stood, brown, shower } = this;
     puddles.feel(car);
     this.sinceSlap += dt;
     const flat = Math.hypot(car.velocity.x, car.velocity.z);
-    ahead.set(0, 0, 1).applyQuaternion(car.orientation);
-    const way = Math.sign(car.forwardSpeed || 1);
-    let held = 0, dirt = 0;
     for (let i = 0; i < 4; i++) {
-      const depth = puddles.depth[i];
-      const much = Math.min(1, depth / 0.03);
+      const depth = puddles.depth[i], w = car.wheels[i];
       car.puddle[i] = depth;
-      held += much;
       const entered = depth > 0.006 && stood[i] <= 0.006;
       stood[i] = depth;
-      if (much < 0.06 || flat < 1.2) { gush[i] = 0; continue; }
-      const w = car.wheels[i];
-      if (w.surface === 'dirt') dirt = 1;
-      const pace = Math.min(1, flat / 17);
-      // As much as the tyre pushes aside: 0.12 m³/s at 60 km/h in 3 cm
-      gush[i] += dt * (30 * much + Math.min(6000 * w.splash, 1300)) * spray.share + (entered ? (8 + 60 * pace) * spray.share : 0);
+      // It carries the earth of the road it has come over for a while
+      const dirt = w.surface === 'dirt' ? 1 : w.surface === 'grass' ? 0.55 : 0;
+      if (w.onGround) brown[i] += (dirt - brown[i]) * Math.min(1, dt * (dirt > brown[i] ? 8 : 1.2) * Math.min(1, flat / 4));
       if (entered && this.sinceSlap > 0.16 && flat > 3) {
+        const much = Math.min(1, depth / 0.03), pace = Math.min(1, flat / 17);
         this.sinceSlap = 0;
         audio.play('splash', Math.min(0.75, 0.1 + 0.6 * pace * (0.5 + 0.5 * much)), { pitch: 1.75 - 0.6 * pace + 0.2 * Math.random() });
       }
-      if (this.trimmed > 2) { gush[i] = 0; continue; }
-      for (; gush[i] >= 1; gush[i]--) {
-        // Most of it goes outwards; what goes inwards strikes the underside
-        const out = Math.random() < 0.8 ? w.side : -w.side;
-        const r = Math.random(), veil = Math.random() < 0.36;
-        const off = (0.7 + 4.6 * pace) * (0.3 + 0.8 * r), up = (0.7 + 6 * pace) * (0.15 + 0.85 * Math.random() ** 1.4) * (out === w.side ? 1 : 0.4);
-        const drag = 0.55 + 0.4 * Math.random();
-        side.set(out, 0, 0).applyQuaternion(car.orientation);
-        spray.throw(w.contact.x + side.x * 0.15 + ahead.x * 0.12 * way * r, w.contact.y + 0.03, w.contact.z + side.z * 0.15 + ahead.z * 0.12 * way * r,
-          car.velocity.x * drag + side.x * off, up, car.velocity.z * drag + side.z * off,
-          veil ? 110 + 260 * pace * Math.random() + 60 * pace : 5 + 26 * Math.random() ** 3 * (0.4 + pace), Math.min(1.5, 0.25 + up * 0.23));
-      }
-      // The finest of it hangs in the air as a haze that the car drags along
-      this.haze[i] += dt * much * pace * 34;
-      for (; this.haze[i] >= 1; this.haze[i]--) this.smoke.vapour(w.contact, car.velocity, side.set(w.side, 0, 0).applyQuaternion(car.orientation), pace, w.surface === 'dirt');
     }
-    if (held > 0) {
-      this.brown += (dirt - this.brown) * Math.min(1, dt * 6);
-      spray.mud = this.brown;
-    } else if (this.afloat && this.afloat.depth > 0) spray.mud = this.brown = 0;
-  }
-
-  /** Drops flung off the tread and out from under it */
-  private tyres(dt: number, wet: number) {
-    const { car, spray, side, ahead } = this;
-    ahead.set(0, 0, 1).applyQuaternion(car.orientation);
-    const way = Math.sign(car.forwardSpeed || 1);
-    for (let i = 0; i < 4; i++) {
-      const w = car.wheels[i];
-      if (!w.onGround || car.damage.wheels[i].lost) continue;
-      this.drip[i] = Math.min(this.drip[i] + dt * wet * Math.min(car.speed, 36) * 2.4, 6);
-      side.set(w.side, 0, 0).applyQuaternion(car.orientation);
-      for (; this.drip[i] >= 1; this.drip[i]--) {
-        const out = Math.random() < 0.45 ? 1 : 0, r = Math.random();
-        // Behind the tread it is carried up; beside it, it shoots out flat
-        const [back, up, off] = out ? [0.75, 0.4 + r * 1.3, (0.5 + r) * Math.min(3.2, car.speed * 0.16)] : [0.35 + 0.4 * r, 0.6 + 0.085 * car.speed * r, (r - 0.5) * 0.7];
-        spray.throw(w.contact.x - ahead.x * 0.22 * way + side.x * 0.1 * out, w.contact.y + 0.06, w.contact.z - ahead.z * 0.22 * way + side.z * 0.1 * out,
-          car.velocity.x * back + side.x * off, up, car.velocity.z * back + side.z * off, 6 + 15 * Math.random() ** 2, 0.3 + 0.35 * Math.random());
-      }
-    }
+    shower.wind.copy(this.smoke.wind);
+    // On the bed of a river there is no road to throw water off: see `gush`
+    const under = this.afloat !== undefined && this.afloat.depth > 0.12;
+    shower.tick(dt, under ? NONE : puddles.depth, under ? 0 : wet, brown);
   }
 
   private listen(dt: number, audio: CarAudio) {
@@ -313,6 +281,7 @@ export class Living {
   /** Dry again and clean, at the start of another drive */
   dry() {
     this.afloat?.dry();
+    this.shower.clear();
     this.mud?.clear();
     this.grime.clean();
   }
@@ -330,9 +299,20 @@ export class Living {
     u.uBeamAt.value.copy(car.position).addScaledVector(a, front).addScaledVector(v, 0.62 - car.spec.cgHeight);
     const on = model.lampsOn ? 1 : 0;
     u.uBeam.value.set(on * (model.beams[0] + model.beams[1]) * 0.5, on * (0.35 + 1.1 * brake), front + 1.9);
-    this.screen.update(dt, this.climate.rain, this.car.speed);
+    // High beams where no street lamps are, once under way; dipped in rain, which would only shine back
+    const kind = HEADLIGHT.uBeamKind.value;
+    let lit = 0;
+    for (const lamp of SHINING.uNearLamps.value) lit += lamp.w;
+    // Once on they stay on a little longer, or they would blink at a bend taken at just that pace
+    const stay = kind.w > 0.5;
+    const high = on && lit < (stay ? 0.6 : 0.3) && car.speed > (stay ? 9 : 12) && this.climate.rain < (stay ? 0.2 : 0.1) ? 1 : 0;
+    kind.w += (high - kind.w) * Math.min(1, dt * 4);
+    if (Math.abs(kind.w - high) < 0.01) kind.w = high;
+    if (car.spec.id === 'quattro') kind.set(1, 0.86, 0.66, kind.w);
+    else kind.set(0.97, 0.97, 1, kind.w);
+    this.screen.update(dt, Math.max(this.climate.rain, this.smoke.drench), this.car.speed);
     this.rain.update(dt, this.climate.rain, this.climate.wind, camera);
-    if (this.trimmed < 3) this.spray.update(dt, tall);
+    this.shower.spray.mesh.material.uniforms.uTall.value = tall;
     if (!this.trimmed) this.grass?.update(car, camera, this.climate.wind);
     this.boats?.update(dt, Math.min(1, this.climate.wind / 2));
     this.puddles.update(dt, car);
@@ -358,16 +338,18 @@ export class Living {
 
   /** Renders real-time planar water reflections before the main scene pass; paces to 30 Hz and yields under shadow/thrift pressure. */
   updateReflections(camera: THREE.PerspectiveCamera, thriftLevel = this.trimmed) {
-    if (!this.planarReflection || !this.water) return;
+    if (!this.water) return;
+    this.water.view(camera);
+    if (!this.planarReflection) return;
     // Behind the houses nobody misses it. What was mirrored when it was last in view would be wrong when it comes back.
-    const seen = this.waterSeen!.update();
+    const seen = this.waterSeen!.update() && this.water.inView;
     if (!seen) {
       PLANAR_UNIFORMS.uPlanarOn.value = 0;
       this.planarInitialized = false;
     }
     const pacedSkip = this.planarInitialized && (this.planarTick++ & 1) === 1;
     const skip = !seen || isHeavyShadowFrame() || thriftLevel >= 2 || pacedSkip;
-    this.planarReflection.update(this.scene, camera, this.water.mesh, skip, this.unmirrored);
+    this.planarReflection.update(this.scene, camera, this.water.mesh, skip, this.unmirrored, this.water.span);
     if (!skip) this.planarInitialized = true;
   }
 
@@ -384,6 +366,6 @@ export class Living {
     this.mud?.dispose();
     this.grime.dispose();
     this.rain.dispose();
-    this.spray.dispose();
+    this.shower.dispose();
   }
 }

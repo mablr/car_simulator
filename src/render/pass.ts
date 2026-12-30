@@ -1,5 +1,75 @@
 import * as THREE from 'three';
 
+/** Covers the picture; `vAt` runs from 0 to 1 */
+export const FULL = 'varying vec2 vAt; void main() { vAt = uv; gl_Position = vec4( position.xy * 2.0, 0.0, 1.0 ); }';
+
+/** What every pass that looks at the depth of the picture has to know. One object, shared by all of them. */
+export const sightUniforms = (depth: THREE.Texture | null) => ({
+  uDepth: { value: depth },
+  /** Nearest and farthest distance the camera draws, m */
+  uRange: { value: new THREE.Vector2(0.1, 10000) },
+  /** Half the width and height of the picture, one metre away */
+  uWide: { value: new THREE.Vector2(1, 1) },
+  /** How far that window is pushed aside for this picture, m */
+  uLean: { value: new THREE.Vector2() },
+  /** Counts pictures, for grain that differs from one to the next. Stands still where nothing evens it out. */
+  uTurn: { value: 0 },
+});
+export type Sight = ReturnType<typeof sightUniforms>;
+
+/** Distances and places from the depth of the picture. Places are as the camera sees them: x right, y up, z backwards. */
+export const SIGHT = /* glsl */ `
+uniform sampler2D uDepth;
+uniform vec2 uRange, uWide, uLean;
+uniform float uTurn;
+/** Distance along the view, m, of a depth as the graphics chip keeps it */
+float away( float d ) { return uRange.x * uRange.y / ( uRange.y - d * ( uRange.y - uRange.x ) ); }
+/** The place of the thing in a dot. Always the middle of a dot: half way between, chance would decide which depth is read. */
+vec3 spotOf( ivec2 dot1, ivec2 size ) {
+	dot1 = clamp( dot1, ivec2( 0 ), size - 1 );
+	float d = away( texelFetch( uDepth, dot1, 0 ).r );
+	return vec3( ( ( ( vec2( dot1 ) + 0.5 ) / vec2( size ) * 2.0 - 1.0 ) * uWide + uLean ) * d, - d );
+}
+/** Of the two neighbours, unless it is no other dot at all, at the edge of the picture */
+vec3 nearer( vec3 a, vec3 b ) { return dot( b, b ) == 0.0 || ( dot( a, a ) > 0.0 && abs( a.z ) < abs( b.z ) ) ? a : b; }
+/** Which way the surface in a dot faces: the nearer neighbour on each side belongs to it */
+vec3 facingOf( ivec2 dot1, ivec2 size, vec3 p ) {
+	vec3 r = spotOf( dot1 + ivec2( 1, 0 ), size ) - p, l = p - spotOf( dot1 - ivec2( 1, 0 ), size );
+	vec3 t = spotOf( dot1 + ivec2( 0, 1 ), size ) - p, b = p - spotOf( dot1 - ivec2( 0, 1 ), size );
+	return normalize( cross( nearer( r, l ), nearer( t, b ) ) );
+}
+/** Grain without clumps, another one for each picture (Jimenez 2014) */
+float grain( vec2 at ) { return fract( 52.9829189 * fract( dot( at + 5.588238 * uTurn, vec2( 0.06711056, 0.00583715 ) ) ) ); }
+`;
+
+/** A picture of numbers for the next pass */
+export const smallTarget = (more: THREE.RenderTargetOptions = {}) => new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false, ...more });
+
+/** A pass that writes over what was there */
+export const overwrite = (name: string, uniforms: Record<string, THREE.IUniform>, fragmentShader: string) => new Pass(new THREE.ShaderMaterial({
+  name, depthTest: false, depthWrite: false, blending: THREE.NoBlending, toneMapped: false, uniforms, vertexShader: FULL, fragmentShader,
+}));
+
+/**
+ * One, two, one over nine dots that belong to the same surface: exactly what makes neighbours even that took turns.
+ * The distance lies in alpha.
+ */
+export const EVEN = /* glsl */ `
+uniform sampler2D uRaw;
+void main() {
+	ivec2 at = ivec2( gl_FragCoord.xy ), rim = textureSize( uRaw, 0 ) - 1;
+	vec4 c = texelFetch( uRaw, at, 0 );
+	vec3 sum = vec3( 0.0 );
+	float all = 0.0;
+	for ( int y = - 1; y <= 1; y ++ ) for ( int x = - 1; x <= 1; x ++ ) {
+		vec4 n = texelFetch( uRaw, clamp( at + ivec2( x, y ), ivec2( 0 ), rim ), 0 );
+		float w = float( ( 2 - abs( x ) ) * ( 2 - abs( y ) ) ) * ( 0.02 + step( abs( n.a - c.a ), SLACK * c.a + 0.1 ) );
+		sum += n.rgb * w;
+		all += w;
+	}
+	gl_FragColor = vec4( sum / all, c.a );
+}`;
+
 /** One pass over a texture */
 export class Pass {
   private readonly scene = new THREE.Scene();
@@ -12,19 +82,28 @@ export class Pass {
     this.scene.add(this.quad);
   }
 
-  run(renderer: THREE.WebGLRenderer, target: THREE.WebGLRenderTarget | null) {
+  /** @param layer of a target that has several */
+  run(renderer: THREE.WebGLRenderer, target: THREE.WebGLRenderTarget | null, layer = 0) {
     const before = renderer.getRenderTarget();
     const { autoUpdate, needsUpdate } = renderer.shadowMap;
     renderer.shadowMap.autoUpdate = renderer.shadowMap.needsUpdate = false;
     // What is laid over something must find it still there
     const { autoClear } = renderer;
     renderer.autoClear = !this.material.transparent;
-    renderer.setRenderTarget(target);
+    renderer.setRenderTarget(target, layer);
     renderer.render(this.scene, this.camera);
     renderer.autoClear = autoClear;
     renderer.setRenderTarget(before);
     renderer.shadowMap.autoUpdate = autoUpdate;
     renderer.shadowMap.needsUpdate = needsUpdate;
+  }
+
+  /** Has its shader made for this target now, so that no frame has to wait for it later */
+  warm(renderer: THREE.WebGLRenderer, target: THREE.WebGLRenderTarget | null) {
+    const before = renderer.getRenderTarget();
+    renderer.setRenderTarget(target);
+    renderer.compile(this.scene, this.camera);
+    renderer.setRenderTarget(before);
   }
 
   dispose() {

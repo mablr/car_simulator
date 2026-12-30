@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
-import { ALPINE_A110 } from '../src/physics/carSpec';
+import { ALPINE_A110, RED_BULL_RB19 } from '../src/physics/carSpec';
 import { FLAT, type Ground, type GroundSample } from '../src/physics/ground';
 import { Vehicle, type Controls } from '../src/physics/vehicle';
 import type { CarModel } from '../src/render/carModel';
@@ -49,7 +49,11 @@ describe('dirt on the car', () => {
     const g = new Grime(model().parts, 48);
     run(g, 4, weather(), FLAT);
     expect(g.coat.every((v) => v === 0)).toBe(true);
+    // Then the shader has nothing to work out
+    const on = (g as unknown as { uniforms: { uGrimeOn: { value: number } } }).uniforms.uGrimeOn;
+    expect(on.value).toBe(0);
     run(g, 10, weather(), DIRT);
+    expect(on.value).toBe(1);
     const tail = mean(g, 0, (_x, _y, z) => z < -2.1), front = mean(g, 0, (_x, _y, z) => z > 2.1);
     expect(tail).toBeGreaterThan(0.1);
     expect(tail).toBeGreaterThan(front * 3);
@@ -75,6 +79,51 @@ describe('dirt on the car', () => {
     g.clean();
     expect(g.coat.every((v) => v === 0)).toBe(true);
     expect(g.wheels.every((w) => w.lengthSq() === 0)).toBe(true);
+  });
+
+  it('is worn off the tread by the road, little by little rolling and soon sliding, while the wall of the tyre stays dirty', () => {
+    const g = new Grime(model().parts, 16), car = new Vehicle(RED_BULL_RB19, DIRT), idle = { ...drive, throttle: 0, steer: 0 }, dry = weather();
+    const go = (metres: number, slide: number) => {
+      for (let m = 0; m < metres; m += 0.5) {
+        for (const w of car.wheels) { w.onGround = true; w.load = w.sprungLoad; w.tire.slideSpeed = slide; w.groundKind = kind; w.surface = kind; }
+        car.velocity.set(0, 0, 30);
+        g.tick(1 / 60, car, dry);
+      }
+    };
+    let kind: 'dirt' | 'asphalt' = 'dirt';
+    car.reset(0, 0, 0);
+    car.step(idle, 1 / 60);
+    go(80, 1);
+    const [tread, wall] = [g.treads[2], g.wheels[2]];
+    expect(tread.x).toBeGreaterThan(0.85);
+    const before = wall.x;
+    kind = 'asphalt';
+    go(100, 0);
+    const soon = tread.x;
+    expect(soon).toBeGreaterThan(0.55);
+    // The shoulders touch the road less
+    expect(tread.z).toBeGreaterThan(soon);
+    go(1000, 0);
+    expect(tread.x).toBeLessThan(0.06);
+    expect(wall.x).toBeGreaterThan(before * 0.4);
+    // Sliding for less than a second does as much as a kilometre
+    tread.set(0.9, 0, 0.9, 0);
+    go(25, 60);
+    expect(tread.x).toBeLessThan(0.1);
+    go(40, 60);
+    expect(tread.lengthSq()).toBeLessThan(0.05);
+  });
+
+  it('is sent to the graphics card only while it changes', () => {
+    const g = new Grime(model().parts, 48);
+    const { map } = g as unknown as { map: THREE.DataTexture };
+    run(g, 4, weather(), DIRT);
+    expect(map.version).toBeGreaterThan(20);
+    run(g, 20, weather(), FLAT);
+    const before = map.version;
+    run(g, 10, weather(), FLAT);
+    expect(map.version).toBe(before);
+    expect(mean(g, 0)).toBeGreaterThan(0.01);
   });
 
   it('covers paint, glass and wheels, and leaves the cockpit alone', () => {

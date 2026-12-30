@@ -63,12 +63,14 @@ describe('trees', () => {
     for (const s of treeShapes()) {
       const count = (g: THREE.BufferGeometry) => g.index!.count / 3;
       expect(count(s.bark) + count(s.leaves)).toBeLessThan(4600);
+      expect(count(s.barkMid) + count(s.leavesMid)).toBeLessThan(1150);
       expect(count(s.barkLight) + count(s.leavesLight)).toBeLessThan(560);
       expect(count(s.leavesFar)).toBeLessThan(70);
-      for (const g of [s.bark, s.leaves, s.leavesLight, s.leavesFar]) {
+      for (const g of [s.bark, s.leaves, s.barkMid, s.leavesMid, s.leavesLight, s.leavesFar]) {
         for (const a of Object.values(g.attributes)) expect(Array.from(a.array).every(Number.isFinite)).toBe(true);
       }
       const top = (g: THREE.BufferGeometry) => g.boundingBox!.max.y;
+      expect(Math.abs(top(s.leaves) - top(s.leavesMid))).toBeLessThan(s.height * 0.14);
       expect(Math.abs(top(s.leaves) - top(s.leavesLight))).toBeLessThan(s.height * 0.14);
       expect(top(s.leaves)).toBeGreaterThan(s.height * 0.78);
     }
@@ -437,7 +439,10 @@ describe('trees', () => {
     const trees = new Trees(planted, set, () => 0, 5.2, 'portugal');
     trees.look(0, 0);
     const { shown } = (trees as any).full[PINE];
-    expect(shown.length).toBe(120);
+    // The nearest with every twig, those behind them with fewer and larger sprays; together 120 have leaves of their own
+    expect(shown.length).toBe(34);
+    const all = new Set([...shown, ...(trees as any).mid[PINE].shown]);
+    expect(all.size).toBe(120);
     for (let i = 1; i < shown.length; i++) expect(Math.hypot(shown[i - 1].x, shown[i - 1].z)).toBeLessThanOrEqual(Math.hypot(shown[i].x, shown[i].z) + 1e-9);
     trees.look(1, 0);
 

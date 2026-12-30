@@ -109,7 +109,10 @@ if ( mudShow > 0.0 ) {
 	}
 	tilt = clamp( tilt * fine * mudShow, - 1.85, 1.85 );
 	#ifdef MUD_GROWN
-		vec3 soil = vec3( 0.2, 0.135, 0.078 );
+		// Under grass there is earth, under bare sand more sand, damper
+		float mudGreen = ( 2.0 * diffuseColor.g - diffuseColor.r - diffuseColor.b ) / ( diffuseColor.r + diffuseColor.g + diffuseColor.b + 1e-4 );
+		float mudSand = smoothstep( 0.3, 0.48, diffuseColor.r ) * ( 1.0 - smoothstep( 0.1, 0.25, mudGreen ) );
+		vec3 soil = mix( vec3( 0.2, 0.135, 0.078 ), diffuseColor.rgb * vec3( 0.88, 0.84, 0.78 ), mudSand );
 	#else
 		vec3 soil = mix( diffuseColor.rgb * vec3( 0.8, 0.74, 0.68 ), vec3( 0.2, 0.135, 0.078 ), 0.3 * uWet );
 	#endif

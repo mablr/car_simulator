@@ -1,11 +1,20 @@
 import * as THREE from 'three';
+import { HASH_GLSL } from '../random';
 import { createGroundSample, type Ground } from '../physics/ground';
-import { Obstacle, type ObstacleSet } from '../physics/obstacles';
+import type { Obstacle, ObstacleSet } from '../physics/obstacles';
+import { Rail } from '../physics/rail';
 import { clamp } from '../physics/util';
-import type { Vehicle } from '../physics/vehicle';
-import { lump } from '../world/breakage';
-import { Ballistic, LUMP, SOD, STONE } from './ballistic';
-import { createSoil, soilAt } from './soil';
+import type { Blow, Vehicle } from '../physics/vehicle';
+import { Ballistic, STONE } from './ballistic';
+import type { Movers } from './movers';
+import { CarShape, Contact, GROUND } from './carShape';
+import { CLIMATE } from './climate';
+import { Churn } from './churn';
+import { ContactShade, UNDER } from './contactShade';
+import { rebound } from './flight';
+import { chunk, shard, sheet, sliver, type Shape } from './fracture';
+import { Piece, Rigid, type Stuff } from './rigid';
+import { chainOnBeforeCompile } from './shaders';
 
 const about = (spread: number) => (Math.random() - 0.5) * spread;
 const noise = (n: number) => Math.abs((Math.sin(n * 127.1) * 43758.5) % 1);
@@ -31,55 +40,8 @@ function markDirtyRange(attr: THREE.BufferAttribute, start: number, count: numbe
   attr.needsUpdate = true;
 }
 
-/** A broken piece of moulded panel: jagged outline, a curve to it, a real thickness and a rib on the back. About 1 across. */
-function shard(seed: number) {
-  const corners = 7 + (seed % 3);
-  const long = 0.55 + 0.35 * noise(seed);
-  const rim = Array.from({ length: corners }, (_, i) => {
-    const a = ((i + 0.7 * noise(seed * 7 + i)) / corners) * Math.PI * 2;
-    const r = 0.32 + 0.2 * noise(seed * 13 + i * 3);
-    return [Math.cos(a) * r, Math.sin(a) * r * long];
-  });
-  const rings = [0, 0.5, 1];
-  const bend = (x: number, z: number) => 0.42 * x * x + 0.12 * x * z;
-  const thick = 0.05;
-  const position: number[] = [];
-  const color: number[] = [];
-  const point = (x: number, y: number, z: number, shade: number) => {
-    position.push(x, y, z);
-    color.push(shade, shade, shade);
-  };
-  const face = (a: number[], b: number[], c: number[], shade: number) => [a, b, c].forEach((p) => point(p[0], p[1], p[2], shade));
-  const on = (i: number, r: number, below: number) => {
-    const [x, z] = rim[i % corners];
-    return [x * r, bend(x * r, z * r) - below, z * r];
-  };
-  for (let i = 0; i < corners; i++) {
-    for (let k = 1; k < rings.length; k++) {
-      const [r, s] = [rings[k - 1], rings[k]];
-      // Painted face up, bare plastic below
-      face(on(i, r, 0), on(i + 1, s, 0), on(i, s, 0), 1);
-      if (r) face(on(i, r, 0), on(i + 1, r, 0), on(i + 1, s, 0), 1);
-      face(on(i, r, thick), on(i, s, thick), on(i + 1, s, thick), 0.09);
-      if (r) face(on(i, r, thick), on(i + 1, s, thick), on(i + 1, r, thick), 0.09);
-    }
-    face(on(i, 1, 0), on(i + 1, 1, 0), on(i + 1, 1, thick), 0.16);
-    face(on(i, 1, 0), on(i + 1, 1, thick), on(i, 1, thick), 0.16);
-  }
-  // Mounting rib
-  const [w, h, t] = [0.24, 0.1, 0.025];
-  const rib = new THREE.BoxGeometry(w * 2, h, t).toNonIndexed().attributes.position;
-  for (let i = 0; i < rib.count; i++) point(rib.getX(i), bend(rib.getX(i), 0) - thick - h * 0.4 + rib.getY(i) * 0.9, rib.getZ(i), 0.09);
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.Float32BufferAttribute(position, 3));
-  g.setAttribute('color', new THREE.Float32BufferAttribute(color, 3));
-  g.computeVertexNormals();
-  g.center();
-  return g;
-}
-
 /** A strip of tread about 1 long, bent the way it sat on the tyre, with torn ends and blocks */
-function strip() {
+function strip(): Shape {
   const g = new THREE.BoxGeometry(1, 0.05, 0.34, 12, 1, 4).toNonIndexed();
   const p = g.attributes.position;
   for (let i = 0; i < p.count; i++) {
@@ -91,32 +53,37 @@ function strip() {
   g.setAttribute('color', new THREE.Float32BufferAttribute(new Float32Array(p.count * 3).fill(1), 3));
   g.computeVertexNormals();
   g.center();
-  return g;
+  return { geometry: g, hull: sheet(g) };
 }
 
-interface Bit {
-  body: Obstacle;
-  scale: number;
-  others: Obstacle[];
-  /** Steps it has hardly moved for */
-  still: number;
-}
-const STEP = 1 / 240;
+/** What the pieces are made of */
+const PANEL: Stuff = { density: 1500, bounce: 0.3, grip: 0.45, sheet: true };
+const RUBBER: Stuff = { density: 1150, bounce: 0.5, grip: 0.9, sheet: true };
+const CONCRETE: Stuff = { density: 2300, bounce: 0.22, grip: 0.7, brittle: true };
+const WOOD: Stuff = { density: 520, bounce: 0.3, grip: 0.55 };
+/** Straw pressed into slabs */
+export const BALE: Stuff = { density: 110, bounce: 0.1, grip: 0.9 };
 
-/** Copies of one shape, each a small rigid body like the panels that come off: it falls flat and lies still. One draw call. */
+/** Copies of one shape, each a small solid body of its own that falls, tumbles and lies still. One draw call. */
 export class Pieces {
   readonly mesh: THREE.InstancedMesh;
-  readonly bits: (Bit | undefined)[];
-  private readonly size = new THREE.Vector3();
+  /** The newest replaces the oldest. A place that has never been used is empty. */
+  readonly bits: ({ body: Piece } | undefined)[];
+  private readonly spare: { body: Piece }[];
   private next = 0;
-  private rigidCount = 0;
+  private live = 0;
   private readonly matrix = new THREE.Matrix4();
   private readonly scale = new THREE.Vector3();
+  private readonly half = new THREE.Vector3();
 
-  constructor(geometry: THREE.BufferGeometry, material: THREE.Material, max: number, shadows: boolean) {
+  /** @param shade and from which place in it on these have their dark spots on the ground */
+  constructor(private readonly shape: Shape, material: THREE.Material, max: number, shadows: boolean, private readonly stuff: Stuff, private readonly rigid: Rigid, private readonly shade?: ContactShade, private readonly from = 0) {
     this.bits = Array.from({ length: max });
+    this.spare = Array.from({ length: max }, () => ({ body: new Piece() }));
+    const { geometry, hull } = shape;
+    for (const { body } of this.spare) rigid.add(body, hull.planes.length > 0);
     geometry.computeBoundingBox();
-    geometry.boundingBox!.getSize(this.size).multiplyScalar(0.5);
+    geometry.boundingBox!.getSize(this.half).multiplyScalar(0.5);
     this.mesh = new THREE.InstancedMesh(geometry, material, max);
     this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     // Made up front, so the shader is ready before the first crash
@@ -125,107 +92,95 @@ export class Pieces {
     this.mesh.matrixAutoUpdate = false;
     this.mesh.castShadow = shadows;
     this.mesh.receiveShadow = true;
+    this.mesh.renderOrder = UNDER + 1;
     this.clear();
   }
 
   get count() {
-    return this.rigidCount;
+    return this.live;
   }
 
   clear() {
     this.bits.fill(undefined);
+    for (const { body } of this.spare) body.used = body.awake = false;
     this.next = 0;
-    this.rigidCount = 0;
+    this.live = 0;
     this.mesh.count = 0;
     this.mesh.instanceMatrix.clearUpdateRanges();
     this.mesh.instanceColor?.clearUpdateRanges();
     this.mesh.visible = false;
   }
 
-  launch(at: THREE.Vector3, v: THREE.Vector3, spin: number, scale: number, color: THREE.Color) {
+  /** @param scale from the way it is drawn: one number, or each way by itself */
+  launch(at: THREE.Vector3, v: THREE.Vector3, spin: number, scale: number | THREE.Vector3, color: THREE.Color) {
     // A piece without a place would count every obstacle of the map as its neighbour, and never lie still
     if (!Number.isFinite(at.x + at.y + at.z + v.x + v.y + v.z)) return;
     const i = this.next;
     this.next = (i + 1) % this.bits.length;
-    const body = new Obstacle({ kind: 'box', half: this.size.clone().multiplyScalar(scale) }, at, { mass: 0.2 });
+    const { body } = this.spare[i];
+    // Whatever lay on the one that goes falls down
+    if (this.bits[i]) this.rigid.rouse(body.position, body.reach);
+    this.bits[i] = this.spare[i];
+    body.form(this.shape.hull, this.stuff, typeof scale === 'number' ? this.scale.setScalar(scale) : scale);
+    body.position.copy(at);
     body.rotation.set(about(2), about(2), about(2), about(2) + 0.01).normalize();
-    body.syncTransform();
     body.velocity.copy(v);
     body.spin.set(about(spin), about(spin), about(spin));
-    body.airDrag = 0.05;
-    body.awake = true;
-    this.bits[i] = { body, scale, others: [], still: 0 };
-    this.mesh.setMatrixAt(i, this.matrix.compose(body.position, body.rotation, this.scale.setScalar(scale)));
-    markDirtyRange(this.mesh.instanceMatrix, i * 16, 16);
+    body.used = body.awake = true;
+    body.buried = body.crushed = body.soft = body.rests = false;
+    body.still = body.rocks = body.sunk = 0;
+    body.on = undefined;
+    body.near.length = 0;
     this.mesh.setColorAt(i, color);
     markDirtyRange(this.mesh.instanceColor!, i * 3, 3);
-    this.rigidCount = Math.max(this.rigidCount, i + 1);
-    this.mesh.count = Math.max(this.mesh.count, this.rigidCount);
+    this.live = Math.max(this.live, i + 1);
+    this.mesh.count = Math.max(this.mesh.count, this.live);
     this.mesh.visible = true;
+    if (this.rigid.settle(body)) this.show(i);
+    else this.drop(i);
+    markDirtyRange(this.mesh.instanceMatrix, i * 16, 16);
   }
 
-  /** @returns whether anything still moves */
-  update(steps: number, search: boolean, ground: Ground, obstacles: ObstacleSet, car: Vehicle) {
-    if (this.rigidCount === 0) return false;
-    let minDirty = this.rigidCount;
+  private drop(i: number) {
+    const { body } = this.spare[i];
+    body.used = body.awake = false;
+    this.bits[i] = undefined;
+    this.mesh.setMatrixAt(i, this.matrix.makeScale(0, 0, 0));
+    this.shade?.hide(this.from + i);
+  }
+
+  private show(i: number) {
+    const { body: o } = this.spare[i], { shade, from, half } = this;
+    this.mesh.setMatrixAt(i, this.matrix.compose(o.position, o.rotation, o.scale));
+    shade?.put(from + i, o.position, o.floor, o.up, o.rotation, this.scale.copy(half).multiply(o.scale), o.reach);
+  }
+
+  /** @param crush told of each that has been rolled over. @returns whether anything still moves */
+  update(dt: number, search: boolean, crush?: (o: Piece) => void) {
+    if (this.live === 0) return false;
+    let minDirty = this.live;
     let maxDirty = -1;
-    for (let i = 0; i < this.rigidCount; i++) {
-      const bit = this.bits[i];
-      if (!bit) continue;
-      const { body, scale, others } = bit;
-      if (car.speed > 1.5) sweep(body, car);
-      if (!body.awake) continue;
+    for (let i = 0; i < this.live; i++) {
+      const { body } = this.spare[i];
+      if (!body.used || !this.rigid.move(body, dt, search)) continue;
       if (i < minDirty) minDirty = i;
       if (i > maxDirty) maxDirty = i;
-      if (search) obstacles.nearInto(body.position.x, body.position.z, body.reach + 1.5, others);
-      for (let s = 0; s < steps; s++) body.step(ground, others, STEP);
-      if (!Number.isFinite(body.position.x + body.position.y + body.position.z)) {
-        this.bits[i] = undefined;
-        this.mesh.setMatrixAt(i, this.matrix.makeScale(0, 0, 0));
+      if (body.buried || !Number.isFinite(body.position.x + body.position.y + body.position.z)) {
+        this.drop(i);
         continue;
       }
-      // So light that they would tremble on their corners for long
-      bit.still = body.velocity.lengthSq() < 0.09 && body.spin.lengthSq() < 16 ? bit.still + steps : 0;
-      if (bit.still > 70) {
-        body.velocity.set(0, 0, 0);
-        body.spin.set(0, 0, 0);
-        body.awake = false;
-        bit.still = 0;
+      if (body.crushed) {
+        body.crushed = false;
+        crush?.(body);
+        // What is left of it
+        body.form(this.shape.hull, this.stuff, this.scale.copy(body.scale).multiplyScalar(0.5));
+        body.awake = true;
       }
-      this.mesh.setMatrixAt(i, this.matrix.compose(body.position, body.rotation, this.scale.setScalar(scale)));
+      this.show(i);
     }
-    if (maxDirty >= minDirty) {
-      markDirtyRange(this.mesh.instanceMatrix, minDirty * 16, (maxDirty - minDirty + 1) * 16);
-      return true;
-    }
-    return false;
-  }
-}
-
-/** Split along the grain: long, flat and pointed */
-function splinter() {
-  const g = new THREE.BoxGeometry(2, 0.14, 0.34, 3, 1, 1);
-  const p = g.attributes.position;
-  for (let i = 0; i < p.count; i++) {
-    const x = p.getX(i);
-    const thin = Math.abs(x) > 0.9 ? (x > 0 ? 0.12 : 0.45) : 1;
-    p.setXYZ(i, x + (p.getZ(i) > 0 ? 0.16 : 0), p.getY(i) * thin + 0.05 * Math.sin(x * 2.3), p.getZ(i) * thin + 0.05 * x);
-  }
-  return g;
-}
-
-/** Wheels flick the pieces they roll over, and the nose shoves the rest along */
-function sweep(body: Obstacle, car: Vehicle) {
-  if (body.position.distanceToSquared(car.position) > 9) return;
-  for (const w of car.wheels) {
-    if (!w.onGround || w.contact.distanceToSquared(body.position) > 0.035) continue;
-    if (body.velocity.lengthSq() > 4) continue;
-    body.velocity.copy(car.velocity).multiplyScalar(0.12 + 0.2 * Math.random());
-    body.velocity.x += about(2);
-    body.velocity.y += 0.8 + Math.random() * 1.4;
-    body.velocity.z += about(2);
-    body.spin.set(about(20), about(20), about(20));
-    body.awake = true;
+    if (maxDirty < minDirty) return false;
+    markDirtyRange(this.mesh.instanceMatrix, minDirty * 16, (maxDirty - minDirty + 1) * 16);
+    return true;
   }
 }
 
@@ -237,6 +192,20 @@ const BREAKS = {
   quattro: breaks(WHITE),
   rb19: { nose: [BLACK, NAVY, BLACK, YELLOW, BLACK, CRIMSON], tail: [BLACK, NAVY, BLACK], flank: [BLACK, NAVY, BLACK, NAVY, CRIMSON] },
 };
+/** The other Formula 1 cars differ in little but their paint */
+const PAINTS: Record<string, [number, number]> = { w14: [0x111317, 0x00d2be], sf23: [0xdc0000, 0xffeb00], mcl60: [0xff8000, 0x47c7fc], amr23: [0x00594f, 0xcedc00] };
+/** Shares of a power law: many small, few large, as things break. @param steep how many more there are of half the size, as a power of 2 */
+const broken = (least: number, most: number, steep: number) => least * (1 - Math.random() * (1 - (least / most) ** steep)) ** (-1 / steep);
+/** What it takes to break a litre out of concrete by hitting it, kJ, and the share of a blow by something as soft as a car that goes into that */
+const TOUGH = 30, SPENT = 0.05;
+/** Even the hardest of them leaves no piece longer than a hand is wide, m */
+const HAND = 0.11;
+
+const _from = new THREE.Vector3(), _to = new THREE.Vector3(), _speed = new THREE.Vector3();
+const _meets = new Contact();
+const _wall = new THREE.Vector3(), _on = new THREE.Vector3();
+const UP = new THREE.Vector3(0, 1, 0);
+
 /** Dice still hanging together as they leave a car window */
 export interface Flake {
   /** Middle, how it moves and turns: world axes, or those of the car (from its centre of gravity) for one that slides down inside */
@@ -256,8 +225,11 @@ export interface Flake {
   reach: number;
 }
 
-/** Crumbs of tempered glass: too many and too small to be bodies, they fall, hop and lie. One draw call. */
-class Dice {
+/** What crumbs look like and how they hop: glass, or grit of stone, paint and carbon */
+interface Crumb { geometry: THREE.BufferGeometry; material: THREE.Material; bounce: number; air: number }
+
+/** Crumbs of tempered glass, and grit: too many and too small to be bodies, they fall, hop and lie. One draw call. */
+class Crumbs {
   readonly mesh: THREE.InstancedMesh;
   private readonly p: Float32Array;
   private readonly v: Float32Array;
@@ -279,18 +251,28 @@ class Dice {
   /** A slight lean of its own for each die, so that a flake glitters and has no rows */
   private readonly lean: THREE.Quaternion[] = Array.from({ length: 61 }, (_, i) => new THREE.Quaternion().setFromEuler(new THREE.Euler(0.4 * (noise(i + 3) - 0.5), 1.5 * (noise(i + 71) - 0.5), 0.4 * (noise(i + 139) - 0.5))));
 
-  constructor(private readonly max: number, private readonly heightAt: (x: number, z: number) => number) {
+  /** The car, which none may get into */
+  shape?: CarShape;
+  /** Lying on the car rather than on the ground, and gone as soon as that drives off */
+  private readonly rides: Uint8Array;
+  private riders = 0;
+
+  /** What stands around, and those of it that are near any of them that still moves */
+  private readonly around: Obstacle[] = [];
+  private readonly walls: Obstacle[] = [];
+  private sinceSearch = Infinity;
+  /** Box around all that move: x and z from and to */
+  private readonly box = [0, 0, 0, 0];
+
+  constructor(private readonly max: number, private readonly heightAt: (x: number, z: number) => number, private readonly kind: Crumb, private readonly obstacles: ObstacleSet) {
+    this.rides = new Uint8Array(max);
     this.p = new Float32Array(max * 3);
     this.v = new Float32Array(max * 3);
     this.live = new Float32Array(max);
     this.sizes = new Float32Array(max);
     this.sill = new Float32Array(max);
     this.part = Array.from({ length: max });
-    const g = new THREE.BoxGeometry(1, 0.55, 0.9);
-    const c = g.attributes.position;
-    for (let i = 0; i < c.count; i++) c.setX(i, c.getX(i) + 0.35 * c.getZ(i));
-    g.computeVertexNormals();
-    this.mesh = new THREE.InstancedMesh(g, new THREE.MeshStandardMaterial({ color: 0xb9d6d2, roughness: 0.08, metalness: 0.35, envMapIntensity: 1.8 }), max);
+    this.mesh = new THREE.InstancedMesh(kind.geometry, kind.material, max);
     this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     this.mesh.setColorAt(0, this.shade);
     this.mesh.frustumCulled = false;
@@ -300,6 +282,8 @@ class Dice {
 
   clear() {
     this.live.fill(0);
+    this.rides.fill(0);
+    this.riders = 0;
     this.part.fill(undefined);
     this.flakes.clear();
     this.next = this.busy = 0;
@@ -308,9 +292,10 @@ class Dice {
     this.mesh.visible = false;
   }
 
-  private take(at: THREE.Vector3, shade: number) {
+  private take(at: THREE.Vector3, shade: THREE.Color) {
     const i = this.next;
-    this.mesh.setColorAt(i, this.shade.setScalar(shade));
+    this.mesh.setColorAt(i, shade);
+    if (this.rides[i]) { this.rides[i] = 0; this.riders--; }
     markDirtyRange(this.mesh.instanceColor!, i * 3, 3);
     this.next = (i + 1) % this.max;
     at.toArray(this.p, i * 3);
@@ -323,15 +308,85 @@ class Dice {
     return i;
   }
 
-  launch(at: THREE.Vector3, v: THREE.Vector3) {
-    const i = this.take(at, 1);
+  launch(at: THREE.Vector3, v: THREE.Vector3, size = 0.009 + 0.009 * Math.random(), shade = this.shade.setScalar(1)) {
+    if (!Number.isFinite(at.x + at.y + at.z + v.x + v.y + v.z)) return;
+    if (this.free(at, size) === Infinity) return;
+    const [x0, x1, z0, z1] = this.box;
+    // The first of them, or somewhere else than the rest
+    if (this.sinceSearch > 0.1 || at.x < x0 - 2 || at.x > x1 + 2 || at.z < z0 - 2 || at.z > z1 + 2) {
+      if (this.busy <= 0) { this.box[0] = this.box[1] = at.x; this.box[2] = this.box[3] = at.z; }
+      this.widen(at);
+      this.search();
+    } else this.widen(at);
+    // Out of a wall as well, on the side the car is on
+    if (this.walls.length && this.stop(at, this.shape ? this.shape.car.position : at, size)) {
+      const deep = this.free(at, size);
+      if (deep === Infinity || (deep > 0 && this.stop(at, at, size))) return;
+    }
+    const i = this.take(at, shade);
     v.toArray(this.v, i * 3);
-    this.sizes[i] = 0.009 + 0.009 * noise(i + 1);
+    this.sizes[i] = size;
+  }
+
+  private widen({ x, z }: THREE.Vector3) {
+    const { box } = this;
+    if (x < box[0]) box[0] = x;
+    if (x > box[1]) box[1] = x;
+    if (z < box[2]) box[2] = z;
+    if (z > box[3]) box[3] = z;
+  }
+
+  /** What they may run into before the next look. What can be pushed about is left out, and so are iron railings, light for their length: they fly between the bars. */
+  private search() {
+    const { box, around, walls } = this, x = (box[0] + box[1]) / 2, z = (box[2] + box[3]) / 2;
+    if (!Number.isFinite(x + z)) return;
+    this.obstacles.nearInto(x, z, Math.hypot(box[1] - x, box[3] - z) + 3, around);
+    walls.length = 0;
+    for (const o of around) if (!o.movable && !(o instanceof Rail && o.weight < 50 * o.hz)) walls.push(o);
+    this.sinceSearch = 0;
+  }
+
+  /** Out of whatever stands there, back to the side that `from` is on. @returns whether it was in anything, and `_meets` which way that faces */
+  private stop(at: THREE.Vector3, from: THREE.Vector3, size: number) {
+    let hit = false;
+    for (const o of this.walls) {
+      if (o.broken || Math.abs(at.y - o.position.y) > o.reach) continue;
+      const x = at.x - o.position.x, z = at.z - o.position.z;
+      if (x * x + z * z > o.reach * o.reach) continue;
+      const deep = o.probeFrom(at, from, _wall);
+      if (deep <= 0) continue;
+      at.addScaledVector(_wall, deep + size * 0.4);
+      _meets.normal.copy(_wall);
+      hit = true;
+    }
+    return hit;
+  }
+
+  /** The same on its way from `from`, however thin that wall is */
+  private pass(from: THREE.Vector3, at: THREE.Vector3, size: number) {
+    const x = at.x - from.x, y = at.y - from.y, z = at.z - from.z, steps = Math.min(8, Math.ceil(Math.sqrt(x * x + y * y + z * z) / 0.1));
+    for (let k = 1; k < steps; k++) {
+      _on.set(from.x + (x * k) / steps, from.y + (y * k) / steps, from.z + (z * k) / steps);
+      if (this.stop(_on, from, size)) { at.copy(_on); return true; }
+    }
+    return this.stop(at, from, size);
+  }
+
+  /** Out of the car, from one part of it after the other. @returns how deep it was, or infinity if there is no way out */
+  private free(at: THREE.Vector3, size: number) {
+    const { shape } = this;
+    let deep = 0;
+    for (let i = 0; shape && i < 4; i++) {
+      const d = shape.free(at, size);
+      if (!d) return deep;
+      deep = Math.max(deep, d);
+    }
+    return shape ? Infinity : 0;
   }
 
   /** One die of a flake. @param off from its middle. @param size of the die, m. @param sill how far it can slide */
   join(flake: Flake, off: THREE.Vector3, size: number, sill: number) {
-    const i = this.take(off, 0.3 + 0.8 * Math.random());
+    const i = this.take(off, this.shade.setScalar(0.3 + 0.8 * Math.random()));
     this.part[i] = flake;
     this.sizes[i] = size;
     this.sill[i] = sill;
@@ -356,7 +411,15 @@ class Dice {
   }
 
   update(dt: number, car: Vehicle) {
+    const stands = this.shape ? this.shape.stands : car.speed < 0.05;
+    if (this.riders && !stands) {
+      for (let i = 0; i < this.mesh.count; i++) if (this.rides[i]) { this.rides[i] = 0; this.live[i] = 6; }
+      this.riders = 0;
+      this.busy = 6;
+      this.mesh.frustumCulled = false;
+    }
     if (this.busy <= 0) {
+      this.sinceSearch = Infinity;
       if (!this.mesh.count) return;
       const { mesh } = this;
       if (!mesh.frustumCulled) {
@@ -371,9 +434,14 @@ class Dice {
     this.busy -= dt;
     const { p, v, live, sizes, part } = this;
     if (this.flakes.size) this.fall(dt);
+    if ((this.sinceSearch += dt) > 0.1) this.search();
+    const { box, walls } = this;
+    box[0] = box[2] = Infinity;
+    box[1] = box[3] = -Infinity;
     const count = this.mesh.count;
     let minDirty = count;
     let maxDirty = -1;
+    const { shape } = this, reach = shape ? shape.reach + 0.5 + car.speed * dt : 0;
     for (let i = 0; i < count; i++) {
       if (live[i] <= 0) continue;
       if (i < minDirty) minDirty = i;
@@ -413,19 +481,53 @@ class Dice {
         continue;
       }
       live[i] -= dt;
-      v[k + 1] -= 9.81 * dt;
-      p[k] += v[k] * dt;
-      p[k + 1] += v[k + 1] * dt;
-      p[k + 2] += v[k + 2] * dt;
-      const size = sizes[i];
-      const floor = this.heightAt(p[k], p[k + 2]) + size * 0.3;
-      if (p[k + 1] < floor) {
-        p[k + 1] = floor;
-        v[k] *= 0.55;
-        v[k + 2] *= 0.55;
-        v[k + 1] = Math.abs(v[k + 1]) > 0.6 ? -v[k + 1] * 0.28 : 0;
-        if (v[k] * v[k] + v[k + 1] * v[k + 1] + v[k + 2] * v[k + 2] < 0.01) live[i] = 0;
+      const size = sizes[i], { bounce } = this.kind;
+      _from.set(p[k], p[k + 1], p[k + 2]);
+      _speed.set(v[k], v[k + 1], v[k + 2]);
+      // The smaller, the sooner the air has stopped it
+      _speed.multiplyScalar(1 / (1 + (this.kind.air / size) * _speed.length() * dt));
+      _speed.y -= 9.81 * dt;
+      _to.copy(_from).addScaledVector(_speed, dt);
+      let held = false, lies = false;
+      if (walls.length && this.pass(_from, _to, size)) {
+        _meets.velocity.set(0, 0, 0);
+        lies = rebound(_speed, _meets, bounce, 0.45) < 0.5 && _meets.normal.y > 0.6 && _speed.lengthSq() < 0.04;
       }
+      this.widen(_to);
+      let floor = this.heightAt(_to.x, _to.z) + size * 0.3;
+      if (reach && _to.distanceToSquared(car.position) < reach * reach) {
+        if (shape!.hit(_from, _to, -dt, 0, _meets, size * 0.4)) {
+          _to.copy(_meets.point);
+          if (stands) _meets.velocity.set(0, 0, 0);
+          held = rebound(_speed, _meets, bounce, 0.45) < 0.5 && _meets.normal.y > 0.6;
+        }
+        // Pressed into the ground by the floor or a tyre, or shut in: nobody can see it there, and it does not come back out
+        const deep = this.free(_to, size * 0.4);
+        if (deep > 0 && (deep === Infinity || _to.y < floor - 0.004)) {
+          live[i] = 0;
+          _to.toArray(p, k);
+          this.mesh.setMatrixAt(i, this.m.makeScale(0, 0, 0).setPosition(_to));
+          continue;
+        }
+      }
+      if (_to.y < floor) {
+        _to.y = floor;
+        _speed.x *= 0.55;
+        _speed.z *= 0.55;
+        _speed.y = Math.abs(_speed.y) > 0.6 ? -_speed.y * bounce : 0;
+        if (_speed.lengthSq() < 0.01) live[i] = 0;
+      } else if (lies && !held) {
+        // On top of a wall, or on a ledge
+        floor = _to.y;
+        live[i] = 0;
+      } else if (held) {
+        // On the bonnet or in the footwell of a wreck it stays where it is
+        floor = _to.y;
+        if (stands && _speed.lengthSq() < 0.04) { live[i] = 0; this.rides[i] = 1; this.riders++; }
+        else live[i] = Math.max(live[i], 0.5);
+      }
+      _to.toArray(p, k);
+      _speed.toArray(v, k);
       const flying = live[i] > 0 ? p[k + 1] - floor : 0;
       this.q.setFromEuler(this.e.set(flying * 17, i * 2.4, flying * 11 + (i % 3 ? 0 : 1.57)));
       this.mesh.setMatrixAt(i, this.m.compose(this.at.set(p[k], p[k + 1], p[k + 2]), this.q, this.s.setScalar(size)));
@@ -434,7 +536,7 @@ class Dice {
     if (maxDirty >= minDirty) {
       markDirtyRange(this.mesh.instanceMatrix, minDirty * 16, (maxDirty - minDirty + 1) * 16);
     } else {
-      // Every glass crumb has settled early: stop scanning and uploading immediately!
+      // Every crumb has settled early: stop scanning and uploading immediately!
       this.busy = 0;
     }
   }
@@ -445,17 +547,26 @@ export class Debris {
   readonly group = new THREE.Group();
   /** Something is still falling */
   moving = false;
+  private readonly rigid: Rigid;
   private readonly shards: Pieces[];
   private readonly strips: Pieces;
+  /** Scales off the surface of concrete, and what comes from deeper in */
   private readonly chips: Pieces;
+  private readonly lumps: Pieces;
   private readonly splinters: Pieces;
-  private readonly dice: Dice;
+  private readonly dice: Crumbs;
+  private readonly grit: Crumbs;
+  private readonly shade: ContactShade;
+  private breaks: typeof BREAKS.a110 | undefined;
+  /** How fast the car was before it hit something */
+  private readonly before = new THREE.Vector3();
+  private readonly push = new THREE.Vector3();
+  private readonly size = new THREE.Vector3();
   private readonly rubber = new THREE.Color(0x141516);
   private readonly crumbs: number;
-  private readonly grit = new THREE.Color();
+  private readonly tint = new THREE.Color();
   private given = 0;
   private calm = 0;
-  private clock = 0;
   private sinceSearch = 0;
   private readonly left = [1, 1, 1, 1];
   private readonly flat = [false, false, false, false];
@@ -466,98 +577,234 @@ export class Debris {
   private readonly back = new THREE.Quaternion();
   private readonly groundScratch = createGroundSample();
 
-  /** Stones, sods and lumps of mud torn loose by the tyres */
-  private readonly stones: Ballistic;
-  private readonly gravelDue = new Float32Array(4);
-  private readonly shadows: boolean;
+  /** Whatever the tyres tear out of the ground */
+  readonly churn: Churn;
+  private owed = 0;
   private readonly fastHeight: (x: number, z: number) => number;
-  private readonly gravelAhead = new THREE.Vector3();
-  private readonly gravelRight = new THREE.Vector3();
-  private readonly soil = createSoil();
 
   /** @param most pieces that a very hard crash breaks off */
-  constructor(private readonly ground: Ground, private readonly obstacles: ObstacleSet, private readonly most: number, shadows: boolean, dice = 300) {
-    this.shadows = shadows;
+  constructor(ground: Ground, obstacles: ObstacleSet, private readonly most: number, shadows: boolean, dice = 300) {
     const heightHelper = (ground as Ground & { heightAt?: (x: number, z: number) => number }).heightAt;
     this.fastHeight = heightHelper
       ? (x: number, z: number) => heightHelper.call(ground, x, z)
       : (x: number, z: number) => ground.sample(x, z, this.groundScratch).height;
-    const plastic = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.4, side: THREE.DoubleSide });
+    const plastic = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.4 });
     const tread = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, side: THREE.DoubleSide });
-    this.stones = new Ballistic(most >= 30 ? 4096 : 64 * most, this.fastHeight, 'stones', shadows);
-    this.shards = [1, 2, 3, 4].map((seed) => new Pieces(shard(seed), plastic, Math.max(4, Math.ceil(most * 0.75)), shadows));
-    this.strips = new Pieces(strip(), tread, 48, shadows);
-    // No shadows until there are lumps of masonry large enough to throw one
-    this.chips = new Pieces(lump(7), new THREE.MeshStandardMaterial({ roughness: 1, flatShading: true }), most * 3, false);
-    this.splinters = new Pieces(splinter(), new THREE.MeshStandardMaterial({ roughness: 0.9, flatShading: true }), most * 2, shadows);
-    this.dice = new Dice(dice * 4, this.fastHeight);
+    const fresh = freshConcrete();
+    this.churn = new Churn(most >= 30 ? 4096 : 64 * most, ground, this.fastHeight, shadows, obstacles);
+    const rigid = this.rigid = new Rigid(ground, obstacles);
+    const each = Math.max(4, Math.ceil(most * 0.75));
+    const shade = this.shade = new ContactShade(each * 4 + 48 + most * 5);
+    let from = 0;
+    const of = (shape: Shape, material: THREE.Material, max: number, stuff: Stuff) => new Pieces(shape, material, max, shadows, stuff, rigid, shade, (from += max) - max);
+    // Two of plastic and sheet metal, two of carbon with its straight sharp breaks
+    this.shards = [1, 2, 3, 4].map((seed) => of(shard(seed, seed < 3 ? 0.018 : 0.012, seed > 2), plastic, each, PANEL));
+    this.strips = of(strip(), tread, 48, RUBBER);
+    this.chips = of(chunk(7, 0.34), fresh, most * 2, CONCRETE);
+    this.lumps = of(chunk(4), fresh, most, CONCRETE);
+    this.splinters = of(sliver(3), new THREE.MeshStandardMaterial({ roughness: 0.9 }), most * 2, WOOD);
+    const die = new THREE.BoxGeometry(1, 0.55, 0.9), c = die.attributes.position;
+    for (let i = 0; i < c.count; i++) c.setX(i, c.getX(i) + 0.35 * c.getZ(i));
+    die.computeVertexNormals();
+    this.dice = new Crumbs(dice * 4, this.fastHeight, { geometry: die, material: new THREE.MeshStandardMaterial({ color: 0xb9d6d2, roughness: 0.08, metalness: 0.35, envMapIntensity: 1.8 }), bounce: 0.28, air: 2e-4 }, obstacles);
+    this.grit = new Crumbs(most * 20, this.fastHeight, { geometry: new THREE.TetrahedronGeometry(0.75).scale(1, 0.6, 0.8), material: new THREE.MeshStandardMaterial({ roughness: 0.95, flatShading: true }), bounce: 0.25, air: 2.4e-4 }, obstacles);
     this.crumbs = dice;
-    this.group.add(...this.shards.map((s) => s.mesh), this.strips.mesh, this.chips.mesh, this.splinters.mesh, this.dice.mesh, this.stones.group);
+    this.group.add(...this.shards.map((s) => s.mesh), this.strips.mesh, this.chips.mesh, this.splinters.mesh, this.dice.mesh, this.churn.earth.group, this.lumps.mesh, this.grit.mesh, shade.mesh, this.churn.curtain.mesh);
+  }
+
+  /** The car that throws it all and that none of it may get into. Whoever hands it over keeps it up to date; without one this makes its own. */
+  set shape(shape: CarShape) {
+    this.rigid.shape = this.dice.shape = this.grit.shape = shape;
+    this.churn.meet(shape);
+    this.own = undefined;
+    this.handed = true;
+  }
+
+  private own?: CarShape;
+  private handed = false;
+  private follow(car: Vehicle, dt: number) {
+    if (!this.handed) {
+      if (this.own?.car !== car) this.rigid.shape = this.dice.shape = this.grit.shape = this.own = new CarShape(car);
+      this.own!.follow(car, dt);
+    }
+    return this.rigid.shape!;
+  }
+
+  /** @param id which car this is, where the paint does not follow from its body */
+  dress(id: string) {
+    const paint = PAINTS[id];
+    if (!paint) return;
+    const [main, trim] = paint.map((c) => new THREE.Color(c));
+    this.breaks = { nose: [main, BLACK, BLACK, trim, main], tail: [main, BLACK, BLACK], flank: [main, BLACK, main, BLACK] };
+  }
+
+  /** Tell how each piece moves */
+  tell(movers: Pick<Movers, 'own' | 'flock'>) {
+    for (const { mesh } of [...this.shards, this.strips, this.chips, this.lumps, this.splinters, this.dice, this.grit]) movers.flock(mesh);
+    this.churn.earth.tell(movers);
   }
 
   /** Stones, sods and lumps in the air */
   get gravelCount() {
-    return this.stones.airborne;
+    return this.churn.earth.airborne;
   }
 
   clear() {
     for (let i = 0; i < this.shards.length; i++) this.shards[i].clear();
     this.strips.clear();
     this.chips.clear();
-    this.chips.mesh.castShadow = false;
+    this.lumps.clear();
     this.splinters.clear();
     this.dice.clear();
+    this.grit.clear();
+    this.shade.clear();
     this.left.fill(1);
     this.flat.fill(false);
-    this.gravelDue.fill(0);
-    this.stones.clear();
+    this.churn.clear();
+    this.owed = 0;
     this.given = 0;
     this.moving = false;
   }
 
-  /** Called for every frame of an impact: tops up to what its hardest moment is worth */
+  /**
+   * One crash that nobody sees, while the map loads: the browser compiles the solver when it first runs hot, and that would
+   * otherwise be in the very pictures of the first real one.
+   */
+  rehearse(car: Vehicle) {
+    const at = new THREE.Vector3(0, 0, 2.2).applyQuaternion(car.orientation).add(car.position), v = new THREE.Vector3(0, 1, 0);
+    this.crash(at, car, 1);
+    this.crumble(at, v, 0.8);
+    this.crumble(at, v, 0.6, true);
+    this.glass(at, v, 1);
+    for (let i = 0; i < 25; i++) this.update(car, 1 / 60);
+    this.clear();
+    this.calm = 1;
+  }
+
+  /**
+   * Called for every frame of an impact: tops up to what its hardest moment is worth. What is crushed is squeezed out sideways between
+   * the car and what it hit; the rest goes on as fast as the car was going.
+   */
   crash(at: THREE.Vector3, car: Vehicle, strength: number) {
-    this.calm = 0;
+    const shape = this.follow(car, 0);
     const worth = Math.round(this.most * Math.max(0, strength - 0.18) / 0.82);
-    const { pos, vel, out } = this;
+    // Rubbing and settling break nothing, and the next real blow starts from how fast it is then
+    if (worth > 0) this.calm = 0;
+    if (this.given >= worth) return;
+    const { pos, vel, out, push, tint } = this;
     out.copy(at).sub(car.position).applyQuaternion(this.back.copy(car.orientation).conjugate());
-    const { nose, tail, flank } = BREAKS[car.spec.bodyProfile ?? 'a110'];
+    const { nose, tail, flank } = this.breaks ?? BREAKS[car.spec.bodyProfile ?? 'a110'];
     const colors = out.z > 1 ? nose : out.z < -1 ? tail : flank;
+    // What has stopped it so far says which way it was hit, and how hard
+    push.copy(car.velocity).sub(this.before).setY(0);
+    if (push.lengthSq() < 1) push.subVectors(car.position, at).setY(0).normalize().multiplyScalar(14 * strength);
+    const hard = Math.min(push.length(), 30), carbon = car.spec.bodyProfile === 'rb19';
+    push.normalize();
+    const wide = Math.abs(out.z) > 1 ? 1.3 : 0.4;
     for (; this.given < worth; this.given++) {
-      const n = this.given;
-      const wide = Math.abs(out.z) > 1 ? 1.3 : 0.4;
       pos.set(out.x * 0.6 + about(wide), Math.max(0.15, out.y + 0.45) - car.spec.cgHeight + about(0.3), out.z + about(1.7 - wide)).applyQuaternion(car.orientation).add(car.position);
-      // Most keep some of the car's speed and drop near it; a few are thrown wide
-      const hard = (0.5 + Math.random() ** 2 * 1.8) * (0.6 + strength);
-      vel.set(about(3), 0.6 + Math.random() * 1.8, about(3)).multiplyScalar(hard).addScaledVector(car.velocity, 0.3 + 0.4 * Math.random());
-      const size = 0.08 + 0.2 * Math.random() ** 1.5;
-      this.shards[n % this.shards.length].launch(pos, vel, 26, size, colors[Math.floor(Math.random() * colors.length)]);
-      // Carbon does not bend, it splits into slivers
-      if (car.spec.bodyProfile === 'rb19') {
+      shape.free(pos, 0.03);
+      this.squeeze(pos, hard, 1);
+      // Carbon shatters into small sharp pieces, plastic and sheet metal tear into larger ones
+      const size = broken(0.05, carbon ? 0.12 + 0.16 * strength : 0.12 + 0.24 * strength, 1.6);
+      this.size.set(size, size, size * (0.7 + 0.6 * Math.random()));
+      const paint = colors[Math.floor(Math.random() * colors.length)];
+      this.shards[carbon ? 2 + (this.given & 1) : this.given & 1].launch(pos, vel, 20, this.size, paint);
+      if (carbon) {
         for (let k = 0; k < 2; k++) {
-          this.vel.multiplyScalar(0.8 + 0.5 * Math.random());
-          this.splinters.launch(pos, this.vel, 26, 0.05 + 0.16 * Math.random() ** 2, this.grit.setHex(0x15171b).multiplyScalar(0.7 + 0.8 * Math.random()));
+          this.squeeze(pos, hard, 1.4);
+          this.sliver(pos, 0.03 + 0.05 * Math.random() ** 2, 0.4, tint.setHex(0x15171b).multiplyScalar(0.7 + 0.8 * Math.random()));
         }
+      }
+      for (let k = carbon ? 9 : 5; k > 0; k--) {
+        this.squeeze(pos, hard, 1.6);
+        this.grit.launch(_to.copy(pos), vel, broken(0.004, 0.016, 2), tint.copy(k % 3 ? BLACK : paint).multiplyScalar(0.7 + 0.6 * Math.random()));
       }
       this.moving = true;
     }
   }
 
-  /** Bits of stone, or splinters of wood, spat out by a blow: more and larger ones as `size` goes from 0 to 1 */
-  crumble(at: THREE.Vector3, v: THREE.Vector3, size: number, wood = false) {
-    const n = Math.round(this.most * (0.12 + 1.1 * size));
-    for (let i = 0; i < n; i++) {
-      this.pos.set(at.x + about(0.9), at.y + about(0.7), at.z + about(0.9));
-      this.pos.y = Math.max(this.pos.y, this.fastHeight(this.pos.x, this.pos.z) + 0.1);
-      this.vel.set(about(5), Math.random() * 3, about(5)).multiplyScalar(0.4 + size).addScaledVector(v, 0.15 + 0.35 * Math.random());
-      if (wood) this.splinters.launch(this.pos, this.vel, 24, 0.04 + 0.05 * size + 0.2 * size * Math.random() ** 2, this.grit.setHex(0xd2ac74).multiplyScalar(0.6 + 0.5 * Math.random()));
-      else {
-        this.chips.launch(this.pos, this.vel, 20, 0.018 + 0.03 * size + 0.13 * size * Math.random() ** 2, this.grit.setHex(0x9b958b).multiplyScalar(0.6 + 0.5 * Math.random()));
-        this.chips.mesh.castShadow = this.shadows;
-      }
-    }
-    this.moving = true;
+  /** Sets `vel` to how something leaves a place where the car is being crushed. @param light how much faster than a large piece */
+  private squeeze(from: THREE.Vector3, hard: number, light: number) {
+    const { vel, push, before } = this;
+    // Out between the two surfaces, all round, and a little way back
+    const a = Math.random() * 6.283, fast = hard * (0.06 + 0.3 * Math.random() ** 2) * light, c = Math.cos(a) * fast, s = Math.sin(a) * fast;
+    vel.set(-push.z * c, s < 0 ? -s * 0.3 : s * 0.7, push.x * c).addScaledVector(push, hard * 0.12 * Math.random() * light);
+    vel.x += about(1); vel.y += 0.6 * Math.random(); vel.z += about(1);
+    vel.addScaledVector(this.rigid.shape!.velocityAt(from, _speed), 0.55).addScaledVector(before, 0.1 + 0.3 * Math.random());
   }
+
+  /** One splinter. @param half its length, m. @param stout how thick it is for that */
+  private sliver(at: THREE.Vector3, half: number, stout: number, color: THREE.Color) {
+    this.splinters.launch(at, this.vel, 18, this.size.set(half, half * stout, half * stout * (0.7 + 0.6 * Math.random())), color);
+  }
+
+  /**
+   * Bits of stone, or splinters of wood, that a blow has knocked out: `size` is the cube root of its energy in kJ, over 8.
+   * Most of what comes off concrete is dust and grit; only the hardest blows take off a few scales as large as a hand.
+   * @param v which way they go
+   */
+  crumble(at: THREE.Vector3, v: THREE.Vector3, size: number, wood = false) {
+    const { pos, vel, out, tint, most } = this;
+    const fast = v.length();
+    if (fast > 0.01) out.copy(v).divideScalar(fast); else out.set(0, 1, 0);
+    // Out in a wide cone, the small ones faster than the large ones
+    const leave = (share: number, spread: number) => {
+      pos.set(at.x + about(spread), at.y + about(spread), at.z + about(spread));
+      pos.y = Math.max(pos.y, this.fastHeight(pos.x, pos.z) + 0.03);
+      const lean = Math.random() ** 0.7 * 1.25, a = Math.random() * 6.283, s = Math.sin(lean);
+      _to.set(Math.cos(a) * s, Math.sin(a) * s, 0);
+      // Two ways across the one they mostly take
+      _from.set(-out.z, 0, out.x);
+      if (_from.lengthSq() < 1e-4) _from.set(1, 0, 0);
+      _from.normalize();
+      vel.copy(out).multiplyScalar(Math.cos(lean)).addScaledVector(_from, _to.x);
+      _from.cross(out);
+      vel.addScaledVector(_from, _to.y);
+      vel.multiplyScalar((0.8 + 7 * size) * (0.35 + 0.65 * Math.random()) / share ** 0.35);
+      if (vel.length() > 16) vel.setLength(16);
+      vel.addScaledVector(v, 0.12 + 0.2 * Math.random());
+    };
+    if (wood) {
+      for (let n = Math.round(most * (0.15 + 0.9 * size)); n > 0; n--) {
+        const half = broken(0.015, 0.03 + 0.17 * size, 1.3);
+        leave(half / (0.03 + 0.17 * size), 0.3 + 0.3 * size);
+        // The longer, the thinner for their length
+        this.sliver(pos, half, 0.35 + 0.9 * Math.exp(-half * 25), tint.setHex(0xd2ac74).multiplyScalar(0.6 + 0.5 * Math.random()));
+      }
+      for (let n = Math.round(most * 2 * size); n > 0; n--) {
+        leave(0.1, 0.3);
+        this.grit.launch(pos, vel, broken(0.004, 0.014, 2), tint.setHex(0xc9a26a).multiplyScalar(0.6 + 0.5 * Math.random()));
+      }
+      this.moving = true;
+      return;
+    }
+    // The largest is a fifth of all that comes off; below that there are 6 times as many of half the size
+    const litres = (SPENT * (8 * size) ** 3) / TOUGH;
+    const largest = clamp(1.5 * Math.cbrt(0.2 * litres * 1e-3), 0.012, HAND);
+    for (let n = Math.min(most * 1.5, Math.round((largest / 0.018) ** 2.6)), i = 0; i < n; i++) {
+      const s = i ? broken(0.018, Math.max(largest, 0.019), 2.6) : largest;
+      leave(s / largest, 0.06 + 0.3 * size);
+      this.size.set(s, s * (0.8 + 0.4 * Math.random()), s * (0.7 + 0.5 * Math.random()));
+      // The largest is always a scale off the surface
+      (!i || Math.random() < 0.65 ? this.chips : this.lumps).launch(pos, vel, 14 / (0.4 + s * 20), this.size, tint.setHex(0xb3ada2).multiplyScalar(0.75 + 0.35 * Math.random()));
+      this.moving = true;
+    }
+    for (let n = Math.min(most * 7, 4 + 260 * size ** 1.5) * (most < 30 ? 0.5 : 1); n > 0; n--) {
+      leave(0.15, 0.05 + 0.25 * size);
+      this.grit.launch(pos, vel, broken(0.003, 0.017, 2.6), tint.setHex(0xa8a297).multiplyScalar(0.7 + 0.45 * Math.random()));
+    }
+  }
+
+  /** What a wheel has broken: half of it goes to grit */
+  private readonly grind = (o: Piece) => {
+    for (let n = Math.min(14, 3 + o.reach * 120); n > 0; n--) {
+      this.vel.set(about(3), 1.2 * Math.random(), about(3)).addScaledVector(o.velocity, 0.3);
+      this.pos.copy(o.position);
+      this.pos.y = o.floor + 0.012;
+      this.grit.launch(this.pos, this.vel, broken(0.003, 0.014, 2), this.tint.setHex(0xa8a297).multiplyScalar(0.7 + 0.45 * Math.random()));
+    }
+  };
 
   /** Glass bursting around a point. `size` 0 to 1 */
   glass(at: THREE.Vector3, v: THREE.Vector3, size: number, wide = 0.25, tall = 0.25) {
@@ -579,16 +826,16 @@ export class Debris {
     this.dice.join(flake, off, size, sill);
   }
 
+  /** A strip of tread lets go where the wheel has carried it to, as fast as it goes there */
   private tear(car: Vehicle, i: number, size: number, violence: number) {
-    const { pos, vel, out } = this;
+    const { pos, vel, out } = this, shape = this.follow(car, 0);
     const w = car.wheels[i];
-    car.hubPosition(w, pos).applyQuaternion(car.orientation).add(car.position);
-    pos.x += about(0.2);
-    pos.y += about(0.3);
-    pos.z += about(0.3);
-    out.set(w.side * (0.5 + Math.random()), 0.6 + Math.random() * 1.6, about(2)).multiplyScalar(violence).applyQuaternion(car.orientation);
-    vel.copy(car.velocity).multiplyScalar(0.55 + about(0.5)).add(out);
-    this.strips.launch(pos, vel, 24, size, this.rubber);
+    shape.tread(i, 0.5 + 2.2 * Math.random(), about(1.6), pos, vel);
+    shape.velocityAt(pos, out);
+    // Torn off, it has taken only part of that along
+    vel.sub(out).multiplyScalar(0.3 + 0.5 * Math.random()).add(out);
+    out.set(w.side * (0.4 + 1.2 * Math.random()), 0.3 + Math.random(), about(1.4)).multiplyScalar(violence).applyQuaternion(car.orientation);
+    this.strips.launch(pos, vel.add(out), 18, size, this.rubber);
     this.moving = true;
   }
 
@@ -615,91 +862,82 @@ export class Debris {
     return this.fresh;
   }
 
-  /**
-   * What the tyres tear loose. The tread carries it round from under the wheel and lets go somewhere behind: how fast and how
-   * steeply it leaves follows from how fast the tread itself moves there. A locked wheel ploughs, and shoves it ahead instead.
-   */
-  gravel(car: Vehicle, dt: number) {
-    if (dt <= 0) return;
-    const { gravelAhead: ahead, gravelRight: right, pos, vel, soil, stones } = this;
-    const plenty = stones.max / 4096;
-    for (let i = 0; i < 4; i++) {
-      const w = car.wheels[i];
-      const harm = car.damage.wheels[i];
-      if (!w.onGround || harm.lost || (harm.punctured && harm.carcass === 0)) continue;
-      const isDirt = w.groundKind === 'dirt';
-      if (!isDirt && w.groundKind !== 'grass' && w.surface !== 'grass') continue;
-      ahead.set(Math.sin(w.steerAngle), 0, Math.cos(w.steerAngle)).applyQuaternion(car.orientation);
-      right.set(w.side, 0, 0).applyQuaternion(car.orientation);
-      const tread = car.wheelSpeed(i) * w.tire.radius;
-      const slide = w.tire.slideSpeed;
-      const press = clamp(w.load / 3400, 0.2, 1.5);
-      // Tearing takes sliding and weight. Rolling only flicks up a stone now and then.
-      const torn = clamp((slide - 1.1) / 7, 0, 1);
-      const flicked = isDirt ? 0.05 * clamp((car.speed - 7) / 22, 0, 1) : 0;
-      // On soft ground the physics know how much is torn up: about 0.012 m³/s under a wheel that digs in
-      const dug = Math.min((w.soil?.thrown ?? 0) / 0.012, 1.3);
-      const work = Math.max((torn * (0.35 + 0.65 * torn) + flicked) * press, dug);
-      if (work <= 0.004) { this.gravelDue[i] = 0; continue; }
-      soilAt(this.ground, w.contact.x, w.contact.z, isDirt ? 'dirt' : 'grass', Math.random(), soil);
-      // Wet earth sticks together: fewer pieces, and larger ones
-      const wet = car.wet;
-      this.gravelDue[i] = Math.min(this.gravelDue[i] + (isDirt ? 280 : 170) * work * (1 - 0.45 * wet) * plenty * dt, 24);
-      for (; this.gravelDue[i] >= 1; this.gravelDue[i]--) {
-        const round = 0.1 + 0.95 * Math.random() ** 2.4;
-        const grips = (0.3 + 0.55 * Math.random()) * (0.45 + 0.55 * Math.min(1, slide / 5));
-        const { radius } = w.tire;
-        const back = Math.sign(tread) || 1;
-        const lump = Math.random() < (isDirt ? 0.55 * wet : 0.3 + 0.7 * wet - 0.8 * soil.sand);
-        pos.copy(w.contact)
-          .addScaledVector(ahead, -back * Math.sin(round) * radius * 0.96)
-          .addScaledVector(right, about(w.axle.tire.width * 0.9));
-        pos.y += 0.025 + radius * (1 - Math.cos(round));
-        vel.copy(car.velocity).addScaledVector(ahead, -tread * Math.cos(round)).multiplyScalar(grips);
-        const up = Math.min(Math.abs(tread) * Math.sin(round) * grips, 4) + (0.3 + 1.5 * Math.random() ** 1.5) * (0.35 + torn);
-        // Most stays in line with the wheel, the rest squirts out from under its edge
-        vel.addScaledVector(right, about(0.7 + 0.16 * Math.abs(tread)) + (Math.random() < 0.3 ? (0.6 + 2.2 * Math.random()) * torn : 0));
-        vel.y += up;
-        // Many small, few large
-        const luck = Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(6.283 * Math.random());
-        const size = lump
-          ? clamp(0.021 * Math.exp(0.5 * luck), 0.008, 0.055) * (0.8 + 0.35 * wet)
-          : clamp((soil.sand > 0.5 ? 0.0055 : 0.0105) * Math.exp(0.55 * luck), 0.0035, 0.034);
-        soilAt(this.ground, w.contact.x, w.contact.z, isDirt ? 'dirt' : 'grass', lump ? 0.5 : Math.random(), soil);
-        const shade = (0.7 + 0.5 * Math.random()) * (1 - 0.58 * wet) * (lump ? 0.8 : 1);
-        const { r, g, b } = soil.colour;
-        const kind = lump ? (wet > 0.35 ? LUMP : SOD) : STONE;
-        stones.launch(pos, vel, size, 0.1 + 0.0024 / size, lump ? 0.08 : soil.sand > 0.5 ? 0.12 : 0.24 + 0.2 * Math.random(), 14 + 30 * Math.random(), r * shade, g * shade, b * shade, kind);
-      }
-    }
-  }
+  /** What the tyres tear loose in this step: `update` throws it, once all that is in the air already has moved on */
+  gravel(_car: Vehicle, dt: number) { this.owed = dt; }
 
   update(car: Vehicle, dt: number) {
+    const { churn } = this;
+    churn.update(car, dt);
+    churn.throw(car, this.owed);
+    churn.flush();
+    this.owed = 0;
     if ((this.calm += dt) > 0.6) this.given = 0;
-    this.clock += dt;
-    const steps = Math.min(Math.floor(this.clock / STEP), 12);
-    this.clock = Math.min(this.clock - steps * STEP, STEP);
+    if (this.calm > 0.25) this.before.copy(car.velocity);
+    if (dt <= 0) return;
+    this.follow(car, dt);
     const search = (this.sinceSearch += dt) > 0.08 || this.calm < 0.05;
     if (search) this.sinceSearch = 0;
-    this.moving = false;
-    for (const p of this.shards) if (p.update(steps, search, this.ground, this.obstacles, car)) this.moving = true;
+    let moving = false;
+    for (let i = 0; i < this.shards.length; i++) moving = this.shards[i].update(dt, search) || moving;
+    moving = this.chips.update(dt, search, this.grind) || moving;
+    moving = this.lumps.update(dt, search, this.grind) || moving;
+    moving = this.splinters.update(dt, search) || moving;
+    this.moving = this.strips.update(dt, search) || moving;
     this.dice.update(dt, car);
-    if (this.chips.update(steps, search, this.ground, this.obstacles, car)) this.moving = true;
-    this.stones.update(dt);
-    if (this.splinters.update(steps, search, this.ground, this.obstacles, car)) this.moving = true;
-    if (this.strips.update(steps, search, this.ground, this.obstacles, car)) this.moving = true;
+    this.grit.update(dt, car);
   }
 }
 
-/** Glowing streaks from metal on stone: gone within a second. */
+/** Freshly broken concrete: grey-white cement with pebbles in it, no two alike, and no picture needed */
+function freshConcrete() {
+  return chainOnBeforeCompile(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.96 }), 'fresh-concrete', (shader) => {
+    shader.vertexShader = `varying vec3 vGrain;\n${shader.vertexShader}`.replace('#include <begin_vertex>', /* glsl */ `#include <begin_vertex>
+	vGrain = position * vec3( length( instanceMatrix[ 0 ].xyz ), length( instanceMatrix[ 1 ].xyz ), length( instanceMatrix[ 2 ].xyz ) ) + float( gl_InstanceID ) * 0.37;`);
+    shader.fragmentShader = `${HASH_GLSL}varying vec3 vGrain;
+float grainOf( vec3 p ) {
+	ivec3 i = ivec3( floor( p ) );
+	vec3 f = fract( p );
+	f = f * f * ( 3.0 - 2.0 * f );
+	vec4 a = vec4( luck( i ), luck( i + ivec3( 1, 0, 0 ) ), luck( i + ivec3( 0, 1, 0 ) ), luck( i + ivec3( 1, 1, 0 ) ) );
+	i.z ++;
+	vec4 b = vec4( luck( i ), luck( i + ivec3( 1, 0, 0 ) ), luck( i + ivec3( 0, 1, 0 ) ), luck( i + ivec3( 1, 1, 0 ) ) );
+	a = mix( a, b, f.z );
+	a.xy = mix( a.xz, a.yw, f.x );
+	return mix( a.x, a.y, f.y );
+}
+${shader.fragmentShader}`.replace('#include <color_fragment>', /* glsl */ `#include <color_fragment>
+	// Pebbles of a centimetre, and sand between them; from further off they run together
+	float grainFine = 1.0 - smoothstep( 0.002, 0.01, length( fwidth( vGrain ) ) );
+	float grainPebble = grainOf( vGrain * 105.0 + 40.0 ), grainSand = grainOf( vGrain * 420.0 );
+	vec3 grainStone = mix( vec3( 0.62, 0.55, 0.47 ), vec3( 0.86, 0.87, 0.9 ), smoothstep( 0.6, 0.85, grainPebble ) );
+	diffuseColor.rgb *= mix( vec3( 1.0 ), mix( vec3( 0.86 + 0.28 * grainSand ), grainStone, smoothstep( 0.56, 0.62, grainPebble ) ), grainFine );`);
+  });
+}
+
+/** Slower than this, metal rubs without getting hot enough to glow, m/s */
+const GLOWS = 4;
+/** How much of what rubs on each car is steel or titanium: aluminium, carbon and plastic give no sparks */
+const STEEL = { a110: 0.35, quattro: 1, rb19: 0.5 };
+
+/**
+ * Glowing drops of metal, torn off where it is dragged over stone or steel. They leave along the way it slides, slower than the car,
+ * burn for a few tenths of a second, hop on the road and off the car, and light up what is around them.
+ */
 export class Sparks {
   readonly mesh: THREE.Object3D;
+  /** The car, which none may fly through */
+  shape?: CarShape;
   private readonly bits: Ballistic;
   private readonly way = new THREE.Vector3();
+  private readonly side = new THREE.Vector3();
   private readonly at = new THREE.Vector3();
   private readonly v = new THREE.Vector3();
+  private readonly lit = new THREE.Vector3();
+  private glow = 0;
+  /** The clock of the graphics card goes on before the next picture, which already shows the car where it is now, s */
+  private lead = 0;
 
-  constructor(heightAt: (x: number, z: number) => number, max: number) {
+  constructor(private readonly heightAt: (x: number, z: number) => number, max: number) {
     // A shower of them costs next to nothing on the graphics card
     this.bits = new Ballistic(Math.min(512, max * 3), heightAt, 'sparks');
     this.mesh = this.bits.group;
@@ -707,11 +945,49 @@ export class Sparks {
 
   get count() { return this.bits.airborne; }
 
-  clear() { this.bits.clear(); }
+  /** Tell how each of them moves */
+  tell(movers: Pick<Movers, 'own'>) { this.bits.tell(movers); }
+
+  clear() {
+    this.bits.clear();
+    this.glow = 0;
+    if (CLIMATE.uArc.value.w < 0) CLIMATE.uArc.value.w = 0;
+  }
 
   emit(at: THREE.Vector3, v: THREE.Vector3, spread: number) {
     this.v.set(v.x + about(spread), v.y + 0.6 + Math.random() * spread * 0.6, v.z + about(spread));
-    this.bits.launch(this.at.copy(at), this.v, 0.0022 + 0.003 * Math.random() ** 2, 0.5 + 1.6 * Math.random(), 0.45, 0.22 + 0.75 * Math.random() ** 1.5, 1, 1, 1, STONE, false);
+    this.shoot(this.at.copy(at));
+  }
+
+  /** One drop from `at`, as fast as `this.v`. @param wall which way the wall faces that it may not get behind */
+  private shoot(at: THREE.Vector3, wall?: THREE.Vector3) {
+    const { v, bits, shape, heightAt } = this, luck = Math.random() ** 2;
+    // Drops of a quarter to one millimetre: air stops the fine ones within a few metres, and they burn out sooner
+    const drop = 0.00025 + 0.0007 * luck, air = 0.4 + (6e-5 * v.length()) / drop, size = 0.0013 + 0.002 * luck;
+    const burns = 0.12 + 650 * drop * (0.5 + Math.random());
+    this.lit.copy(at);
+    this.glow = Math.min(1.6, this.glow + 0.02);
+    let from = 0;
+    if (shape) {
+      let deep = 1;
+      for (let i = 0; i < 4 && deep > 0; i++) deep = shape.free(at, 0.004);
+      if (deep > 0) return;
+    }
+    // Off the car, at most twice, and on from there
+    for (let leg = 0; leg < 3; leg++) {
+      const hits = shape ? shape.fly(at, v, air, 0.002, _meets, from, 0, heightAt, burns - from) : 0;
+      const ends = hits > 0 && hits < GROUND ? _meets.t : burns;
+      bits.launch(at, v, size, air, 0.5, ends - from, burns, from, 1, STONE, false, from + this.lead);
+      if (ends >= burns - 0.01) return;
+      at.copy(_meets.point).addScaledVector(_meets.normal, 0.004);
+      v.copy(_meets.arrives);
+      rebound(v, _meets, 0.45, 0.35);
+      from = ends;
+      const back = wall ? v.dot(wall) : 0;
+      if (back < 0) v.addScaledVector(wall!, -1.4 * back);
+      // Caught between a tyre and its arch, say
+      if (shape!.near(at, _meets, from) < 0) return;
+    }
   }
 
   crash(at: THREE.Vector3, car: Vehicle, strength: number) {
@@ -719,15 +995,81 @@ export class Sparks {
     for (let i = 0; i < strength * 9; i++) this.emit(at, this.way, 9);
   }
 
-  /** Bare hubs and rims dragging over the road */
-  scrape(car: Vehicle, dt: number) {
-    for (let i = 0; i < 4; i++) {
-      const w = car.wheels[i];
-      if (w.scrape < 3) continue;
-      this.way.copy(car.velocity).multiplyScalar(0.65);
-      for (let n = dt * Math.min(w.scrape * 14, 260); n > Math.random(); n--) this.emit(w.contact, this.way, 2.6);
+  /** A shower off a surface that faces `n`, by something sliding over it as fast as `slides`. @param many of them. @param wall whether that is a wall */
+  private shower(at: THREE.Vector3, slides: THREE.Vector3, n: THREE.Vector3, many: number, wall = false) {
+    const { way, side, v } = this;
+    way.copy(slides).addScaledVector(n, -slides.dot(n));
+    const fast = way.length();
+    if (fast < GLOWS) return;
+    side.crossVectors(way.divideScalar(fast), n);
+    for (; many > Math.random(); many--) {
+      // A flat fan: most of them stay within a hand's breadth of the surface
+      const goes = fast * (0.25 + 0.6 * Math.random());
+      v.copy(way).multiplyScalar(goes).addScaledVector(side, goes * about(0.35) + about(1)).addScaledVector(n, 0.3 + goes * 0.22 * Math.random() ** 2 + Math.random());
+      this.at.copy(at).addScaledVector(side, about(0.08)).addScaledVector(way, about(0.1)).addScaledVector(n, 0.006);
+      if (!wall) this.shoot(this.at);
+      else if (this.seam(this.at)) this.shoot(this.at, n);
     }
   }
 
-  update(dt: number) { this.bits.update(dt); }
+  /** Between car and wall there is no room to see any: they come out where the gap opens, above it, below or behind. @returns whether it does */
+  private seam(at: THREE.Vector3) {
+    const { shape, way } = this;
+    if (!shape) return true;
+    const luck = Math.random();
+    for (let i = 0; i < 12; i++) {
+      if (shape.near(at, _meets) > 0.006) return at.y > this.heightAt(at.x, at.z);
+      if (luck < 0.5) at.y += 0.04;
+      else if (luck < 0.8) at.y -= 0.04;
+      else at.addScaledVector(way, -0.05);
+    }
+    return false;
+  }
+
+  /** The car rubs along a wall or a barrier. @param dt s it has been doing so */
+  grind({ on, rub, push, at, normal }: Blow, car: Vehicle, dt: number) {
+    if (on.matter !== 'stone' && on.matter !== 'metal') return;
+    const steel = STEEL[car.spec.bodyProfile ?? 'a110'], share = on.matter === 'metal' ? 0.5 + 0.5 * steel : steel;
+    // 50 kW of rubbing, 10 m/s at half a tonne, is a shower of 200 a second
+    if (!(rub > 0 && push > 0)) return;
+    // Both are sums, weighted by the pushes
+    this.shower(_from.copy(at).divideScalar(push), car.velocity, _to.copy(normal).normalize(), Math.min(rub * 0.004, 400 * dt) * share, true);
+  }
+
+  /** Bare hubs and rims dragging over the road, and the floor where it touches down */
+  scrape(car: Vehicle, dt: number) {
+    for (let i = 0; i < 4; i++) {
+      const w = car.wheels[i];
+      // Nothing to strike sparks from in grass and earth
+      if (w.scrape < GLOWS || w.groundKind === 'grass' || w.groundKind === 'dirt') continue;
+      this.shower(w.contact, car.velocity, UP, dt * Math.min(w.scrape * 14, 260));
+    }
+    // Titanium blocks in the plank of a Formula 1 car, the subframe of another
+    if (car.speed < 12) return;
+    const low = car.bodywork.undersideNodes;
+    for (let i = 0; i < low.length; i++) {
+      const { rest, offset } = low[i], { at } = this, { groundKind } = car.wheels[(rest.z > 0 ? 0 : 2) + (rest.x > 0 ? 0 : 1)];
+      if (groundKind === 'grass' || groundKind === 'dirt') continue;
+      at.copy(rest).add(offset);
+      // They sit near the middle
+      at.x *= 0.3;
+      at.applyQuaternion(car.orientation).add(car.position);
+      const floor = this.heightAt(at.x, at.z);
+      if (at.y > floor + 0.003) continue;
+      at.y = floor;
+      this.shower(_from.copy(at), car.velocity, UP, dt * Math.min(car.speed * 5, 300));
+    }
+  }
+
+  update(dt: number) {
+    this.bits.update(dt);
+    this.lead = dt;
+    // They light up the place with what else glows there, unless that is an arc, which outshines them. Below 0: a warm light.
+    const flash = CLIMATE.uArc.value;
+    if (flash.w > 0 || (!this.glow && !flash.w)) return;
+    this.glow *= Math.exp(-7 * dt);
+    if (this.glow < 0.01) this.glow = 0;
+    flash.set(this.lit.x, this.lit.y + 0.15, this.lit.z, -this.glow);
+    if (!this.glow) flash.w = 0;
+  }
 }

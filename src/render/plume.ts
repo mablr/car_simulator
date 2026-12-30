@@ -1,5 +1,8 @@
 import * as THREE from 'three';
-import { CLIMATE } from './climate';
+import { CAR_SHAPE, CAR_SHAPE_GLSL } from './carShape';
+import { CLIMATE, CLOUD_EDGE, CLOUD_HIGH, CLOUD_TILE } from './climate';
+import { CAR, FINE, PLAN, SUN_LOOK, WIDE } from './softShadows';
+import { HEADLIGHT, HEADLIGHT_GLSL } from './headlight';
 import { CAR_SHADE } from './photo';
 import { AERIAL_UNIFORM } from './aerial';
 
@@ -38,6 +41,8 @@ uniform vec3 ambientLightColor;
 	#define PLUME_SHADOWS
 	uniform highp sampler2DShadow directionalShadowMap[ NUM_DIR_LIGHT_SHADOWS ];
 	uniform mat4 directionalShadowMatrix[ NUM_DIR_LIGHT_SHADOWS ];
+	uniform vec4 uSunPlan[ 17 ];
+	${SUN_LOOK}
 #endif
 uniform vec4 uCarShade, uLampBox;
 uniform vec3 uSkySun, uSkyGlow, uSunLight, uSkyHorizon, uCloudAt, uBeamAt, uBeam;
@@ -52,7 +57,9 @@ uniform sampler2D uCloudMap, uLampMap;
 #else
 	attribute vec4 puffAt, puffLook, puffTint;
 	attribute vec2 puffFoot;
+	${CAR_SHAPE_GLSL}
 #endif
+${HEADLIGHT_GLSL}
 varying vec4 vPuff;
 varying vec4 vSun;
 varying vec3 vSky, vGround, vGlow, vToSun;
@@ -62,20 +69,16 @@ varying vec2 vUp;
 float plumeSun( vec3 p ) {
 	float lit = 1.0;
 	#ifdef PLUME_SHADOWS
-		vec4 far = directionalShadowMatrix[ 0 ] * vec4( p, 1.0 );
-		vec3 at = far.xyz / far.w;
-		#if NUM_DIR_LIGHT_SHADOWS > 1
-			vec4 fine = directionalShadowMatrix[ 1 ] * vec4( p, 1.0 );
-			vec3 near = fine.xyz / fine.w;
-			if ( all( lessThan( abs( near - 0.5 ), vec3( 0.485 ) ) ) ) lit = textureLod( directionalShadowMap[ 1 ], near, 0.0 );
-			else
-		#endif
-		if ( all( lessThan( abs( at - 0.5 ), vec3( 0.495 ) ) ) ) lit = textureLod( directionalShadowMap[ 0 ], at, 0.0 );
-		lit = 0.12 + 0.88 * lit;
+		vec3 at = ( directionalShadowMatrix[ 0 ] * vec4( p, 1.0 ) ).xyz;
+		// The finest that covers it, and the car, which has a map of its own
+		vec2 off = abs( at.xy - uSunPlan[ ${FINE * 4 + 2} ].xy );
+		lit = max( off.x, off.y ) < uSunPlan[ ${FINE * 4 + 2} ].z ? sunLook( directionalShadowMap[ 0 ], at, ${FINE} ) : sunLook( directionalShadowMap[ 0 ], at, ${WIDE} );
+		lit = min( lit, sunLook( directionalShadowMap[ 0 ], at, ${CAR} ) );
+		lit = 0.3 + 0.7 * lit;
 	#endif
 	if ( uCloudAt.z > 0.0 ) {
-		vec2 up = ( p.xz + uSkySun.xz / max( uSkySun.y, 0.12 ) * 420.0 ) * 0.00042 + uCloudAt.xy;
-		lit *= 1.0 - uCloudAt.z * smoothstep( 1.0 - uCloudCover, 1.18 - uCloudCover, textureLod( uCloudMap, up, 0.0 ).r );
+		vec2 up = ( p.xz + uSkySun.xz / max( uSkySun.y, 0.12 ) * ${CLOUD_HIGH.toFixed(1)} ) * ${(1 / CLOUD_TILE).toExponential(5)} + uCloudAt.xy;
+		lit *= 1.0 - uCloudAt.z * smoothstep( 1.0 - uCloudCover, ${(1 + CLOUD_EDGE).toFixed(2)} - uCloudCover, textureLod( uCloudMap, up, 0.0 ).r );
 	}
 	return lit;
 }
@@ -106,14 +109,17 @@ void main() {
 	vec3 camRight = vec3( viewMatrix[ 0 ][ 0 ], viewMatrix[ 1 ][ 0 ], viewMatrix[ 2 ][ 0 ] ), camUp = vec3( viewMatrix[ 0 ][ 1 ], viewMatrix[ 1 ][ 1 ], viewMatrix[ 2 ][ 1 ] );
 	vec3 p = middle + camRight * turned.x + camUp * turned.y;
 	float camDist = distance( p, cameraPosition );
+	// Too thin to see, or all of it in the lens: not drawn at all. That is settled for the whole puff: single corners taken away would tear it up
+	vec3 toMiddle = middle - cameraPosition;
+	float lens = 0.5 + 0.35 * size;
+	bool seen = thick > 0.003 && dot( toMiddle, toMiddle ) + 1.18 * size * size > lens * lens;
 	// Nothing in the lens. A large one would fill the whole picture sooner
 	thick *= smoothstep( 0.5 + 0.35 * size, 1.9 + 1.25 * size, camDist );
 	#ifndef PLUME_HAZE
 	{
-		// None in the car itself
-		vec2 fromCar = p.xz - uCarShade.xz, carWay = vec2( sin( uCarShade.w ), cos( uCarShade.w ) );
-		vec3 outside = max( vec3( abs( dot( fromCar, vec2( carWay.y, - carWay.x ) ) ) - 0.80, abs( p.y - uCarShade.y - 0.58 ) - 0.52, abs( dot( fromCar, carWay ) ) - 2.02 ), 0.0 );
-		thick *= smoothstep( 0.0, 0.42, length( outside ) );
+		// None in the car itself, and thin against it: it never shows where a flat puff cuts through the bodywork
+		vec3 off;
+		thick *= smoothstep( 0.0, 0.3, carDistance( p, off ) );
 	}
 	#endif
 	{
@@ -127,8 +133,7 @@ void main() {
 		}
 	}
 	vec4 mvPosition = viewMatrix * vec4( p, 1.0 );
-	// Too thin to see: not drawn at all
-	gl_Position = thick > 0.003 ? projectionMatrix * mvPosition : vec4( 2.0, 2.0, 2.0, 1.0 );
+	gl_Position = seen ? projectionMatrix * mvPosition : vec4( 2.0, 2.0, 2.0, 1.0 );
 	#include <fog_vertex>
 	vPuff = vec4( ( quad + 0.01 + 0.98 * ( position.x * 0.5 + 0.5 ) ) * 0.25, position.y * 0.5 + 0.5, thick, ( p.y - foot - dot( slope, p.xz - middle.xz ) ) / ( 0.1 + 0.34 * size ) );
 
@@ -183,12 +188,11 @@ void main() {
 			vec2 left = tail.xz + vec2( 0.64, 0.0 ), right = tail.xz - vec2( 0.64, 0.0 );
 			float near2 = min( dot( left, left ), dot( right, right ) ) + tail.y * tail.y * 1.4;
 			float behind = smoothstep( 0.45, - 0.45, tail.z ) * smoothstep( - 9.5, - 2.2, tail.z );
-			glow += vec3( 1.25, 0.09, 0.03 ) * uBeam.y * mix( 0.30, 1.05, clamp( uNight * 1.35 + uWet * 0.28, 0.0, 1.0 ) ) * behind * 0.8 / ( 0.52 + near2 * 0.72 ) * ( 0.42 + 0.58 * tint.rgb );
+			glow += vec3( 0.42, 0.03, 0.01 ) * uBeam.y * mix( 0.6, 1.05, clamp( uNight * 1.35 + uWet * 0.28, 0.0, 1.0 ) ) * behind * 0.8 / ( 0.52 + near2 * 0.72 ) * ( 0.42 + 0.58 * tint.rgb );
 		}
 		if ( uNight > 0.04 && own.z > 0.35 && own.z < 28.0 ) {
-			float side = own.x / own.z, high = own.y / own.z + 0.04;
-			float cone = exp( - side * side * 4.2 - high * high * 22.0 );
-			glow += vec3( 1.0, 0.92, 0.76 ) * uBeam.x * uNight * cone * 7.0 / ( 4.0 + own.z * own.z ) * smoothstep( 0.35, 1.4, own.z ) * ( 0.4 + 0.6 * tint.rgb );
+			// Light goes round in it, so that it shines a little above the edge of the beam as well
+			glow += ( headLight( own ) + 0.25 * headLight( own - vec3( 0.0, 0.09 * own.z, 0.0 ) ) ) * uBeam.x * uNight * 0.007 * ( 0.4 + 0.6 * tint.rgb );
 		}
 	}
 	vSun = vec4( direct * tint.rgb * RECIPROCAL_PI, erode );
@@ -235,8 +239,8 @@ export function plumeMaterial(puffs: { value: THREE.Texture }, shade: boolean, o
     uniforms: {
       uAerial: AERIAL_UNIFORM,
       ...THREE.UniformsUtils.clone(THREE.UniformsLib.lights), ...THREE.UniformsUtils.clone(THREE.UniformsLib.fog),
-      uPuffs: puffs, uCarShade: CAR_SHADE, uSkySun: u.uSkySun, uSkyGlow: u.uSkyGlow, uSunLight: u.uSunLight, uSkyHorizon: u.uSkyHorizon, uNight: u.uNight, uWet: u.uWet, uFlash: u.uFlash,
-      uCloudMap: u.uCloudMap, uCloudAt: u.uCloudAt, uCloudCover: u.uCloudCover, uLampMap: u.uLampMap, uLampBox: u.uLampBox, uBeamAt: u.uBeamAt, uBeamTurn: u.uBeamTurn, uBeam: u.uBeam, ...own,
+      ...CAR_SHAPE, uPuffs: puffs, uCarShade: CAR_SHADE, uSkySun: u.uSkySun, uSkyGlow: u.uSkyGlow, uSunLight: u.uSunLight, uSkyHorizon: u.uSkyHorizon, uNight: u.uNight, uWet: u.uWet, uFlash: u.uFlash,
+      uCloudMap: u.uCloudMap, uCloudAt: u.uCloudAt, uCloudCover: u.uCloudCover, uLampMap: u.uLampMap, uLampBox: u.uLampBox, uBeamAt: u.uBeamAt, uBeamTurn: u.uBeamTurn, uBeam: u.uBeam, ...HEADLIGHT, uSunPlan: { value: PLAN }, ...own,
     },
     vertexShader: VERTEX, fragmentShader: FRAGMENT,
   });

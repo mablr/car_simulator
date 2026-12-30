@@ -1,7 +1,7 @@
 /**
  * Takes pictures of the game at several hours, in several weathers and from several cameras, to compare two versions by eye.
  *
- *   node scripts/look.mjs map=cite scenes=morning-clear-chase,night-rain-cockpit [out=folder] [size=960x540] [car=...] [quality=high] [drive=60] [before="car.reset(1,2,0)"]
+ *   node scripts/look.mjs map=cite scenes=morning-clear-chase,night-rain-cockpit [out=folder] [size=960x540] [car=...] [quality=high] [drive=60] [before="car.reset(1,2,0)"] [pack=always: packed textures, in software too]
  */
 import { createRequire } from 'node:module';
 import { mkdirSync } from 'node:fs';
@@ -26,9 +26,11 @@ try {
     window.__hold = () => { held = true; clock = performance.now(); };
     window.__step = (ms = 1000 / 60) => { const now = next; next = []; clock += ms; for (const f of now) f(clock); };
   }, arg.quality ?? 'high');
+  if (arg.pack) await page.addInitScript((v) => localStorage.setItem('car-simulator-pack', v), arg.pack);
   await page.goto(`http://localhost:${server.httpServer.address().port}/?map=${arg.map ?? 'cite'}${arg.car ? `&car=${arg.car}` : ''}`, { waitUntil: 'commit' });
   await page.waitForFunction(() => window.game && !document.getElementById('loading'), null, { timeout: Number(arg.wait ?? 240) * 1000, polling: 250 });
   await page.evaluate(() => window.__hold());
+  await page.evaluate(() => window.game.texturesSettled?.());
   await page.addStyleTag({ content: 'body > *:not(canvas) { display: none !important; }' });
   await page.waitForTimeout(1500);
   mkdirSync(out, { recursive: true });
@@ -41,7 +43,9 @@ try {
       climate.setWeather(weather);
       if (view) game.rig.show(view);
       // Hours and weathers glide into each other; no need to draw all of that
-      for (let i = 0; i < 80; i++) game.lighting.update(0.05, game.car.position, game.rig.camera, game.car.orientation);
+      for (let i = 0; i < 9; i++) climate.update(0.3);
+      for (let i = 0; i < 4; i++) game.lighting.update(0.3, game.car.position, game.rig.camera, game.car.orientation);
+      game.lighting.settle?.(game.rig.camera.position);
       if (before) new Function('game', 'car', before)(game, game.car);
       game.driver.automatic = true;
       const { controls } = game.driver;

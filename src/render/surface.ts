@@ -239,7 +239,7 @@ export class Projector {
     return this.sheet(range(inner, outer, 3).map((r) => range(from, to, 36).map((t): Point => [a + Math.cos(t) * r, b + Math.sin(t) * r])), lift);
   }
 
-  /** A line of constant width */
+  /** A line of constant width. Its u says how far to the side of the middle, m */
   ribbon(points: Point[], width: number, lift = 0.003, round = false) {
     const p3 = points.map(([a, b]) => new THREE.Vector3(a, b, 0));
     let line = p3;
@@ -250,7 +250,7 @@ export class Projector {
         const d = line[Math.min(i + 1, line.length - 1)].clone().sub(line[Math.max(i - 1, 0)]).normalize();
         return [p.x - d.y * width * side, p.y + d.x * width * side];
       });
-    return this.sheet([edge(-0.5), edge(0.5)], lift);
+    return this.sheet([edge(-0.5), edge(0.5)], lift, (i) => [(i - 0.5) * width, 0]);
   }
 
   /** A rectangle carrying a picture the right way round for this view */
@@ -262,4 +262,43 @@ export class Projector {
       (i, j) => [j / 24, i / 6],
     );
   }
+}
+
+/**
+ * Even out the normals along the mesh, but not across an edge: lacquer shows the slightest unevenness as a kink in what
+ * it mirrors, and shapes with rings at uneven distances have plenty of those.
+ */
+export function smoothNormals<T extends THREE.BufferGeometry>(geometry: T, rounds = 6): T {
+  const { index, attributes: { position, normal } } = geometry;
+  const from = index!.array, { count } = position;
+  // Points in the same place count as one
+  const known = new Map<string, number>(), one = new Uint32Array(count);
+  for (let i = 0; i < count; i++) {
+    const key = `${Math.round(position.getX(i) * 1e4)},${Math.round(position.getY(i) * 1e4)},${Math.round(position.getZ(i) * 1e4)}`;
+    if (!known.has(key)) known.set(key, i);
+    one[i] = known.get(key)!;
+  }
+  let now = Float32Array.from(normal.array as Float32Array);
+  for (let round = 0; round < rounds; round++) {
+    const next = now.slice();
+    for (let t = 0; t < from.length; t += 3) for (let k = 0; k < 3; k++) {
+      const a = one[from[t + k]] * 3, b = one[from[t + ((k + 1) % 3)]] * 3;
+      if (now[a] * now[b] + now[a + 1] * now[b + 1] + now[a + 2] * now[b + 2] < 0.93) continue;
+      for (let c = 0; c < 3; c++) {
+        next[a + c] += now[b + c] * 0.5;
+        next[b + c] += now[a + c] * 0.5;
+      }
+    }
+    for (let i = 0; i < next.length; i += 3) {
+      const l = Math.hypot(next[i], next[i + 1], next[i + 2]) || 1;
+      for (let c = 0; c < 3; c++) next[i + c] /= l;
+    }
+    now = next;
+  }
+  for (let i = 0; i < count; i++) {
+    const a = one[i] * 3;
+    // Two sheets of a crease keep apart
+    if (now[a] * normal.getX(i) + now[a + 1] * normal.getY(i) + now[a + 2] * normal.getZ(i) > 0.8) normal.setXYZ(i, now[a], now[a + 1], now[a + 2]);
+  }
+  return geometry;
 }

@@ -355,7 +355,7 @@ export function buildPirelliTyreGeometry(r: number, rim: number, width: number):
         outNor.push(nor.getX(orig), nor.getY(orig), nor.getZ(orig));
         if (isSidewall) {
           const sign = px >= 0 ? 1 : -1;
-          const u = 0.5 + (pz / r) * sideScale * sign;
+          const u = 0.5 + (pz / r) * sideScale * -sign;
           const v = 0.5 + (py / r) * sideScale;
           outUv.push(u, v);
         } else {

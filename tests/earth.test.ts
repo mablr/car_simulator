@@ -1,0 +1,491 @@
+import { type BufferAttribute, Quaternion, Vector3 } from 'three';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CAR_SPECS, type CarId } from '../src/physics/carSpec';
+import { createGroundSample, type Ground } from '../src/physics/ground';
+import { Obstacle } from '../src/physics/obstacles';
+import { Vehicle, type Controls } from '../src/physics/vehicle';
+import { stream } from '../src/random';
+import { CarShape, Contact } from '../src/render/carShape';
+import { Churn, leaves, nearest } from '../src/render/churn';
+import { Curtain } from '../src/render/curtain';
+import { airOf, Earth, kindOf, Thrown, through } from '../src/render/earth';
+import { BLADE, CLOD, cornersOf, LUMP, SIDES, SOD, STONE, stretch } from '../src/render/looseShapes';
+import { CLIMATE } from '../src/render/climate';
+import { makeupOf } from '../src/render/soil';
+import { Smoke } from '../src/render/smoke';
+import { uniform } from './runs';
+
+const IDS: readonly CarId[] = ['a110', 'quattro', 'rb19'];
+const idle: Controls = { throttle: 0, brake: 0, steer: 0, handbrake: 0 };
+
+/** Ground that rolls up and down, as a function of its height */
+const hilly = (kind: 'dirt' | 'grass', soil: 'track' | 'turf' | 'sand', heightAt: (x: number, z: number) => number): Ground & { heightAt: typeof heightAt } => ({
+  heightAt,
+  sample(x, z, out = createGroundSample()) {
+    const e = 0.05;
+    uniform(kind, 0.72, 2, { rough: 4, soil }).sample(x, z, out);
+    out.height = heightAt(x, z);
+    out.normal.set(heightAt(x - e, z) - heightAt(x + e, z), 2 * e, heightAt(x, z - e) - heightAt(x, z + e)).normalize();
+    return out;
+  },
+});
+const waves = (x: number, z: number) => 0.12 * Math.sin(x * 0.7) + 0.2 * Math.sin(z * 0.31) + 0.03 * Math.sin(x * 2.1 + z * 1.3);
+const GROUNDS = {
+  track: hilly('dirt', 'track', waves),
+  sand: hilly('dirt', 'sand', waves),
+  turf: hilly('grass', 'turf', waves),
+};
+
+beforeEach(() => {
+  const luck = stream('earth');
+  vi.spyOn(Math, 'random').mockImplementation(luck);
+});
+afterEach(() => { vi.restoreAllMocks(); });
+
+function rolling(id: CarId, ground: Ground, speed: number) {
+  const car = new Vehicle(CAR_SPECS[id], ground);
+  car.reset(0, 0, 0);
+  car.velocity.set(0, 0, speed);
+  car.wheels.forEach((w, i) => { car.wheelSpeeds[i] = speed / w.tire.radius; });
+  return car;
+}
+
+/** What one may do with a car, and how it begins */
+const STATES: Record<string, { speed: number; how: (t: number) => Partial<Controls>; begin?: (car: Vehicle) => void }> = {
+  straight: { speed: 28, how: () => ({ throttle: 0.6 }) },
+  'full throttle from a stand': { speed: 0, how: () => ({ throttle: 1 }) },
+  drift: { speed: 19, how: (t) => ({ throttle: 1, steer: t < 0.5 ? 0.6 : -0.35 }), begin: (car) => { car.angularVelocity.y = 0.9; } },
+  spin: { speed: 22, how: () => ({ handbrake: 1, steer: 1 }), begin: (car) => { car.angularVelocity.y = 2.6; } },
+  braking: { speed: 30, how: () => ({ brake: 1 }), begin: (car) => { car.absEnabled = false; } },
+  jump: { speed: 24, how: () => ({ throttle: 0.8 }), begin: (car) => { car.position.y += 1; car.velocity.y = 2; } },
+  reversing: { speed: -7, how: () => ({ brake: 0.9, steer: 0.5 }) },
+  sideways: { speed: 0, how: () => ({ steer: 0.2 }), begin: (car) => { car.velocity.set(14, 0, 3); } },
+};
+
+function drive(id: CarId, ground: Ground & { heightAt(x: number, z: number): number }, name: string, seconds = 1.8) {
+  const { speed, how, begin } = STATES[name];
+  const car = rolling(id, ground, speed);
+  car.tcEnabled = false;
+  begin?.(car);
+  const churn = new Churn(4096, ground, ground.heightAt, false);
+  const shape = new CarShape(car);
+  churn.meet(shape);
+  return { car, churn, shape, run(each: (now: number) => void) {
+    const dt = 1 / 60;
+    for (let t = 0; t < seconds; t += dt) {
+      for (let k = 0; k < 16; k++) car.step({ ...idle, ...how(t) }, dt / 16);
+      shape.follow(car, dt);
+      churn.update(car, dt);
+      churn.throw(car, dt);
+      churn.flush();
+      each(t);
+    }
+  } };
+}
+const seen = () => ({ at: new Vector3(), turn: new Quaternion(), size: 0, shape: 0, id: 0, flies: false, lies: false });
+
+
+describe('what the tyres throw', () => {
+  for (const id of IDS) it(`${id}: is never drawn in the car or under the ground, whatever the driver does`, () => {
+    let all = 0, touched = 0, sheets = 0, sheetsIn = 0;
+    for (const name of Object.keys(STATES)) for (const [kind, ground] of Object.entries(GROUNDS)) {
+      const { churn, shape, run } = drive(id, ground, name);
+      const one = seen(), c = new Contact(), p = new Vector3();
+      let many = 0, inside = 0, under = 0, deepest = 0;
+      churn.earth.struck = () => { touched++; };
+      run(() => {
+        for (let i = 0; i < churn.earth.max; i++) {
+          if (!churn.earth.look(i, one)) continue;
+          expect(Number.isFinite(one.at.x + one.at.y + one.at.z + one.turn.w)).toBe(true);
+          if (one.at.y - ground.heightAt(one.at.x, one.at.z) < -0.02) under++;
+          // What a wheel has just come to stand on lies under it
+          if (one.lies) continue;
+          many++;
+          const gap = shape.near(one.at, c);
+          deepest = Math.min(deepest, gap);
+          if (gap < -0.005) inside++;
+        }
+        for (let i = 0; i < churn.curtain.max; i++) if (churn.curtain.look(i, p)) { sheets++; if (shape.near(p, c) < -0.03) sheetsIn++; }
+      });
+      expect(inside, `${name} on ${kind}: ${many}, at worst ${deepest}`).toBe(0);
+      expect(under, `${name} on ${kind}`).toBe(0);
+      all += many;
+    }
+    expect(all).toBeGreaterThan(200000);
+    // and many of them would have been in it
+    expect(touched).toBeGreaterThan(5000);
+    expect(sheets).toBeGreaterThan(8000);
+    expect(sheetsIn / sheets).toBeLessThan(0.0005);
+  }, 200000);
+
+  it('leaves a rolling tyre a little way up behind it, with the speed of the tread there', () => {
+    const level = hilly('dirt', 'track', () => 0), car = rolling('quattro', level, 25), shape = new CarShape(car), it1 = new Thrown();
+    const angles: number[] = [], shares: number[] = [];
+    for (let n = 0; n < 4000; n++) {
+      leaves(car, shape, 2, 1, 0, 0.004, 0, it1);
+      const r = car.wheels[2].tire.radius, hub = car.hubPosition(car.wheels[2], new Vector3());
+      // Seen from the car, which stands on uneven ground
+      shape.aboard(it1.at, it1.at);
+      const round = Math.atan2(hub.z - it1.at.z, hub.y - it1.at.y);
+      angles.push((round * 180) / Math.PI);
+      // As seen from the road, a point of the rim goes at 2 v sin(half of how far round it is)
+      shares.push(Math.hypot(it1.v.y, it1.v.z) / (2 * 25 * Math.sin(round / 2)));
+      expect(it1.at.distanceTo(hub)).toBeGreaterThan(r - 0.03);
+      expect(it1.v.y).toBeGreaterThan(-0.5);
+    }
+    angles.sort((a, b) => a - b); shares.sort((a, b) => a - b);
+    expect(angles[2000]).toBeGreaterThan(14);
+    expect(angles[2000]).toBeLessThan(35);
+    expect(angles.filter((a) => a > 10 && a < 50).length / 4000).toBeGreaterThan(0.85);
+    expect(shares[2000]).toBeGreaterThan(0.75);
+    expect(shares[3900]).toBeLessThan(1.15);
+  });
+
+  it('is ploughed out ahead by a locked wheel, and flies far behind a spinning one', () => {
+    const go = (speed: number, spin: number) => {
+      const car = rolling('quattro', GROUNDS.track, speed);
+      car.wheelSpeeds.fill(spin);
+      const shape = new CarShape(car), one = new Thrown(), all = { z: 0, up: 0, fastest: 0 };
+      for (let n = 0; n < 3000; n++) {
+        leaves(car, shape, 2, 0, 0, 0.004, 0, one);
+        all.z += one.v.z / 3000;
+        all.up += Math.atan2(one.v.y, Math.abs(one.v.z)) / 3000;
+        all.fastest = Math.max(all.fastest, one.v.length());
+      }
+      return all;
+    };
+    const locked = go(20, 0), spinning = go(0, 60);
+    expect(locked.z).toBeGreaterThan(8);
+    // Never faster than what pushes it, but for the little hop
+    expect(locked.z).toBeLessThan(20);
+    expect((locked.up * 180) / Math.PI).toBeGreaterThan(4);
+    expect((locked.up * 180) / Math.PI).toBeLessThan(28);
+    expect(spinning.z).toBeLessThan(-7);
+    expect((spinning.up * 180) / Math.PI).toBeGreaterThan(12);
+    expect((spinning.up * 180) / Math.PI).toBeLessThan(45);
+    expect(spinning.fastest).toBeLessThan(45);
+  });
+
+  it('is squeezed out to both sides from under the shoulders, low and slower than the car', () => {
+    const car = rolling('a110', GROUNDS.sand, 20), shape = new CarShape(car), one = new Thrown(), hub = new Vector3();
+    let left = 0;
+    for (let n = 0; n < 2000; n++) {
+      leaves(car, shape, 2, 0, 1, 0.004, 0, one);
+      // Along the axle: the car stands on uneven ground
+      shape.aboard(one.at, one.at);
+      const out = one.at.x - car.hubPosition(car.wheels[2], hub).x;
+      expect(Math.abs(out)).toBeGreaterThan(car.spec.rear.tire.width / 2);
+      expect(one.v.x * out).toBeGreaterThan(0);
+      expect(Math.abs(one.v.x)).toBeLessThan(20);
+      if (out > 0) left++;
+    }
+    expect(Math.abs(left - 1000)).toBeLessThan(150);
+  });
+});
+
+describe('loose earth', () => {
+  const flat = hilly('dirt', 'track', () => 0);
+  const road: typeof flat = { ...uniform('asphalt', 1, 0), heightAt: () => 0 };
+  const it0 = () => Object.assign(new Thrown(), { lies: 200 });
+
+  it('flies as far as a stone with drag that grows with the square of its speed', () => {
+    for (const size of [0.002, 0.005, 0.012, 0.03]) for (const speed of [6, 15, 30]) for (const up of [0.3, 0.8]) {
+      const one = it0(), earth = new Earth(64, flat, flat.heightAt, false);
+      one.size = size;
+      one.at.set(0, 0.05, 0);
+      one.v.set(0, speed * Math.sin(up), speed * Math.cos(up));
+      let y = 0.05, z = 0, vy = one.v.y, vz = one.v.z, came = -1, highest = 0, high = 0;
+      const k = (3 / 8) * 0.8 * 1.2 / (2650 * size);
+      for (let dt = 0.0005; y > 0; ) {
+        const v = Math.hypot(vy, vz);
+        vy -= (9.81 + k * v * vy) * dt; vz -= k * v * vz * dt;
+        y += vy * dt; z += vz * dt;
+        high = Math.max(high, y);
+      }
+      earth.landed = (at) => { if (came < 0) came = at.z; };
+      earth.throw(one);
+      const s = seen();
+      for (let t = 0; t < 6 && came < 0; t += 0.01) { earth.update(0.01); if (earth.look(0, s)) highest = Math.max(highest, s.at.y); }
+      expect(Math.abs(came / z - 1), `${size} ${speed} ${up}: ${came} for ${z}`).toBeLessThan(0.2);
+      expect(Math.abs(highest / high - 1), `${size} ${speed} ${up}: ${highest} for ${high}`).toBeLessThan(0.2);
+    }
+  });
+
+  it('hops lower each time, higher on a road than on a track and hardly at all on sand', () => {
+    const hops = (ground: typeof flat) => {
+      const sum = [0, 0];
+      for (let n = 0; n < 40; n++) {
+        const earth = new Earth(64, ground, ground.heightAt, false), one = it0(), s = seen();
+        one.at.set(0, 1.5, 0); one.size = 0.008; one.v.set(0, 0, 4);
+        let hits = 0, top = [0, 0, 0];
+        earth.landed = () => { hits++; };
+        earth.throw(one);
+        for (let t = 0; t < 3; t += 0.005) { earth.update(0.005); if (hits && hits < 3 && earth.look(0, s)) top[hits] = Math.max(top[hits], s.at.y); }
+        expect(top[1]).toBeLessThan(0.75);
+        sum[0] += top[1] / 40; sum[1] += top[2] / 40;
+      }
+      return sum;
+    };
+    const hard = hops(road), track = hops(flat), sand = hops(hilly('dirt', 'sand', () => 0));
+    // 1.5 m times the square of 0.45 / 1.2, and what spin and stones make of it
+    expect(hard[0]).toBeGreaterThan(0.12);
+    expect(hard[0]).toBeLessThan(0.45);
+    expect(hard[1]).toBeLessThan(hard[0]);
+    expect(track[0]).toBeLessThan(hard[0]);
+    expect(sand[0]).toBeLessThan(0.06);
+  });
+
+  it('turns as fast as it rolls, slows down and comes to rest on a side, on the ground, however that slopes', () => {
+    const slope = hilly('dirt', 'track', (x, z) => 0.25 * x + 0.1 * Math.sin(z * 0.8));
+    const p = new Vector3(), scale = new Vector3(), n = new Vector3(), kinds = new Set<number>();
+    let rolled = 0, flatly = 0, stones = 0;
+    const earth = new Earth(1024, slope, slope.heightAt, false), s = seen(), was = new Map<number, { at: Vector3; turn: Quaternion }>();
+    for (let k = 0; k < 900; k++) {
+      const one = it0();
+      one.kind = k % 5;
+      one.size = one.kind === BLADE ? 0.03 : 0.004 + 0.012 * Math.random();
+      one.at.set(Math.random() * 4, 1.5 + Math.random(), Math.random() * 20);
+      one.v.set(Math.random() * 4 - 2, 2, Math.random() * 9);
+      one.spin.set(Math.random() * 40, 0, 20);
+      earth.throw(one);
+    }
+    const dt = 0.004;
+    for (let t = 0; t < 8; t += dt) {
+      earth.update(dt);
+      for (let i = 0; i < 1024 && t < 2.5; i += 7) {
+        const phase = earth.look(i, s);
+        if (!phase || s.flies || s.lies || kindOf(s.shape) !== STONE) { was.delete(i); continue; }
+        const before = was.get(i);
+        if (before) {
+          const way = before.at.distanceTo(s.at), turned = before.turn.angleTo(s.turn);
+          // Tipping over in the end aside, it neither skates nor spins on the spot
+          if (way / dt > 1.2 && way < 1.5 * s.size) { rolled++; expect(turned * s.size * 0.85 / way).toBeGreaterThan(0.3); expect(turned * s.size * 0.85 / way).toBeLessThan(2.6); }
+        }
+        was.set(i, { at: s.at.clone(), turn: s.turn.clone() });
+      }
+    }
+    expect(rolled).toBeGreaterThan(100);
+    expect(earth.airborne).toBe(0);
+    let lying = 0;
+    for (let i = 0; i < earth.max; i++) {
+      if (!earth.look(i, s)) continue;
+      expect(s.lies).toBe(true);
+      lying++;
+      const kind = kindOf(s.shape), corners = cornersOf(s.shape);
+      kinds.add(kind);
+      stretch(s.id, s.shape, scale);
+      n.copy(slope.sample(s.at.x, s.at.z).normal);
+      const over: number[] = [];
+      for (const [cx, cy, cz] of corners) {
+        p.set(cx, cy, cz).multiply(scale).applyQuaternion(s.turn).multiplyScalar(s.size).add(s.at);
+        over.push(((p.y - slope.heightAt(s.at.x, s.at.z)) * n.y + (p.x - s.at.x) * n.x + (p.z - s.at.z) * n.z) / s.size);
+      }
+      over.sort((a, b) => a - b);
+      // Splats are pressed flat by the shader
+      if (kind === LUMP) continue;
+      
+      expect(over[0], `${s.shape}`).toBeGreaterThan(-0.12);
+      expect(over[0], `${s.shape}`).toBeLessThan(0.05);
+      // Most of it is to be seen
+      expect(over[over.length - 1]).toBeGreaterThan(kind === BLADE ? 0 : 0.5);
+      if (kind === STONE) { stones++; if (over[2] - over[0] < 0.12) flatly++; }
+    }
+    expect(lying).toBeGreaterThan(800);
+    expect(kinds.size).toBe(5);
+    expect(flatly / stones).toBeGreaterThan(0.95);
+  });
+
+  it('bounces off a wall instead of flying through it', () => {
+    const wall = new Obstacle({ kind: 'box', half: new Vector3(4, 2, 0.2) }, new Vector3(0, 2, 5)), post = new Obstacle({ kind: 'cylinder', radius: 0.1, half: 1 }, new Vector3(6, 1, 5));
+    const n = new Vector3();
+    expect(through(wall, new Vector3(0, 1, 0), new Vector3(0, 1, 10), 0, n)).toBeCloseTo(0.48, 6);
+    expect(n.z).toBe(-1);
+    expect(through(wall, new Vector3(4.5, 1, 0), new Vector3(4.5, 1, 10), 0, n)).toBe(2);
+    expect(through(post, new Vector3(6, 1, 0), new Vector3(6, 1, 10), 0, n)).toBeCloseTo(0.49, 6);
+    expect(through(post, new Vector3(6, 2.1, 0), new Vector3(6, 2.1, 10), 0, n)).toBe(2);
+    // Standing still in it, it is not struck, but what leans on it does not go in
+    expect(through(wall, new Vector3(0, 1, 5), new Vector3(0, 1, 5), 0, n)).toBe(2);
+    expect(through(wall, new Vector3(0, 1, 4.8001), new Vector3(0, 1, 5), 0, n)).toBe(0);
+    const earth = new Earth(512, flat, flat.heightAt, false), s = seen(), one = it0();
+    earth.walls.push(wall);
+    for (let k = 0; k < 300; k++) {
+      one.at.set(Math.random() * 6 - 3, 0.3, 0); one.v.set(Math.random() * 2 - 1, 3, 12 + 10 * Math.random()); one.size = 0.006;
+      earth.throw(one);
+    }
+    for (let t = 0; t < 2; t += 0.01) {
+      earth.update(0.01);
+      for (let i = 0; i < 300; i++) if (earth.look(i, s) && s.at.y < 4 && Math.abs(s.at.x) < 4) expect(s.at.z).toBeLessThan(4.82);
+    }
+  });
+
+  it('rolls up to a wall and not on through it, and stays on top of what it lands on', () => {
+    const wall = new Obstacle({ kind: 'box', half: new Vector3(20, 1, 0.3) }, new Vector3(0, 1, 2)), earth = new Earth(512, road, road.heightAt, false), s = seen(), one = it0();
+    earth.walls.push(wall);
+    for (let k = 0; k < 200; k++) {
+      one.at.set(k * 0.1 - 10, 0.01, 0); one.v.set(0, 0, 3 + 3 * Math.random()); one.size = 0.006; one.kind = STONE;
+      earth.throw(one);
+    }
+    for (let k = 0; k < 100; k++) { one.at.set(k * 0.1 - 5, 2.6, 2); one.v.set(0, 0, 0); earth.throw(one); }
+    let near = 0;
+    for (let t = 0; t < 4; t += 0.01) {
+      earth.update(0.01);
+      for (let i = 0; i < 300; i++) if (earth.look(i, s) && s.at.y < 1.95) expect(Math.abs(s.at.z - 2), `${i} at ${t}: ${s.at.z}`).toBeGreaterThan(0.3);
+    }
+    for (let i = 0; i < 200; i++) if (earth.look(i, s) && s.at.z > 1) near++;
+    expect(near).toBeGreaterThan(50);
+  });
+
+  it('is stopped by a wall as a curtain, too', () => {
+    const wall = new Obstacle({ kind: 'box', half: new Vector3(20, 2, 0.2) }, new Vector3(0, 2, 3)), curtain = new Curtain(128, flat.heightAt, false), p = new Vector3();
+    curtain.walls = [wall];
+    for (let k = 0; k < 60; k++) curtain.throw(new Vector3(k * 0.1, 0.4, 0), new Vector3(0, 3, 14), 0.08, 1, 1, 1, 1);
+    let came = 0;
+    for (let t = 0; t < 1; t += 0.01) {
+      curtain.update(0.01);
+      for (let i = 0; i < 60; i++) if (curtain.look(i, p)) { came = Math.max(came, p.z); expect(p.z).toBeLessThan(2.81); }
+    }
+    expect(came).toBeGreaterThan(2.5);
+  });
+
+  it('looks out for the nearest things that stand about, however many there are', () => {
+    const posts = Array.from({ length: 40 }, (_, k) => new Obstacle({ kind: 'cylinder', radius: 0.1, half: 1 }, new Vector3(((k * 17) % 40) + 1, 1, 0), { matter: k === 0 ? 'leaf' : 'wood' }));
+    const found: Obstacle[] = [];
+    nearest(posts, new Vector3(), found);
+    // The one at 1 m is a bush
+    expect(found.map((o) => o.position.x)).toEqual([2, 3, 4, 5, 6, 7, 8, 9]);
+  });
+
+  it('keeps its books in order: nothing twice, and nothing piles up while it is out of the picture', () => {
+    const { churn, run } = drive('quattro', GROUNDS.turf, 'drift', 1.8), { busy, runs } = churn.earth as unknown as { busy: Int32Array; runs: { buffer: { updateRanges: { start: number; count: number }[]; array: Float32Array } }[] };
+    const books = churn.earth as unknown as { moving: number };
+    let most = 0;
+    run(() => {
+      expect(new Set(busy.subarray(0, books.moving)).size).toBe(books.moving);
+      most = Math.max(most, books.moving);
+      for (const { buffer } of runs) {
+        expect(buffer.updateRanges.length).toBeLessThan(2);
+        for (const u of buffer.updateRanges) { expect(u.start).toBeGreaterThanOrEqual(0); expect(u.start + u.count).toBeLessThanOrEqual(buffer.array.length); }
+      }
+    });
+    expect(most).toBeGreaterThan(300);
+  });
+
+  it('breaks up when it is a clod and lands hard, and only then', () => {
+    const count = (kind: number, y: number) => {
+      const earth = new Earth(512, flat, flat.heightAt, false), one = it0();
+      for (let k = 0; k < 50; k++) { one.kind = kind; one.size = 0.012; one.at.set(k, y, 0); one.v.set(0, 0, 0); earth.throw(one); }
+      for (let t = 0; t < 2; t += 0.02) earth.update(0.02);
+      return earth.count;
+    };
+    expect(count(CLOD, 2)).toBeGreaterThan(150);
+    expect(count(CLOD, 0.1)).toBe(50);
+    expect(count(STONE, 2)).toBe(50);
+  });
+
+  it('is flung aside or pressed in where a wheel goes over it', () => {
+    const earth = new Earth(512, flat, flat.heightAt, false), one = it0(), s = seen();
+    for (let k = 0; k < 200; k++) { one.kind = STONE; one.size = 0.006; one.at.set(k * 0.05, 0.01, 0); one.v.set(0, 0, 0); earth.throw(one); }
+    for (let t = 0; t < 1; t += 0.02) earth.update(0.02);
+    expect(earth.airborne).toBe(0);
+    let met = 0;
+    earth.around(5, 0, 6);
+    for (let x = 0; x < 10; x += 0.2) earth.tread(x, 0, 1, 0, 0.1, true, (_i, at, across) => { met++; expect(Math.abs(across)).toBeLessThan(0.1); expect(Math.abs(at.z)).toBeLessThan(0.1); return false; });
+    expect(met).toBeGreaterThan(150);
+    let left = 0;
+    for (let i = 0; i < 512; i++) if (earth.look(i, s)) left++;
+    expect(left).toBe(200 - met);
+  });
+
+  it('sees every side its shapes can lie on', () => {
+    for (const sides of SIDES) expect(sides.length).toBeGreaterThanOrEqual(2);
+    expect(airOf(STONE, 0.005, 20)).toBeLessThan(airOf(STONE, 0.002, 20));
+    expect(airOf(BLADE, 0.03, 20)).toBeGreaterThan(5);
+  });
+});
+
+describe('what is thrown where', () => {
+  it('takes sand for a beach by the sea, and for a trap full of pebbles anywhere else', () => {
+    const inland = Object.assign(hilly('dirt', 'sand', () => 0), { terrain: { relief: { palette: ['#c0ab7c', '#245d84'] } } }), shore = CLIMATE.uShore.value;
+    expect(makeupOf(inland, 'dirt', 'sand')).toBe('pebbles');
+    CLIMATE.uShore.value = 0;
+    expect(makeupOf(inland, 'dirt', 'sand')).toBe('sand');
+    CLIMATE.uShore.value = shore;
+    expect(makeupOf(inland, 'dirt', 'track')).toBe('track');
+    expect(makeupOf(inland, 'grass', 'turf')).toBe('turf');
+  });
+
+  it('goes out to the sides as a car comes down after a jump', () => {
+    const level = hilly('dirt', 'track', () => 0), car = rolling('quattro', level, 0);
+    car.position.y += 1.3;
+    const churn = new Churn(4096, level, level.heightAt, false), shape = new CarShape(car), out = [0, 0];
+    churn.meet(shape);
+    const original = churn.earth.throw.bind(churn.earth);
+    vi.spyOn(churn.earth, 'throw').mockImplementation((piece, after) => { out[Math.abs(piece.v.x) > Math.abs(piece.v.z) ? 0 : 1]++; return original(piece, after); });
+    for (let t = 0; t < 1.2; t += 1 / 60) {
+      for (let k = 0; k < 16; k++) car.step(idle, 1 / 960);
+      shape.follow(car, 1 / 60); churn.update(car, 1 / 60); churn.throw(car, 1 / 60); churn.flush();
+      if (t < 0.35) expect(churn.earth.count).toBe(0);
+    }
+    expect(out[0]).toBeGreaterThan(40);
+    expect(out[0]).toBeGreaterThan(out[1] * 2);
+  });
+
+  it('raises dust that goes round the car and not through it', () => {
+    const { car, shape, churn, run } = drive('quattro', GROUNDS.track, 'drift', 1.5), smoke = new Smoke(GROUNDS.track.heightAt, 420, false);
+    smoke.shape = shape;
+    let struck = 0, puffs = 0, inside = 0;
+    churn.dust = (at, v, much, colour) => { struck++; smoke.strike(at, v, much, colour); };
+    const eye = new Vector3(), c = new Contact(), at = new Vector3();
+    run(() => {
+      smoke.update(car, eye, 1 / 60);
+      const places = (smoke.mesh.geometry.getAttribute('puffAt') as BufferAttribute).array;
+      for (let i = 0; i < smoke.count; i++) { puffs++; if (shape.near(at.fromArray(places, i * 4), c) < -0.03) inside++; }
+    });
+    expect(struck).toBeGreaterThan(10);
+    expect(puffs).toBeGreaterThan(2000);
+    expect(inside / puffs).toBeLessThan(0.005);
+  });
+
+  it('comes off the tread for a while once the car is back on the road', () => {
+    // Earth up to z = 0, and road from there on
+    const edge = GROUNDS.turf, road = uniform('asphalt', 1, 0);
+    const half: Ground & { heightAt(x: number, z: number): number } = { heightAt: () => 0, sample: (x, z, out) => { (z < 0 ? edge : road).sample(x, z, out); out!.height = 0; out!.normal.set(0, 1, 0); return out!; } };
+    const car = rolling('quattro', { sample: (x, z, out = createGroundSample()) => half.sample(x, z, out) }, 20);
+    car.reset(0, -25, 0);
+    car.velocity.set(0, 0, 20);
+    car.wheels.forEach((w, i) => { car.wheelSpeeds[i] = 20 / w.tire.radius; });
+    const ground = { ...half, sample: (x: number, z: number, out = createGroundSample()) => half.sample(x, z, out) };
+    const churn = new Churn(4096, ground, half.heightAt, false), thrown = [0, 0, 0], shape = new CarShape(car);
+    churn.meet(shape);
+    const original = churn.earth.throw.bind(churn.earth);
+    vi.spyOn(churn.earth, 'throw').mockImplementation((piece, after) => { if (car.position.z > 4) thrown[Math.min(2, Math.floor((car.position.z - 4) / 30))]++; return original(piece, after); });
+    for (let t = 0; t < 7; t += 1 / 60) {
+      for (let k = 0; k < 16; k++) car.step({ ...idle, throttle: 0.2 }, 1 / 960);
+      shape.follow(car, 1 / 60); churn.update(car, 1 / 60); churn.throw(car, 1 / 60); churn.flush();
+    }
+    expect(thrown[0]).toBeGreaterThan(25);
+    expect(thrown[1]).toBeLessThan(thrown[0] / 2);
+    expect(thrown[2]).toBeLessThan(thrown[0] / 5);
+  });
+
+  it('suits the ground: turf and grass from a meadow, mud when it is wet, which sticks to the car', () => {
+    const kinds = (ground: (typeof GROUNDS)['track'], wet: number) => {
+      const { car, churn, run } = drive('quattro', ground, 'spin', 1), found = new Map<number, number>(), s = seen();
+      car.wet = wet;
+      let stuck = 0;
+      churn.earth.struck = (_, kind) => { if (kind === LUMP) stuck++; };
+      run(() => { car.wet = wet; });
+      for (let i = 0; i < churn.earth.max; i++) if (churn.earth.look(i, s)) found.set(kindOf(s.shape), (found.get(kindOf(s.shape)) ?? 0) + 1);
+      return { found, stuck };
+    };
+    const dry = kinds(GROUNDS.turf, 0), wet = kinds(GROUNDS.turf, 1), track = kinds(GROUNDS.track, 0), sand = kinds(GROUNDS.sand, 0);
+    expect(dry.found.get(SOD)).toBeGreaterThan(5);
+    expect(dry.found.get(BLADE)).toBeGreaterThan(50);
+    expect(dry.found.has(LUMP)).toBe(false);
+    expect(wet.found.get(LUMP)).toBeGreaterThan(50);
+    expect(wet.stuck).toBeGreaterThan(20);
+    expect(track.found.get(STONE)! / (track.found.get(CLOD) ?? 1)).toBeGreaterThan(1);
+    expect(track.found.has(BLADE) || track.found.has(SOD)).toBe(false);
+    expect(sand.found.has(STONE)).toBe(false);
+  });
+});

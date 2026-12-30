@@ -26,9 +26,22 @@ function pickRenderTargetType(renderer: THREE.WebGLRenderer): THREE.TextureDataT
 }
 
 /** Beyond this the air and the waves leave little of a reflection, m */
-const FAR = 900;
+const FAR = 650;
 /** A little more than the picture shows, for the frames until it is drawn anew */
 const WIDER = 1.07;
+/** The same around the part of it that has water in it, and what waves show from above and below that. Shares of half the picture. */
+const [BESIDE, ABOVE, BELOW] = [0.14, 0.32, 0.14];
+/** How far below the level things are still mirrored: in the troughs of the waves their feet can be seen, m */
+const DIP = 0.3;
+/** Smallest side, px, and the step sides change by */
+const STEP = 64;
+/** Whole seconds are not known here: pictures drawn before it may shrink again */
+const PATIENCE = 30;
+
+/** Dots along a side for a share of the picture: enough for that share, in steps, never beyond `most` */
+export function dotsFor(share: number, whole: number, most: number) {
+  return Math.min(most, Math.max(STEP, Math.ceil((share * whole) / STEP) * STEP));
+}
 
 /**
  * Real-time planar mirror reflections across a horizontal water plane (`y = waterLevel`).
@@ -54,6 +67,8 @@ export class PlanarReflection {
   private readonly camRight = new THREE.Vector3();
   private readonly camUp = new THREE.Vector3();
   private readonly camBack = new THREE.Vector3();
+  private readonly lastAt = new THREE.Vector3(Infinity, 0, 0);
+  private readonly lastWay = new THREE.Vector3();
   private readonly mirrorPos = new THREE.Vector3();
   private readonly mirrorTarget = new THREE.Vector3();
   private readonly mirrorUp = new THREE.Vector3();
@@ -65,20 +80,29 @@ export class PlanarReflection {
   private readonly normalMatrix = new THREE.Matrix3();
   private readonly tilt: THREE.Mesh;
   private readonly tilted = new THREE.Matrix4();
+  private readonly sight = new THREE.Matrix4();
   private readonly hidden: boolean[] = [];
   private hasRendered = false;
   private wait = 0;
+  private size: number;
+  /** A thing that moves, and how far it reaches from its middle, m: left out while it stands where the mirror does not look */
+  mover?: { root: THREE.Object3D; reach: number };
+  private readonly frustum = new THREE.Frustum();
+  private readonly ball = new THREE.Sphere();
+  /** Times it was larger than need be */
+  private spare = 0;
 
   constructor(renderer: THREE.WebGLRenderer, waterLevel: number, size = 512) {
     this.renderer = renderer;
     this.waterLevel = waterLevel;
 
-    const clampedSize = Math.max(64, Math.round(size));
+    const clampedSize = (this.size = Math.max(64, Math.round(size)));
     const type = pickRenderTargetType(renderer);
     this.target = asSheet(new THREE.WebGLRenderTarget(clampedSize, clampedSize, {
-      minFilter: THREE.LinearFilter,
+      // Rough water looks up a smaller, blurred picture
+      minFilter: THREE.LinearMipmapLinearFilter,
       magFilter: THREE.LinearFilter,
-      generateMipmaps: false,
+      generateMipmaps: true,
       type,
       depthBuffer: true,
       stencilBuffer: false,
@@ -100,8 +124,10 @@ export class PlanarReflection {
   /**
    * Renders the mirrored scene into `this.target` and updates `PLANAR_UNIFORMS`.
    * Pass `skip = true` on throttled frames to reuse the previous valid reflection at zero GPU cost: it hangs on the
-   * world and not on the picture, so it stays in place. Otherwise it is drawn for every other frame.
+   * world and not on the picture, so it stays in place. Otherwise it is drawn for every other frame, or more seldom.
    * @param without what the water has no use for
+   * @param span the part of the picture that has water in it, as x0 y0 x1 y1 from -1 to 1. Only what that mirrors is
+   * drawn, and the less of the picture it is, the fewer dots it gets.
    */
   update(
     scene: THREE.Scene,
@@ -109,6 +135,7 @@ export class PlanarReflection {
     waterMesh: THREE.Object3D | null,
     skip = false,
     without: readonly THREE.Object3D[] = [],
+    span?: THREE.Vector4,
   ): void {
     if (this.wait > 0) this.wait--;
     if (skip || !waterMesh || this.wait > 0) {
@@ -155,10 +182,12 @@ export class PlanarReflection {
     mirrorCam.updateMatrixWorld(true);
     mirrorCam.updateProjectionMatrix();
 
+    if (span) this.crop(span);
+
     // Lengyel oblique near-plane clipping: clip everything below y = waterLevel - clipBias.
-    // Small bias avoids hairline gaps where quays, bridges, or waves meet the water surface
-    // while keeping the plane strictly in front of mirrorCam.
-    const clipBias = Math.min(0.02, (camPos.y - h) * 0.25);
+    // The bias keeps the feet of quays, bridges and beaches in the mirror where waves dip below the level,
+    // while the plane stays strictly in front of mirrorCam.
+    const clipBias = Math.min(DIP, (camPos.y - h) * 0.25);
     this.worldPlane.setComponents(0, 1, 0, -(h - clipBias));
     this.planePoint.set(0, h - clipBias, 0).applyMatrix4(mirrorCam.matrixWorldInverse);
     this.normalMatrix.getNormalMatrix(mirrorCam.matrixWorldInverse);
@@ -190,7 +219,8 @@ export class PlanarReflection {
       .multiply(this.tilted)
       .multiply(mirrorCam.matrixWorldInverse);
 
-    const { renderer } = this;
+    const { renderer, mover } = this;
+    const moverSeen = mover?.root.visible ?? false;
     const prevTarget = renderer.getRenderTarget();
     const prevXrEnabled = renderer.xr?.enabled ?? false;
     const prevShadowAuto = renderer.shadowMap.autoUpdate;
@@ -219,11 +249,19 @@ export class PlanarReflection {
       // Whoever has moved since the last frame has to be told once, and that is here, before the picture
       scene.updateMatrixWorld();
       scene.matrixWorldAutoUpdate = false;
-      renderer.toneMappingExposure = 1;
+      // As it is, not as on the sheet: blurred by the waves, a small bright lamp must still light up a long streak
+      renderer.toneMappingExposure = -1;
+      if (mover) {
+        this.frustum.setFromProjectionMatrix(this.sight.multiplyMatrices(mirrorCam.projectionMatrix, mirrorCam.matrixWorldInverse), mirrorCam.coordinateSystem);
+        this.ball.center.setFromMatrixPosition(mover.root.matrixWorld);
+        this.ball.radius = mover.reach;
+        mover.root.visible &&= this.frustum.intersectsSphere(this.ball);
+      }
       scene.add(this.tilt);
       renderer.render(scene, mirrorCam);
     } finally {
       scene.remove(this.tilt);
+      if (mover) mover.root.visible = moverSeen;
       for (let i = 0; i < without.length; i++) without[i].visible = this.hidden[i];
       scene.matrixWorldAutoUpdate = prevMatrixAuto;
       renderer.toneMappingExposure = prevExposure;
@@ -235,14 +273,43 @@ export class PlanarReflection {
     }
 
     this.hasRendered = true;
-    this.wait = 2;
+    // Boats and trees sway slowly. Only a camera that moves needs a new one soon, and less so for a strip of water far off.
+    const still = camPos.distanceToSquared(this.lastAt) < 0.0025 && this.lastWay.angleTo(camBack) < 0.004;
+    this.lastAt.copy(camPos);
+    this.lastWay.copy(camBack);
+    this.wait = still ? 6 : span && (span.z - span.x) * (span.w - span.y) < 0.5 ? 3 : 2;
     PLANAR_UNIFORMS.uPlanarMap.value = this.target.texture;
     PLANAR_UNIFORMS.uPlanarOn.value = 1;
   }
 
+  /** Narrows the mirrored picture to where there is water, and fits its size to that */
+  private crop(span: THREE.Vector4) {
+    // The mirrored picture has left and right changed over,
+    // and stands on its head: what is higher up in the world is further down. It may reach beyond the picture itself.
+    const x0 = -span.z / WIDER - BESIDE, x1 = -span.x / WIDER + BESIDE;
+    const y0 = span.y / WIDER - ABOVE, y1 = span.w / WIDER + BELOW;
+    if (x1 - x0 < 0.02 || y1 - y0 < 0.02) return;
+    const e = this.mirrorCam.projectionMatrix.elements;
+    // Third column first: it moves the picture, by shares of what is left
+    const [sx, sy] = [2 / (x1 - x0), 2 / (y1 - y0)];
+    e[0] *= sx;
+    e[8] = (e[8] + (x0 + x1) / 2) * sx;
+    e[5] *= sy;
+    e[9] = (e[9] + (y0 + y1) / 2) * sy;
+    this.mirrorCam.projectionMatrixInverse.copy(this.mirrorCam.projectionMatrix).invert();
+    // Up and down it is smeared by the waves anyway
+    const w = dotsFor(1 / sx, this.size * 1.75, this.size * 1.25), t = dotsFor(1 / sy, this.size, this.size * 0.625);
+    const { width, height } = this.target;
+    this.spare = w < width || t < height ? this.spare + 1 : 0;
+    if (w > width || t > height || this.spare > PATIENCE || !this.hasRendered) {
+      this.spare = 0;
+      if (w !== width || t !== height) this.target.setSize(w, t);
+    }
+  }
+
   /** Cleanly resizes the reflection target when graphics quality changes. */
   resize(size: number): void {
-    const clampedSize = Math.max(64, Math.round(size));
+    const clampedSize = (this.size = Math.max(64, Math.round(size)));
     if (this.target.width === clampedSize && this.target.height === clampedSize) return;
     this.target.setSize(clampedSize, clampedSize);
     this.hasRendered = false;

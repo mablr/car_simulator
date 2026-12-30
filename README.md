@@ -50,6 +50,7 @@ npm install
 npm run dev     # play locally
 npm test        # check physics, map and sound
 npm run build
+npm run smoke -- dist   # open every map of that build in a real browser (needs Playwright)
 npm run map     # rebuild Île de la Cité from the OpenStreetMap data
 npm run check-map -- town.carmap   # check a map file and draw it
 ```

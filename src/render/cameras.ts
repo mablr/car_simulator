@@ -21,6 +21,8 @@ const RETURN_DELAY = 1.2;
 export class CameraRig {
   readonly camera = new THREE.PerspectiveCamera(58, 1, 0.1, 10000);
   view: View = 'chase';
+  /** Number of the take: a new one begins whenever the camera is put somewhere else instead of moving there */
+  take = 0;
   /** Mouse look, radians away from the normal view */
   readonly look = { yaw: 0, pitch: 0 };
   private held = false;
@@ -154,7 +156,10 @@ export class CameraRig {
   }
 
   drag(dx: number, dy: number) {
-    if (this.view === 'wheel') this.view = 'chase';
+    if (this.view === 'wheel') {
+      this.view = 'chase';
+      this.take++;
+    }
     this.look.yaw = wrap(this.look.yaw - dx * 0.006);
     this.look.pitch = THREE.MathUtils.clamp(this.look.pitch + dy * 0.004, -0.25, 1.15);
   }
@@ -178,6 +183,7 @@ export class CameraRig {
 
   show(view: View) {
     this.view = view;
+    this.take++;
     this.look.yaw = this.look.pitch = 0;
   }
 
@@ -194,6 +200,7 @@ export class CameraRig {
     this.height = car.position.y;
     this.distance = isF1Car(car.spec) ? 5.15 : 5.5;
     this.look.yaw = this.look.pitch = 0;
+    this.take++;
   }
 
   private settleLook(car: Vehicle, dt: number) {

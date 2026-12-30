@@ -5,6 +5,7 @@ import { Vehicle } from '../../physics/vehicle';
 import { CarModel } from '../carModel';
 import type { SuspensionArms } from '../suspensionArms';
 import { copyMaterial } from '../shaders';
+import { spins } from '../movers';
 import { BrakeGlow, ContactShade, f1Lights } from './motion';
 
 /** Beyond this far away, m, a car is drawn from fewer pieces and triangles; it gets them back a little closer */
@@ -17,17 +18,18 @@ const SPECK = 0.17;
 
 /**
  * The same surface with far fewer triangles: every point moves to the first one found in its cell that faces the
- * same way and wears the same part of the picture, and triangles that lose their area go.
+ * same way and wears the same part of the picture and the same colour, and triangles that lose their area go.
  */
 export function coarser(geometry: THREE.BufferGeometry, cell = CELL): THREE.BufferGeometry {
-  const { position, normal, uv } = geometry.attributes;
+  const { position, normal, uv, color } = geometry.attributes;
   const index = geometry.index!;
   const first = new Map<string, number>();
   const to = new Uint32Array(position.count);
   for (let i = 0; i < position.count; i++) {
     const key = [position.getX(i), position.getY(i), position.getZ(i)].map((v) => Math.round(v / cell)).join()
       + (normal ? `/${[normal.getX(i), normal.getY(i), normal.getZ(i)].map((v) => Math.round(v * 1.4)).join()}` : '')
-      + (uv ? `/${Math.round(uv.getX(i) * 8)},${Math.round(uv.getY(i) * 8)}` : '');
+      + (uv ? `/${Math.round(uv.getX(i) * 8)},${Math.round(uv.getY(i) * 8)}` : '')
+      + (color ? `/${color.getX(i)},${color.getY(i)},${color.getZ(i)}` : '');
     const known = first.get(key);
     if (known === undefined) first.set(key, i);
     to[i] = known ?? i;
@@ -65,12 +67,14 @@ class Mold {
   constructor(readonly id: F1CarId) {
     this.made = new CarModel(new Vehicle(CAR_SPECS[id], FLAT), { remote: true });
     const { body, brakeLights } = this.made.mold;
+    // Nuts, callipers and discs lie behind the covers of the wheels
+    const { stuff, steel } = this.made.wheelMaterials;
     body.traverse((o) => {
       o.userData = {}; // which panel each triangle leaves with: copies would carry it along for nothing
       if (!(o instanceof THREE.Mesh) || this.far.has(o.geometry)) return;
       o.geometry.computeBoundingSphere();
       const lamp = brakeLights.includes(o.material as THREE.MeshStandardMaterial);
-      this.far.set(o.geometry, lamp ? o.geometry : o.geometry.boundingSphere!.radius < SPECK ? undefined : coarser(o.geometry));
+      this.far.set(o.geometry, lamp ? o.geometry : o.geometry.boundingSphere!.radius < SPECK || o.material === stuff || o.material === steel ? undefined : coarser(o.geometry));
     });
   }
 
@@ -161,12 +165,14 @@ export class RemoteCar {
     this.root.quaternion.copy(car.orientation);
     let bottom = 0;
     let grounded = 0;
+    const ahead = car.forwardSpeed;
     for (let i = 0; i < 4; i++) {
       const w = car.wheels[i];
       const { hub, spin } = this.wheels[i];
       car.hubPosition(w, hub.position);
       hub.rotation.set(0, w.steerAngle, -w.side * w.camber, 'YXZ');
       spin.rotation.set(w.spinAngle, 0, 0);
+      spins(spin, ahead / w.axle.tire.radius);
       bottom += hub.position.y - w.axle.tire.radius;
       if (w.onGround) grounded++;
       if (!this.distant) this.arms?.follow(i, hub, false);

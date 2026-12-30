@@ -8,24 +8,25 @@ import { Deformer } from './deform';
 import type { Debris } from './debris';
 import { Glazing, type Shed } from './glazing';
 import { EYE, Interior } from './interior';
+import { spins } from './movers';
 import { CAR_LAYER } from './nearShadow';
 import { clearCabin, cutOpenings } from './openings';
+import { spokeGeometry } from './car/spoke';
 import { SuspensionArms } from './suspensionArms';
 import { canvasTexture, safeNormalFromCanvas } from './car/canvas';
 import { f1Encloses, f1PanelAt } from './car/f1Panels';
 import { f1Kit, quattroKit } from './car/kits';
 import { BrakeGlow, ContactShade, f1Lights } from './car/motion';
-import { mirrorStreet } from './reflections';
+import { bakeShade } from './car/occlusion';
+import { bareMetal, carbonStuff, coachwork, isPlainStuff, mixedStuff, paintOn, plateLit, SEAM, seamStuff } from './car/finish';
+import { lampFrame, lampOptics } from './car/lamps';
 import {
   brakeRotorPbr,
-  brushedMetalPbr,
-  carbonTwillPbr,
   isSharedTexture,
   meshGrillePbr,
-  microFlakeNormal,
 } from './pbrTextures';
-import { chainOnBeforeCompile, enhanceCarPaint } from './shaders';
-import { curve, loft, type Point, Projector, range, type View } from './surface';
+import { enhanceCarPaint } from './shaders';
+import { curve, loft, type Point, Projector, range, smoothNormals, type View } from './surface';
 import { lettering } from './texture';
 
 /** Continuous, seam-free metric UVs across a lofted car body skin so clearcoat micro-flake tiles cleanly everywhere. */
@@ -97,42 +98,6 @@ function ensureMetricUvs(geo: THREE.BufferGeometry): void {
     }
   }
   geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
-}
-
-/**
- * Adds multi-layered backlit subsurface-scattering (SSS) optical diffusion to a lamp lens material.
- * Driven automatically by `totalEmissiveRadiance` so existing brake / reverse / headlight / ERS
- * dynamic `emissiveIntensity` updates work seamlessly with zero extra uniforms.
- */
-function enhanceLampLens<T extends THREE.MeshPhysicalMaterial>(
-  mat: T,
-  tag: string,
-  coreTint: readonly [number, number, number],
-  scatterTint: readonly [number, number, number],
-): T {
-  const core = `vec3(${coreTint[0].toFixed(3)}, ${coreTint[1].toFixed(3)}, ${coreTint[2].toFixed(3)})`;
-  const scatter = `vec3(${scatterTint[0].toFixed(3)}, ${scatterTint[1].toFixed(3)}, ${scatterTint[2].toFixed(3)})`;
-  return chainOnBeforeCompile<T>(mat, `lamp-sss-${tag}`, (shader) => {
-    shader.fragmentShader = shader.fragmentShader.replace(
-      '#include <emissivemap_fragment>',
-      /* glsl */ `
-#include <emissivemap_fragment>
-{
-	float lensPower = max( totalEmissiveRadiance.r, max( totalEmissiveRadiance.g, totalEmissiveRadiance.b ) );
-	if ( lensPower > 0.001 ) {
-		vec3 lensV = normalize( vViewPosition );
-		float lensNdotV = clamp( abs( dot( normalize( normal ), lensV ) ), 0.0, 1.0 );
-		float lensCore = pow( lensNdotV, 1.55 );
-		float lensRim = pow( 1.0 - lensNdotV, 2.0 );
-		vec3 coreShift = mix( vec3( 1.0 ), ${core}, lensCore * 0.58 );
-		vec3 rimScatter = ${scatter} * ( 0.24 + 0.68 * lensRim );
-		totalEmissiveRadiance = totalEmissiveRadiance * coreShift * ( 0.86 + 0.52 * lensCore )
-			+ rimScatter * lensPower * 0.42;
-	}
-}
-`,
-    );
-  });
 }
 
 /** Procedural Michelin Pilot Sport 4 tire maps for the Alpine A110 (albedo, Sobel tangent-space normal, ultra-matte roughness). */
@@ -408,7 +373,7 @@ function buildSportTyreGeometry(r: number, rim: number, width: number): THREE.Bu
         outNor.push(nor.getX(orig), nor.getY(orig), nor.getZ(orig));
         if (isSidewall) {
           const sign = px >= 0 ? 1 : -1;
-          outUv.push(0.5 + (pz / r) * sideScale * sign, 0.5 + (py / r) * sideScale);
+          outUv.push(0.5 + (pz / r) * sideScale * -sign, 0.5 + (py / r) * sideScale);
         } else {
           // Map lateral tread coordinate & seamless 14-cycle circumferential triangle wave into the top-left [0..92] swatch
           const tx = Math.max(0, Math.min(1, px / (2 * h) + 0.5));
@@ -431,6 +396,18 @@ function buildSportTyreGeometry(r: number, rim: number, width: number): THREE.Bu
 }
 
 /** Crisp French EU license plate texture (left EU F band, embossed white plate, right Dieppe 76 band). */
+/** Where each picture lies on the sheet of all lettering of the A110, from and to, bottom up */
+const DECALS = { plate: [0, 112 / 384], maker: [128 / 384, 240 / 384], model: [256 / 384, 368 / 384] } as const;
+const createDecals = () => canvasTexture(512, 384, [238, 240, 244, 255], (ctx) => {
+  const lay = (map: THREE.Texture, [from, to]: readonly [number, number]) => {
+    ctx.drawImage(map.image as HTMLCanvasElement, 0, (1 - to) * 384, 512, (to - from) * 384);
+    map.dispose();
+  };
+  lay(createFrenchPlateTexture('AL-110-GT', '76'), DECALS.plate);
+  lay(badge('ALPINE', '#e9edf2', 34), DECALS.maker);
+  lay(badge('A110', '#f2f2f2', 4, '#0d0f12'), DECALS.model);
+});
+
 function createFrenchPlateTexture(code: string, dept = '76'): THREE.Texture {
   return canvasTexture(512, 112, [238, 240, 244, 255], (ctx) => {
     // Reflective brushed white aluminum plate background
@@ -609,6 +586,9 @@ function panelAt(x: number, y: number, z: number) {
   return -1;
 }
 
+/** Tail lamps of the A110: the two strokes of an X, and one below, m from the middle and above the road */
+const TAIL_TUBES: Point[][] = [[[0.4, 0.7], [0.56, 0.69], [0.71, 0.732]], [[0.46, 0.67], [0.6, 0.692], [0.715, 0.638]], [[0.44, 0.652], [0.57, 0.625], [0.695, 0.618]]];
+
 /** Whole details go with the panel they sit on; the skin itself is divided triangle by triangle. */
 function owners(mesh: THREE.Mesh, panelAtFn: (x: number, y: number, z: number) => number) {
   const { index, attributes: { position } } = mesh.geometry;
@@ -620,19 +600,35 @@ function owners(mesh: THREE.Mesh, panelAtFn: (x: number, y: number, z: number) =
   return list.map((_, t) => find(middle(t, (i) => position.getX(i)), middle(t, (i) => position.getY(i)), middle(t, (i) => position.getZ(i))));
 }
 
-/** Join meshes that look the same: one draw call for each material instead of one for each detail */
+/** Fill in what only some of the shapes have, so that they can be joined */
+function evenOut(geometries: THREE.BufferGeometry[]) {
+  const sizes = new Map(geometries.flatMap((g) => Object.entries(g.attributes).map(([name, a]) => [name, a.itemSize] as const)));
+  for (const g of geometries) for (const [name, size] of sizes) if (!g.attributes[name]) g.setAttribute(name, new THREE.BufferAttribute(new Float32Array(g.attributes.position.count * size), size));
+  return geometries;
+}
+
+/**
+ * Join meshes that look the same: one draw call for each material instead of one for each detail.
+ * @param stuff what all plain materials become one with
+ */
 function merged(
   meshes: THREE.Mesh[],
   panelAtFn: (x: number, y: number, z: number) => number = panelAt,
   enclosesFn: (x: number, y: number, z: number) => boolean = encloses,
+  stuff: THREE.Material = new THREE.MeshStandardMaterial(),
 ) {
   const groups = new Map<string, THREE.Mesh[]>();
   for (const m of meshes) {
-    const key = `${(m.material as THREE.Material).uuid}/${m.castShadow}`;
+    if (isPlainStuff(m.material as THREE.Material)) {
+      paintOn(m.geometry, m.material as THREE.MeshStandardMaterial);
+      m.material = stuff;
+      m.castShadow = true;
+    }
+    const key = (m.material as THREE.Material).uuid;
     groups.set(key, [...(groups.get(key) ?? []), m]);
   }
   return [...groups.values()].map((group) => {
-    const { material, castShadow } = group[0];
+    const { material } = group[0];
     const mat = material as THREE.MeshPhysicalMaterial;
     const keepUv = !!(
       mat.map ||
@@ -648,7 +644,7 @@ function merged(
       mat.alphaMap ||
       (mat.defines && 'USE_UV' in mat.defines)
     );
-    const geometry = mergeGeometries(group.map((m) => {
+    const geometry = mergeGeometries(evenOut(group.map((m) => {
       m.removeFromParent();
       m.updateMatrix();
       m.geometry.applyMatrix4(m.matrix);
@@ -658,9 +654,9 @@ function merged(
         ensureMetricUvs(m.geometry);
       }
       return m.geometry;
-    }));
+    })));
     const mesh = new THREE.Mesh(geometry, material);
-    mesh.castShadow = castShadow;
+    mesh.castShadow = group.some((m) => m.castShadow);
     // What surrounds the driver comes last in the list, so that it can be left out
     const { array } = geometry.index!;
     const { position } = geometry.attributes;
@@ -679,8 +675,17 @@ function merged(
   });
 }
 
-/** Whether what is in `object` belongs to the car, and leaves the wide shadow map alone */
-const aboard = (object: THREE.Object3D, yes: boolean) => object.traverse((o) => { if (o.castShadow) o.layers.set(yes ? CAR_LAYER : 0); });
+/** Whether what is in `object` belongs to the car, and leaves the wide shadow map alone. The shade of houses and trees falls on it either way. */
+const aboard = (object: THREE.Object3D, yes: boolean) => object.traverse((o) => {
+  if (o.castShadow) o.layers.set(yes ? CAR_LAYER : 0);
+  o.receiveShadow = true;
+});
+
+/** Shade the parts of a body or a wheel by one another. Glass lets the light through. */
+function shadeParts(parts: readonly THREE.Mesh[], car?: Vehicle) {
+  const solid = parts.filter((m) => !(m.material as THREE.Material).transparent).map((m) => m.geometry);
+  bakeShade(solid, car?.wheels.map(({ side, axle: { z, halfTrack, tire } }) => ({ x: side * halfTrack, y: tire.radius, z, radius: tire.radius, half: tire.width / 2 })), car ? 0.03 : 0.014);
+}
 
 interface CockpitView {
   readonly group: THREE.Group;
@@ -740,6 +745,8 @@ export class CarModel {
     alloy: THREE.MeshStandardMaterial;
     steel: THREE.MeshStandardMaterial;
     caliper: THREE.MeshStandardMaterial;
+    /** All that has no picture of its own */
+    stuff: THREE.MeshStandardMaterial;
   };
   private alpineWheelTrim?: {
     chrome: THREE.MeshStandardMaterial;
@@ -790,10 +797,11 @@ export class CarModel {
     contactAo.castShadow = false;
     contactAo.receiveShadow = false;
     contactAo.renderOrder = 0;
-    this.contact = new ContactShade(contactAo, aoLift, aoMaxY, aoOpacity);
+    this.contact = new ContactShade(contactAo, aoLift, aoMaxY, aoOpacity, remote ? undefined : [spec.front, spec.rear].map(({ halfTrack, z, tire }) =>
+      new THREE.Vector4(halfTrack, z - aoCenterZ, tire.width * 1.05 + 0.12, tire.radius * 0.95 + 0.1)) as [THREE.Vector4, THREE.Vector4]);
 
     const windows = [0, 1, 2, 3].map(() =>
-      mirrorStreet(
+      coachwork(
         new THREE.MeshPhysicalMaterial({
           color: 0x0a0f15,
           metalness: 0.05,
@@ -801,74 +809,51 @@ export class CarModel {
           ior: 1.52,
           clearcoat: 1.0,
           clearcoatRoughness: 0.04,
-          envMapIntensity: 2.1,
-          opacity: 0.34,
+          opacity: 0.3,
         }),
+        { glass: true },
       ),
     );
-    this.glazing = new Glazing(windows);
-    this.brakeLights = [0, 1].map(() =>
-      mirrorStreet(
-        enhanceLampLens(
-          new THREE.MeshPhysicalMaterial({
-            color: 0x7c080a,
-            emissive: 0xff1608,
-            emissiveIntensity: 0.18,
-            roughness: 0.07,
-            metalness: 0.04,
-            ior: 1.52,
-            clearcoat: 1.0,
-            clearcoatRoughness: 0.04,
-            envMapIntensity: 1.85,
-          }),
-          'brake',
-          [1.38, 0.54, 0.20],
-          [1.18, 0.05, 0.02],
-        ),
-      ),
-    );
-    this.reverseLights = mirrorStreet(
-      enhanceLampLens(
-        new THREE.MeshPhysicalMaterial({
-          color: 0xd0d4da,
-          emissive: 0xfff8ee,
-          emissiveIntensity: 0,
-          roughness: 0.08,
-          metalness: 0.04,
-          ior: 1.5,
-          clearcoat: 1.0,
-          clearcoatRoughness: 0.04,
-          envMapIntensity: 1.75,
-        }),
-        'reverse',
-        [1.22, 1.18, 1.10],
-        [0.92, 0.90, 0.84],
-      ),
-    );
-    this.headlights = [0, 1].map(() =>
-      mirrorStreet(
-        enhanceLampLens(
-          new THREE.MeshPhysicalMaterial({
-            color: this.headlightColor,
-            emissive: isQuattro ? 0xffd27a : 0xe4f0ff,
-            emissiveIntensity: this.headlightIntensity,
-            roughness: 0.06,
-            metalness: 0.04,
-            ior: 1.52,
-            clearcoat: 1.0,
-            clearcoatRoughness: 0.03,
-            envMapIntensity: 2.0,
-          }),
-          isQuattro ? 'head-halogen' : 'head-led',
-          isQuattro ? [1.36, 1.12, 0.72] : [1.16, 1.24, 1.38],
-          isQuattro ? [1.18, 0.72, 0.24] : [0.64, 0.82, 1.14],
-        ),
-      ),
-    );
+    this.glazing = new Glazing(windows, !isRb19);
+    const lamp = (color: number, emissive: number, emissiveIntensity: number, look: Parameters<typeof lampOptics>[1], faces: 1 | -1) => coachwork(lampOptics(new THREE.MeshPhysicalMaterial({
+      color, emissive, emissiveIntensity, roughness: 0.1, ior: 1.52, clearcoat: 1, clearcoatRoughness: 0.03,
+    }), look, faces));
+    this.brakeLights = [0, 1].map(() => lamp(0x7c080a, 0xff1608, 0.18, isRb19 ? { kind: 'diodes', pitch: 0.0085 } : isQuattro ? { kind: 'prisms' } : { kind: 'tubes', lines: TAIL_TUBES }, -1));
+    this.reverseLights = lamp(0xd0d4da, 0xfff8ee, 0, { kind: 'prisms' }, -1);
+    this.headlights = [0, 1].map(() => lamp(this.headlightColor, isQuattro ? 0xffd9a0 : 0xe4f0ff, this.headlightIntensity, { kind: isQuattro ? 'bulb' : 'projector' }, 1));
 
     // Everything below is modelled with y = 0 on the road.
     const shell = new THREE.Group();
     shell.position.y = -spec.cgHeight;
+    const stuff = mixedStuff();
+    const wheelStuff = mixedStuff(true, isRb19 ? undefined : spec.front.tire.radius);
+    /** Join the parts of the shell, shade them and hang them on the body that bends */
+    const assemble = (...ways: [typeof panelAt, typeof encloses]) => {
+      const parts = merged(shell.children as THREE.Mesh[], ...ways, stuff);
+      shadeParts(parts, car);
+      for (const part of parts) {
+        part.matrixAutoUpdate = false;
+        part.updateMatrix();
+        shell.add(part);
+        this.deformer.bind(part, part.userData.owners);
+        if (!this.glazing.fit(part)) this.skins.push(part);
+      }
+    };
+    /** The same for what turns on a wheel and what does not */
+    const assembleWheel = (hub: THREE.Group, spin: THREE.Group) => {
+      const [still, turning] = [hub, spin].map((part) => {
+        const meshes = merged(part.children.filter((c) => c !== spin) as THREE.Mesh[], panelAt, encloses, wheelStuff);
+        for (const m of meshes) {
+          m.matrixAutoUpdate = false;
+          m.updateMatrix();
+        }
+        part.add(...meshes);
+        return meshes;
+      });
+      // Tyres are smooth and round: nothing on them hides anything
+      shadeParts(turning.filter((m) => m.material !== this.wheelMaterials.rubber));
+      shadeParts(still);
+    };
     this.body.add(shell);
 
     if (isRb19) {
@@ -891,13 +876,7 @@ export class CarModel {
       }
 
       this.deformer = new Deformer(car.bodywork, spec.cgHeight, true);
-      for (const part of merged(shell.children as THREE.Mesh[], f1PanelAt, f1Encloses)) {
-        part.matrixAutoUpdate = false;
-        part.updateMatrix();
-        shell.add(part);
-        this.deformer.bind(part, part.userData.owners);
-        if (!this.glazing.fit(part)) this.skins.push(part);
-      }
+      assemble(f1PanelAt, f1Encloses);
       if (!remote) this.furnish(shell);
       this.interior.group.visible = false;
       shell.matrixAutoUpdate = false;
@@ -908,22 +887,16 @@ export class CarModel {
 
       rb19.wheelMaterials.steel.emissive.setHex(0xff5212);
       rb19.wheelMaterials.steel.emissiveIntensity = 0;
-      this.wheelMaterials = rb19.wheelMaterials;
+      this.wheelMaterials = { ...rb19.wheelMaterials, stuff: wheelStuff };
       const arms = this.arms = new SuspensionArms(rb19.arms, rb19.armMaterial, spec.cgHeight);
+      if (!remote) arms.tie(car.bodywork);
       this.body.add(arms.mesh);
       for (const w of car.wheels) {
         const hub = new THREE.Group();
         const spin = new THREE.Group();
         hub.add(spin);
         const rubber = rb19.buildWheel(spin, hub, w.axle.tire, w.side, 0.175);
-        for (const part of [hub, spin]) {
-          const meshes = merged(part.children.filter((c) => c !== spin) as THREE.Mesh[], f1PanelAt, f1Encloses);
-          for (const m of meshes) {
-            m.matrixAutoUpdate = false;
-            m.updateMatrix();
-          }
-          part.add(...meshes);
-        }
+        assembleWheel(hub, spin);
         this.body.add(hub);
         const tyre = spin.children.find((c) => (c as THREE.Mesh).material === rubber) as THREE.Mesh;
         // The upright and what is on it leave with the wheel
@@ -955,13 +928,7 @@ export class CarModel {
       }
 
       this.deformer = new Deformer(car.bodywork, spec.cgHeight);
-      for (const part of merged(shell.children as THREE.Mesh[], quattroPanelAt, quattroEncloses)) {
-        part.matrixAutoUpdate = false;
-        part.updateMatrix();
-        shell.add(part);
-        this.deformer.bind(part, part.userData.owners);
-        if (!this.glazing.fit(part)) this.skins.push(part);
-      }
+      assemble(quattroPanelAt, quattroEncloses);
       if (!remote) this.furnish(shell);
       shell.matrixAutoUpdate = false;
       shell.updateMatrix();
@@ -971,20 +938,13 @@ export class CarModel {
 
       quattro.wheelMaterials.steel.emissive.setHex(0xff4510);
       quattro.wheelMaterials.steel.emissiveIntensity = 0;
-      this.wheelMaterials = quattro.wheelMaterials;
+      this.wheelMaterials = { ...quattro.wheelMaterials, stuff: wheelStuff };
       for (const w of car.wheels) {
         const hub = new THREE.Group();
         const spin = new THREE.Group();
         hub.add(spin);
         const rubber = quattro.buildWheel(spin, hub, w.axle.tire, w.side, 0.155);
-        for (const part of [hub, spin]) {
-          const meshes = merged(part.children.filter((c) => c !== spin) as THREE.Mesh[], quattroPanelAt, quattroEncloses);
-          for (const m of meshes) {
-            m.matrixAutoUpdate = false;
-            m.updateMatrix();
-          }
-          part.add(...meshes);
-        }
+        assembleWheel(hub, spin);
         this.body.add(hub);
         const tyre = spin.children.find((c) => (c as THREE.Mesh).material === rubber) as THREE.Mesh;
         this.wheels.push({ hub, spin, tyre, whole: tyre.geometry });
@@ -995,31 +955,16 @@ export class CarModel {
       return;
     }
 
-    const flakeNormal = microFlakeNormal().clone();
-    flakeNormal.wrapS = flakeNormal.wrapT = THREE.RepeatWrapping;
-    flakeNormal.repeat.set(9, 9);
-    flakeNormal.needsUpdate = true;
-
-    const paint = mirrorStreet(
-      enhanceCarPaint(
-        new THREE.MeshPhysicalMaterial({
-          color: 0x0054ac,
-          side: THREE.DoubleSide,
-          clearcoatNormalMap: flakeNormal,
-          clearcoatNormalScale: new THREE.Vector2(0.045, 0.045),
-        }),
-        { metalness: 0.52, roughness: 0.24, clearcoatRoughness: 0.045, envMapIntensity: 1.75, flopStrength: 1.05 },
-      ),
+    // Bleu Alpine: a deep blue base with metal in it
+    const paint = coachwork(
+      enhanceCarPaint(new THREE.MeshPhysicalMaterial({ color: 0x0054ac, side: THREE.DoubleSide }), { metalness: 0.62, roughness: 0.34, clearcoatRoughness: 0.03, flopStrength: 1.05 }),
+      { paint: { flakes: 0.65 } },
     );
     const grillePbr = meshGrillePbr();
-    const carbonPbr = carbonTwillPbr(5, 5);
-    const titaniumPbr = brushedMetalPbr('titanium');
-    const aluPbr = brushedMetalPbr('aluminum');
-    const darkMetalPbr = brushedMetalPbr('dark');
 
     const black = new THREE.MeshStandardMaterial({ color: 0x101215, roughness: 0.85, metalness: 0.02, envMapIntensity: 0.5 });
     const liner = new THREE.MeshStandardMaterial({ color: 0x07080a, roughness: 0.96, metalness: 0.0, envMapIntensity: 0.25, side: THREE.DoubleSide });
-    const chrome = mirrorStreet(new THREE.MeshStandardMaterial({ color: 0xd4d8de, metalness: 0.95, roughness: 0.16, envMapIntensity: 1.75 }));
+    const chrome = bareMetal('chrome');
     const grilleMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       map: grillePbr.map,
@@ -1030,74 +975,20 @@ export class CarModel {
       metalness: 0.38,
       envMapIntensity: 0.95,
     });
-    const carbonMat = mirrorStreet(new THREE.MeshPhysicalMaterial({
-      color: 0xffffff,
-      map: carbonPbr.map,
-      normalMap: carbonPbr.normalMap,
-      normalScale: new THREE.Vector2(0.85, 0.85),
-      roughnessMap: carbonPbr.roughnessMap,
-      roughness: 1.0,
-      metalness: 0.14,
-      clearcoat: 0.9,
-      clearcoatRoughness: 0.12,
-      envMapIntensity: 1.35,
-    }));
-    const exhaust = mirrorStreet(new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      map: titaniumPbr.map,
-      normalMap: titaniumPbr.normalMap,
-      normalScale: new THREE.Vector2(0.55, 0.55),
-      roughnessMap: titaniumPbr.roughnessMap,
-      roughness: 1.0,
-      metalness: 0.92,
-      envMapIntensity: 1.7,
-      side: THREE.DoubleSide,
-    }));
-    const exhaustHeat = mirrorStreet(new THREE.MeshPhysicalMaterial({
-      color: 0x526da8,
-      metalness: 0.96,
-      roughness: 0.16,
-      clearcoat: 0.45,
-      clearcoatRoughness: 0.12,
-      envMapIntensity: 1.85,
-      side: THREE.DoubleSide,
-    }));
-    const brushedAlu = mirrorStreet(new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      map: aluPbr.map,
-      normalMap: aluPbr.normalMap,
-      normalScale: new THREE.Vector2(0.5, 0.5),
-      roughnessMap: aluPbr.roughnessMap,
-      roughness: 1.0,
-      metalness: 0.9,
-      envMapIntensity: 1.5,
-    }));
-    const darkAnodized = mirrorStreet(new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      map: darkMetalPbr.map,
-      normalMap: darkMetalPbr.normalMap,
-      normalScale: new THREE.Vector2(0.55, 0.55),
-      roughnessMap: darkMetalPbr.roughnessMap,
-      roughness: 1.0,
-      metalness: 0.82,
-      envMapIntensity: 1.15,
-    }));
-    const coilRed = mirrorStreet(new THREE.MeshPhysicalMaterial({
+    const carbonMat = carbonStuff();
+    const exhaust = bareMetal('titanium', THREE.DoubleSide);
+    const exhaustHeat = new THREE.MeshStandardMaterial({ color: 0x526da8, metalness: 0.96, roughness: 0.2, side: THREE.DoubleSide });
+    const brushedAlu = bareMetal('aluminium');
+    const darkAnodized = bareMetal('dark');
+    const coilRed = new THREE.MeshPhysicalMaterial({
       color: 0xc81b22,
       metalness: 0.52,
       roughness: 0.24,
       clearcoat: 0.85,
       clearcoatRoughness: 0.08,
       envMapIntensity: 1.4,
-    }));
-    const plateLampMat = new THREE.MeshStandardMaterial({
-      color: 0xf6f8ff,
-      emissive: 0xfff5e4,
-      emissiveIntensity: 1.35,
-      roughness: 0.15,
-      metalness: 0.05,
     });
-    const mirrorGlass = mirrorStreet(new THREE.MeshPhysicalMaterial({ color: 0xd0d8e2, metalness: 0.96, roughness: 0.04, clearcoat: 1.0, clearcoatRoughness: 0.03, envMapIntensity: 2.0 }));
+    const mirrorGlass = new THREE.MeshPhysicalMaterial({ color: 0xd0d8e2, metalness: 0.96, roughness: 0.04, clearcoat: 1.0, clearcoatRoughness: 0.03, envMapIntensity: 2.0 });
     const add = (geo: THREE.BufferGeometry, mat: THREE.Material, x = 0, y = 0, z = 0) => {
       const m = new THREE.Mesh(geo, mat);
       m.position.set(x, y, z);
@@ -1182,6 +1073,8 @@ export class CarModel {
       }
     }
 
+    smoothNormals(skin);
+
     // --- Cabin: screens wrap round, roof runs down into the tail
     const roof = curve([[-1.62, 0.86], [-1.4, 0.94], [-1.2, 1.005], [-1, 1.075], [-0.7, 1.163], [-0.4, 1.223], [0, 1.252], [0.2, 1.243], [0.42, 1.198], [0.75, 1.065], [1.12, 0.9]]);
     const cabin = (z: number): Point[] => {
@@ -1195,7 +1088,7 @@ export class CarModel {
       const k = Math.min(1, Math.abs(x) / 0.8);
       return -0.3 * k * k * smoothstep(0.15, 1.12, z) + 0.26 * k * k * smoothstep(-0.4, -1.62, z);
     };
-    const glasshouse = loft(range(-1.62, 1.12, 110), cabin, wrap);
+    const glasshouse = smoothNormals(loft(range(-1.62, 1.12, 110), cabin, wrap));
     add(assignBodyUvs(clearCabin(skin, glasshouse)), paint).userData = { panel: 'skin' };
     /** The cabin's skin in finer steps, for close looks and clean edges round the windows */
     const fine = (steps: number) => {
@@ -1203,7 +1096,7 @@ export class CarModel {
         const [a, b] = all[i + 1] ?? [x, y];
         return i === all.length - 1 ? [[x, y]] : [0, 1 / 3, 2 / 3].map((t): Point => [x + (a - x) * t, y + (b - y) * t]);
       });
-      return loft(range(-1.62, 1.12, steps), lining, wrap);
+      return smoothNormals(loft(range(-1.62, 1.12, steps), lining, wrap));
     };
     const openings = { screen: SCREEN, rear: REAR, side: SIDE };
     add(assignBodyUvs(cutOpenings(fine(110), openings)), paint).userData = { panel: 'skin', cabin: true };
@@ -1216,22 +1109,20 @@ export class CarModel {
       return views.get(view)!;
     };
     const cabinSide = new Map(([ 'top', 'left', 'right'] as const).map((v) => [v as View, new Projector([glasshouse], v)]));
+    const seam = seamStuff();
     const gap = new THREE.MeshStandardMaterial({ color: 0x04070d, roughness: 0.94, metalness: 0.0, envMapIntensity: 0.2 });
-    const gloss = mirrorStreet(new THREE.MeshPhysicalMaterial({ color: 0x090b0f, roughness: 0.08, metalness: 0.04, clearcoat: 1.0, clearcoatRoughness: 0.04, envMapIntensity: 1.6 }));
-    const headlampGlass = mirrorStreet(new THREE.MeshPhysicalMaterial({ color: 0xe8f2fc, roughness: 0.045, metalness: 0.04, ior: 1.52, clearcoat: 1.0, clearcoatRoughness: 0.03, envMapIntensity: 2.1, transparent: true, opacity: 0.24, depthWrite: false }));
-    const taillampRubyGlass = mirrorStreet(new THREE.MeshPhysicalMaterial({ color: 0x58060a, roughness: 0.055, metalness: 0.04, ior: 1.52, clearcoat: 1.0, clearcoatRoughness: 0.03, envMapIntensity: 1.9, transparent: true, opacity: 0.34, depthWrite: false }));
+    const gloss = new THREE.MeshPhysicalMaterial({ color: 0x090b0f, roughness: 0.08, metalness: 0.04, clearcoat: 1.0, clearcoatRoughness: 0.04, envMapIntensity: 1.6 });
     const white = new THREE.MeshStandardMaterial({ color: 0xf6f7fa, roughness: 0.28, metalness: 0.06 });
     const flagBlue = new THREE.MeshStandardMaterial({ color: 0x163fa8, roughness: 0.28, metalness: 0.08 });
     const flagRed = new THREE.MeshStandardMaterial({ color: 0xdc2128, roughness: 0.28, metalness: 0.08 });
-    const print = (map: THREE.Texture, metal = 0) => new THREE.MeshStandardMaterial({ map, transparent: true, metalness: metal, roughness: 0.35 });
-    const alpineBadge = print(badge('ALPINE', '#e9edf2', 34), 0.5);
-    const a110Badge = print(badge('A110', '#f2f2f2', 4, '#0d0f12'));
-    const rearPlateMat = new THREE.MeshStandardMaterial({
-      map: createFrenchPlateTexture('AL-110-GT', '76'),
-      roughness: 0.28,
-      metalness: 0.16,
-      envMapIntensity: 0.9,
-    });
+    const decals = plateLit(coachwork(new THREE.MeshStandardMaterial({ map: createDecals(), transparent: true, metalness: 0.12, roughness: 0.32 })), DECALS.plate[1]);
+    decals.userData.retro = 1;
+    /** One picture off the sheet. */
+    const picture = (geo: THREE.BufferGeometry, [from, to]: readonly [number, number]) => {
+      const { uv } = geo.attributes;
+      for (let i = 0; i < uv.count; i++) uv.setY(i, from + uv.getY(i) * (to - from));
+      return geo;
+    };
     const mirrorX = (pts: Point[], s: number) => pts.map(([a, b]): Point => [a * s, b]);
     const flat = (geo: THREE.BufferGeometry, mat: THREE.Material, panelOverride?: number) => {
       const m = add(geo, mat);
@@ -1275,7 +1166,7 @@ export class CarModel {
       flat(on('top').ribbon([[0.47, z + 0.09], [0.3, z + 0.03], [0, z], [-0.3, z + 0.03], [-0.47, z + 0.09]], 0.03, 0.007, true), gloss);
     }
     // Bonnet: shut line and the two creases beside the spine
-    flat(on('top').ribbon([[0.72, 1.12], [0.66, 1.4], [0.52, 1.72], [0.3, 1.9], [0, 1.95], [-0.3, 1.9], [-0.52, 1.72], [-0.66, 1.4], [-0.72, 1.12]], 0.005, 0.0015, true), gap);
+    flat(on('top').ribbon([[0.72, 1.12], [0.66, 1.4], [0.52, 1.72], [0.3, 1.9], [0, 1.95], [-0.3, 1.9], [-0.52, 1.72], [-0.66, 1.4], [-0.72, 1.12]], SEAM, 0.002, true), seam);
 
     // Sleek twin resting windscreen wiper arms & flat aero rubber blades tucked along the lower cowl base (outside `encloses`)
     for (const wiper of [
@@ -1300,8 +1191,8 @@ export class CarModel {
     for (const y of [0.295, 0.255, 0.218]) {
       flat(on('front').ribbon([[-0.66 + (0.295 - y) * 0.2, y + 0.022], [-0.35, y], [0, y - 0.006], [0.35, y], [0.66 - (0.295 - y) * 0.2, y + 0.022]], 0.007, 0.0135, true), gloss, PANEL['front bumper']);
     }
-    flat(on('front').label(0, 0.425, 0.5, 0.075), alpineBadge);
-    flat(on('front').label(0, 0.262, 0.42, 0.09, 0.0185), a110Badge, PANEL['front bumper']);
+    flat(picture(on('front').label(0, 0.425, 0.5, 0.075), DECALS.maker), decals);
+    flat(picture(on('front').label(0, 0.262, 0.42, 0.09, 0.0185), DECALS.model), decals, PANEL['front bumper']);
 
     // Sculpted gloss-black front chin splitter lip following the exact front nose bow curve
     const splitterXs = range(-0.74, 0.74, 24);
@@ -1310,7 +1201,10 @@ export class CarModel {
     splitterLip.scale.set(1, 0.55, 1);
     splitterLip.position.y = 0.145 * (1 - 0.55);
     splitterLip.userData.panel = PANEL['front bumper'];
-    const splitterDeck = add(new THREE.BoxGeometry(1.34, 0.01, 0.11, 12, 1, 2), gloss, 0, 0.144, front - 0.045);
+    // The deck follows the bow of the nose, and ends under it
+    const splitterDeck = add(new THREE.BoxGeometry(1.48, 0.01, 0.15, 24, 1, 1), gloss, 0, 0.144, 0);
+    const deckAt = splitterDeck.geometry.attributes.position;
+    for (let i = 0; i < deckAt.count; i++) deckAt.setZ(i, deckAt.getZ(i) + front - 0.055 + bow(deckAt.getX(i), front));
     splitterDeck.userData.panel = PANEL['front bumper'];
 
     // --- Tail: rear diffuser valance, 6 strake fins, ducktail lip, mid-engine bay display, brushed-titanium exhaust, French plate
@@ -1321,19 +1215,19 @@ export class CarModel {
     // Sculpted rear license-plate recessed bezel + authentic French EU plate + twin micro white LED plate lamps
     flat(on('rear').patch([[-0.282, 0.452], [0.282, 0.452], [0.282, 0.598], [-0.282, 0.598]], 0.003, { round: false }), gloss, PANEL['rear bumper']);
     flat(on('rear').ribbon([[-0.268, 0.466], [0.268, 0.466], [0.268, 0.584], [-0.268, 0.584], [-0.268, 0.466]], 0.007, 0.0085, false), darkAnodized, PANEL['rear bumper']);
-    flat(on('rear').label(0, 0.525, 0.515, 0.112, 0.009), rearPlateMat, PANEL['rear bumper']);
+    flat(picture(on('rear').label(0, 0.525, 0.515, 0.112, 0.009), DECALS.plate), decals, PANEL['rear bumper']);
     for (const lx of [-0.115, 0.115]) {
       const lHit = on('rear').at(lx, 0.593);
       if (lHit) {
         const lampHousing = add(new THREE.BoxGeometry(0.032, 0.009, 0.018), gloss, lHit.p.x, lHit.p.y, lHit.p.z - 0.008);
         lampHousing.castShadow = false;
         lampHousing.userData.panel = PANEL['rear bumper'];
-        const lampLens = add(new THREE.BoxGeometry(0.022, 0.004, 0.008), plateLampMat, lHit.p.x, lHit.p.y - 0.0035, lHit.p.z - 0.011);
+        const lampLens = add(new THREE.BoxGeometry(0.022, 0.004, 0.008), white, lHit.p.x, lHit.p.y - 0.0035, lHit.p.z - 0.011);
         lampLens.castShadow = false;
         lampLens.userData.panel = PANEL['rear bumper'];
       }
     }
-    flat(on('rear').label(0, 0.715, 0.5, 0.075), alpineBadge);
+    flat(picture(on('rear').label(0, 0.715, 0.5, 0.075), DECALS.maker), decals);
 
     // Sculpted brushed-titanium central double-wall ovalized exhaust finisher + heat-blued inner lip
     const exhaustProfile: Point[] = [
@@ -1432,37 +1326,15 @@ export class CarModel {
 
       // Main & inner iconic Alpine headlights: multi-element parabolic chrome cups + 3D inner LED projector domes + crisp daytime halo rings
       const mainLampOutline = mirrorX([[0.735, 0.75], [0.772, 0.68], [0.75, 0.59], [0.675, 0.545], [0.575, 0.54], [0.52, 0.575], [0.55, 0.655], [0.635, 0.73]], s);
-      flat(on('front').patch(mainLampOutline), gloss, wingPanel);
       for (const [x, y, r] of [[0.65, 0.628, 0.058], [0.4, 0.51, 0.074]]) {
-        const lampPanel = panelAt(s * x, y, front - 0.12);
-        if (r > 0.07) {
-          flat(on('front').ring(s * x, y, r + 0.009, 0, 0.005), gloss, lampPanel);
-          flat(on('front').ring(s * x, y, r + 0.007, r * 0.94, 0.008), chrome, lampPanel);
-        }
-        // Bright metallic parabolic reflector cup + inner concentric stepped ring
-        flat(on('front').ring(s * x, y, r * 0.96, r * 0.62, 0.007), chrome, lampPanel);
-        flat(on('front').ring(s * x, y, r * 0.58, r * 0.44, 0.0075), darkAnodized, lampPanel);
-        // Crisp split daytime halo LED rings
-        for (const half of [0, Math.PI]) flat(on('front').ring(s * x, y, r, r * 0.82, 0.009, half + 0.09, half + Math.PI - 0.09), lamp, lampPanel);
-        flat(on('front').ring(s * x, y, r * 0.44, 0, 0.0088), lamp, lampPanel);
-        // Sculpted 3D inner LED projector dome & metallic projector collar nestled on the lamp normal
+        const inner = r > 0.07, lampPanel = inner ? panelAt(s * x, y, front - 0.12) : wingPanel;
         const hit = on('front').at(s * x, y);
-        if (hit) {
-          const collar = add(new THREE.TorusGeometry(r * 0.46, 0.0045, 8, 22), chrome);
-          collar.position.copy(hit.p).addScaledVector(hit.n, 0.0085);
-          collar.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), hit.n);
-          collar.castShadow = false;
-          collar.userData.panel = lampPanel;
-          const dome = add(new THREE.SphereGeometry(r * 0.36, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.5).rotateX(Math.PI / 2), lamp);
-          dome.position.copy(hit.p).addScaledVector(hit.n, 0.006);
-          dome.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), hit.n);
-          dome.scale.set(1, 1, 0.62);
-          dome.castShadow = false;
-          dome.userData.panel = lampPanel;
-        }
-        if (r > 0.07) flat(on('front').ring(s * x, y, r + 0.005, 0, 0.0135), headlampGlass, lampPanel);
+        if (!hit) continue;
+        if (inner) flat(on('front').ring(s * x, y, r + 0.013, r + 0.004, 0.006), gloss, lampPanel);
+        // The lens; what is behind it is worked out dot by dot
+        const lens = inner ? on('front').ring(s * x, y, r + 0.006, 0, 0.007) : on('front').patch(mainLampOutline, 0.006);
+        flat(lampFrame(lens, [hit.p.x, hit.p.y, hit.p.z - 0.016], r), lamp, lampPanel);
       }
-      flat(on('front').patch(mainLampOutline, 0.0135), headlampGlass, wingPanel);
       // Air curtain at the corner of the bumper with motorsport hex mesh backing
       const airCurtain = mirrorX([[0.785, 0.535], [0.72, 0.41], [0.755, 0.33]], s);
       flat(assignPlanarUvs(on('front').patch(airCurtain, 0.0045, { round: false }), 'xy', 6, 6), grilleMat, PANEL['front bumper']);
@@ -1470,18 +1342,15 @@ export class CarModel {
 
       // Tail lamps: sculpted 3D X-signature LED light pipes + chrome reflector channel under smoked ruby lens
       const tailOutline = mirrorX([[0.36, 0.7], [0.52, 0.74], [0.68, 0.755], [0.728, 0.73], [0.725, 0.63], [0.68, 0.605], [0.54, 0.635], [0.42, 0.665]], s);
-      flat(on('rear').patch(tailOutline), gloss, -1);
-      flat(on('rear').ribbon(mirrorX([[0.4, 0.7], [0.56, 0.69], [0.71, 0.732]], s), 0.016, 0.006, true), chrome, -1);
-      flat(on('rear').ribbon(mirrorX([[0.46, 0.67], [0.6, 0.692], [0.715, 0.638]], s), 0.016, 0.0062, true), chrome, -1);
-      projectedTube(on('rear'), mirrorX([[0.4, 0.7], [0.56, 0.69], [0.71, 0.732]], s), 0.009, 0.0072, stop, -1, 18, 8);
-      projectedTube(on('rear'), mirrorX([[0.46, 0.67], [0.6, 0.692], [0.715, 0.638]], s), 0.0095, 0.0072, stop, -1, 18, 8);
-      projectedTube(on('rear'), mirrorX([[0.44, 0.652], [0.57, 0.625], [0.695, 0.618]], s), 0.0085, 0.0042, stop, -1, 14, 6);
-      flat(on('rear').patch(tailOutline, 0.0145), taillampRubyGlass, -1);
-      flat(on('rear').patch(mirrorX([[0.42, 0.435], [0.55, 0.435], [0.54, 0.457], [0.43, 0.457]], s), 0.005, { round: false, rings: 2 }), this.reverseLights, PANEL['rear bumper']);
+      flat(lampFrame(on('rear').patch(tailOutline, 0.006), [0, 0, 0], 1), stop, -1);
+      flat(lampFrame(on('rear').patch(mirrorX([[0.42, 0.435], [0.55, 0.435], [0.54, 0.457], [0.43, 0.457]], s), 0.005, { round: false, rings: 2 }), [s * 0.485, 0.446, back], 0.05, 1), this.reverseLights, PANEL['rear bumper']);
 
       // Flank: glass, door shut line, sculpted 3D door handle with recessed finger pocket
       flat(cabinSide.get(s > 0 ? 'left' : 'right')!.patch(SIDE, 0.004, { rings: 8, steps: 80 }), s > 0 ? leftGlass : rightGlass);
-      flat(flank.ribbon([[0.86, 0.83], [0.89, 0.6], [0.87, 0.23], [0.3, 0.2], [-0.24, 0.23], [-0.42, 0.5], [-0.42, 0.88]], 0.005, 0.0015, true), gap);
+      flat(flank.ribbon([[0.86, 0.83], [0.89, 0.6], [0.87, 0.23], [0.3, 0.2], [-0.24, 0.23], [-0.42, 0.5], [-0.42, 0.88]], SEAM, 0.002, true), seam);
+      // Where the bumpers meet the wings
+      flat(flank.ribbon([[1.63, 0.5], [1.82, 0.492], [2.0, 0.5]], SEAM, 0.002, true), seam, PANEL['front bumper']);
+      flat(flank.ribbon([[-1.48, 0.6], [-1.68, 0.602], [-1.84, 0.62]], SEAM, 0.002, true), seam, PANEL['rear bumper']);
       flat(flank.patch([[-0.115, 0.662], [-0.345, 0.668], [-0.345, 0.712], [-0.115, 0.706]], 0.003, { rings: 2 }), gap, doorPanel);
       const handleHit = flank.at(-0.225, 0.69);
       if (handleHit) {
@@ -1545,7 +1414,7 @@ export class CarModel {
 
       // Dark liners inside the wheel arches
       for (const a of arches) {
-        add(new THREE.CylinderGeometry(a.r + 0.003, a.r + 0.003, 0.36, 40, 1, true, 0, Math.PI).rotateZ(Math.PI / 2), liner, s * 0.688, a.axle, a.z);
+        add(new THREE.CylinderGeometry(a.r + 0.003, a.r + 0.003, 0.34, 40, 1, true, 0, Math.PI).rotateZ(Math.PI / 2), liner, s * 0.684, a.axle, a.z);
       }
     }
 
@@ -1570,13 +1439,7 @@ export class CarModel {
     }
 
     this.deformer = new Deformer(car.bodywork, spec.cgHeight);
-    for (const part of merged(shell.children as THREE.Mesh[])) {
-      part.matrixAutoUpdate = false;
-      part.updateMatrix();
-      shell.add(part);
-      this.deformer.bind(part, part.userData.owners);
-      if (!this.glazing.fit(part)) this.skins.push(part);
-    }
+    assemble(panelAt, encloses);
     if (!remote) this.furnish(shell);
     shell.matrixAutoUpdate = false;
     shell.updateMatrix();
@@ -1594,56 +1457,48 @@ export class CarModel {
       dark: darkAnodized,
     };
     this.wheelMaterials = {
-      rubber: new THREE.MeshStandardMaterial({
-        color: 0xffffff,
+      rubber: coachwork(new THREE.MeshStandardMaterial({
+        color: 0xb4b2b0,
         map: tyreMaps.map,
         normalMap: tyreMaps.normalMap,
         normalScale: new THREE.Vector2(0.85, 0.85),
         roughnessMap: tyreMaps.roughnessMap,
         roughness: 1.0,
         metalness: 0.0,
-        envMapIntensity: 0.34,
         side: THREE.DoubleSide,
-      }),
-      alloy: mirrorStreet(new THREE.MeshStandardMaterial({
+      }), { tyre: spec.front.tire.radius, arch: spec.front.tire.radius, mirrors: false }),
+      alloy: new THREE.MeshStandardMaterial({
         color: 0xd2d6de,
         metalness: 0.93,
         roughness: 0.18,
         envMapIntensity: 1.75,
         side: THREE.DoubleSide,
-      })),
-      steel: mirrorStreet(new THREE.MeshStandardMaterial({
+      }),
+      steel: coachwork(new THREE.MeshPhysicalMaterial({
         color: 0xd8dce2,
         map: rotorPbr.map,
         normalMap: rotorPbr.normalMap,
         normalScale: new THREE.Vector2(0.7, 0.7),
         roughnessMap: rotorPbr.roughnessMap,
         roughness: 1.0,
-        metalness: 0.90,
-        envMapIntensity: 1.5,
-      })),
-      caliper: mirrorStreet(new THREE.MeshPhysicalMaterial({
+        metalness: 0.95,
+      }), { turned: true, arch: spec.front.tire.radius }),
+      stuff: wheelStuff,
+      caliper: new THREE.MeshPhysicalMaterial({
         color: 0x1664cc,
         metalness: 0.45,
         roughness: 0.24,
         clearcoat: 0.85,
         clearcoatRoughness: 0.08,
         envMapIntensity: 1.4,
-      })),
+      }),
     };
     for (const w of car.wheels) {
       const hub = new THREE.Group();
       const spin = new THREE.Group();
       hub.add(spin);
       const rubber = this.buildWheel(spin, hub, w.axle.tire, w.side, 0.148);
-      for (const part of [hub, spin]) {
-        const meshes = merged(part.children.filter((c) => c !== spin) as THREE.Mesh[]);
-        for (const m of meshes) {
-          m.matrixAutoUpdate = false;
-          m.updateMatrix();
-        }
-        part.add(...meshes);
-      }
+      assembleWheel(hub, spin);
       this.body.add(hub);
       const tyre = spin.children.find((c) => (c as THREE.Mesh).material === rubber) as THREE.Mesh;
       this.wheels.push({ hub, spin, tyre, whole: tyre.geometry });
@@ -1672,13 +1527,13 @@ export class CarModel {
     for (let i = 0; i < 5; i++) {
       const mid = (i / 5) * Math.PI * 2;
       for (const o of [-1, 1]) {
-        const at = (radius: number, angle: number) => new THREE.Vector3(0, Math.cos(angle) * radius, Math.sin(angle) * radius);
-        const from = at(0.04, mid + o * 0.3);
-        const to = at(rim * 0.955, mid + o * 0.2);
-        const spoke = mesh(new THREE.BoxGeometry(0.026, from.distanceTo(to), 0.027), alloy, spin);
-        spoke.position.copy(from).add(to).multiplyScalar(0.5);
-        spoke.position.x = side * h * 0.72;
-        spoke.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), to.clone().sub(from).normalize());
+        mesh(spokeGeometry(0.055, rim * 0.962, (t) => ({
+          angle: mid + o * (0.33 - 0.15 * t),
+          // The face dips towards the hub
+          x: h * (0.74 + 0.13 * t * t) + 0.008,
+          width: 0.031 - 0.008 * t,
+          depth: 0.034 - 0.01 * t,
+        }), side), alloy, spin);
       }
       // 5 recessed chrome lug bolts in dark anodized pockets
       const lugAngle = mid;
@@ -1694,7 +1549,7 @@ export class CarModel {
     }
 
     // Sculpted blue-and-silver Alpine center hub cap
-    const hubFlange = mesh(new THREE.CylinderGeometry(0.056, 0.062, 0.036, 24).rotateZ(-side * Math.PI / 2), alloy, spin);
+    const hubFlange = mesh(new THREE.CylinderGeometry(0.056, 0.062, 0.016, 32).rotateZ(-side * Math.PI / 2), alloy, spin);
     hubFlange.position.x = side * h * 0.73;
     const capRing = mesh(new THREE.TorusGeometry(0.029, 0.004, 8, 24).rotateY(Math.PI / 2), lugMat, spin);
     capRing.position.x = side * (h * 0.785);
@@ -1703,11 +1558,11 @@ export class CarModel {
     capBlue.position.x = side * (h * 0.782);
     capBlue.castShadow = false;
     const capEmblem = mesh(new THREE.BoxGeometry(0.004, 0.024, 0.007), lugMat, spin);
-    capEmblem.position.set(side * (h * 0.790), 0.002, 0);
+    capEmblem.position.set(side * (h * 0.782 + 0.0065), 0.002, 0);
     capEmblem.rotation.x = 0.35;
     capEmblem.castShadow = false;
     const capEmblemBar = mesh(new THREE.BoxGeometry(0.004, 0.005, 0.022), lugMat, spin);
-    capEmblemBar.position.set(side * (h * 0.790), -0.003, 0.003);
+    capEmblemBar.position.set(side * (h * 0.782 + 0.0065), -0.003, 0.003);
     capEmblemBar.castShadow = false;
 
     // Tiny metallic valve stem tucked on the inner rim drop-well
@@ -1834,6 +1689,9 @@ export class CarModel {
       hub.rotation.set(0, w.steerAngle, -w.side * w.camber, 'YXZ');
       if (!dw.lost) {
         spin.rotation.set(w.spinAngle, 0, 0);
+        // The wheels of these cars, unlike those of the open ones, can be looked through; the sheet over their spokes lies just outside
+        const { width, rimRadius } = w.axle.tire;
+        spins(spin, car.wheelSpeeds[i], this.isRb19 ? 0 : rimRadius * 0.98, w.side * (width * 0.36 + 0.02));
         bottomSum += hub.position.y - w.axle.tire.radius;
         intact++;
         if (w.onGround) grounded++;
@@ -1984,6 +1842,7 @@ export class CarModel {
     materials.add(this.wheelMaterials.alloy);
     materials.add(this.wheelMaterials.steel);
     materials.add(this.wheelMaterials.caliper);
+    materials.add(this.wheelMaterials.stuff);
     if (this.alpineWheelTrim) {
       materials.add(this.alpineWheelTrim.chrome);
       materials.add(this.alpineWheelTrim.bridge);

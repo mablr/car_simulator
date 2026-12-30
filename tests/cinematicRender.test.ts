@@ -10,17 +10,10 @@ import {
   isHeavyShadowFrame,
   markHeavyShadowFrame,
 } from '../src/render/quality';
-import {
-  installSoftShadows,
-  resetSoftShadows,
-  SOFT_SHADOW_DESKTOP_TAPS,
-  SOFT_SHADOW_HANDHELD_TAPS,
-} from '../src/render/softShadows';
 import { copyMaterial } from '../src/render/shaders';
 import { expose } from '../src/render/weathered';
 import { VolumetricBeams } from '../src/render/volumetricBeams';
 
-const STOCK_SHADOWMAP_CHUNK = THREE.ShaderChunk.shadowmap_pars_fragment;
 
 function createMockRenderer() {
   let currentTarget: THREE.WebGLRenderTarget | null = null;
@@ -46,7 +39,6 @@ function createMockRenderer() {
 }
 
 afterEach(() => {
-  resetSoftShadows();
   PLANAR_UNIFORMS.uPlanarMap.value = null;
   PLANAR_UNIFORMS.uPlanarOn.value = 0;
   beginGpuFrame();
@@ -82,41 +74,6 @@ describe('cinematic quality budgets (planarReflection & bloom)', () => {
     expect(isHeavyShadowFrame()).toBe(true);
     beginGpuFrame();
     expect(isHeavyShadowFrame()).toBe(false);
-  });
-});
-
-describe('installSoftShadows desktop vs handheld integration', () => {
-  it('is idempotent per mode and switches cleanly between desktop and handheld without corrupting chunks', () => {
-    installSoftShadows(false);
-    const desktopChunk = THREE.ShaderChunk.shadowmap_pars_fragment;
-    expect(desktopChunk).toContain('SOFT_SHADOWS_VOGEL_IGN_DESKTOP_9');
-    expect(desktopChunk).toContain('float getShadow(');
-    expect(desktopChunk).toContain('contactDepth');
-    const desktopTaps = desktopChunk.match(/shadowCoord\.z\s*\)\s*\)\s*\*\s*0\.\d+/g)?.length ?? 0;
-    expect(desktopTaps).toBe(SOFT_SHADOW_DESKTOP_TAPS);
-
-    // Calling again is a strict no-op
-    installSoftShadows(false);
-    expect(THREE.ShaderChunk.shadowmap_pars_fragment).toBe(desktopChunk);
-
-    // Switching to handheld replaces desktop chunk cleanly with 4-tap rotated disk
-    installSoftShadows(true);
-    const handheldChunk = THREE.ShaderChunk.shadowmap_pars_fragment;
-    expect(handheldChunk).toContain('SOFT_SHADOWS_VOGEL_IGN_HANDHELD_4');
-    expect(handheldChunk).not.toContain('SOFT_SHADOWS_VOGEL_IGN_DESKTOP_9');
-    expect(handheldChunk).not.toContain('contactDepth');
-    const pcfStart = handheldChunk.indexOf('#if defined( SHADOWMAP_TYPE_PCF )');
-    const pcfEnd = handheldChunk.indexOf('#elif defined( SHADOWMAP_TYPE_VSM )', pcfStart);
-    const handheldFetches = handheldChunk.slice(pcfStart, pcfEnd).match(/texture\(\s*shadowMap\b/g)?.length ?? 0;
-    expect(handheldFetches).toBe(SOFT_SHADOW_HANDHELD_TAPS);
-
-    // Idempotent in handheld mode too
-    installSoftShadows(true);
-    expect(THREE.ShaderChunk.shadowmap_pars_fragment).toBe(handheldChunk);
-
-    // Restores stock chunk identically on reset
-    resetSoftShadows();
-    expect(THREE.ShaderChunk.shadowmap_pars_fragment).toBe(STOCK_SHADOWMAP_CHUNK);
   });
 });
 
@@ -183,6 +140,71 @@ describe('PlanarReflection & PLANAR_UNIFORMS lifecycle', () => {
     waterMesh.geometry.dispose();
     (waterMesh.material as THREE.Material).dispose();
   });
+
+  it('leaves out what no wave could show: a car that stands where the mirror does not look', () => {
+    const renderer = createMockRenderer();
+    const scene = new THREE.Scene();
+    const car = new THREE.Group();
+    car.add(new THREE.Mesh(new THREE.BoxGeometry(2, 1, 4), new THREE.MeshBasicMaterial()));
+    scene.add(car);
+    const camera = new THREE.PerspectiveCamera(60, 16 / 9, 0.2, 5000);
+    camera.position.set(0, 4, 0);
+    camera.lookAt(0, 2, -40);
+    const planar = new PlanarReflection(renderer, 0, 512);
+    planar.mover = { root: car, reach: 3 };
+    const drawn: THREE.Object3D[] = [];
+    renderer.render.mockImplementation((s: THREE.Scene) => { drawn.length = 0; s.traverseVisible((o) => { drawn.push(o); }); });
+    car.position.set(0, 0, 60);
+    planar.update(scene, camera, new THREE.Object3D());
+    expect(drawn.length).toBeGreaterThan(0);
+    expect(drawn.includes(car)).toBe(false);
+    expect(car.visible).toBe(true);
+    car.position.set(0, 0, -20);
+    for (let i = 0; i < 6; i++) planar.update(scene, camera, new THREE.Object3D());
+    expect(drawn.includes(car)).toBe(true);
+    planar.dispose();
+  });
+
+  it('draws only the part of the mirrored picture that lies over water, with fewer dots for less of it', () => {
+    const renderer = createMockRenderer();
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(60, 16 / 9, 0.2, 5000);
+    camera.position.set(10, 4.5, 20);
+    camera.rotation.set(-0.1, 0.4, 0, 'YXZ');
+    camera.updateMatrixWorld();
+    const water = new THREE.Object3D();
+    const planar = new PlanarReflection(renderer, 0, 512);
+    // A strip of water to the left, below the horizon
+    const span = new THREE.Vector4(-0.9, -0.8, -0.3, -0.2);
+    const dots = () => planar.target.width * planar.target.height;
+    planar.update(scene, camera, water, false, [], span);
+    const little = dots();
+    expect(little).toBeLessThan((512 * 512) / 2);
+    const at = new THREE.Vector3(), seen = new THREE.Vector4();
+    for (const x of [-0.9, -0.6, -0.3]) for (const y of [-0.8, -0.5, -0.2]) {
+      // Where the line of sight meets the water
+      at.set(x, y, 0.5).unproject(camera).sub(camera.position);
+      at.multiplyScalar(-camera.position.y / at.y).add(camera.position);
+      seen.set(at.x, at.y, at.z, 1).applyMatrix4(PLANAR_UNIFORMS.uPlanarMatrix.value);
+      const [u, v] = [seen.x / seen.w, seen.y / seen.w];
+      for (const share of [u, v]) { expect(share).toBeGreaterThan(0.03); expect(share).toBeLessThan(0.97); }
+      // What stands over the water is mirrored below it: further down in the mirror's picture, which stands on its head
+      seen.set(at.x, 1, at.z, 1).applyMatrix4(PLANAR_UNIFORMS.uPlanarMatrix.value);
+      expect(seen.y / seen.w).toBeLessThan(v);
+    }
+    // More water, more dots, at once; and never more than before all this
+    span.set(-1, -1, 1, 0.1);
+    for (let i = 0; i < 6; i++) planar.update(scene, camera, water, false, [], span);
+    expect(dots()).toBeGreaterThan(little);
+    expect(dots()).toBeLessThanOrEqual(512 * 512);
+    // Less water: it waits a while before it lets go of them
+    span.set(-0.9, -0.8, -0.3, -0.2);
+    for (let i = 0; i < 6; i++) planar.update(scene, camera, water, false, [], span);
+    expect(dots()).toBeGreaterThan(little);
+    for (let i = 0; i < 400; i++) planar.update(scene, camera, water, false, [], span);
+    expect(dots()).toBe(little);
+    planar.dispose();
+  });
 });
 
 describe('VolumetricBeams across Alpine, Quattro, and RB19', () => {
@@ -190,7 +212,12 @@ describe('VolumetricBeams across Alpine, Quattro, and RB19', () => {
 
   it.each(carIds)('attaches 4 volumetric cones in car-local space and hides completely in clear midday (%s)', (id) => {
     const beams = new VolumetricBeams(CAR_SPECS[id]);
-    expect(beams.group.children.length).toBe(4);
+    // Left and right share a draw call, ahead and behind each have their own
+    const spans = beams.group.children.map((o) => new THREE.Box3().setFromBufferAttribute((o as THREE.Mesh).geometry.attributes.position as THREE.BufferAttribute));
+    expect(spans).toHaveLength(2);
+    for (const { min, max } of spans) expect(max.x).toBeCloseTo(-min.x, 3);
+    expect(spans[0].min.z).toBeGreaterThan(1);
+    expect(spans[1].max.z).toBeLessThan(-1);
     expect(beams.group.visible).toBe(false);
 
     // Clear midday (night=0, rain=0, clear haze=airThickness(1), brake=0, lamps off) -> 0 draw calls

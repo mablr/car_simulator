@@ -95,7 +95,7 @@ try {
       await page.goto(`http://localhost:${site.port}/?map=${map}`, { waitUntil: 'commit' });
       await page.waitForFunction(() => document.querySelector('#hud #speed') && !document.getElementById('loading'), null, { timeout: Number(arg.wait ?? 240) * 1000, polling: 250 });
       await page.evaluate(pictures, frames);
-      const picture = await page.screenshot({ path: arg.shots && `${arg.shots}/${map}-${quality}.png` });
+      const picture = await page.screenshot({ timeout: 120000, path: arg.shots && `${arg.shots}/${map}-${quality}.png` });
       // The cockpit has materials of its own
       await page.keyboard.press('KeyC');
       await page.evaluate(pictures, frames);

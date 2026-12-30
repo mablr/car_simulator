@@ -1,8 +1,9 @@
 import { Vector3 } from 'three';
 import { describe, expect, it } from 'vitest';
 import { ALPINE_A110, AUDI_QUATTRO, RED_BULL_RB19 } from '../src/physics/carSpec';
-import type { SoilKind } from '../src/physics/ground';
+import { createGroundSample, type SoilKind } from '../src/physics/ground';
 import { At, ejection, Ruts, SoilWheel } from '../src/physics/soil';
+import { Vehicle } from '../src/physics/vehicle';
 import { drive, rolling, straight, uniform } from './runs';
 
 const B = 0.2, R = 0.32;
@@ -45,6 +46,14 @@ describe('soft ground', () => {
     expect(roll('track').w.sink).toBeLessThan(0.002);
   });
 
+  it('never swallows a wheel, however often it comes by', () => {
+    const { ruts } = roll('sand', { metres: 2 });
+    let w = roll('sand', { ruts, metres: 2 }).w;
+    for (let i = 0; i < 150; i++) w = roll('sand', { ruts, metres: 2 }).w;
+    expect(w.sink).toBeGreaterThan(0.1);
+    expect(w.sink).toBeLessThan(0.41 * R);
+  });
+
   it('gives no more push than it can be sheared with, and that only with slip', () => {
     const gentle = roll('turf', { spin: 10.2 / R }).w, hard = roll('turf', { spin: 14 / R }).w;
     expect(hard.hold).toBeGreaterThan(gentle.hold);
@@ -64,6 +73,23 @@ describe('soft ground', () => {
     expect(v.y).toBeGreaterThan(3);
     // Seen from the hub it leaves with the speed of the tread
     expect(Math.hypot(v.y, v.z - 10)).toBeCloseTo(60 * R, 5);
+  });
+
+  it('lets a car climb out of sand onto a road without a kick', () => {
+    const sand = uniform('dirt', 0.72, 2.1, { soil: 'sand' }), road = uniform('asphalt', 1, 1, { soil: undefined });
+    for (const spec of [ALPINE_A110, RED_BULL_RB19]) {
+      let edge = Infinity;
+      const car = rolling(spec, 100, { sample: (x, z, out = createGroundSample()) => (z < edge ? sand : road).sample(x, z, out) });
+      edge = car.position.z + 5;
+      const heaviest = () => Math.max(...car.wheels.map((w) => w.load));
+      let before = 0, after = 0;
+      drive(car, 1, () => ({}), () => {
+        if (car.position.z < edge - 3) before = Math.max(before, heaviest());
+        else after = Math.max(after, heaviest());
+      });
+      expect(after).toBeLessThan(2.5 * before);
+      for (const w of car.wheels) expect(w.soil.sink).toBeLessThan(0.001);
+    }
   });
 
   it('forgets ruts only once their place in the field is needed', () => {
@@ -93,5 +119,19 @@ describe('soft ground', () => {
       drive(car, 12, () => ({ throttle: 0.7, steer: straight(car) }));
       expect(car.position.z - z).toBeGreaterThan(4);
     }
+  });
+
+  it('lets even two driven wheels climb the slope of a beach out of it', () => {
+    const steep = 0.03, beach = uniform('dirt', 0.72, 2.1, { rough: 4, soil: 'sand' });
+    const car = new Vehicle(ALPINE_A110, {
+      sample(x, z, out = createGroundSample()) {
+        beach.sample(x, z, out);
+        out.height = z * steep;
+        out.normal.set(0, 1, -steep).normalize();
+        return out;
+      },
+    });
+    drive(car, 20, () => ({ throttle: 0.8, steer: straight(car) }));
+    expect(car.position.z).toBeGreaterThan(60);
   });
 });

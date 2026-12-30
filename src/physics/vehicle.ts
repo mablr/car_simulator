@@ -338,6 +338,8 @@ export class Vehicle {
     this.brakes.reset();
     this.aero.reset();
     this.footing = 1;
+    // The sheets of unevenness take a tenth of a second to make. Better now than in the first frame of the drive.
+    if (g.rough) roughnessAt(0, 0, this._rough);
     this.surfaceKind = g.kind;
     this.dirtIntensity = 0;
     this.gravelSpray = 0;
@@ -501,7 +503,8 @@ export class Vehicle {
       const steep = g.kerb ? g.kerb.slope > STEEP : gny < EDGE;
       // The ground is as high as its map says, plus its unevenness, less what the wheel has sunk into it
       const soil = wheel.soil;
-      if (!g.soil) soil.sink = 0;
+      // Back on firm ground the wheel climbs out of its rut over a metre or so; all at once would kick the car like a ramp
+      if (!g.soil && soil.sink > 0) soil.sink = soil.sink > 1e-5 ? soil.sink * Math.exp(-(0.5 + this.speed) * dt) : 0;
       let level = g.height - soil.sink;
       // From one surface to the next it changes over half a metre, or there would be a step
       const uneven = (wheel.rough += ((g.rough ?? 0) - wheel.rough) * (1 - Math.exp(-(0.5 + this.speed) * 2 * dt)));
@@ -620,7 +623,7 @@ export class Vehicle {
           pack[13] = soil.hold;
           mu = Math.min(mu, soil.most / (load * tire.spec.muY));
         }
-      } else if (soil.along || soil.across || soil.thrown) soil.clear();
+      } else if (soil.along || soil.across || soil.thrown) soil.release();
       pack[5] = pack[13] > 0 ? g.grip : mu;
       footing += mu * load;
       loads += load;
@@ -1671,7 +1674,8 @@ export class Vehicle {
       this.eventPeak = c.peakG = this.pulse;
       c.speed = this.entrySpeed;
     }
-    if (this.pulse > c.frameG) c.frameG = this.pulse;
+    // A wreck that is wedged in is pushed from all sides for good, and goes nowhere: that is no crash any more
+    if (this.pulse > c.frameG && this.speed > 0.15) c.frameG = this.pulse;
     if (deceleration > 0 && this.pulse > 3) {
       const [x, y, z] = [c.point.x - this.position.x, c.point.y - this.position.y, c.point.z - this.position.z];
       this.damage.shock(this.pulse, this._ux * x + this._uy * y + this._uz * z, this._vx * x + this._vy * y + this._vz * z, this._wx * x + this._wy * y + this._wz * z);

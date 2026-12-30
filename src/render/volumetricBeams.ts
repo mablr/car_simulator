@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { isF1Car, type CarSpec } from '../physics/carSpec';
 import { CLIMATE } from './climate';
 
@@ -111,7 +112,7 @@ void main() {
 	vec4 worldPos = modelMatrix * vec4( position, 1.0 );
 	vWorldPos = worldPos.xyz;
 	vWorldNormal = normalize( mat3( modelMatrix ) * normal );
-	// World-space forward axis of this beam cone (+Z in local cone space)
+	// Ahead of the car. The rear cones do not use it.
 	vBeamAxis = normalize( ( modelMatrix * vec4( 0.0, 0.0, 1.0, 0.0 ) ).xyz );
 	gl_Position = projectionMatrix * viewMatrix * worldPos;
 }
@@ -119,7 +120,8 @@ void main() {
 
 const HEADLIGHT_FRAG = /* glsl */ `
 uniform vec3 uColor;
-uniform vec3 uCoreColor;
+uniform vec3 uCoreColor, uBeamAt;
+uniform mat3 uBeamTurn;
 uniform float uIntensity;
 uniform float uMist;
 uniform float uClock;
@@ -167,6 +169,10 @@ void main() {
 	float shimmer = mix( 0.92, 0.72 + 0.56 * mistShimmer( vWorldPos, uClock ), 0.35 + 0.65 * uMist );
 
 	// Combine wide atmospheric scatter cone + hotter central shaft
+	// Dipped: the air above the edge of the light stays dark, as on the road, see headlight.ts
+	vec3 own = ( vWorldPos - uBeamAt ) * uBeamTurn;
+	float line = - 0.011 + clamp( - own.x / max( own.z, 0.5 ) * 0.268, 0.0, 0.05 );
+	nearFade *= smoothstep( 0.05, - 0.02, own.y - line * own.z - 0.02 );
 	float shape = nearFade * farFade * ( edgeSoft * 0.56 * invDist + innerCore * ( 0.48 * invDist + emitterHot ) );
 	float alpha = shape * camFade * scatterBoost * shimmer * uIntensity;
 
@@ -227,8 +233,8 @@ void main() {
  */
 export class VolumetricBeams {
   readonly group = new THREE.Group();
-  private readonly headGeo: THREE.CylinderGeometry;
-  private readonly tailGeo: THREE.CylinderGeometry;
+  private readonly headGeo: THREE.BufferGeometry;
+  private readonly tailGeo: THREE.BufferGeometry;
   private readonly headMat: THREE.ShaderMaterial;
   private readonly tailMat: THREE.ShaderMaterial;
   private readonly frontGain: number;
@@ -240,8 +246,14 @@ export class VolumetricBeams {
     this.rearGain = layout.rearGain;
     this.group.name = 'VolumetricBeams';
 
-    this.headGeo = createConeGeometry(layout.frontNearR, layout.frontFarR, layout.frontLength, 28, 12);
-    this.tailGeo = createConeGeometry(layout.rearNearR, layout.rearFarR, layout.rearLength, 20, 6);
+    /** Left and right in one shape */
+    const both = (cone: THREE.BufferGeometry, x: number, y: number, z: number, pitch: number, yaw: (side: number) => number) => {
+      const twins = [-1, 1].map((side) => cone.clone().applyMatrix4(new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(pitch, yaw(side), 0, 'YXZ')).setPosition(side * x, y, z)));
+      cone.dispose();
+      return mergeGeometries(twins);
+    };
+    this.headGeo = both(createConeGeometry(layout.frontNearR, layout.frontFarR, layout.frontLength, 28, 12), layout.frontX, layout.frontY, layout.frontZ, layout.frontPitch, (side) => side * layout.frontToe);
+    this.tailGeo = both(createConeGeometry(layout.rearNearR, layout.rearFarR, layout.rearLength, 20, 6), layout.rearX, layout.rearY, layout.rearZ, 0.03, (side) => Math.PI + side * 0.06);
 
     const [r, g, b] = layout.frontColor;
     this.headMat = new THREE.ShaderMaterial({
@@ -254,6 +266,8 @@ export class VolumetricBeams {
       forceSinglePass: true,
       uniforms: {
         uColor: { value: new THREE.Color(r, g, b) },
+        uBeamAt: CLIMATE.uBeamAt,
+        uBeamTurn: CLIMATE.uBeamTurn,
         uCoreColor: { value: new THREE.Color(Math.min(1, r + 0.08), Math.min(1, g + 0.06), Math.min(1, b + 0.04)) },
         uIntensity: { value: 0 },
         uMist: { value: 0 },
@@ -281,25 +295,14 @@ export class VolumetricBeams {
       fragmentShader: TAILLIGHT_FRAG,
     });
 
-    // Two sleek front volumetric headlight cones (left +X, right -X)
-    for (const side of [-1, 1] as const) {
-      const beam = new THREE.Mesh(this.headGeo, this.headMat);
-      beam.position.set(side * layout.frontX, layout.frontY, layout.frontZ);
-      beam.rotation.set(layout.frontPitch, side * layout.frontToe, 0, 'YXZ');
-      beam.renderOrder = 15;
-      beam.frustumCulled = false;
-      this.group.add(beam);
-    }
-
-    // Two warm crimson taillight volumetric halos pointing rearward (-Z)
-    for (const side of [-1, 1] as const) {
-      const halo = new THREE.Mesh(this.tailGeo, this.tailMat);
-      halo.position.set(side * layout.rearX, layout.rearY, layout.rearZ);
-      halo.rotation.set(0.03, Math.PI + side * 0.06, 0, 'YXZ');
-      halo.renderOrder = 15;
-      halo.frustumCulled = false;
-      this.group.add(halo);
-    }
+    const pair = (geo: THREE.BufferGeometry, mat: THREE.Material) => {
+      const beams = new THREE.Mesh(geo, mat);
+      beams.renderOrder = 15;
+      beams.frustumCulled = false;
+      this.group.add(beams);
+    };
+    pair(this.headGeo, this.headMat);
+    pair(this.tailGeo, this.tailMat);
 
     this.group.visible = false;
   }
@@ -318,7 +321,7 @@ export class VolumetricBeams {
       ? THREE.MathUtils.clamp((hazeThickness - 0.0014) / 0.0052, 0, 1)
       : THREE.MathUtils.clamp(hazeThickness, 0, 1);
 
-    const atmo = THREE.MathUtils.clamp(n * 0.88 + r * 0.62 + mist * 0.78, 0, 1.35);
+    const atmo = THREE.MathUtils.clamp(n * 0.4 + r * 0.62 + mist * 0.78, 0, 1.35);
     const autoOn = n > 0.08 || r > 0.1 || mist > 0.14;
     const lampsOn = headlightsOn ?? autoOn;
 
@@ -330,7 +333,7 @@ export class VolumetricBeams {
     }
 
     // Warm crimson taillight volumetric halo intensifies strongly under braking and in wet/misty/night air
-    const rearAtmo = THREE.MathUtils.clamp(n * 0.9 + r * 0.75 + mist * 0.82, 0, 1.35);
+    const rearAtmo = THREE.MathUtils.clamp(n * 0.4 + r * 0.75 + mist * 0.82, 0, 1.35);
     const tailActive = lampsOn ? 0.26 + 0.74 * b : b > 0.08 ? 0.55 * b : 0;
     const tailIntensity = rearAtmo > 0.04 ? rearAtmo * tailActive * 0.22 * this.rearGain : 0;
 

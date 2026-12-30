@@ -19,6 +19,7 @@ function dice(seed: number) {
 const COMMON = /* glsl */ `
 varying vec2 vPane;
 varying float vRim;
+varying float vEdge;
 uniform sampler2D uGlass;
 uniform vec4 uBox;
 uniform vec2 uHit;
@@ -297,7 +298,8 @@ export class Glazing {
   private readonly heard: GlassNoise = { burst: 0, crack: 0, pour: 0 };
   private seated = false;
 
-  constructor(materials: THREE.MeshPhysicalMaterial[]) {
+  /** @param framed whether the panes are glued in, with black enamel round the edge */
+  constructor(materials: THREE.MeshPhysicalMaterial[], private readonly framed = true) {
     this.panes = materials.map((outside, i) => {
       outside.transparent = true;
       outside.depthWrite = false;
@@ -331,6 +333,16 @@ export class Glazing {
       if (uv.getX(k) > 0.999) ring.push(flat[k * 2], flat[k * 2 + 1]);
     }
     mesh.geometry.setAttribute('aPane', new THREE.BufferAttribute(flat, 2));
+    // How far in from the edge each point is, m. On the screens the plan is stretched by their slope already.
+    const rim = new Float32Array(position.count).fill(1);
+    if (this.framed) for (let k = 0; k < position.count; k++) for (let e = 0; e < ring.length; e += 2) {
+      const f = (e + 2) % ring.length;
+      const [ax, ay, bx, by] = [ring[e], ring[e + 1], ring[f] - ring[e], ring[f + 1] - ring[e + 1]];
+      const [px, py] = [flat[k * 2] - ax, flat[k * 2 + 1] - ay];
+      const t = Math.min(1, Math.max(0, (px * bx + py * by) / (bx * bx + by * by || 1)));
+      rim[k] = Math.min(rim[k], Math.hypot(px - bx * t, py - by * t));
+    }
+    mesh.geometry.setAttribute('aRim', new THREE.BufferAttribute(rim, 1));
     pane.mesh = mesh;
     mesh.renderOrder = 1;
     const glass = new Tempered(ring, i === 1 ? 2.6 : 2.1);
@@ -562,6 +574,8 @@ function patch(mat: THREE.Material, i: number, uniforms: Pane['uniforms'], insid
     Object.assign(shader.uniforms, uniforms);
     shader.vertexShader = /* glsl */ `
 attribute vec2 aPane;
+attribute float aRim;
+varying float vEdge;
 varying vec2 vPane;
 varying float vRim;
 uniform float uBroken;
@@ -570,6 +584,7 @@ ${shader.vertexShader}`
       .replace('#include <begin_vertex>', /* glsl */ `
 #include <begin_vertex>
 vPane = aPane;
+vEdge = aRim;
 vRim = uv.x;
 ${i ? '' : `
 if ( uBroken > 0.5 ) {
@@ -621,6 +636,21 @@ diffuseColor.a *= ( ${i ? '0.3 + 0.6 * glassWhite' : '0.95 * glassWhite + 0.4 * 
       .replace('#include <roughnessmap_fragment>', /* glsl */ `
 #include <roughnessmap_fragment>
 ${look}
+// The longer the way through the tinted glass, the darker
+float glassDark = 1.0 - pow( 1.0 - opacity, 1.0 / sqrt( 1.0 - 0.433 * ( 1.0 - pow2( dot( normalize( vNormal ), normalize( vViewPosition ) ) ) ) ) );
+{
+	// Black enamel hides the glue all round, and ends in dots that get smaller
+	const float band = ${i ? '0.016' : '0.03'}, faded = 0.02;
+	float cover = clamp( 1.0 - ( vEdge - band ) / faded, 0.0, 1.0 );
+	vec2 dots = vPane / 0.0044;
+	float blur = fwidth( dots.x ) + fwidth( dots.y );
+	float frit = mix( smoothstep( - 0.12, 0.12, cover * 0.98 - 0.12 - length( fract( dots ) - 0.5 ) ), cover, smoothstep( 0.4, 1.2, blur ) );
+	frit = vEdge < band ? 1.0 : frit;
+	glassDark = mix( glassDark, 1.0, frit );
+	// The cut edge shows the green of the iron in it
+	diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.012, 0.055, 0.04 ), 1.0 - smoothstep( 0.0015, 0.0035, vEdge ) );
+	roughnessFactor = mix( roughnessFactor, 0.12, frit );
+}
 if ( uBroken > 0.5 ) {
 	diffuseColor.rgb = mix( mix( diffuseColor.rgb, ${i ? 'vec3( 0.5, 0.6, 0.58 )' : 'vec3( 0.8, 0.85, 0.86 )'}, glassWhite ), vec3( 0.003, 0.0033, 0.0036 ), glassHole );
 	roughnessFactor = mix( mix( roughnessFactor, 0.6, glassWhite ), 1.0, glassHole );
@@ -635,7 +665,7 @@ if ( uBroken > 0.5 ) {
 }`)
       // What the glass mirrors is added to what is behind it. Broken pieces and bright reflections hide more of that.
       .replace('#include <opaque_fragment>', /* glsl */ `
-diffuseColor.a = ( 1.0 - glassHole ) * clamp( opacity + ${i ? '0.75' : '0.9'} * glassWhite + 0.8 * dot( outgoingLight, vec3( 0.25, 0.65, 0.1 ) ), 0.0, 1.0 );
+diffuseColor.a = ( 1.0 - glassHole ) * clamp( glassDark + ${i ? '0.75' : '0.9'} * glassWhite + 0.8 * dot( outgoingLight, vec3( 0.25, 0.65, 0.1 ) ), 0.0, 1.0 );
 outgoingLight *= 1.0 - glassHole;
 #include <opaque_fragment>`)
       .replace('#include <lights_physical_fragment>', /* glsl */ `

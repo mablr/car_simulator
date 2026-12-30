@@ -1,120 +1,66 @@
 import * as THREE from 'three';
 
 /**
- * A second, much finer shadow around the car. One wide shadow map has to cover two hundred metres,
- * which leaves about ten centimetres to a dot. This one covers a few metres, at one or two centimetres.
- * It hangs on a lamp that gives no light itself; the sun's shader reads it where it reaches.
- */
-const REACH = 15;
-/** The same with only the car in it: it, and its shadow while the sun is low, m */
-const CAR_REACH = 6.5;
-
-/**
- * The car throws its shadow into the fine map only. The wide one is renewed every few metres, so there the
- * car's shadow would stay behind on the road, and the car would be drawn for nothing.
+ * The car throws its shadow into a map of its own, drawn for every frame. The others hold what stands still, and are only
+ * drawn when the car has come some way: there its shadow would stay behind on the road.
  */
 export const CAR_LAYER = 1;
-/** Nothing is on this one: three.js only heeds the layers of a lamp that has more than the first */
-const SPARE_LAYER = 2;
 
-const CALL = 'directLight.color *= ( directLight.visible && receiveShadow ) ? getShadow( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowIntensity, directionalLightShadow.shadowBias, directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ i ] ) : 1.0;';
-
-/** @param carOnly the fine map holds nothing but the car: then a spot is lit where both maps say so */
-export function installNearShadow(carOnly = false) {
-  const stock = THREE.ShaderChunk.lights_fragment_begin;
-  if (stock.includes('nearEdge')) return;
-  if (!stock.includes(CALL)) throw new Error('three.js changed how it reads shadows');
-  const patched = stock.replace(CALL, /* glsl */ `
-		#if NUM_DIR_LIGHT_SHADOWS > 1
-		#if UNROLLED_LOOP_INDEX == 0
-		// What faces away from the sun is dark anyway
-		if ( receiveShadow && dot( geometryNormal, directLight.direction ) > 0.0 ) {
-			vec3 nearAt = vDirectionalShadowCoord[ 1 ].xyz;
-			vec2 nearOff = abs( nearAt.xy - 0.5 );
-			float nearEdge = 1.0 - smoothstep( 0.36, 0.492, max( nearOff.x, nearOff.y ) );
-			float lit = 1.0;
-			if ( ${carOnly} || nearEdge < 1.0 ) lit = getShadow( directionalShadowMap[ 0 ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowIntensity, directionalLightShadow.shadowBias, directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ 0 ] );
-			if ( nearEdge > 0.0 ) {
-				DirectionalLightShadow nearShadow = directionalLightShadows[ 1 ];
-				float fine = getShadow( directionalShadowMap[ 1 ], nearShadow.shadowMapSize, nearShadow.shadowIntensity, nearShadow.shadowBias, nearShadow.shadowRadius, vDirectionalShadowCoord[ 1 ] );
-				lit = ${carOnly ? 'min( lit, mix( 1.0, fine, nearEdge ) )' : 'mix( lit, fine, nearEdge )'};
-			}
-			directLight.color *= lit;
-		}
-		#endif
-		#else
-		${CALL}
-		#endif`);
-  // The second lamp only carries the shadow: no light to work out
-  const at = patched.indexOf('RE_Direct(', patched.indexOf('nearEdge'));
-  const end = patched.indexOf(';', at) + 1;
-  THREE.ShaderChunk.lights_fragment_begin = `${patched.slice(0, at)}
-		#if NUM_DIR_LIGHT_SHADOWS < 2 || UNROLLED_LOOP_INDEX == 0
-		${patched.slice(at, end)}
-		#endif
-${patched.slice(end)}`;
-}
-
-export class NearShadow {
-  readonly light = new THREE.DirectionalLight(0x000000, 0);
-  private readonly turn = new THREE.Quaternion();
-  private readonly back = new THREE.Quaternion();
-  private readonly nextAt = new THREE.Vector3();
-  private readonly prevAt = new THREE.Vector3(NaN, NaN, NaN);
-  private readonly texel: number;
-  private readonly reach: number;
-  private readonly lead: number;
-  private readonly reachDist: number;
-
-  constructor(sun: THREE.DirectionalLight, private readonly direction: THREE.Vector3, distance: number, size: number, carOnly = false) {
-    // With nothing around the car to show, its dots can go where they are needed
-    this.reach = carOnly ? CAR_REACH : REACH;
-    this.lead = carOnly ? 0 : REACH * 0.45;
-    this.texel = (2 * this.reach) / size;
-    // Keep the near shadow camera close along the sun ray (<= 110 m sunward = 70 m+ vertical clearance)
-    // so far drops from 480 m -> 150 m: 3x tighter frustum culling & 3x higher depth precision!
-    this.reachDist = Math.min(distance, 110);
-    sun.shadow.camera.layers.enable(SPARE_LAYER);
-    const { shadow } = this.light;
-    if (carOnly) shadow.camera.layers.set(CAR_LAYER);
-    else shadow.camera.layers.enable(CAR_LAYER);
-    this.light.castShadow = true;
-    shadow.mapSize.setScalar(size);
-    shadow.intensity = sun.shadow.intensity;
-    shadow.radius = carOnly ? 2.1 : 2.5;
-    shadow.bias = -0.00008;
-    shadow.normalBias = carOnly ? 0.016 : 0.022;
-    const c = shadow.camera;
-    c.left = c.bottom = -this.reach;
-    c.right = c.top = this.reach;
-    c.near = 1;
-    c.far = Math.min(distance * 2, this.reachDist + 40);
-    c.updateProjectionMatrix();
-    this.aim();
-  }
-
-  /** The sun has moved */
-  aim() {
-    this.turn.setFromRotationMatrix(new THREE.Matrix4().lookAt(this.direction, new THREE.Vector3(), new THREE.Vector3(0, 1, 0)));
-    this.back.copy(this.turn).invert();
-    this.prevAt.setScalar(NaN);
-  }
+/** What a shadow map covers, as the sun sees it: a square of the world, some way around where the car was when it was drawn */
+export class ShadowSquare {
+  /** Middle of what is on the sheet now, and of what is being drawn to take its place. The sun is at the end of z. */
+  readonly at = new THREE.Vector3();
+  readonly next = new THREE.Vector3();
+  /** Where it would best be */
+  readonly wish = new THREE.Vector3();
+  /** How far towards the sun and away from it, m */
+  deep = 300;
+  nextDeep = 300;
+  /** Whether what is on the sheet is of any use */
+  live = false;
+  /** Something in it is no longer where it was */
+  old = false;
+  /** Tiles drawn of the next one; -1: none is wanted */
+  tile = -1;
+  /** Drawn in this many pieces a side, a frame for each */
+  split = 1;
 
   /**
-   * Around the car and a little ahead of it, moving in whole dots so edges do not crawl.
-   * @returns true if the texel-snapped target position changed (zero allocations).
+   * @param reach half the width, m
+   * @param size dots a side
+   * @param step how far the car may get before it is drawn again, m
+   * @param lead how much of the reach lies ahead of the car
+   * @param blend share of the width over which it gives way to the next wider one
    */
-  update(car: THREE.Vector3, ahead?: THREE.Vector3): boolean {
-    const at = this.nextAt.copy(car);
-    if (ahead && this.lead) at.addScaledVector(ahead, this.lead);
-    at.applyQuaternion(this.back);
-    at.x = Math.round(at.x / this.texel) * this.texel;
-    at.y = Math.round(at.y / this.texel) * this.texel;
-    at.applyQuaternion(this.turn);
-    if (at.distanceToSquared(this.prevAt) <= 1e-8) return false;
-    this.prevAt.copy(at);
-    this.light.target.position.copy(at);
-    this.light.position.copy(at).addScaledVector(this.direction, this.reachDist);
-    return true;
+  constructor(public reach: number, readonly size: number, readonly step = 0, readonly lead = 0, readonly blend = 0.25) {}
+
+  get texel() { return (2 * this.reach) / this.size; }
+
+  /** Half the width of the square that is always covered, however far the car got in the meantime */
+  get sure() { return this.reach - this.step * 1.12 - 3 * this.texel; }
+
+  /** Whether it has to be drawn again */
+  get stale() { return !this.live || this.old || Math.max(Math.abs(this.wish.x - this.at.x), Math.abs(this.wish.y - this.at.y)) > this.step; }
+
+  /**
+   * Start with the next one. In whole dots, counted from the middle of the world: then a wall falls on the same dots
+   * each time and its shadow stands still.
+   * @param low how high the sun stands, as the sine of the angle: the lower, the deeper the square has to look
+   */
+  begin(low: number, split = 1) {
+    const { next, wish, texel } = this;
+    next.set(Math.round(wish.x / texel) * texel, Math.round(wish.y / texel) * texel, wish.z);
+    this.nextDeep = Math.min(2600, 260 + this.reach * Math.sqrt(Math.max(0, 1 - low * low)) / Math.max(low, 0.05));
+    this.split = split;
+    this.tile = 0;
+  }
+
+  /** What was drawn is on the sheet now */
+  finish() {
+    this.at.copy(this.next);
+    this.deep = this.nextDeep;
+    this.live = true;
+    this.old = false;
+    this.tile = -1;
   }
 }

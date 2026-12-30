@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { FIXED, STIFF } from '../render/treeForm';
 
 /**
  * What a tree is built of. Trunk, limbs and foliage share one skeleton, so the full tree, the lighter one
@@ -11,6 +12,9 @@ export interface TreeShape {
   /** Everything, close by */
   bark: THREE.BufferGeometry;
   leaves: THREE.BufferGeometry;
+  /** Across the street: fewer and larger sprays */
+  barkMid: THREE.BufferGeometry;
+  leavesMid: THREE.BufferGeometry;
   /** Down the street */
   barkLight: THREE.BufferGeometry;
   leavesLight: THREE.BufferGeometry;
@@ -109,6 +113,11 @@ function tube(sheet: Sheet, { path, r0, r1, phase, flex, part }: Limb, sides: nu
   });
 }
 
+/** The stem and its limbs for the middle distance, without twigs */
+const limbMid = (sheet: Sheet, limb: Limb, flare: number, shade?: Parameters<typeof tube>[4]) => {
+  if (limb.level < 2) tube(sheet, { ...limb, path: limb.level ? limb.path.filter((_, i) => i !== 1) : limb.path.filter((_, i, all) => i % 2 === 0 || i === all.length - 1) }, limb.level ? 4 : 7, limb.level ? 0 : flare, shade, limb.level > 0);
+};
+
 /** A leafy card: `out` points from its stalk to its tip, `face` is where it looks */
 function card(sheet: Sheet, at: THREE.Vector3, out: THREE.Vector3, face: THREE.Vector3, size: number, rows: number[], light: (p: THREE.Vector3) => THREE.Vector3, sway: number[], flip: boolean, flat = false, col = 0, aspect = 1, droop = 0.16) {
   const across = new THREE.Vector3().crossVectors(out, face);
@@ -169,9 +178,10 @@ function grow(plan: Plan): TreeShape {
     }
   }
 
-  const bark = new Sheet(), barkLight = new Sheet();
+  const bark = new Sheet(), barkMid = new Sheet(), barkLight = new Sheet();
   for (const limb of wood) {
     tube(bark, limb, limb.level === 0 ? 10 : limb.level === 1 ? 6 : 3, limb.level === 0 && !shrub ? 0.5 : 0);
+    limbMid(barkMid, limb, shrub ? 0 : 0.5);
     if (limb.level < 2) tube(barkLight, { ...limb, path: limb.path.filter((_, i, all) => limb.level ? i % 3 === 0 : i % 2 === 0 || i === all.length - 1) }, limb.level ? 3 : 6, limb.level || shrub ? 0 : 0.5, undefined, limb.level > 0);
   }
 
@@ -213,14 +223,16 @@ function grow(plan: Plan): TreeShape {
       card(sheet, at, out, face, one, rows, light, [lobe.phase, 0.6 + 0.5 * f, open, i % lobes.length], random() < 0.5, sheet !== leaves);
     }
   };
-  const leaves = new Sheet(), leavesLight = new Sheet(), leavesFar = new Sheet();
+  const leaves = new Sheet(), leavesMid = new Sheet(), leavesLight = new Sheet(), leavesFar = new Sheet();
   const wide = lobes[0].r;
   foliage(leaves, plan.twigs, twig, TWIG, 0.45, 1, 1.06);
   foliage(leaves, Math.round(plan.clumps * 0.8), wide * 1.15, CLUMP, 0, 0.42, 0.66);
   foliage(leavesLight, Math.round(plan.clumps * 0.8), wide * 1.2, CLUMP, 0.2, 0.68, 0.94);
   foliage(leavesLight, Math.round(plan.clumps * 0.9), wide * 0.95, TWIG, 0.55, 1, 1.04);
   foliage(leavesFar, lobes.length + 3, wide * 2.35, CLUMP, 0, 0.35, 1);
-  return { height, spread, bark: bark.build(), leaves: leaves.build(), barkLight: barkLight.build(), leavesLight: leavesLight.build(), leavesFar: leavesFar.build(), limbs: lobes.map((l) => ({ from: l.from, to: l.at, r: l.thick, spread: l.r, twigs: l.twigs })), trunk: { path: wood[0].path, r0: trunk, r1: trunk * 0.3 } };
+  foliage(leavesMid, Math.round(plan.twigs * 0.42), twig * 1.42, TWIG, 0.45, 1, 1.06);
+  foliage(leavesMid, Math.round(plan.clumps * 0.7), wide * 1.2, CLUMP, 0, 0.5, 0.72);
+  return { height, spread, bark: bark.build(), leaves: leaves.build(), barkMid: barkMid.build(), leavesMid: leavesMid.build(), barkLight: barkLight.build(), leavesLight: leavesLight.build(), leavesFar: leavesFar.build(), limbs: lobes.map((l) => ({ from: l.from, to: l.at, r: l.thick, spread: l.r, twigs: l.twigs })), trunk: { path: wood[0].path, r0: trunk, r1: trunk * 0.3 } };
 }
 
 /** A coconut palm: one bowed stem, and a head of fronds from upright young ones to old ones hanging down */
@@ -228,16 +240,17 @@ function palm(): TreeShape {
   const random = randomFrom(67);
   const [height, spread, top] = [11, 3.4, 9.1];
   const stem = (y: number) => new THREE.Vector3(1.5 * Math.max(0, y / top) ** 1.7, y, 0.25 * Math.sin((y / top) * 2.4));
-  const trunk = { path: Array.from({ length: 12 }, (_, i) => stem(i ? (top * i) / 11 : -0.35)), r0: 0.17, r1: 0.105, phase: 0, flex: [0, 0.05] as [number, number], level: 0, part: TRUNK };
-  const [bark, barkLight, leaves, leavesLight, leavesFar] = Array.from({ length: 5 }, () => new Sheet());
+  const trunk = { path: Array.from({ length: 12 }, (_, i) => stem(i ? (top * i) / 11 : -0.35)), r0: 0.17, r1: 0.105, phase: FIXED, flex: [0, 0.05] as [number, number], level: 0, part: TRUNK };
+  const [bark, barkMid, barkLight, leaves, leavesMid, leavesLight, leavesFar] = Array.from({ length: 7 }, () => new Sheet());
   tube(bark, trunk, 10, 0.55);
+  tube(barkMid, { ...trunk, path: trunk.path.filter((_, i) => i % 2 === 0 || i === 11) }, 7, 0.45);
   tube(barkLight, { ...trunk, path: trunk.path.filter((_, i) => i % 3 === 0 || i === 11) }, 5, 0.4);
   const head = stem(top);
   // The green shaft the fronds spring from, and the nuts below
-  tube(bark, { path: [head.clone(), head.clone().add(new THREE.Vector3(0.06, 0.5, 0)), head.clone().add(new THREE.Vector3(0.08, 0.95, 0))], r0: 0.16, r1: 0.04, phase: 0, flex: [0.02, 0.05], level: 1, part: TRUNK }, 7);
+  tube(bark, { path: [head.clone(), head.clone().add(new THREE.Vector3(0.06, 0.5, 0)), head.clone().add(new THREE.Vector3(0.08, 0.95, 0))], r0: 0.16, r1: 0.04, phase: FIXED, flex: [0.02, 0.05], level: 1, part: TRUNK }, 7);
   for (let i = 0; i < 7; i++) {
     const at = head.clone().add(new THREE.Vector3(Math.cos(i * 2.4) * 0.24, 0.02 - (i % 3) * 0.13, Math.sin(i * 2.4) * 0.24));
-    tube(bark, { path: [-0.13, -0.07, 0.05, 0.12].map((y) => at.clone().add(new THREE.Vector3(0, y, 0))), r0: 0.03, r1: 0.03, phase: 0, flex: [0.02, 0.02], level: 2, part: TRUNK }, 5);
+    tube(bark, { path: [-0.13, -0.07, 0.05, 0.12].map((y) => at.clone().add(new THREE.Vector3(0, y, 0))), r0: 0.03, r1: 0.03, phase: FIXED, flex: [0.02, 0.02], level: 2, part: TRUNK }, 5);
     const first = bark.position.length / 3 - 24;
     for (let k = 6; k < 18; k++) for (const c of [0, 2]) bark.position[(first + k) * 3 + c] = at.getComponent(c) + (bark.position[(first + k) * 3 + c] - at.getComponent(c)) * 3.6;
   }
@@ -249,7 +262,7 @@ function palm(): TreeShape {
     const a = i * 2.39996 + random() * 0.25;
     const long = 3.5 + random() * 0.7 - 0.7 * (1 - age) ** 3;
     const [rise, droop] = [1.25 - 1.75 * age, 0.95 + 0.75 * random() + 0.35 * age];
-    const phase = random(), part = i % GROUPS;
+    const phase = FIXED + random(), part = i % GROUPS;
     const lay = (sheet: Sheet, steps: number, wide: number, row: number[], dim: number) => {
       const out = new THREE.Vector3(Math.cos(a), 0, Math.sin(a)), across = new THREE.Vector3(-out.z, 0, out.x);
       const at = crown.clone(), p = new THREE.Vector3(), n = new THREE.Vector3();
@@ -270,12 +283,13 @@ function palm(): TreeShape {
       return at;
     };
     const tip = lay(leaves, 7, 0.62, age > 0.8 ? CLUMP : TWIG, 1.08);
+    lay(leavesMid, 5, 0.64, age > 0.8 ? CLUMP : TWIG, 1.07);
     if (i % 2 === 0) lay(leavesLight, 4, 0.78, TWIG, 1.05);
     if (i % 3 === 0) lay(leavesFar, 2, 0.95, TWIG, 1);
     if (i < GROUPS) limbs.push({ from: crown.clone(), to: crown.clone().lerp(tip, 0.7), r: 0.03, spread: 0.7, twigs: [] });
     else limbs[part].twigs.push([crown.clone(), crown.clone().lerp(tip, 0.7)]);
   }
-  return { height, spread, bark: bark.build(), leaves: leaves.build(), barkLight: barkLight.build(), leavesLight: leavesLight.build(), leavesFar: leavesFar.build(), limbs, trunk: { path: trunk.path, r0: trunk.r0, r1: trunk.r1 } };
+  return { height, spread, bark: bark.build(), leaves: leaves.build(), barkMid: barkMid.build(), leavesMid: leavesMid.build(), barkLight: barkLight.build(), leavesLight: leavesLight.build(), leavesFar: leavesFar.build(), limbs, trunk: { path: trunk.path, r0: trunk.r0, r1: trunk.r1 } };
 }
 
 /**
@@ -345,12 +359,13 @@ function pine(): TreeShape {
     }
   }
 
-  const bark = new Sheet(), barkLight = new Sheet();
+  const bark = new Sheet(), barkMid = new Sheet(), barkLight = new Sheet();
   const trunkShade = (t: number, a: number) => 0.76 + 0.3 * t + 0.05 * Math.sin(a * 3 + t * 9);
   const limbShade = (t: number) => 0.7 + 0.24 * t;
   for (const limb of wood) {
     const shade = limb.level === 0 ? trunkShade : limbShade;
     tube(bark, limb, limb.level === 0 ? 10 : limb.level === 1 ? 6 : 3, limb.level === 0 ? 0.52 : 0, shade);
+    limbMid(barkMid, limb, 0.5, shade);
     if (limb.level < 2) {
       tube(barkLight, { ...limb, path: limb.path.filter((_, i, all) => (limb.level ? i % 3 === 0 : i % 2 === 0 || i === all.length - 1)) }, limb.level ? 3 : 6, limb.level ? 0 : 0.48, shade, limb.level > 0);
     }
@@ -399,17 +414,19 @@ function pine(): TreeShape {
     }
   };
 
-  const leaves = new Sheet(), leavesLight = new Sheet(), leavesFar = new Sheet();
+  const leaves = new Sheet(), leavesMid = new Sheet(), leavesLight = new Sheet(), leavesFar = new Sheet();
   const wide = lobes[0].r;
   foliage(leaves, 420, 1.08, TWIG, 0.38, 1, 1.04, 1);
   foliage(leaves, 72, wide * 1.12, CLUMP, 0, 0.52, 0.68, 0);
   foliage(leavesLight, 50, wide * 1.24, CLUMP, 0.15, 0.66, 0.94, 0);
   foliage(leavesLight, 46, wide * 0.9, TWIG, 0.5, 1, 1.02, 1);
   foliage(leavesFar, 18, wide * 2.15, CLUMP, 0, 0.28, 1, 0);
+  foliage(leavesMid, 190, 1.46, TWIG, 0.38, 1, 1.04, 1);
+  foliage(leavesMid, 54, wide * 1.16, CLUMP, 0, 0.55, 0.74, 0);
   return {
     height, spread,
     bark: bark.build(), leaves: leaves.build(),
-    barkLight: barkLight.build(), leavesLight: leavesLight.build(), leavesFar: leavesFar.build(),
+    barkMid: barkMid.build(), leavesMid: leavesMid.build(), barkLight: barkLight.build(), leavesLight: leavesLight.build(), leavesFar: leavesFar.build(),
     limbs: lobes.map((l) => ({ from: l.from, to: l.at, r: l.thick, spread: l.r, twigs: l.twigs })),
     trunk: { path: trunkPath, r0: trunkR, r1: trunkR * 0.25 },
   };
@@ -473,7 +490,7 @@ function eucalyptus(): TreeShape {
     }
   }
 
-  const bark = new Sheet(), barkLight = new Sheet();
+  const bark = new Sheet(), barkMid = new Sheet(), barkLight = new Sheet();
   // Darker fibrous bark stocking near ground, peeling pale silvery-cream smooth bark higher up
   const eucTrunkShade = (t: number, a: number, run: number) =>
     run < 2.2 ? 0.72 + 0.14 * (run / 2.2) : 0.96 + 0.08 * t + 0.09 * Math.sin(a * 2 + run * 1.15);
@@ -481,6 +498,7 @@ function eucalyptus(): TreeShape {
   for (const limb of wood) {
     const shade = limb.level === 0 ? eucTrunkShade : eucLimbShade;
     tube(bark, limb, limb.level === 0 ? 9 : limb.level === 1 ? 5 : 3, limb.level === 0 ? 0.34 : 0, shade);
+    limbMid(barkMid, limb, 0.32, shade);
     if (limb.level < 2) {
       tube(barkLight, { ...limb, path: limb.path.filter((_, i, all) => (limb.level ? i % 3 === 0 : i % 2 === 0 || i === all.length - 1)) }, limb.level ? 3 : 5, limb.level ? 0 : 0.3, shade, limb.level > 0);
     }
@@ -524,17 +542,19 @@ function eucalyptus(): TreeShape {
     }
   };
 
-  const leaves = new Sheet(), leavesLight = new Sheet(), leavesFar = new Sheet();
+  const leaves = new Sheet(), leavesMid = new Sheet(), leavesLight = new Sheet(), leavesFar = new Sheet();
   const wide = lobes[0].r;
   foliage(leaves, 400, 1.18, TWIG, 0.4, 1, 1.08, 1);
   foliage(leaves, 54, wide * 1.05, CLUMP, 0, 0.45, 0.72, 0);
   foliage(leavesLight, 42, wide * 1.15, CLUMP, 0.18, 0.68, 0.96, 0);
   foliage(leavesLight, 52, wide * 1.02, TWIG, 0.5, 1, 1.06, 1);
   foliage(leavesFar, 16, wide * 2.1, CLUMP, 0, 0.34, 1, 0);
+  foliage(leavesMid, 185, 1.55, TWIG, 0.4, 1, 1.08, 1);
+  foliage(leavesMid, 42, wide * 1.1, CLUMP, 0, 0.48, 0.78, 0);
   return {
     height, spread,
     bark: bark.build(), leaves: leaves.build(),
-    barkLight: barkLight.build(), leavesLight: leavesLight.build(), leavesFar: leavesFar.build(),
+    barkMid: barkMid.build(), leavesMid: leavesMid.build(), barkLight: barkLight.build(), leavesLight: leavesLight.build(), leavesFar: leavesFar.build(),
     limbs: lobes.map((l) => ({ from: l.from, to: l.at, r: l.thick, spread: l.r, twigs: l.twigs })),
     trunk: { path: trunkPath, r0: trunkR, r1: trunkR * 0.22 },
   };
@@ -586,10 +606,11 @@ function gorse(): TreeShape {
     }
   }
 
-  const bark = new Sheet(), barkLight = new Sheet();
+  const bark = new Sheet(), barkMid = new Sheet(), barkLight = new Sheet();
   const woodyShade = (t: number) => 0.6 + 0.24 * t;
   for (const limb of wood) {
     tube(bark, limb, limb.level === 0 ? 6 : limb.level === 1 ? 4 : 3, 0, woodyShade);
+    limbMid(barkMid, limb, 0, woodyShade);
     if (limb.level < 2) tube(barkLight, { ...limb, path: limb.path.filter((_, i, all) => i === 0 || i === all.length - 1) }, limb.level ? 3 : 4, 0, woodyShade, limb.level > 0);
   }
 
@@ -634,16 +655,18 @@ function gorse(): TreeShape {
     }
   };
 
-  const leaves = new Sheet(), leavesLight = new Sheet(), leavesFar = new Sheet();
+  const leaves = new Sheet(), leavesMid = new Sheet(), leavesLight = new Sheet(), leavesFar = new Sheet();
   foliage(leaves, 210, 0.44, TWIG, 0.38, 1, 1.08);
   foliage(leaves, 34, 0.68, CLUMP, 0, 0.48, 0.64);
   foliage(leavesLight, 28, 0.76, CLUMP, 0.15, 0.65, 0.94);
   foliage(leavesLight, 24, 0.56, TWIG, 0.52, 1, 1.04);
   foliage(leavesFar, 10, 1.25, CLUMP, 0, 0.3, 1);
+  foliage(leavesMid, 96, 0.6, TWIG, 0.38, 1, 1.08);
+  foliage(leavesMid, 24, 0.72, CLUMP, 0, 0.5, 0.7);
   return {
     height, spread,
     bark: bark.build(), leaves: leaves.build(),
-    barkLight: barkLight.build(), leavesLight: leavesLight.build(), leavesFar: leavesFar.build(),
+    barkMid: barkMid.build(), leavesMid: leavesMid.build(), barkLight: barkLight.build(), leavesLight: leavesLight.build(), leavesFar: leavesFar.build(),
     limbs: lobes.map((l) => ({ from: l.from, to: l.at, r: l.thick, spread: l.r, twigs: l.twigs })),
     trunk: { path: trunkPath, r0: trunkR, r1: trunkR * 0.42 },
   };
@@ -659,7 +682,7 @@ function spruce(): TreeShape {
   const [height, spread, low, trunkR, top] = [18, 3.3, 1.3, 0.22, 17.5];
   const lean = random() * 6.3;
   const stem = (y: number) => new THREE.Vector3(Math.cos(lean + y * 0.3), 0, Math.sin(lean + y * 0.3)).multiplyScalar(0.007 * Math.max(0, y)).setY(y);
-  const trunk: Limb = { path: Array.from({ length: 11 }, (_, i) => stem(i ? (top * i) / 10 : -0.35)), r0: trunkR, r1: 0.014, phase: 0, flex: [0, 0.1], level: 0, part: TRUNK };
+  const trunk: Limb = { path: Array.from({ length: 11 }, (_, i) => stem(i ? (top * i) / 10 : -0.35)), r0: trunkR, r1: 0.014, phase: STIFF, flex: [0, 0.1], level: 0, part: TRUNK };
 
   // What breaks off is a fifth of the height and a third of the way round
   const [TIERS, SIDES] = [5, 3];
@@ -677,14 +700,15 @@ function spruce(): TreeShape {
       const out = new THREE.Vector3(Math.cos(a), 0, Math.sin(a));
       const path = [0, 0.4, 0.75, 1].map((s) => from.clone().addScaledVector(out, long * s).setY(from.y + long * (rise * s - 0.2 * Math.sin(s * Math.PI) * (1 - u) + 0.12 * s * s)));
       const part = Math.min(TIERS - 1, Math.floor(u * TIERS)) * SIDES + Math.floor((((a / (Math.PI * 2)) % 1) + 1) % 1 * SIDES);
-      boughs.push({ path, r0: 0.014 + 0.011 * long, r1: 0.005, phase: random(), flex: [0.03, 0.16 + 0.12 * long], level: 1, part, a, u, long, out });
+      boughs.push({ path, r0: 0.014 + 0.011 * long, r1: 0.005, phase: STIFF + random(), flex: [0.03, 0.16 + 0.12 * long], level: 1, part, a, u, long, out });
     }
     y += 0.92 - 0.42 * u;
   }
 
-  const [bark, barkLight, leaves, leavesLight, leavesFar] = Array.from({ length: 5 }, () => new Sheet());
+  const [bark, barkMid, barkLight, leaves, leavesMid, leavesLight, leavesFar] = Array.from({ length: 7 }, () => new Sheet());
   const trunkShade = (t: number, a: number) => (0.8 - 0.25 * t) * (1 + 0.06 * Math.sin(a * 3 + t * 11));
   tube(bark, trunk, 10, 0.5, trunkShade);
+  tube(barkMid, { ...trunk, path: trunk.path.filter((_, i) => i % 2 === 0) }, 8, 0.48, trunkShade);
   tube(barkLight, { ...trunk, path: trunk.path.filter((_, i) => i % 2 === 0) }, 6, 0.46, trunkShade);
   for (const b of boughs) tube(bark, { ...b, path: [b.path[0], b.path[2], b.path[3]] }, 3, 0, (t) => 0.5 + 0.2 * t, true);
 
@@ -729,19 +753,27 @@ function spruce(): TreeShape {
       }
     };
     roof(leaves, b.long * 0.84, Math.min(1.5, 0.72 + 0.2 / b.long), 0.72, [i % 2 ? 1 : -1]);
+    roof(leavesMid, b.long * 0.86, Math.min(1.5, 0.72 + 0.2 / b.long), 0.86, [i % 2 ? 1 : -1]);
     roof(leavesLight, b.long * 0.92, Math.min(1.5, 0.7 + 0.2 / b.long), 1.06, [i % 2 ? 1 : -1]);
     // A single spray beyond it keeps the outline ragged
     const past = 0.35 + b.long * 0.62;
     out.copy(way).addScaledVector(DOWN, 0.12 * (1 - b.u)).normalize();
     face.copy(across).multiplyScalar(i % 2 ? -0.75 : 0.75).setY(0.7).normalize();
+    // Half way: one large spray to each side, and the end
+    for (const side of [-1, 1]) {
+      const size = Math.min(1.5, 0.4 + b.long * 0.5), f = side > 0 ? 0.42 : 0.6;
+      const turned = way.clone().multiplyScalar(0.72).addScaledVector(across, side * 0.7).addScaledVector(DOWN, 0.42 - 0.34 * b.u).normalize();
+      card(leavesMid, along(b, f), turned, new THREE.Vector3(0, 1, 0).addScaledVector(across, side * 0.4).addScaledVector(b.out, 0.3).normalize(), size, TWIG, lit, [b.phase, b.flex[1], open(b, f + 0.12), b.part], (i + side) % 4 > 1, true, 0, 0.95, 0.18 * (1 - b.u));
+    }
+    card(leavesMid, along(b, 0.86).addScaledVector(out, -past * 0.62), out, face, past, TWIG, lit, [b.phase, b.flex[1], open(b, 0.95) * 1.06, b.part], i % 4 > 1, true, 0, 0.95, 0.12);
     card(leavesLight, along(b, 0.86).addScaledVector(out, -past * 0.62), out, face, past, TWIG, lit, [b.phase, b.flex[1], open(b, 0.95) * 1.06, b.part], i % 4 > 1, true, 0, 1.05, 0.12);
   });
   // The leader, with the few sprays round it
   const crown: Bough = { ...boughs[boughs.length - 1], long: 0.4, u: 1 };
-  for (const [sheet, count] of [[leaves, 5], [leavesLight, 2]] as const) for (let k = 0; k < count; k++) {
+  for (const [sheet, count] of [[leaves, 5], [leavesMid, 3], [leavesLight, 2]] as const) for (let k = 0; k < count; k++) {
     const a = k * (sheet === leaves ? 1.256 : 1.571);
     out.set(Math.cos(a) * (k ? 0.16 : 0), 1, Math.sin(a) * (k ? 0.16 : 0)).normalize();
-    card(sheet, stem(height - 1.15 - (k % 2) * 0.3), out, face.set(-Math.sin(a), 0.1, Math.cos(a)), 1.2, TWIG, light(crown), [0.5, 0.2, 1, TRUNK], k % 2 > 0, true, 0, 0.34, 0);
+    card(sheet, stem(height - 1.15 - (k % 2) * 0.3), out, face.set(-Math.sin(a), 0.1, Math.cos(a)), 1.2, TWIG, light(crown), [STIFF + 0.5, 0.2, 1, TRUNK], k % 2 > 0, true, 0, 0.34, 0);
   }
   // On the horizon: skirts hung on the stem, narrower towards the top, so that it stays a cone however few are drawn
   const [LEVELS, SKIRTS] = [11, 34];
@@ -750,7 +782,7 @@ function spruce(): TreeShape {
     const deep = ((height - low) / LEVELS) * (1.6 + random() * 0.5);
     const at = stem(Math.min(height, low + (u + 1 / LEVELS) * (height - low) + deep * 0.42));
     const wide = (1.8 + random() * 0.65) * (0.2 + (spread - 0.2) * (1 - u) ** 0.88);
-    card(leavesFar, at, DOWN, face.set(Math.cos(a), 0.2, Math.sin(a)).normalize(), deep, CLUMP, (p) => new THREE.Vector3(p.x, 0, p.z).multiplyScalar(0.9 / wide).setY(0.4).normalize(), [random(), 0.1, 0.5 + 0.3 * u, 0], i % 2 > 0, true, 0, wide / deep);
+    card(leavesFar, at, DOWN, face.set(Math.cos(a), 0.2, Math.sin(a)).normalize(), deep, CLUMP, (p) => new THREE.Vector3(p.x, 0, p.z).multiplyScalar(0.9 / wide).setY(0.4).normalize(), [STIFF + random(), 0.1, 0.5 + 0.3 * u, 0], i % 2 > 0, true, 0, wide / deep);
   }
 
   // One bough of each group carries the rest. The lowest are whips that bend out of a car's way.
@@ -762,7 +794,7 @@ function spruce(): TreeShape {
   return {
     height, spread,
     bark: bark.build(), leaves: leaves.build(),
-    barkLight: barkLight.build(), leavesLight: leavesLight.build(), leavesFar: leavesFar.build(),
+    barkMid: barkMid.build(), leavesMid: leavesMid.build(), barkLight: barkLight.build(), leavesLight: leavesLight.build(), leavesFar: leavesFar.build(),
     limbs, trunk: { path: trunk.path, r0: trunk.r0, r1: trunk.r1 },
   };
 }

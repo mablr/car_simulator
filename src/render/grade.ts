@@ -34,7 +34,8 @@ export function asSheet<T extends THREE.WebGLRenderTarget>(target: T): T {
 /**
  * How light becomes picture, close to what a camera does: AgX keeps bright colours from turning
  * into neon and rolls off the sky gently. On top, a touch of contrast and colour as in a print.
- * @param sheet every material only writes down its light, and the lens grades the finished picture, once for each dot
+ * @param sheet every material only writes down its light, and the lens grades the finished picture, once for each dot.
+ * With an exposure below zero it is written down as it is, for a picture that is going to be blurred.
  */
 export function installGrade(renderer: THREE.WebGLRenderer, exposure: number, sheet = false) {
   const stock = 'vec3 CustomToneMapping( vec3 color ) { return color; }';
@@ -62,7 +63,7 @@ vec3 graded( vec3 color ) {
 	printed *= tint;
 	return clamp( printed, 0.0, 1.0 );
 }
-vec3 CustomToneMapping( vec3 color ) { return ${sheet ? 'toSheet( color * toneMappingExposure )' : 'graded( color )'}; }`);
+vec3 CustomToneMapping( vec3 color ) { return ${sheet ? 'toneMappingExposure < 0.0 ? min( max( color, vec3( 0.0 ) ) * - toneMappingExposure, vec3( 6e4 ) ) : toSheet( color * toneMappingExposure )' : 'graded( color )'}; }`);
   renderer.toneMapping = THREE.CustomToneMapping;
   renderer.toneMappingExposure = exposure;
 }

@@ -130,6 +130,11 @@ describe('street lamps mirrored in the wet', () => {
     for (const l of lit()) expect(l.y).toBe(6);
   });
 
+  it('shine in full where there are no more of them than fit', () => {
+    new LampMap([[0, 6], [20, 6]], () => 2, 8, 4).gather(new THREE.Vector3(3, 1, 0), new THREE.Vector3(0, 0, 1));
+    expect(near.map((l) => l.w)).toEqual([1, 1, 0, 0, 0, 0]);
+  });
+
   it('fade out before another takes their place', () => {
     const shown = new Map<number, number>();
     const eye = new THREE.Vector3(), ahead = new THREE.Vector3(1, 0, 0);
@@ -142,6 +147,22 @@ describe('street lamps mirrored in the wet', () => {
       for (const [k, w] of now) shown.set(k, w);
     }
     expect(jump).toBeLessThan(0.06);
+  });
+
+  it('shine and fade where there are but a few of them, too', () => {
+    const few = Array.from({ length: 9 }, (_, i) => [i * 40, 6] as const);
+    const sparse = new LampMap(few, () => 2, 8, 4);
+    const eye = new THREE.Vector3(), ahead = new THREE.Vector3(1, 0, 0);
+    let last: number[] | undefined, jump = 0, brightest = 0;
+    for (let x = -300; x < 500; x += 0.25) {
+      sparse.gather(eye.set(x, 1, 0), ahead);
+      expect(near.every((l) => l.w >= 0 && l.w <= 1)).toBe(true);
+      const now = few.map(([at]) => near.find((l) => l.w > 0 && l.x === at)?.w ?? 0);
+      now.forEach((w, i) => { jump = Math.max(jump, Math.abs(w - (last ?? now)[i])); brightest = Math.max(brightest, w); });
+      last = now;
+    }
+    expect(jump).toBeLessThan(0.06);
+    expect(brightest).toBe(1);
   });
 
   it('go out when they are broken', () => {

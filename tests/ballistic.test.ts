@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import { Ballistic } from '../src/render/ballistic';
-import { Spray } from '../src/render/rain';
+import { Spray } from '../src/render/spray';
 import { createSoil, soilAt } from '../src/render/soil';
 import { FLAT } from '../src/physics/ground';
 
@@ -30,6 +30,16 @@ describe('things thrown up', () => {
         p.addScaledVector(w, 1e-3);
       }
       expect(Math.abs(land[0] - t)).toBeLessThan(0.04);
+    }
+  });
+
+  it('come to lie on a hillside, not above or below it', () => {
+    for (const slope of [-0.4, -0.15, -0.05, 0.05, 0.15, 0.3]) for (const fast of [4, 14, 26]) {
+      const b = new Ballistic(64, (x) => slope * x, 'stones');
+      b.launch(new THREE.Vector3(0, 0.1, 0), new THREE.Vector3(fast, 3, 0), 0.02, 0.25, 0.3, 20);
+      const { from, go, land: [t] } = record(b, 0), left = Math.exp(-go[3] * t), fall = -9.81 / go[3];
+      const x = (go[0] * (1 - left)) / go[3], y = from[1] + fall * t + ((go[1] - fall) * (1 - left)) / go[3];
+      expect(Math.abs(y - slope * x)).toBeLessThan(0.03);
     }
   });
 
@@ -77,6 +87,39 @@ describe('things thrown up', () => {
       expect(ball.containsPoint(new THREE.Vector3(from[0] + go[0] * far, 0, from[2] + go[2] * far))).toBe(true);
     }
   });
+
+  it('lie within it after their last hop too, however fast they came down', () => {
+    // Down a slope, where they hop furthest. The same steps as in the shader
+    const slope = -0.4;
+    const b = new Ballistic(64, (x) => slope * x, 'stones');
+    b.launch(new THREE.Vector3(0, 0.2, 0), new THREE.Vector3(26, 5, 0), 0.02, 0.2, 0.44, 20);
+    const ball = (b.group.children[0] as Run).geometry.boundingSphere!;
+    const { from, go, land: [t, slopeX, slopeZ, bounce] } = record(b, 0);
+    const left = Math.exp(-go[3] * t), fall = -9.81 / go[3];
+    const p = new THREE.Vector3(from[0] + (go[0] * (1 - left)) / go[3], from[1] + fall * t + ((go[1] - fall) * (1 - left)) / go[3], 0);
+    const v = new THREE.Vector3(go[0] * left, fall + (go[1] - fall) * left, 0), n = new THREE.Vector3(-slopeX, 1, -slopeZ).normalize();
+    let up = -v.dot(n);
+    const along = v.clone().addScaledVector(n, up);
+    for (let hop = 0; hop < 3; hop++) {
+      up *= bounce;
+      along.multiplyScalar(0.62);
+      const q = (2 * up) / 9.81;
+      expect(ball.containsPoint(p.clone().addScaledVector(along, q / 2).addScaledVector(n, (up * up) / 19.62))).toBe(true);
+      p.addScaledVector(along, q);
+    }
+    p.addScaledVector(along, 1 / 7);
+    expect(p.y).toBeCloseTo(slope * p.x, 1);
+    expect(ball.containsPoint(p)).toBe(true);
+  });
+
+  it('do not pile up things to send while nobody looks', () => {
+    const b = new Ballistic(64, () => 0, 'stones');
+    const { data } = (b.group.children[0] as Run).geometry.attributes.aFrom as THREE.InterleavedBufferAttribute;
+    let thrown = 0;
+    for (let i = 0; i < 4000; i++) { if (throwOne(b, new THREE.Vector3(1, 0.5, 0))) thrown++; b.update(0.016); }
+    expect(thrown).toBeGreaterThan(500);
+    expect(data.updateRanges.length).toBeLessThanOrEqual(16);
+  });
 });
 
 describe('soil', () => {
@@ -95,17 +138,27 @@ describe('soil', () => {
 });
 
 describe('spray', () => {
+  it('turns its quads the way they fly and does not mirror them, which would show their undrawn backs', () => {
+    const { material } = new Spray(8).mesh;
+    const m = /way \* position\.y \* tall \+ vec2\( (- )?way\.y, (- )?way\.x \) \* position\.x/.exec(material.vertexShader)!;
+    for (const [x, y] of [[1, 0], [0, 1], [0.6, -0.8]]) {
+      const [ax, ay] = [m[1] ? -y : y, m[2] ? -x : x];
+      expect(ax * y - ay * x).toBeCloseTo(1);
+    }
+  });
+
   it('lets every drop fall before its place is used again', () => {
-    const spray = new Spray(8);
+    const spray = new Spray(8), at = new THREE.Vector3(), calm = new THREE.Vector3();
     const go = spray.mesh.geometry.attributes.aGo;
-    for (let i = 0; i < 8; i++) spray.throw(0, 0, 0, i, 1, 0, 20, 1);
-    spray.throw(0, 0, 0, 99, 1, 0, 20, 1);
+    const send = (vx: number) => spray.launch(at, new THREE.Vector3(vx, 1, 0), 1, calm, 0, 1, 0.05, 0.3, 0.01, 0, 0.002, 0);
+    for (let i = 0; i < 8; i++) expect(send(i)).toBe(i);
+    expect(send(99)).toBe(-1);
     expect(go.getX(0)).toBe(0);
-    spray.update(1.1, 500);
+    spray.update(1.1);
     expect(spray.mesh.visible).toBe(false);
-    spray.throw(0, 0, 0, 99, 1, 0, 20, 1);
+    expect(send(99)).toBe(0);
     expect(go.getX(0)).toBe(99);
-    spray.update(0.1, 500);
+    spray.update(0.1);
     expect(spray.mesh.visible).toBe(true);
   });
 });

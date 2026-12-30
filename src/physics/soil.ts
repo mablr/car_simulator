@@ -30,11 +30,12 @@ const SOILS: Record<SoilKind, readonly [Soil, Soil]> = {
     { n: 0.5, kc: 13.2e3, kphi: 6e6, c: 10e3, tan: tan(29), k: 0.01, dig: 0.3 },
     { n: 0.5, kc: 13.2e3, kphi: 2.6e6, c: 6e3, tan: tan(21), k: 0.016, dig: 0.3 },
   ],
-  // Dry sand of the same table, made half as stiff again for the pebbles of a gravel trap. Water does not change them. They roll back
+  // Dry sand of the same table, made half as stiff again for the pebbles of a gravel trap, and with their angle of friction, some 38
+  // degrees where sand has 30: with less a car on two driven wheels never gets off a beach. Water does not change them. They roll back
   // into the hole; it also means that a car left standing in it can crawl out, where a real one waits for the crane.
   sand: [
-    { n: 1.1, kc: 0.99e3, kphi: 2.2e6, c: 1.04e3, tan: tan(30), k: 0.015, dig: 0.2 },
-    { n: 1.1, kc: 0.99e3, kphi: 2.2e6, c: 1.04e3, tan: tan(30), k: 0.015, dig: 0.2 },
+    { n: 1.1, kc: 0.99e3, kphi: 2.2e6, c: 1.04e3, tan: tan(38), k: 0.015, dig: 0.2 },
+    { n: 1.1, kc: 0.99e3, kphi: 2.2e6, c: 1.04e3, tan: tan(38), k: 0.015, dig: 0.2 },
   ],
   // A road of earth and gravel, rolled firm: a few millimetres lie loose, a centimetre once soaked. Estimated.
   track: [
@@ -46,6 +47,8 @@ const SOILS: Record<SoilKind, readonly [Soil, Soil]> = {
 const WEIGHT = 17000;
 /** Of the layer a slipping tread shears off, what actually takes to the air */
 const TORN = 0.22;
+/** Of the radius of a wheel, how deep it can stand */
+const DEEPEST = 0.4;
 
 const CELL = 0.125;
 const COLUMNS = 512;
@@ -91,7 +94,13 @@ export class SoilWheel {
   thrown = 0;
 
   clear() {
-    this.sink = this.along = this.across = this.hold = this.most = this.thrown = 0;
+    this.sink = 0;
+    this.release();
+  }
+
+  /** On firm ground: nothing pushes or flies any more. The depth is left to whoever drives the wheel out. */
+  release() {
+    this.along = this.across = this.hold = this.most = this.thrown = 0;
   }
 
   tread(kind: SoilKind, ruts: Ruts, p: Float64Array) {
@@ -114,14 +123,15 @@ export class SoilWheel {
     const rigid = ((3 * load) / (b * (3 - n) * stiff * Math.sqrt(2 * r))) ** (2 / (2 * n + 1));
     const flat = (p[At.pressure] / stiff) ** (1 / n);
     // Slip digs deeper: Lyasko, Slip sinkage effect in soil-vehicle mechanics, J. Terramechanics 47 (2010)
-    const fresh = Math.min((Math.min(rigid, flat) * (1 + dig)) / (1 - 0.5 * dig), 0.4 * r);
+    const fresh = (Math.min(rigid, flat) * (1 + dig)) / (1 - 0.5 * dig);
     const way = along < 0 ? -1 : 1;
     const ax = p[At.aheadX], az = p[At.aheadZ];
     // The track of whoever went before, a little ahead of this wheel's own
     const fx = p[At.x] + ax * way * 0.24, fz = p[At.z] + az * way * 0.24;
     const before = 0.5 * (ruts.at(fx + (az * b) / 4, fz - (ax * b) / 4) + ruts.at(fx - (az * b) / 4, fz + (ax * b) / 4));
-    // Every pass adds less: z = z1 N^(1/3) (Abebe et al., Soil and Tillage Research 14, 1989)
-    const aim = Math.cbrt(before * before * before + fresh * fresh * fresh);
+    // Every pass adds less: z = z1 N^(1/3) (Abebe et al., Soil and Tillage Research 14, 1989). Past a certain
+    // depth the sides cave in, or a car going round in its own track would end up under the ground.
+    const aim = Math.min(Math.cbrt(before * before * before + fresh * fresh * fresh), DEEPEST * r);
     const patch = Math.sqrt(2 * r * this.sink) + 0.1;
     this.sink += (aim - this.sink) * (1 - Math.exp(-((speed + slide) * dt) / patch - dt / 0.25));
     const z = this.sink;

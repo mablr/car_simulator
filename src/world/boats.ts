@@ -97,8 +97,9 @@ export class Boats {
   private readonly p = new THREE.Vector3();
   private readonly one = new THREE.Vector3(1, 1, 1);
 
-  constructor(private readonly sailing: boolean, berths: Berth[], private readonly level: number, private readonly wave: (x: number, z: number) => number, private readonly covers: (x: number, z: number) => boolean) {
+  constructor(private readonly sailing: boolean, berths: Berth[], private readonly level: number, private readonly wave: (x: number, z: number) => number, private readonly covers: (x: number, z: number) => boolean, private readonly sails: THREE.Vector4[] = []) {
     this.boats = berths;
+    if (sailing) for (const b of berths) sails.push(new THREE.Vector4(b.x, b.z, 0, 0));
     const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, side: THREE.DoubleSide });
     chainOnBeforeCompile(material, 'boats', (shader) => {
       shader.uniforms.uBoatNight = CLIMATE.uNight;
@@ -121,11 +122,13 @@ export class Boats {
       const b = boats[i];
       const [s, c] = [Math.sin(b.heading), Math.cos(b.heading)];
       if (sailing) {
-        const v = (1.6 + 1.3 * wind) * dt;
+        const pace = 1.6 + 1.3 * wind, v = pace * dt;
         // Goes about when it comes near the shore
         if (!this.covers(b.x + s * 90, b.z + c * 90)) b.heading += dt * 0.16 * (i % 2 ? 1 : -1);
         b.x += s * v;
         b.z += c * v;
+        // The water draws what they leave behind them
+        this.sails[i].set(b.x, b.z, s * pace, c * pace);
       }
       const bow = wave(b.x + s * long, b.z + c * long), stern = wave(b.x - s * long, b.z - c * long);
       const left = wave(b.x + c * 1.8, b.z - s * 1.8), right = wave(b.x - c * 1.8, b.z + s * 1.8);

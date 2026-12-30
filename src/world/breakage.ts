@@ -6,8 +6,10 @@ import { Timber } from '../physics/timber';
 import type { Blow } from '../physics/vehicle';
 import type { Wall } from '../physics/wall';
 import { late } from '../render/late';
+import type { Movers } from '../render/movers';
 import { photo } from '../render/photo';
 import { chosenQuality, COST } from '../render/quality';
+import { chunk, outermost } from '../render/fracture';
 import { noiseTexture } from './kit';
 import { Masonry } from './masonry';
 
@@ -50,7 +52,6 @@ const FOLD1 = 0.62;
 const FOLD_SPAN = FOLD1 - FOLD0;
 const INV_FOLD_SPAN = 1 / FOLD_SPAN;
 const WHITE = new THREE.Color(1, 1, 1);
-const LIMESTONE = new THREE.Color(1.12, 1.06, 0.95);
 const DARK = new THREE.Color(0x4a4640);
 /** How a street lamp dies: from each moment on, s, how bright it still is */
 const DYING = [[0, 0.1], [0.06, 0.9], [0.13, 0], [0.24, 0.6], [0.3, 0.05], [0.42, 0.35], [0.47, 0]];
@@ -110,22 +111,18 @@ function bend(from: THREE.BufferGeometry, to: THREE.BufferGeometry, angle: numbe
   to.computeBoundingSphere();
 }
 
-/** A lump of broken concrete, about 1 across */
-export function lump(seed: number) {
-  const g = new THREE.BoxGeometry(1, 1, 1, 3, 3, 3).toNonIndexed();
-  const p = g.attributes.position;
-  for (let i = 0; i < p.count; i++) {
-    const [x, y, z] = [p.getX(i), p.getY(i), p.getZ(i)];
-    const n = (k: number) => hash(Math.round(x * 6) + seed * 9, Math.round(y * 6) + 5, Math.round(z * 6) + k * 13) - 0.5;
-    // Broken along a few planes, with the corners knocked off
-    const round = 1 - 0.42 * Math.max(0, x * x + y * y + z * z - 0.3);
-    const lean = 0.22 * (hash(seed, 1) - 0.5);
-    p.setXYZ(i, x * round + n(1) * 0.13 + lean * y, y * round + n(2) * 0.13, z * round + n(3) * 0.13 - lean * x);
+/** A lump of masonry lies on the corners it is drawn with, not on those of the box around it */
+class Lump extends Obstacle {
+  /** @param points its outermost ones, for a box 1 across */
+  constructor(readonly points: Float32Array, half: THREE.Vector3, at: THREE.Vector3, heading: number, mass: number) {
+    super({ kind: 'box', half }, at, { heading, mass, matter: 'stone' });
   }
-  g.computeVertexNormals();
-  g.computeBoundingBox();
-  const size = g.boundingBox!.getSize(new THREE.Vector3());
-  return g.center().scale(1 / size.x, 1 / size.y, 1 / size.z);
+
+  protected override fillCorners(out: THREE.Vector3[]) {
+    const { points, extent, position, rotation } = this, n = Math.min(out.length, points.length / 3);
+    for (let i = 0; i < n; i++) out[i].set(points[i * 3] * extent.x * 2, points[i * 3 + 1] * extent.y * 2, points[i * 3 + 2] * extent.z * 2).applyQuaternion(rotation).add(position);
+    return n;
+  }
 }
 
 /** Everything on a map that bends, crumbles or shatters. The map starts over with `reset`. */
@@ -151,6 +148,7 @@ export class Breakage {
   private readonly dying: { lamp: number; age: number; step: number }[] = [];
   private readonly chunks: Chunk[] = [];
   private readonly lumps: THREE.InstancedMesh[];
+  private readonly corners: Float32Array[];
   private readonly free: number[][];
   private readonly raw: THREE.MeshStandardMaterial;
   private readonly crack = new THREE.MeshBasicMaterial({ color: DARK, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2 });
@@ -174,9 +172,11 @@ export class Breakage {
     this.raw = photo(new THREE.MeshStandardMaterial({ map, roughness: 0.97, vertexColors: true, flatShading: true }), 'concrete', { replace: true, loose: true });
     late(this.raw);
     late(this.crack);
-    const loose = photo(new THREE.MeshStandardMaterial({ map, roughness: 0.97, flatShading: true }), 'concrete', { replace: true });
-    this.lumps = [1, 2, 3].map((seed) => {
-      const mesh = new THREE.InstancedMesh(lump(seed), loose, this.cost.rubble);
+    const loose = photo(new THREE.MeshStandardMaterial({ map, roughness: 0.97, vertexColors: true }), 'concrete', { replace: true });
+    const shapes = [1, 2, 3].map((seed) => chunk(seed, 1, true).geometry);
+    this.corners = shapes.map((g) => outermost(g.attributes.position.array, 8));
+    this.lumps = shapes.map((shape) => {
+      const mesh = new THREE.InstancedMesh(shape, loose, this.cost.rubble);
       mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       mesh.setColorAt(0, WHITE);
       mesh.frustumCulled = false;
@@ -187,6 +187,9 @@ export class Breakage {
     this.group.add(...this.lumps, this.masonry.mesh);
     this.empty();
   }
+
+  /** Tell how loose lumps move */
+  tell(movers: Pick<Movers, 'flock'>) { for (const mesh of this.lumps) movers.flock(mesh); }
 
   /** @param show puts the sound one on the map, or takes it away. @param lamp which of the map's street lamps it carries */
   post(post: Post, parts: PostPart[], home: THREE.Matrix4, show: (on: boolean) => void, lamp = -1) {
@@ -688,7 +691,7 @@ export class Breakage {
     const shape = Math.floor(Math.random() * this.lumps.length);
     const slot = this.free[shape].pop() ?? this.lumps[shape].count++;
     const half = size.clone().multiplyScalar(0.5);
-    const body = new Obstacle({ kind: 'box', half }, at, { heading, mass: Math.max(4, 2300 * size.x * size.y * size.z * 0.8), matter: 'stone' });
+    const body = new Lump(this.corners[shape], half, at, heading, Math.max(4, 2300 * size.x * size.y * size.z * 0.55));
     // A softer touch, so that a bumper shoves it along rather than shoots it off
     body.heft = body.mass * 0.4;
     body.velocity.copy(v);
@@ -719,31 +722,13 @@ export class Breakage {
 
   // --- Stone that stands
 
-  /** What a blow of so many kJ knocks out of a wall */
+  /** What a blow of so many kJ knocks out of a wall: dust, grit and a few scales, as concrete far outlasts a car. Whoever hears of it draws them. */
   private spall(on: Obstacle, at: THREE.Vector3, normal: THREE.Vector3, kJ: number) {
     if (kJ < 0.4) return;
     const size = Math.min(1, Math.cbrt(kJ) / 8);
     // Walls that give way throw out their own lumps, once the blow is hard enough
     if (on.yields && kJ >= 18) return;
     this.events.push({ kind: 'concrete', at: at.clone().addScaledVector(normal, 0.05), v: normal.clone().multiplyScalar(1 + 3 * size), size });
-    if (kJ < 18) return;
-    const big = Math.min(0.5, 0.065 * Math.cbrt(kJ));
-    const n = Math.min(6, Math.round(1 + kJ / 50));
-    for (let i = 0; i < n; i++) {
-      const s = big * (i ? 0.45 + 0.4 * Math.random() : 1);
-      // Out to the sides, as the car stands in front
-      const side = (i % 2 ? 1 : -1) * (0.95 + 0.25 * Math.random());
-      this.v.copy(at).addScaledVector(normal, s * 0.7 + 0.05);
-      this.v.x -= normal.z * side;
-      this.v.z += normal.x * side;
-      this.v.y += Math.random() * 0.4;
-      this.w.copy(normal).multiplyScalar(0.6 + 2 * size * Math.random());
-      const out = Math.sign(side) * (0.4 + 2.5 * size * Math.random());
-      this.w.x -= normal.z * out;
-      this.w.z += normal.x * out;
-      this.w.y = 1.5 * size * Math.random();
-      this.scatter(this.v, this.size.set(s * (0.5 + 0.4 * Math.random()), s * (0.6 + 0.4 * Math.random()), s), this.w, Math.random() * 6.28, 6, LIMESTONE);
-    }
   }
 
   private empty() {

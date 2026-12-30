@@ -294,19 +294,12 @@ describe('zero-cost coastal lighting rig helpers', () => {
     ground.material.dispose();
   });
 
-  it('configures single shadow-casting sun light cleanly for desktop and handheld', () => {
-    const desktopSun = new THREE.DirectionalLight();
-    const dCfg = configureSunLight(desktopSun, 110, false);
-    expect(dCfg.shadowRes).toBe(2048);
-    expect(dCfg.wide).toBe(true);
-    expect(desktopSun.castShadow).toBe(true);
-    expect(desktopSun.shadow.mapSize.x).toBe(2048);
-    expect(desktopSun.shadow.camera.right).toBe(110);
-    expect(desktopSun.shadow.camera.far).toBeGreaterThanOrEqual(420);
-
-    const mobileSun = new THREE.DirectionalLight();
-    const mCfg = configureSunLight(mobileSun, 110, true);
-    expect(mCfg.shadowRes).toBe(1024);
-    expect(mobileSun.shadow.mapSize.x).toBe(1024);
+  it('lets the sun, and only the sun, throw shadows, which take most but not all of its light', () => {
+    const sun = new THREE.DirectionalLight();
+    configureSunLight(sun);
+    expect(sun.castShadow).toBe(true);
+    expect(sun.shadow.intensity).toBeGreaterThan(0.8);
+    expect(sun.shadow.intensity).toBeLessThan(1);
+    expect(sun.intensity).toBeGreaterThan(1);
   });
 });

@@ -3,12 +3,15 @@ import type { Ground } from '../physics/ground';
 import type { ObstacleSet } from '../physics/obstacles';
 import type { Vehicle } from '../physics/vehicle';
 import { CLIMATE } from './climate';
-import { Pieces } from './debris';
+import { Contact, type CarShape } from './carShape';
+import { BALE, Pieces } from './debris';
+import { rebound } from './flight';
+import { sheet } from './fracture';
+import { Rigid } from './rigid';
 import { chainOnBeforeCompile } from './shaders';
 import { drawn, paintStraw } from './texture';
 import { expose } from './weathered';
 
-const STEP = 1 / 240;
 const about = (spread: number) => (Math.random() - 0.5) * spread;
 const STRAW = [0xcfb05f, 0xe0c67a, 0xb08c40, 0xd8ba68, 0xeedb9a].map((c) => new THREE.Color(c));
 /** The bale's own texture is straw-coloured already */
@@ -90,7 +93,6 @@ export class Straw {
   private next = 0;
   private count = 0;
   private sinceStir = 0;
-  private spare = 0;
   private sinceSearch = 0;
   private readonly at = new THREE.Vector3();
   private readonly v = new THREE.Vector3();
@@ -98,9 +100,18 @@ export class Straw {
   private readonly right = new THREE.Vector3();
   private low = Infinity;
   private high = -1;
+  private readonly rigid: Rigid;
+  private solid?: CarShape;
+  private readonly meets = new Contact();
+  private readonly was = new THREE.Vector3();
+  /** When the last of it has come down */
+  private down = 0;
+
+  /** The car, which it flies round and slides off. Whoever hands it over keeps it up to date. */
+  set shape(shape: CarShape) { this.solid = this.rigid.shape = shape; }
 
   /** @param most tufts in the air and on the ground at once */
-  constructor(private readonly most: number, private readonly ground: Ground, private readonly heightAt: (x: number, z: number) => number, private readonly obstacles: ObstacleSet, shadows: boolean) {
+  constructor(private readonly most: number, ground: Ground, private readonly heightAt: (x: number, z: number) => number, obstacles: ObstacleSet, shadows: boolean) {
     const g = tuft();
     const attribute = (name: string, size = 4) => {
       const a = new THREE.InstancedBufferAttribute(new Float32Array(most * size), size).setUsage(THREE.DynamicDrawUsage);
@@ -199,7 +210,9 @@ ${shader.fragmentShader}`
     this.texture = typeof document === 'undefined' ? undefined : drawn(512, 512, (ctx) => paintStraw(ctx, false));
     const pressed = new THREE.MeshStandardMaterial({ map: this.texture ?? null, roughness: 1 });
     expose(pressed, { soaks: true });
-    this.wads = new Pieces(wad(), pressed, Math.max(10, Math.round(most / 24)), shadows);
+    this.rigid = new Rigid(ground, obstacles);
+    // It lies on the slab itself, not on the stalks that stick out of it
+    this.wads = new Pieces({ geometry: wad(), hull: sheet(new THREE.BoxGeometry(0.46, 0.12, 0.36)) }, pressed, Math.max(10, Math.round(most / 24)), shadows, BALE, this.rigid);
     this.group.add(this.mesh, this.wads.mesh);
   }
 
@@ -209,7 +222,7 @@ ${shader.fragmentShader}`
   }
 
   clear() {
-    this.count = this.next = 0;
+    this.count = this.next = this.down = 0;
     this.uNow.value = 0;
     this.mesh.geometry.instanceCount = 0;
     this.mesh.visible = false;
@@ -227,7 +240,7 @@ ${shader.fragmentShader}`
   }
 
   /** Sends one on its way. @param drag s in which the air takes most of its speed */
-  private fly(i: number, at: THREE.Vector3, v: THREE.Vector3, drag: number) {
+  private fly(i: number, at: THREE.Vector3, v: THREE.Vector3, drag: number, again = false) {
     const side = drag * 2.2;
     const drop = (t: number) => { const u = drag * (1 - Math.exp(-t / drag)); return at.y + v.y * u - 9.81 * drag * (t - u); };
     // Where it comes down depends on how high the ground is there: twice around is near enough
@@ -245,7 +258,9 @@ ${shader.fragmentShader}`
     const y = floor + 0.008 + 0.03 * Math.random();
     this.from.setXYZW(i, at.x, at.y, at.z, this.uNow.value);
     this.way.setXYZW(i, v.x, v.y, v.z, Math.max(t, 0.05));
-    this.look.setXYZW(i, drag, Math.random(), 0.1 + 0.2 * Math.random(), y);
+    // Going on from where it has bumped into something, it stays the way it is
+    this.look.setXYZW(i, drag, again ? this.look.getY(i) : Math.random(), again ? this.look.getZ(i) : 0.1 + 0.2 * Math.random(), y);
+    this.down = Math.max(this.down, this.uNow.value + t);
     this.rest[i * 3] = x;
     this.rest[i * 3 + 1] = y;
     this.rest[i * 3 + 2] = z;
@@ -264,6 +279,7 @@ ${shader.fragmentShader}`
       // Most goes with the car, some every way, a little of it high up
       const hard = 0.2 + 0.8 * Math.random();
       this.v.set(v.x * hard + about(3 + speed * 0.5), 1 + Math.random() * (1.5 + speed * 0.32), v.z * hard + about(3 + speed * 0.5));
+      this.solid?.free(this.at, 0.02);
       this.launch(this.at, this.v, 0.12 + 0.42 * Math.random() ** 1.7);
     }
     if (!whole) return;
@@ -281,11 +297,9 @@ ${shader.fragmentShader}`
     this.uNow.value += dt;
     this.sinceStir += dt;
     if (this.sinceStir > 0.07 && car.speed > 6) this.stir(car);
+    if (this.solid && this.uNow.value < this.down) this.bump(this.solid, dt);
     if (this.wads.count) {
-      this.spare = Math.min(this.spare + dt, 0.05);
-      const steps = Math.floor(this.spare / STEP);
-      this.spare -= steps * STEP;
-      this.wads.update(steps, this.sinceSearch-- <= 0, this.ground, this.obstacles, car);
+      this.wads.update(dt, this.sinceSearch-- <= 0);
       if (this.sinceSearch < 0) this.sinceSearch = 6;
     }
     this.mesh.visible = true;
@@ -307,6 +321,36 @@ ${shader.fragmentShader}`
     this.tint.needsUpdate = true;
     this.low = Infinity;
     this.high = -1;
+  }
+
+  /** Where a tuft is `t` s after it set off, for as long as it flies: what the shader works out as well */
+  private place(i: number, t: number, out: THREE.Vector3) {
+    const { from, way, look } = this, drag = look.getX(i), side = drag * 2.2;
+    const u = drag * (1 - Math.exp(-t / drag)), s = side * (1 - Math.exp(-t / side));
+    return out.set(from.getX(i) + way.getX(i) * s, from.getY(i) + way.getY(i) * u - 9.81 * drag * (t - u), from.getZ(i) + way.getZ(i) * s);
+  }
+
+  /** Whatever flies into the car slides along it and goes on from there */
+  private bump(shape: CarShape, dt: number) {
+    const { from, way, look, at, was, v, meets } = this, now = this.uNow.value, { position: c } = shape.car;
+    const reach = (shape.reach + 0.3 + shape.car.speed * dt) ** 2;
+    for (let i = 0; i < this.count; i++) {
+      const age = now - from.getW(i);
+      if (age < 0 || age > way.getW(i)) continue;
+      const drag = look.getX(i), side = drag * 2.2, vx = way.getX(i), vy = way.getY(i), vz = way.getZ(i);
+      if (this.place(i, age, at).distanceToSquared(c) > reach) continue;
+      const hits = age > 0 && shape.hit(this.place(i, Math.max(0, age - dt), was), at, -dt, 0, meets, 0.015);
+      if (!hits && shape.near(at, meets) >= 0) continue;
+      const slow = Math.exp(-age / side), left = Math.exp(-age / drag);
+      v.set(vx * slow, vy * left - 9.81 * drag * (1 - left), vz * slow);
+      rebound(v, meets, 0.05, 0.9);
+      if (hits) at.copy(meets.point);
+      let deep = 1;
+      for (let k = 0; k < 4 && deep > 0; k++) deep = shape.free(at, 0.01);
+      // Shut in somewhere in the car, it is not seen again
+      if (deep > 0) at.y -= 100;
+      this.fly(i, at, v, drag, true);
+    }
   }
 
   /** The car drags air along behind it, swirling lying straw into fluttering slipstream eddies */

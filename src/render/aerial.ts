@@ -7,8 +7,8 @@ import * as THREE from 'three';
  * Every material that heeds fog reads the same few numbers. three.js copies the uniforms of its own shaders for each
  * material, but hands on a plain array as it is: one array, written once a frame, reaches them all.
  */
-/** Sun x y z, falloff with height | horizon away from the sun, near | horizon at the sun, far | glow around the sun, flash */
-export const AERIAL = new Float32Array(16);
+/** Sun x y z, falloff with height | horizon away from the sun, near | horizon at the sun, far | light on dust at the sun, flash | horizon across, 0 */
+export const AERIAL = new Float32Array(20);
 /** For shaders of our own that heed fog */
 export const AERIAL_UNIFORM = { value: AERIAL };
 
@@ -23,6 +23,8 @@ export interface AirLight {
   away: THREE.Color;
   horizon: THREE.Color;
   glow: THREE.Color;
+  /** Linear light of the horizon across; half way between the two if missing */
+  side?: THREE.Color;
   flash?: number;
 }
 
@@ -32,6 +34,8 @@ export function setAir(light: AirLight, near: number, far: number, falloff = DEF
   AERIAL[4] = away.r; AERIAL[5] = away.g; AERIAL[6] = away.b; AERIAL[7] = near;
   AERIAL[8] = horizon.r; AERIAL[9] = horizon.g; AERIAL[10] = horizon.b; AERIAL[11] = far;
   AERIAL[12] = glow.r; AERIAL[13] = glow.g; AERIAL[14] = glow.b; AERIAL[15] = light.flash ?? 0;
+  const { side } = light;
+  AERIAL[16] = side?.r ?? (away.r + horizon.r) / 2; AERIAL[17] = side?.g ?? (away.g + horizon.g) / 2; AERIAL[18] = side?.b ?? (away.b + horizon.b) / 2;
   SHARED_FOG_UNIFORMS.uFogFar.value = far;
 }
 
@@ -53,7 +57,7 @@ const CHUNKS: typeof STOCK = {
   fog_pars_fragment: /* glsl */ `
 #ifdef USE_FOG
 	varying vec3 vAerialOffset;
-	uniform vec4 uAerial[ 4 ];
+	uniform vec4 uAerial[ 5 ];
 	vec3 throughAir( vec3 light ) {
 		float apDist = length( vAerialOffset );
 		float apNear = uAerial[ 1 ].w;
@@ -68,16 +72,17 @@ const CHUNKS: typeof STOCK = {
 		float apHigh = 0.5 * ( max( 0.0, cameraPosition.y ) + max( 0.0, cameraPosition.y + vAerialOffset.y ) );
 		float apHeightFactor = mix( 0.34, 1.0, exp( - apHigh * uAerial[ 0 ].w ) );
 		apMuch = min( apMuch * apHeightFactor, 0.99 );
-		// As in skyBare(), for a line of sight along the horizon
-		vec3 apSun = uAerial[ 0 ].xyz;
-		vec2 apFlat = apWay.xz / max( length( apWay.xz ), 1e-4 );
-		float apAz = 0.5 + 0.5 * dot( apFlat, apSun.xz / max( length( apSun.xz ), 1e-4 ) );
-		vec3 apColor = mix( uAerial[ 1 ].rgb, uAerial[ 2 ].rgb, apAz * apAz * mix( 1.0, 3.0 - 2.0 * apAz, 0.45 ) );
+		// Exactly skyRing(), so that a far hill ends in the very colour of the sky behind it
+		vec3 apSun = uAerial[ 0 ].xyz, apHorizon = uAerial[ 2 ].rgb, apAway = uAerial[ 1 ].rgb, apSide = uAerial[ 4 ].rgb;
+		float apC = dot( apWay.xz / max( length( apWay.xz ), 1e-4 ), apSun.xz / max( length( apSun.xz ), 1e-4 ) );
+		vec3 apColor = apSide + 0.5 * apC * ( apHorizon - apAway + apC * ( apHorizon + apAway - 2.0 * apSide ) );
 		float apCos = dot( apWay, apSun );
-		float apWide = 1.3844 - 1.24 * apCos, apTight = 1.7744 - 1.76 * apCos;
-		float apSunScatter = 0.17 * 0.054872 / ( apWide * sqrt( apWide ) ) + 0.4 * 0.001728 / ( apTight * sqrt( apTight ) );
+		float apWide = 1.5184 - 1.44 * apCos, apTight = 1.8464 - 1.84 * apCos;
+		float apSunScatter = 0.45 * 0.021952 / ( apWide * sqrt( apWide ) ) + 0.55 * 0.000512 / ( apTight * sqrt( apTight ) );
 		apColor += uAerial[ 3 ].rgb * apSunScatter;
-		return mix( light, apColor * ( 1.0 + uAerial[ 3 ].w * 6.0 ), apMuch );
+		// Thin air first turns things blue: it scatters blue most. Thick air is the same for all colours.
+		vec3 apVeil = 1.0 - pow( vec3( 1.0 - apMuch ), vec3( 0.86, 1.0, 1.22 ) );
+		return mix( light, apColor + uAerial[ 3 ].w * vec3( 0.3, 0.34, 0.46 ), apVeil );
 	}
 #endif
 `,

@@ -1,11 +1,12 @@
 import * as THREE from 'three';
 import { asset } from '../assets';
-import { chosenQuality, effectiveCost, isHandheld, isHeavyShadowFrame, markPhotoUpload } from './quality';
+import { chosenQuality, effectiveCost, isHandheld } from './quality';
 import { chainOnBeforeCompile } from './shaders';
 import { CLIMATE } from './climate';
 import { NOISE_PARS, RELIEF, SURFACE, useNoise } from './noise';
 import { STREET, STREET_RADIANCE, STREET_UNIFORMS } from './reflections';
 import { HASH_GLSL } from '../random';
+import { condense, Doorman, heft, nextFrame, prominence, TextureStream } from './textureStream';
 
 /**
  * Photographed surfaces (CC0, from ambientCG) laid over the materials drawn in code.
@@ -165,6 +166,7 @@ export function photo<T extends THREE.MeshStandardMaterial>(mat: T, name: Photo,
   const hex = fine && ((options.loose ?? false) || rubble);
   const road = fine && !!options.road;
   const s = shot(name);
+  mat.userData.photos = options.shade ? [name, options.shade] : [name];
   const dark = options.shade && shot(options.shade);
   const tile: [number, number] = mat.map.userData.tile ?? [1 / mat.map.repeat.x, 1 / mat.map.repeat.y];
   const rooms = !!bay && cost.rooms;
@@ -308,6 +310,9 @@ uniform vec4 uCarShade;
 #endif
 `;
 
+/** Anisotropy of the pictures of tilts. `surfLost` reckons with it too. */
+const TILT_LOOKS = 2;
+
 const COLOUR = /* glsl */ `
 #ifdef USE_ROUGHNESSMAP
 	vec4 photoDrawnRough = texture2D( roughnessMap, vRoughnessMapUv );
@@ -365,7 +370,7 @@ float surfLost = 0.0;
 	vec3 grain = vec3( 1.0 );
 	if ( photoNear > 0.0 ) {
 		float photoWide = max( dot( photoDx, photoDx ), dot( photoDy, photoDy ) ), photoThin = min( dot( photoDx, photoDx ), dot( photoDy, photoDy ) );
-		surfLost = uPbrFlags.w * photoMask * smoothstep( - 0.5, 5.0, 0.5 * log2( max( photoThin, photoWide / 64.0 ) * 1048576.0 ) );
+		surfLost = uPbrFlags.w * photoMask * smoothstep( - 0.5, 5.0, 0.5 * log2( max( photoThin, photoWide / ${(TILT_LOOKS ** 2).toFixed(1)} ) * 1048576.0 ) );
 		vec3 shotColour;
 		#ifdef PHOTO_SHADE
 			float gloom = 1.0 - smoothstep( 0.012, 0.05, dot( vColor.rgb, vec3( 0.3, 0.6, 0.1 ) ) + 0.02 * surfWide.g );
@@ -433,6 +438,10 @@ float surfLost = 0.0;
 	float worn = surfFlat ? surfWide.r * 0.55 + surfMid.r * 0.45 : surfWide.r * 0.5 + surfRun * 0.5;
 	float antiTileMask = max( photoMask, 0.55 * photoWallWeight );
 	diffuseColor.rgb *= mix( vec3( 1.0 ), 0.82 + 0.36 * worn + ( surfWide.g - 0.5 ) * vec3( 0.07, 0.03, - 0.05 ), antiTileMask );
+	#if defined( PHOTO_WHOLE ) && defined( PHOTO_TURNED )
+		// Soil and turf: sun-bleached here, darker and damper there
+		if ( uPbrDetail.z > 1.5 ) diffuseColor.rgb *= 1.0 + ( surfWide.r - 0.5 ) * vec3( 0.30, 0.17, - 0.04 ) + ( surfMid.r - 0.5 ) * vec3( 0.26, 0.17, 0.08 );
+	#endif
 	#ifndef PHOTO_GROUND
 		// Each house a shade warmer or cooler than the next
 		diffuseColor.rgb *= 1.0 + ( vec3( photoLuck, 0.5, 1.0 - photoLuck ) - 0.5 ) * 0.09 * photoWallWeight;
@@ -638,7 +647,13 @@ if ( photoGlass > 0.01 ) {
 	// After dark somebody is at home behind some of the windows
 	float home = uDusk * step( 0.56, luck( home3 + ivec3( 0, 0, 300 ) ) );
 	vec3 bulb = mix( vec3( 1.0, 0.62, 0.3 ), vec3( 0.95, 0.85, 0.7 ), step( 0.75, other ) );
-	inside *= mix( ( 0.35 + 0.9 * luckA ) * exp( - hit.z * 0.42 ) * ( 1.0 - 0.96 * uDusk ), 1.0, home ) * mix( vec3( 1.0 ), bulb * ( 1.3 + 1.6 * luckA ), home );
+	float day = 1.0 - 0.96 * uDusk;
+	#ifdef BOUNCE_ON
+		// By day a room is as bright as the lane before it
+		bounceFind( ( vec4( - vViewPosition, 0.0 ) * viewMatrix ).xyz + cameraPosition, ( vec4( nonPerturbedNormal, 0.0 ) * viewMatrix ).xyz );
+		day *= bounceDay();
+	#endif
+	inside *= mix( ( 0.35 + 0.9 * luckA ) * exp( - hit.z * 0.42 ) * day, 1.0, home ) * mix( vec3( 1.0 ), bulb * ( 1.3 + 1.6 * luckA ), home );
 	if ( veil < 0.62 ) {
 		// Curtains to both sides, a blind let down some way, or a net across it all, a hand's breadth behind the glass
 		vec2 hang = ( from.xy + ray.xy / ray.z * 0.09 ) / uPhotoBay;
@@ -646,7 +661,7 @@ if ( photoGlass > 0.01 ) {
 		float cloth = veil < 0.3 ? step( 0.10 + 0.17 * other, abs( hang.x - 0.5 ) ) : veil < 0.46 ? step( 0.35 + 0.55 * other, hang.y ) : 0.55;
 		if ( veil >= 0.3 && veil < 0.46 ) folds = 0.9 + 0.1 * step( 0.5, fract( hang.y * 36.0 ) );
 		vec3 stuff = mix( vec3( 0.62, 0.58, 0.5 ), luckA < 0.3 ? vec3( 0.42, 0.2, 0.15 ) : vec3( 0.72, 0.72, 0.68 ), other ) * folds;
-		inside = mix( inside, stuff * mix( vec3( 0.62 * ( 1.0 - 0.96 * uDusk ) ), bulb * ( 0.6 + 0.7 * luckA ), home ), cloth );
+		inside = mix( inside, stuff * mix( vec3( 0.62 * day ), bulb * ( 0.6 + 0.7 * luckA ), home ), cloth );
 	}
 	diffuseColor.rgb *= 1.0 - 0.85 * photoGlass;
 	// Broken panes: big ragged pieces are out, and nothing mirrors there any more
@@ -741,22 +756,7 @@ const SHADE = /* glsl */ `
 }
 `;
 
-const nextFrame = () => new Promise<void>((resolve) => {
-  let done = false;
-  let raf = 0;
-  let timer = 0;
-  const finish = () => {
-    if (done) return;
-    done = true;
-    clearTimeout(timer);
-    if (typeof cancelAnimationFrame !== 'undefined') cancelAnimationFrame(raf);
-    resolve();
-  };
-  if (typeof requestAnimationFrame !== 'undefined') raf = requestAnimationFrame(finish);
-  timer = setTimeout(finish, 100); // fallback while the page is hidden
-});
-
-/** Load foreground road & terrain textures first so the area right around the car crisps up immediately. */
+/** Which photos matter most where nothing is known about the view: road and ground first */
 const PRIORITY: Partial<Record<Photo, number>> = {
   earth: 0, gravel: 1, asphalt: 2, setts: 3, cobble: 4, chippings: 5,
   meadow: 6, grass: 7, sand: 8, concrete: 9, flags: 10, litter: 11,
@@ -826,77 +826,84 @@ function createAverager(renderer: THREE.WebGLRenderer) {
   };
 }
 
+/** Everything the graphics card gets while driving goes through here */
+let streaming: Promise<void> = Promise.resolve();
+let opening: ReturnType<typeof TextureStream.open> | undefined;
+/** Start the worker early: it gets ready while the map is built */
+export const expectPhotos = (renderer: THREE.WebGLRenderer) => void (opening = TextureStream.open(renderer, isHandheld()));
+/** Until the textures asked for so far are all there */
+export const texturesSettled = () => streaming;
+
 /**
- * Fetch and upload what the open map uses without decode storms or GPU spikes:
- * - Decodes at most 1 photo pair ahead in the background (never 50+ AVIFs at once)
- * - Uploads at most 1–2 textures per rAF within a <= 2.5 ms budget, deferring around heavy shadow frames
- * - Fades all uploaded materials smoothly in parallel via one shared rAF loop
+ * Fetch and upload what the open map uses while the game already runs, what fills most of the view first.
+ * Where the card reads packed textures, a worker prepares them, and then does the same with those drawn in code.
  */
-export async function loadPhotos(renderer: THREE.WebGLRenderer) {
+export function loadPhotos(renderer: THREE.WebGLRenderer, scene?: THREE.Object3D, eye?: THREE.Vector3) {
+  // Trouble with one map must not keep the next from getting its photos
+  return (streaming = streaming.catch(() => {}).then(() => stream(renderer, scene, eye)));
+}
+
+async function stream(renderer: THREE.WebGLRenderer, scene?: THREE.Object3D, eye?: THREE.Vector3) {
   const handheld = isHandheld();
   const cost = effectiveCost(chosenQuality(), handheld);
   const size = cost.photos;
   const sharp = Math.min(renderer.capabilities.getMaxAnisotropy(), handheld ? 2 : size > 512 ? 8 : 4);
-  const uploadBudget = handheld ? 1.5 : UPLOAD_BUDGET_MS;
-  const maxPerFrame = 1;
+  const doorman = new Doorman(handheld ? 1.5 : UPLOAD_BUDGET_MS);
 
-  const fetchOne = async (file: string, colour: boolean) => {
-    const image = new Image();
-    image.decoding = 'async';
-    image.src = asset(`textures/${size}/${file}.avif`);
-    await image.decode();
-    const t = new THREE.Texture(image);
-    t.colorSpace = colour ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-    t.wrapS = t.wrapT = THREE.RepeatWrapping;
-    // Tilts need less than colours: where they blur, the surface gets rougher instead (see surfLost)
-    t.anisotropy = colour ? sharp : Math.max(2, sharp / 4);
-    t.needsUpdate = true;
-    return t;
-  };
-
+  const weight = new Map<string, number>();
+  if (scene && eye) for (const [mat, w] of prominence(scene, eye, (m) => !!m.userData.photos)) for (const p of mat.userData.photos as Photo[]) weight.set(p, (weight.get(p) ?? 0) + w);
   const pending = [...shots.entries()]
     .filter(([name]) => !loadedShots.has(name))
-    .sort(([a], [b]) => (PRIORITY[a] ?? 50) - (PRIORITY[b] ?? 50));
+    .sort(([a], [b]) => (weight.get(b) ?? 0) - (weight.get(a) ?? 0) || (PRIORITY[a] ?? 50) - (PRIORITY[b] ?? 50));
 
-  if (!pending.length) return;
+  const worker = await (opening ?? TextureStream.open(renderer, handheld));
+  opening = undefined;
+  const averager = createAverager(renderer);
 
-  const decodePair = async (name: Photo): Promise<[THREE.Texture, THREE.Texture] | null> => {
+  const fetchOne = async (file: string, colour: boolean) => {
+    const url = asset(`textures/${size}/${file}.avif`);
+    let t: THREE.Texture | undefined;
+    let mean: number[] | undefined;
+    let bytes = size * size * 4;
+    if (worker) {
+      try {
+        const packed = await worker.fetch(url, colour ? 'colour' : 'relief');
+        ({ texture: t, mean } = packed);
+        bytes = heft(packed.texture.mipmaps as { data: Uint8Array; width: number; height: number }[]);
+      } catch { /* the plain way, then */ }
+    }
+    if (!t) {
+      const image = new Image();
+      image.decoding = 'async';
+      image.src = url;
+      await image.decode();
+      t = new THREE.Texture(image);
+      t.colorSpace = colour ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+      t.needsUpdate = true;
+    }
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    // Tilts need less than colours: where they blur, the surface gets rougher instead (see surfLost)
+    t.anisotropy = colour ? sharp : TILT_LOOKS;
+    return { t, mean, bytes };
+  };
+
+  type Half = Awaited<ReturnType<typeof fetchOne>>;
+  const decodePair = async (name: Photo): Promise<[Half, Half] | null> => {
     try {
-      // Decode albedo and normal/roughness sequentially within the pair so CPU AV1 decoding
-      // stays gentle and never saturates worker threads during the first seconds of driving.
+      // The worker takes them one by one. Without it, the browser's decoders are asked for one at a time as well
+      if (worker) return await Promise.all([fetchOne(name, true), fetchOne(`${name}.nr`, false)]);
       const map = await fetchOne(name, true);
       await nextFrame();
-      const relief = await fetchOne(`${name}.nr`, false);
-      return [map, relief];
+      return [map, await fetchOne(`${name}.nr`, false)];
     } catch {
       /* an old browser or no network: the drawn surface stays */
       return null;
     }
   };
 
-  const uploadBudgeted = async (textures: readonly THREE.Texture[]) => {
-    let idx = 0;
-    while (idx < textures.length) {
-      await nextFrame();
-      // Never stack a texture upload onto the same frame as a wide shadow map rebuild
-      if (isHeavyShadowFrame()) await nextFrame();
-      const t0 = performance.now();
-      let count = 0;
-      while (idx < textures.length && count < maxPerFrame) {
-        renderer.initTexture(textures[idx++]);
-        markPhotoUpload();
-        count++;
-        if (performance.now() - t0 >= uploadBudget) break;
-      }
-      // If a slow GPU/software rasterizer took > 3 ms, give the compositor a clean breath frame
-      if (performance.now() - t0 > (handheld ? 2 : 3) && idx < textures.length) await nextFrame();
-    }
-  };
-
-  const averager = createAverager(renderer);
   try {
-    // Pipeline 1 pair ahead: while pair i uploads to GPU, pair i+1 fetches & decodes off-thread
-    let nextDecoded: Promise<[THREE.Texture, THREE.Texture] | null> | null = decodePair(pending[0][0]);
+    // One pair ahead: while one goes to the card, the next is fetched and decoded
+    let nextDecoded = pending.length ? decodePair(pending[0][0]) : null;
     for (let i = 0; i < pending.length; i++) {
       const [name, s] = pending[i];
       const current = nextDecoded;
@@ -905,14 +912,18 @@ export async function loadPhotos(renderer: THREE.WebGLRenderer) {
       if (!pair) continue;
 
       const [map, relief] = pair;
-      await uploadBudgeted(pair);
-      await averager.measure(map, relief, s.mean.value);
-      // Give the compositor one clean breath frame between GPU readback and the next texture upload
-      await nextFrame();
+      await Promise.all(pair.map(({ t, bytes }) => doorman.admit(bytes, () => renderer.initTexture(t))));
+      // Of the full picture: the smaller copies of a relief are rougher
+      if (map.mean && relief.mean) s.mean.value.set(map.mean[0], map.mean[1], map.mean[2], relief.mean[2]);
+      else {
+        await averager.measure(map.t, relief.t, s.mean.value);
+        // One free picture between reading back and the next upload
+        await nextFrame();
+      }
       s.map.value.dispose();
       s.relief.value.dispose();
-      s.map.value = map;
-      s.relief.value = relief;
+      s.map.value = map.t;
+      s.relief.value = relief.t;
       loadedShots.add(name);
 
       const hooks = waiting.get(name);
@@ -923,8 +934,10 @@ export async function loadPhotos(renderer: THREE.WebGLRenderer) {
       fading.push({ shot: s, began: performance.now() });
       void driveFades();
     }
+    if (worker && scene) await condense(renderer, [scene], worker, doorman);
   } finally {
     averager.dispose();
+    worker?.close();
   }
   if (fadeLoop) await fadeLoop;
 }

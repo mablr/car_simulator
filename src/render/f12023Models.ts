@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { baked, ensureIndexed, projectAtlasUVs, stampCarbonUV, stampSwatchUV } from './car/atlas';
 import { cloneTiledTexture } from './car/canvas';
+import { bareMetal, carbonStuff, coachwork } from './car/finish';
+import { lampFrame } from './car/lamps';
 import { aeroRod, type AirfoilSpanSample, buildSidepodLoft, buildSweptAirfoil } from './car/f1Aero';
 import { F1_ATLAS, SWATCH } from './car/f1Atlas';
 import { buildPirelliTyreGeometry, createPirelliNormalMap, createPirelliRoughnessMap, createPirelliSoftTexture, createWheelCoverNormalMap } from './car/f1Tyre';
@@ -8,17 +10,13 @@ import { F1_REAR, F1_SCREEN, F1_SIDE, type F1ExteriorParams, type F1ExteriorResu
 import type { F1CarId, TireSpec } from '../physics/carSpec';
 import { smoothstep } from '../physics/util';
 import type { Shell } from './interior';
-import { mirrorStreet } from './reflections';
 import {
   brakeRotorPbr,
-  brushedMetalPbr,
-  carbonTwillPbr,
   meshGrillePbr,
-  microFlakeNormal,
 } from './pbrTextures';
 import { enhanceCarPaint } from './shaders';
 import type { Arm } from './suspensionArms';
-import { curve, loft, type Point, range } from './surface';
+import { curve, loft, type Point, range, smoothNormals } from './surface';
 import { makeTeamAeroGeometry } from './car/f1Bodies';
 import { createTeamHelmetTexture, createTeamLiveryAtlas, createTeamRoughnessMap, createTeamWheelCoverMap, createTeamWingDecalTexture, TEAM_VISUALS } from './car/f1Livery';
 import { createHelmetTexture, createRb19LiveryAtlas, createRb19RoughnessMap, createWingDecalTexture } from './car/rb19Livery';
@@ -42,12 +40,8 @@ export function buildF12023Exterior(carId: F1CarId, params: F1ExteriorParams): F
   const frontInX = Math.max(0.50, spec.front.halfTrack - spec.front.tire.width * 0.5 - 0.012);
   const rearInX = Math.max(0.46, spec.rear.halfTrack - spec.rear.tire.width * 0.5 - 0.012);
 
-  // --- Shared PBR Material Suite (`pbrTextures.ts` + `enhanceCarPaint` + `mirrorStreet`) ---
   const liveryMap = rb19 ? createRb19LiveryAtlas() : createTeamLiveryAtlas(carId);
   const liveryRoughnessMap = rb19 ? createRb19RoughnessMap() : createTeamRoughnessMap(carId);
-  const paintFlakeNormal = cloneTiledTexture(microFlakeNormal(), 22, 22);
-  const carbonPbr = carbonTwillPbr(2, 2);
-  const tiPbr = brushedMetalPbr('titanium');
   const grilleBase = meshGrillePbr();
   const radiatorMap = cloneTiledTexture(grilleBase.map, 3, 2);
   const radiatorNormal = cloneTiledTexture(grilleBase.normalMap, 3, 2);
@@ -55,60 +49,27 @@ export function buildF12023Exterior(carId: F1CarId, params: F1ExteriorParams): F
   const wingDecalMap = rb19 ? createWingDecalTexture() : createTeamWingDecalTexture(carId);
   const helmetMap = rb19 ? createHelmetTexture() : createTeamHelmetTexture(carId);
 
-  const paint = mirrorStreet(
+  // Sprayed thin to save weight: satin, or in some teams full of metal
+  const paint = coachwork(
     enhanceCarPaint(
-      new THREE.MeshPhysicalMaterial({
-        color: 0xffffff,
-        map: liveryMap,
-        roughnessMap: liveryRoughnessMap,
-        side: THREE.DoubleSide,
-      }),
-      {
-        metalness: vis.paintMetalness,
-        roughness: 1.0,
-        clearcoatRoughness: vis.paintClearcoatRoughness,
-        envMapIntensity: rb19 ? 1.48 : carId === 'amr23' ? 1.85 : 1.50,
-        flopStrength: vis.paintFlopStrength,
-      },
+      new THREE.MeshPhysicalMaterial({ color: 0xffffff, map: liveryMap, roughnessMap: liveryRoughnessMap, side: THREE.DoubleSide }),
+      { metalness: vis.paintMetalness, roughness: 1.0, clearcoatRoughness: vis.paintClearcoatRoughness, flopStrength: vis.paintFlopStrength },
     ),
+    { paint: { flakes: vis.paintMetalness > 0.2 ? 0.5 : 0, peel: 0.7 } },
   );
   paint.clearcoat = vis.paintClearcoat;
-  paint.clearcoatNormalMap = paintFlakeNormal;
-  paint.clearcoatNormalScale = new THREE.Vector2(carId === 'amr23' ? 0.06 : 0.04, carId === 'amr23' ? 0.06 : 0.04);
 
-  const carbon = mirrorStreet(
-    new THREE.MeshPhysicalMaterial({
-      color: 0xffffff,
-      map: carbonPbr.map,
-      normalMap: carbonPbr.normalMap,
-      normalScale: new THREE.Vector2(0.85, 0.85),
-      roughnessMap: carbonPbr.roughnessMap,
-      metalness: 0.20,
-      roughness: 1.0,
-      clearcoat: 0.44,
-      clearcoatRoughness: 0.18,
-      sheen: 0.28,
-      sheenRoughness: 0.40,
-      sheenColor: new THREE.Color(0x3b465c),
-      envMapIntensity: 1.56,
-      side: THREE.DoubleSide,
-    }),
-  );
+  const carbon = carbonStuff(0.55, 0.16, 0.004);
 
-  const wingDecalMat = mirrorStreet(
-    new THREE.MeshPhysicalMaterial({
-      color: 0xffffff,
-      map: wingDecalMap,
-      metalness: vis.paintMetalness * 0.75,
-      roughness: 0.34,
-      clearcoat: rb19 ? 0.26 : Math.min(0.65, vis.paintClearcoat + 0.04),
-      clearcoatRoughness: rb19 ? 0.24 : 0.22,
-      clearcoatNormalMap: paintFlakeNormal,
-      clearcoatNormalScale: new THREE.Vector2(0.03, 0.03),
-      envMapIntensity: rb19 ? 1.42 : 1.46,
-      side: THREE.DoubleSide,
-    }),
-  );
+  const wingDecalMat = coachwork(new THREE.MeshPhysicalMaterial({
+    color: 0xffffff,
+    map: wingDecalMap,
+    metalness: vis.paintMetalness * 0.75,
+    roughness: 0.34,
+    clearcoat: Math.min(0.65, vis.paintClearcoat + 0.04),
+    clearcoatRoughness: 0.22,
+    side: THREE.DoubleSide,
+  }), { paint: { peel: 0.7 } });
 
   const darkCarbon = new THREE.MeshStandardMaterial({
     color: 0x0f1115,
@@ -118,103 +79,56 @@ export function buildF12023Exterior(carId: F1CarId, params: F1ExteriorParams): F
     side: THREE.DoubleSide,
   });
 
-  const titanium = mirrorStreet(
-    new THREE.MeshStandardMaterial({
-      color: 0xd8d5ce,
-      map: tiPbr.map,
-      normalMap: tiPbr.normalMap,
-      normalScale: new THREE.Vector2(0.45, 0.45),
-      roughnessMap: tiPbr.roughnessMap,
-      metalness: 0.94,
-      roughness: 1.0,
-      envMapIntensity: 1.72,
-    }),
-  );
+  const titanium = bareMetal('titanium');
 
-  const radiatorCoreMat = mirrorStreet(
-    new THREE.MeshStandardMaterial({
-      color: 0xd6dce6,
-      map: radiatorMap,
-      normalMap: radiatorNormal,
-      normalScale: new THREE.Vector2(0.95, 0.95),
-      roughnessMap: radiatorRough,
-      metalness: 0.72,
-      roughness: 1.0,
-      envMapIntensity: 1.25,
-      side: THREE.DoubleSide,
-    }),
-  );
+  const radiatorCoreMat = new THREE.MeshStandardMaterial({
+    color: 0xd6dce6,
+    map: radiatorMap,
+    normalMap: radiatorNormal,
+    normalScale: new THREE.Vector2(0.95, 0.95),
+    roughnessMap: radiatorRough,
+    metalness: 0.72,
+    roughness: 1.0,
+    envMapIntensity: 1.25,
+    side: THREE.DoubleSide,
+  });
 
-  const tCamBarMat = mirrorStreet(
-    new THREE.MeshPhysicalMaterial({
-      color: vis.tCamHex,
-      emissive: vis.tCamEmissiveHex,
-      emissiveIntensity: vis.tCamEmissiveHex ? 0.45 : 0,
-      metalness: rb19 ? 0.08 : 0.12,
-      roughness: 0.24,
-      clearcoat: 0.65,
-      clearcoatRoughness: 0.14,
-      envMapIntensity: 1.38,
-    }),
-  );
+  const tCamBarMat = new THREE.MeshPhysicalMaterial({
+    color: vis.tCamHex,
+    emissive: vis.tCamEmissiveHex,
+    emissiveIntensity: vis.tCamEmissiveHex ? 0.45 : 0,
+    metalness: rb19 ? 0.08 : 0.12,
+    roughness: 0.24,
+    clearcoat: 0.65,
+    clearcoatRoughness: 0.14,
+    envMapIntensity: 1.38,
+  });
 
-  const exhaustMat = mirrorStreet(
-    new THREE.MeshPhysicalMaterial({
-      color: 0x645b68,
-      normalMap: tiPbr.normalMap,
-      normalScale: new THREE.Vector2(0.35, 0.35),
-      roughnessMap: tiPbr.roughnessMap,
-      metalness: 0.94,
-      roughness: 0.92,
-      iridescence: 0.45,
-      iridescenceIOR: 1.6,
-      iridescenceThicknessMinimum: 240,
-      iridescenceThicknessMaximum: 480,
-      envMapIntensity: 1.65,
-    }),
-  );
+  // Blued by the heat
+  const exhaustMat = new THREE.MeshStandardMaterial({ color: 0x6d5f74, metalness: 1, roughness: 0.3 });
 
-  const helmetMat = mirrorStreet(
-    new THREE.MeshPhysicalMaterial({
-      color: 0xffffff,
-      map: helmetMap,
-      metalness: 0.16,
-      roughness: 0.14,
-      clearcoat: 1.0,
-      clearcoatRoughness: 0.04,
-      envMapIntensity: 1.82,
-    }),
-  );
+  const helmetMat = new THREE.MeshPhysicalMaterial({
+    color: 0xffffff,
+    map: helmetMap,
+    metalness: 0.16,
+    roughness: 0.14,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.04,
+    envMapIntensity: 1.82,
+  });
 
-  const visorMat = mirrorStreet(
-    new THREE.MeshPhysicalMaterial({
-      color: vis.visorHex,
-      metalness: 0.95,
-      roughness: 0.04,
-      clearcoat: 1.0,
-      clearcoatRoughness: 0.02,
-      iridescence: 1.0,
-      iridescenceIOR: 1.52,
-      iridescenceThicknessMinimum: 200,
-      iridescenceThicknessMaximum: 460,
-      envMapIntensity: 2.35,
-    }),
-  );
-
-  const rainLensCover = mirrorStreet(
-    new THREE.MeshPhysicalMaterial({
-      color: 0x5c0508,
-      roughness: 0.05,
-      metalness: 0.04,
-      ior: 1.52,
-      clearcoat: 1.0,
-      clearcoatRoughness: 0.03,
-      envMapIntensity: 1.95,
-      transparent: true,
-      opacity: 0.34,
-      depthWrite: false,
-    }),
-  );
+  const visorMat = new THREE.MeshPhysicalMaterial({
+    color: vis.visorHex,
+    metalness: 0.95,
+    roughness: 0.04,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.02,
+    iridescence: 1.0,
+    iridescenceIOR: 1.52,
+    iridescenceThicknessMinimum: 200,
+    iridescenceThicknessMaximum: 460,
+    envMapIntensity: 2.35,
+  });
 
   const rainLightMain = brakeLights[0] ?? new THREE.MeshStandardMaterial({
     color: 0x900808,
@@ -394,7 +308,7 @@ export function buildF12023Exterior(carId: F1CarId, params: F1ExteriorParams): F
     return -0.045 * k * k * smoothstep(2.45, zNose, z);
   };
 
-  const rawFuselage = loft(fuseZs, fuselageSection, noseBow);
+  const rawFuselage = smoothNormals(loft(fuseZs, fuselageSection, noseBow));
   const fuselageGeo = projectAtlasUVs(rawFuselage, F1_ATLAS);
   add(fuselageGeo, paint, 0, 0, 0, { panel: 'skin', cabin: false });
 
@@ -1042,8 +956,7 @@ export function buildF12023Exterior(carId: F1CarId, params: F1ExteriorParams): F
     decalPlane.rotateY(s > 0 ? Math.PI / 2 : -Math.PI / 2);
     add(decalPlane, wingDecalMat, s * (rwSpan + 0.022), 0.745, -2.355, { panel: rwPanel, cabin: false, castShadow: false });
 
-    add(new THREE.BoxGeometry(0.014, 0.145, 0.016), s > 0 ? rainLightSide : rainLightMain, s * (rwSpan + 0.005), 0.585, -2.555, { panel: rwPanel, cabin: false, castShadow: false });
-    add(new THREE.BoxGeometry(0.016, 0.150, 0.008), rainLensCover, s * (rwSpan + 0.005), 0.585, -2.564, { panel: rwPanel, cabin: false, castShadow: false });
+    add(lampFrame(new THREE.BoxGeometry(0.014, 0.145, 0.022), [0, 0, 0], 1), s > 0 ? rainLightSide : rainLightMain, s * (rwSpan + 0.005), 0.585, -2.555, { panel: rwPanel, cabin: false, castShadow: false });
   }
 
   // Central Heat-Blued Inconel V6 Exhaust + Twin Brushed-Titanium Wastegate Micro-Pipes
@@ -1059,8 +972,7 @@ export function buildF12023Exterior(carId: F1CarId, params: F1ExteriorParams): F
   stampCarbonUV(crashBox);
   add(crashBox, carbon, 0, 0, 0, { panel: -1, cabin: false });
   add(new THREE.BoxGeometry(0.068, 0.096, 0.014), darkCarbon, 0, 0.295, -2.432, { panel: -1, cabin: false });
-  add(new THREE.BoxGeometry(0.056, 0.084, 0.018), rainLightMain, 0, 0.295, -2.436, { panel: -1, cabin: false, castShadow: false });
-  add(new THREE.BoxGeometry(0.060, 0.088, 0.008), rainLensCover, 0, 0.295, -2.446, { panel: -1, cabin: false, castShadow: false });
+  add(lampFrame(new THREE.BoxGeometry(0.0595, 0.085, 0.024), [0, 0, 0], 1), rainLightMain, 0, 0.295, -2.436, { panel: -1, cabin: false, castShadow: false });
 
   // =========================================================================
   // 6. EXPOSED CARBON DOUBLE-WISHBONE SUSPENSION (24 ARMS — 6 PER WHEEL!)
@@ -1106,6 +1018,18 @@ export function buildF12023Exterior(carId: F1CarId, params: F1ExteriorParams): F
       addCarbonRod([s * (rearInX - 0.015), rearAxleY + 0.085, rearZ + 0.02], [s * 0.165, 0.235, rearZ + 0.18], 0.013, 0.026);
     }
   }
+
+  // Under the engine cover: the lugs of the gearbox that the rear arms are bolted to, its tail that carries the crash
+  // structure, and the pipe to the exhaust. Without them all of that hangs in the air once the bodywork has gone.
+  for (const { inner } of arms) {
+    if (inner.z > 0) continue;
+    const z = Math.min(-1.24, Math.max(-2.12, inner.z)), root = new THREE.Vector3(0, inner.y > 0.33 ? 0.36 : 0.29, z);
+    const lug = new THREE.CylinderGeometry(0.02, 0.045, root.distanceTo(inner), 6).applyQuaternion(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), inner.clone().sub(root).normalize()));
+    root.add(inner).multiplyScalar(0.5);
+    add(lug, darkCarbon, root.x, root.y, root.z, { panel: -1, cabin: false, castShadow: false });
+  }
+  add(new THREE.CylinderGeometry(0.1, 0.065, 0.36, 8).rotateX(Math.PI / 2 + 0.09), darkCarbon, 0, 0.314, -2.05, { panel: -1, cabin: false });
+  add(new THREE.TubeGeometry(new THREE.CatmullRomCurve3([new THREE.Vector3(0, 0.38, -1.78), new THREE.Vector3(0, 0.43, -1.95), new THREE.Vector3(0, 0.435, -2.17)]), 6, 0.043, 10), titanium, 0, 0, 0, { panel: -1, cabin: false });
 
   // =========================================================================
   // 7. TITANIUM/CARBON HALO (TEAM ACCENTS), DRIVER HELMET & AERO SIDE MIRRORS
@@ -1252,12 +1176,10 @@ export function buildF12023Exterior(carId: F1CarId, params: F1ExteriorParams): F
   const pirelliMap = createPirelliSoftTexture();
   const pirelliRoughnessMap = createPirelliRoughnessMap();
   const pirelliNormalMap = createPirelliNormalMap(rb19);
-  const wheelCoverMap = rb19 ? carbonPbr.map : createTeamWheelCoverMap(carId);
-  const wheelCoverNormalMap = createWheelCoverNormalMap();
   const carbonRotorPbr = brakeRotorPbr('carbon');
 
   const wheelMaterials: F1WheelMaterials = {
-    rubber: new THREE.MeshStandardMaterial({
+    rubber: coachwork(new THREE.MeshStandardMaterial({
       color: 0xffffff,
       map: pirelliMap,
       normalMap: pirelliNormalMap,
@@ -1265,101 +1187,44 @@ export function buildF12023Exterior(carId: F1CarId, params: F1ExteriorParams): F
       roughnessMap: pirelliRoughnessMap,
       roughness: 1.0,
       metalness: 0.0,
-      envMapIntensity: 0.34,
       side: THREE.DoubleSide,
+    }), { tyre: spec.front.tire.radius, mirrors: false }),
+    // Its own, as dirt lies differently on what turns
+    alloy: carbonStuff(0.55, 0.16, 0.004, true),
+    steel: coachwork(new THREE.MeshPhysicalMaterial({
+      color: 0x8d8f94,
+      map: carbonRotorPbr.map,
+      normalMap: carbonRotorPbr.normalMap,
+      normalScale: new THREE.Vector2(0.75, 0.75),
+      roughnessMap: carbonRotorPbr.roughnessMap,
+      metalness: 0.56,
+      roughness: 1.0,
+    }), { turned: true }),
+    caliper: new THREE.MeshPhysicalMaterial({
+      color: vis.caliperHex,
+      metalness: 0.48,
+      roughness: 0.24,
+      clearcoat: 0.78,
+      clearcoatRoughness: 0.08,
+      envMapIntensity: 1.45,
     }),
-    alloy: mirrorStreet(
-      new THREE.MeshPhysicalMaterial({
-        color: 0xffffff,
-        map: carbonPbr.map,
-        normalMap: carbonPbr.normalMap,
-        normalScale: new THREE.Vector2(0.75, 0.75),
-        roughnessMap: carbonPbr.roughnessMap,
-        metalness: 0.24,
-        roughness: 1.0,
-        clearcoat: 0.38,
-        clearcoatRoughness: 0.20,
-        sheen: 0.24,
-        sheenRoughness: 0.42,
-        sheenColor: new THREE.Color(0x3a4254),
-        envMapIntensity: 1.50,
-        side: THREE.DoubleSide,
-      }),
-    ),
-    steel: mirrorStreet(
-      new THREE.MeshStandardMaterial({
-        color: 0xc8ccd6,
-        map: carbonRotorPbr.map,
-        normalMap: carbonRotorPbr.normalMap,
-        normalScale: new THREE.Vector2(0.75, 0.75),
-        roughnessMap: carbonRotorPbr.roughnessMap,
-        metalness: 0.56,
-        roughness: 1.0,
-        envMapIntensity: 1.35,
-      }),
-    ),
-    caliper: mirrorStreet(
-      new THREE.MeshPhysicalMaterial({
-        color: vis.caliperHex,
-        metalness: 0.48,
-        roughness: 0.24,
-        clearcoat: 0.78,
-        clearcoatRoughness: 0.08,
-        envMapIntensity: 1.45,
-      }),
-    ),
   };
 
-  const wheelCoverMat = mirrorStreet(
-    new THREE.MeshPhysicalMaterial({
-      color: 0xffffff,
-      map: wheelCoverMap,
-      normalMap: wheelCoverNormalMap,
-      normalScale: new THREE.Vector2(0.85, 0.85),
-      roughnessMap: carbonPbr.roughnessMap,
-      metalness: rb19 ? 0.26 : carId === 'mcl60' ? 0.16 : 0.24,
-      roughness: rb19 ? 1.0 : 0.92,
-      clearcoat: carId === 'mcl60' ? 0.58 : 0.42,
-      clearcoatRoughness: 0.18,
-      ...(rb19 ? { sheen: 0.22, sheenRoughness: 0.42, sheenColor: new THREE.Color(0x3a4254) } : {}),
-      envMapIntensity: 1.52,
-      side: THREE.DoubleSide,
-    }),
-  );
+  const wheelCoverMat = rb19 ? wheelMaterials.alloy : coachwork(new THREE.MeshPhysicalMaterial({
+    color: 0xffffff,
+    map: createTeamWheelCoverMap(carId),
+    normalMap: createWheelCoverNormalMap(),
+    normalScale: new THREE.Vector2(0.85, 0.85),
+    metalness: 0.2,
+    roughness: 0.4,
+    clearcoat: 0.6,
+    clearcoatRoughness: 0.14,
+    side: THREE.DoubleSide,
+  }), { wheel: true });
 
   /** Bead of the rim: bare metal on the RB19, team colour on the others */
-  const rimAccentMat = mirrorStreet<THREE.MeshStandardMaterial>(
-    rb19
-      ? new THREE.MeshStandardMaterial({
-          color: 0xbec4ce, // Machined alloy 18" rim bead lip catching sunset glints beside ultra-matte rubber
-          normalMap: tiPbr.normalMap,
-          normalScale: new THREE.Vector2(0.28, 0.28),
-          roughnessMap: tiPbr.roughnessMap,
-          metalness: 0.94,
-          roughness: 0.82,
-          envMapIntensity: 1.72,
-        })
-      : new THREE.MeshPhysicalMaterial({
-          color: vis.rimRingHex,
-          metalness: 0.42,
-          roughness: 0.24,
-          clearcoat: 0.72,
-          clearcoatRoughness: 0.12,
-          envMapIntensity: 1.65,
-        }),
-  );
-
-  const wheelNutMat = mirrorStreet(
-    new THREE.MeshStandardMaterial({
-      color: vis.wheelNutHex,
-      normalMap: tiPbr.normalMap,
-      normalScale: new THREE.Vector2(0.32, 0.32),
-      roughnessMap: tiPbr.roughnessMap,
-      metalness: rb19 ? 0.93 : 0.92,
-      roughness: 0.78,
-      envMapIntensity: 1.80,
-    }),
-  );
+  const rimAccentMat = rb19 ? bareMetal('aluminium') : new THREE.MeshPhysicalMaterial({ color: vis.rimRingHex, metalness: 0.42, roughness: 0.24, clearcoat: 0.72 });
+  const wheelNutMat = new THREE.MeshStandardMaterial({ color: vis.wheelNutHex, metalness: 0.93, roughness: 0.28 });
 
   const buildWheel = (
     spin: THREE.Group,
@@ -1416,7 +1281,7 @@ export function buildF12023Exterior(carId: F1CarId, params: F1ExteriorParams): F
     for (let i = 0; i < dishPos.count; i++) {
       const py = dishPos.getY(i);
       const pz = dishPos.getZ(i);
-      dishUvs[i * 2] = 0.5 + (pz / rim) * coverScale * side;
+      dishUvs[i * 2] = 0.5 + (pz / rim) * coverScale * -side;
       dishUvs[i * 2 + 1] = 0.5 + (py / rim) * coverScale;
     }
     dishGeo.setAttribute('uv', new THREE.BufferAttribute(dishUvs, 2));

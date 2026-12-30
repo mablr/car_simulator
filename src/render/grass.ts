@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { HASH_GLSL } from '../random';
 import type { Vehicle } from '../physics/vehicle';
 import { CLIMATE } from './climate';
 import { CAR_SHADE } from './photo';
@@ -9,12 +10,34 @@ export interface Turf { y: number; r: number; g: number; b: number; tall: number
 export type TurfAt = (x: number, z: number, out: Turf) => boolean;
 
 const BLADES = 5;
+/** Tufts of the ring further out: how many along a side and how far apart, m */
+const RING = { n: 72, cell: 1.5 };
 
 /** Always the same number for the same place */
 const luck = (i: number, j: number, k: number) => {
   const v = Math.sin(i * 127.1 + j * 311.7 + k * 74.7) * 43758.5453;
   return v - Math.floor(v);
 };
+
+/**
+ * What kind of tuft grows here, in patches a few metres wide with strays between them: meadow grass, fine fescue,
+ * stalks with seed heads, broad-leaved clumps, last year's straw. A mown lawn has only the first two.
+ */
+const KINDS = /* glsl */ `
+/** @return how wide, how tall, how much it hangs over, how dry */
+vec4 tuftKind( vec2 at, float tall ) {
+	float own = luck( ivec3( floor( at * 16.0 ), 8 ) );
+	vec2 bent = at + 1.7 * sin( at.yx * vec2( 0.51, 0.43 ) );
+	float sort = own < 0.72 ? luck( ivec3( floor( bent / 3.4 ), 7 ) ) : fract( own * 57.0 );
+	float wild = smoothstep( 0.1, 0.22, tall );
+	vec4 k = vec4( 1.0, 1.0, 1.0, 0.0 );
+	if ( sort > 0.93 ) k = mix( k, vec4( 0.85, 0.9, 1.5, 1.0 ), wild );
+	else if ( sort > 0.86 ) k = mix( k, vec4( 1.7, 0.75, 1.35, -0.2 ), wild );
+	else if ( sort > 0.72 ) k = mix( k, vec4( 0.7, 1.45, 0.75, 0.45 ), wild );
+	else if ( sort > 0.42 ) k = vec4( 0.6, 0.8, 1.2, -0.1 );
+	return k;
+}
+`;
 
 /**
  * Blades of grass around the camera. The square they stand in goes along: whenever it moves by a row, the row
@@ -37,24 +60,31 @@ export class Grass {
   private firstLook = Infinity;
   private lastLook = -1;
   private grown = 0;
+  /** Larger tufts, further apart, so that the meadow does not end where the fine ones do */
+  private readonly outer?: Grass;
 
-  constructor(count: number, private readonly turfAt: TurfAt, shadows: boolean, private readonly cell = 0.46) {
+  /** @param hole the ring is empty up to here, m */
+  constructor(count: number, private readonly turfAt: TurfAt, shadows: boolean, private readonly cell = 0.46, hole = 0) {
     this.n = Math.max(0, Math.floor(Math.sqrt(count)));
     this.radius = (this.n * cell) / 2;
     const blades = count <= 900 ? 3 : BLADES;
     const geometry = new THREE.InstancedBufferGeometry();
-    const corners = new Float32Array(blades * 9);
+    const corners = new Float32Array(blades * 9), edges = new Float32Array(blades * 6);
+    const [apart, thick, high] = hole ? [2.6, 2.2, 1.1] : [1, 1, 1];
     for (let b = 0; b < blades; b++) {
-      const a = (b / blades) * 6.283 + luck(b, 1, 0), out = 0.05 + 0.16 * luck(b, 2, 0), wide = 0.007 + 0.007 * luck(b, 3, 0);
+      const a = (b / blades) * 6.283 + luck(b, 1, 0), out = (0.05 + 0.16 * luck(b, 2, 0)) * apart, wide = (0.007 + 0.007 * luck(b, 3, 0)) * thick;
       const [x, z] = [Math.sin(a) * out, Math.cos(a) * out];
       const [sx, sz] = [Math.cos(a * 2.3) * wide, Math.sin(a * 2.3) * wide];
-      const lean = 0.05 + 0.13 * luck(b, 4, 0), tall = 0.62 + 0.38 * luck(b, 5, 0);
-      corners.set([x - sx, 0, z - sz, x + sx, 0, z + sz, x + Math.sin(a) * lean, tall, z + Math.cos(a) * lean], b * 9);
+      const lean = 0.05 + 0.13 * luck(b, 4, 0), tall = (0.62 + 0.38 * luck(b, 5, 0)) * high;
+      // The middle of the blade, and apart from it how far its edges stand out
+      corners.set([x, 0, z, x, 0, z, x + Math.sin(a) * lean, tall, z + Math.cos(a) * lean], b * 9);
+      edges.set([-sx, -sz, sx, sz, 0, 0], b * 6);
     }
     const normals = new Float32Array(corners.length);
     for (let i = 1; i < normals.length; i += 3) normals[i] = 1;
     geometry.setAttribute('position', new THREE.BufferAttribute(corners, 3));
     geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+    geometry.setAttribute('aEdge', new THREE.BufferAttribute(edges, 2));
     const attribute = (name: string) => {
       const a = new THREE.InstancedBufferAttribute(new Float32Array(this.n * this.n * 4), 4).setUsage(THREE.DynamicDrawUsage);
       geometry.setAttribute(name, a);
@@ -65,7 +95,7 @@ export class Grass {
     geometry.instanceCount = this.n * this.n;
     const material = new THREE.MeshLambertMaterial({ side: THREE.DoubleSide });
     const radius = this.radius.toFixed(2);
-    chainOnBeforeCompile(material, `grass-${radius}`, (shader) => {
+    chainOnBeforeCompile(material, `grass-${radius}-${hole.toFixed(1)}`, (shader) => {
       shader.uniforms.uGrassClock = CLIMATE.uClock;
       shader.uniforms.uGrassCar = CAR_SHADE;
       shader.uniforms.uGust = this.gust;
@@ -73,6 +103,8 @@ export class Grass {
       shader.uniforms.uGrassSunLight = CLIMATE.uSunLight;
       shader.uniforms.uGrassNight = CLIMATE.uNight;
       shader.vertexShader = `attribute vec4 aTuft, aBlade;
+attribute vec2 aEdge;
+${HASH_GLSL}${KINDS}
 uniform float uGrassClock, uGust;
 uniform vec4 uGrassCar;
 varying vec4 vBlade;
@@ -80,10 +112,11 @@ ${shader.vertexShader}`.replace('#include <begin_vertex>', /* glsl */ `
 vec3 transformed = vec3( 0.0 );
 {
 	vec2 off = aTuft.xz - cameraPosition.xz;
-	float tall = aTuft.w * smoothstep( ${radius}, ${(this.radius * 0.62).toFixed(2)}, length( off ) );
+	vec4 kind = tuftKind( aTuft.xz, aTuft.w );
+	float tall = aTuft.w * kind.y * smoothstep( ${radius}, ${(this.radius * 0.62).toFixed(2)}, length( off ) )${hole ? ` * smoothstep( ${(hole * 0.6).toFixed(2)}, ${hole.toFixed(2)}, length( off ) )` : ''};
 	float turn = fract( aTuft.x * 7.13 + aTuft.z * 3.71 ) * 6.283;
 	vec2 cs = vec2( cos( turn ), sin( turn ) );
-	vec3 p = vec3( mat2( cs.x, cs.y, - cs.y, cs.x ) * position.xz, position.y ).xzy;
+	vec3 p = vec3( mat2( cs.x, cs.y, - cs.y, cs.x ) * position.xz * vec2( mix( 1.0, kind.z, position.y ) ) + aEdge * kind.x, position.y ).xzy;
 	float up = p.y;
 	// Gusts run over the field as waves; single blades shiver
 	float gust = sin( aTuft.x * 0.23 + aTuft.z * 0.17 - uGrassClock * 1.9 ) + 0.6 * sin( aTuft.x * 0.61 - aTuft.z * 0.42 - uGrassClock * 3.1 );
@@ -100,7 +133,10 @@ vec3 transformed = vec3( 0.0 );
 	if ( tall < 0.02 ) transformed = vec3( aTuft.x, -1.0e4, aTuft.z );
 	// Dark at the foot, where little light gets in; tip thinness carried in vBlade.a for backlit SSS
 	float tip = clamp( up * ( 1.0 - 0.65 * pressed ), 0.0, 1.0 );
-	vBlade = vec4( aBlade.rgb * mix( 0.48, 1.08 + 0.12 * gust * uGust, up ), tip );
+	float dry = clamp( kind.w > 0.9 ? 0.8 : kind.w * 1.7 * smoothstep( 0.45, 0.95, up ), 0.0, 1.0 );
+	vec3 tone = mix( aBlade.rgb, aBlade.rgb * vec3( 0.72, 0.9, 0.95 ), step( kind.w, -0.05 ) );
+	tone = mix( tone, vec3( 1.5, 1.15, 0.62 ) * dot( aBlade.rgb, vec3( 0.3, 0.55, 0.15 ) ) * 1.35, dry );
+	vBlade = vec4( tone * mix( ${hole ? 0.72 : 0.48}, 1.08 + 0.12 * gust * uGust, min( up, 1.0 ) ), tip );
 }`);
       shader.fragmentShader = `uniform vec3 uGrassSun;
 uniform vec3 uGrassSunLight;
@@ -135,6 +171,11 @@ ${shader.fragmentShader}`
     this.mesh.matrixAutoUpdate = false;
     this.mesh.receiveShadow = shadows;
     this.mesh.visible = false;
+    this.mesh.name = hole ? 'grass-ring' : 'grass';
+    if (count > 5000 && !hole) {
+      this.outer = new Grass(RING.n * RING.n, turfAt, false, RING.cell, this.radius * 0.96);
+      this.mesh.add(this.outer.mesh);
+    }
   }
 
   private readonly gust = { value: 1 };
@@ -176,6 +217,7 @@ ${shader.fragmentShader}`
     const { n, cell } = this;
     if (n === 0) return;
     this.gust.value = Math.min(2.2, 0.35 + 0.65 * wind);
+    this.outer?.update(car, camera, wind);
     const i = Math.round(camera.x / cell);
     const j = Math.round(camera.z / cell);
     const h = n >> 1;
@@ -200,17 +242,10 @@ ${shader.fragmentShader}`
       for (let a = 0; a < n; a++) this.sow(this.ci - h + a, edge);
       stepsZ++;
     }
-    this.mesh.visible = this.grown > 0;
-    if (this.grown > 0 && car.speed > 0.2) {
-      let onGrass = false;
-      for (let w = 0; w < 4; w++) {
-        if (car.wheels[w].onGround && car.wheels[w].surface === 'grass') {
-          onGrass = true;
-          break;
-        }
-      }
-      if (onGrass) this.press(car);
-    }
+    // The ring hangs on this mesh, so it stays when there is lawn only further off, with nothing of its own to draw
+    this.mesh.visible = this.grown > 0 || !!this.outer?.mesh.visible;
+    this.mesh.geometry.instanceCount = this.grown > 0 ? this.n * this.n : 0;
+    if (this.grown > 0 && car.speed > 0.2 && car.wheels.some((w) => w.onGround && w.surface === 'grass')) this.press(car);
     if (this.lastAt >= 0) {
       this.at.clearUpdateRanges();
       this.at.addUpdateRange(this.firstAt, this.lastAt - this.firstAt + 4);
@@ -248,6 +283,7 @@ ${shader.fragmentShader}`
   }
 
   dispose() {
+    this.outer?.dispose();
     this.mesh.geometry.dispose();
     this.mesh.material.dispose();
   }

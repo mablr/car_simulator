@@ -349,7 +349,8 @@ export function carbonTwillPbr(repeatX = 1, repeatY = 1): PbrSet {
         const phase = (col + row) & 3;
         const isWarp = phase < 2;
         const across = isWarp ? lx : ly;
-        const along = isWarp ? ly : lx;
+        // Each tow floats over two others in one piece: a dip at every crossing would look like laid bricks
+        const along = isWarp ? (phase + ly) / 2 : (phase - 2 + lx) / 2;
 
         // Cylindrical tow crown + subtle tuck at the over/under crossing edge
         const crown = Math.pow(Math.sin(Math.PI * across), 0.58);
@@ -364,7 +365,7 @@ export function carbonTwillPbr(repeatX = 1, repeatY = 1): PbrSet {
         const sheen = isWarp
           ? lerp(22, 66, crown * tuck) + filament * 7
           : lerp(15, 44, crown * tuck) + filament * 5;
-        const resinDark = lerp(0.58, 1.0, edgeGap);
+        const resinDark = lerp(0.82, 1.0, edgeGap);
         const r = sheen * resinDark * 0.96;
         const g = sheen * resinDark * 0.99;
         const bl = sheen * resinDark * 1.06;

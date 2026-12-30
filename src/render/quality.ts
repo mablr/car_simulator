@@ -62,6 +62,9 @@ export interface Cost {
   bloom: boolean;
   /** Width of the map of street light, px */
   lampMap: number;
+  /** Spots along a side of the two grids of light from sky and ground (bounce.ts), and rays that leave from each: the work of a second processor. The memory of the graphics chip: 7 MB with 128, 2 with 64 */
+  bounceSpots: 64 | 128;
+  bounceRays: number;
   /** Drops in the air, tufts of grass around the car, and points across the simulated water */
   drops: number;
   tufts: number;
@@ -72,6 +75,8 @@ export interface Cost {
   mud: number;
   /** Darker corners, from the depth of the picture */
   shade: boolean;
+  /** The picture adds up over several frames, so half the dots do. Off: as good as all dots when standing still, but softer in motion */
+  steady: boolean;
   /** Light that hangs in the air: steps along each line of sight. And looks along the way of what is blurred. 0: neither */
   air: number;
   blur: number;
@@ -100,14 +105,14 @@ export const COST: Record<Quality, Cost> = {
   low: {
     photos: 512, rooms: false, cracks: 512,
     nearShadow: 512, fineSurroundings: false, farShadow: 1024, farShadowStep: 0.08, reflections: 0, reflectionInterval: 3, planarReflection: 0, bloom: false,
-    lampMap: 512, drops: 700, tufts: 2600, waves: 128, puddles: 112, mud: 0, shade: false, air: 0, blur: 0, birds: 18,
+    lampMap: 512, bounceSpots: 64, bounceRays: 32, drops: 700, tufts: 2600, waves: 128, puddles: 112, mud: 0, shade: false, steady: false, air: 0, blur: 0, birds: 18,
     smoke: 130, debris: 7, rubble: 12, dice: 120, marks: 5000,
     trees: 5, limbs: 8, poles: 4, posts: 5, stakes: 10, straw: 420, arcs: 3, railings: 16, gashes: 8, leaves: 50,
   },
   high: {
     photos: 1024, rooms: true, cracks: 1024,
-    nearShadow: 1024, fineSurroundings: true, farShadow: 2048, farShadowStep: 0.18, reflections: 128, reflectionInterval: 3, planarReflection: 512, bloom: true,
-    lampMap: 1024, drops: 2200, tufts: 9000, waves: 256, puddles: 192, mud: 2048, shade: true, air: 12, blur: 8, birds: 46,
+    nearShadow: 1024, fineSurroundings: true, farShadow: 2048, farShadowStep: 0.18, reflections: 256, reflectionInterval: 3, planarReflection: 512, bloom: true,
+    lampMap: 1024, bounceSpots: 128, bounceRays: 48, drops: 2200, tufts: 9000, waves: 256, puddles: 192, mud: 2048, shade: true, steady: false, air: 12, blur: 8, birds: 46,
     smoke: 420, debris: 30, rubble: 40, dice: 900, marks: 15000,
     trees: 12, limbs: 40, poles: 10, posts: 10, stakes: 26, straw: 1800, arcs: 7, railings: 40, gashes: 24, leaves: 170,
   },
@@ -117,7 +122,7 @@ const HANDHELD_COST: Record<Quality, Cost> = {
   low: {
     photos: 512, rooms: false, cracks: 256,
     nearShadow: 0, fineSurroundings: false, farShadow: 1024, farShadowStep: 0.16, reflections: 0, reflectionInterval: 6, planarReflection: 0, bloom: false,
-    lampMap: 256, drops: 320, tufts: 600, waves: 64, puddles: 64, mud: 0, shade: false, air: 0, blur: 0, birds: 10,
+    lampMap: 256, bounceSpots: 64, bounceRays: 24, drops: 320, tufts: 600, waves: 64, puddles: 64, mud: 0, shade: false, steady: false, air: 0, blur: 0, birds: 10,
     smoke: 80, debris: 6, rubble: 10, dice: 80, marks: 2500,
     trees: 4, limbs: 6, poles: 4, posts: 4, stakes: 8, straw: 240, arcs: 2, railings: 12, gashes: 6, leaves: 30,
   },
@@ -126,11 +131,14 @@ const HANDHELD_COST: Record<Quality, Cost> = {
     photos: 512,
     mud: 0,
     shade: false,
+    steady: false,
     air: 6,
     blur: 4,
     tufts: 2400,
     farShadow: 1024,
     nearShadow: 512,
+    bounceSpots: 64,
+    bounceRays: 32,
     reflections: 0,
     planarReflection: 0,
     bloom: false,

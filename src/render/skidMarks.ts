@@ -343,7 +343,8 @@ ${shader.fragmentShader}`
       let kind = RUBBER;
       let strength = 0;
       if (bare) {
-        kind = METAL;
+        // Turf and gravel are ploughed up; only a hard road is scored bright
+        kind = w.surface === 'grass' ? EARTH : w.surface === 'dirt' ? GRAVEL : METAL;
         strength = w.scrape > 0.5 ? 0.85 : 0;
       } else if (w.onGround) {
         const pressed = clamp(w.load / 3600, 0.25, 1.35);

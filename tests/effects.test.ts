@@ -82,6 +82,18 @@ describe('skid marks', () => {
       expect(markAttr.getW(i)).toBe(GRAVEL);
     }
   });
+
+  it('scores a hard road bright where a wheel is gone, but ploughs up turf', () => {
+    for (const [kind, mark] of [['asphalt', 1], ['grass', 2], ['dirt', GRAVEL]] as const) {
+      const [car, marks] = [rolling(50, { sample: (x, z, out) => Object.assign(FLAT.sample(x, z, out), { kind }) }), new SkidMarks()];
+      car.damage.wheels[0].lost = true;
+      for (let i = 0; i < 40; i++) { step(car); car.wheels[0].scrape && marks.update(car, 0.016); }
+      const { mark: look } = marks.mesh.geometry.attributes, seen = new Set<number>();
+      for (let i = 0; i < quads(marks) * 4; i++) seen.add(look.getW(i));
+      expect(seen).toContain(mark);
+      if (mark !== 1) expect(seen).not.toContain(1);
+    }
+  });
 });
 
 describe('smoke', () => {
@@ -220,8 +232,10 @@ describe('debris', () => {
     const random = vi.spyOn(Math, 'random').mockImplementation(() => (n = (n * 16807) % 2147483647) / 2147483647);
     try {
       const debris = new Debris(FLAT_DIRT, new ObstacleSet([]), 30, false);
-      // 4 shards + 1 strips + 1 chips + 1 splinters + 1 dice = 8 draw calls, and the stones apart from them
-      expect(debris.group.children.length).toBe(9);
+      // 4 shards + strips + chips + splinters + dice, the earth, then lumps, grit, the shade under all of them and the curtain of fine earth: at most one draw call each
+      expect(debris.group.children.length).toBe(13);
+      expect(debris.group.children.filter((o) => o !== debris.group.children[8] && o.visible).length).toBe(0);
+      const curtain = debris.group.children[12];
       const runs = debris.group.children[8].children as THREE.Mesh<THREE.InstancedBufferGeometry>[];
       const drawnRuns = () => runs.filter((r) => r.visible).length;
 
@@ -234,6 +248,7 @@ describe('debris', () => {
       }
       expect(debris.gravelCount).toBe(0);
       expect(drawnRuns()).toBe(0);
+      expect(curtain.visible).toBe(false);
 
       // Hard slide on dirt raises gravelSpray > 0.12 and sprays solid pebbles, all in a draw call or two
       const dirtCar = rolling(70, FLAT_DIRT);
@@ -258,6 +273,7 @@ describe('debris', () => {
       dirtCar.reset(200, 0, 0);
       for (let i = 0; i < 120; i++) debris.update(dirtCar, 0.016);
       expect(debris.gravelCount).toBe(0);
+      expect(curtain.visible).toBe(false);
       expect(chipsMesh.count).toBeGreaterThan(0); // wall chunks still preserved
 
       debris.clear();

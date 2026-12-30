@@ -3,7 +3,7 @@
  * and milliseconds of drawing. Without a graphics card the browser draws in software: those last numbers then say
  * nothing about a real card in themselves, but two versions of the game can be compared with them.
  *
- *   npm run bench -- [maps=cite,spa] [size=960x540] [frames=40] [out=before.json] [against=before.json] [shots=folder]
+ *   npm run bench -- [maps=cite,spa] [size=960x540] [frames=40] [out=before.json] [against=before.json] [shots=folder] [pack=always]
  */
 import { createRequire } from 'node:module';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -124,6 +124,7 @@ try {
     page.on('pageerror', (e) => problems.push(String(e)));
     page.on('console', (m) => { if (m.type() === 'error' && !/WebSocket|ERR_|404/.test(m.text())) problems.push(m.text().slice(0, 1500)); });
     await page.addInitScript((q) => { localStorage.setItem('car-simulator-graphics', q); }, quality);
+    if (arg.pack) await page.addInitScript((v) => localStorage.setItem('car-simulator-pack', v), arg.pack);
     await page.addInitScript(spy);
     // The game asks for its frames; from here on it gets them when we say so, 1/60 s apart
     await page.addInitScript(() => {
@@ -138,6 +139,7 @@ try {
     await page.waitForFunction(() => window.game && !document.getElementById('loading'), null, { timeout: 240000, polling: 250 });
     const loaded = (Date.now() - began) / 1000;
     await page.evaluate(() => window.__hold());
+    await page.evaluate(() => window.game.texturesSettled?.());
     await page.waitForTimeout(1500);
     const r = await page.evaluate(drive, { frames, warm: 12 });
     results[map] = { ...r, loaded, problems };

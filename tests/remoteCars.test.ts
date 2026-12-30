@@ -62,6 +62,8 @@ describe('CarModel F1 2023 support, remote mode, and dispose()', () => {
     const remoteModel = new CarModel(remoteCar, { remote: true });
 
     expect(countMeshes(fullModel.root)).toBeGreaterThan(countMeshes(remoteModel.root));
+    // Under a bridge the sun is gone for the car as well
+    for (const { root } of [fullModel, remoteModel]) root.traverse((o) => { if (o.castShadow) expect(o.receiveShadow).toBe(true); });
     expect(() => fullModel.sit(true, 1.0)).not.toThrow();
     expect(() => fullModel.update(0.4)).not.toThrow();
 

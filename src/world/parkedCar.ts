@@ -201,10 +201,16 @@ function build(kind: Kind, detail: 0 | 1 | 2) {
   return { paint, glass: panes, trim };
 }
 
-/** Paint, windows and the rest, for close by (2) or across the street (1) */
+/** Paint, windows and the rest, each on its own, for close by */
 export function parkedCar(kind: Kind, detail: 1 | 2) {
   const { paint, glass, trim } = build(kind, detail);
   return { paint: welded(mergeGeometries(paint)), glass: welded(mergeGeometries(glass)), trim: welded(mergeGeometries(trim)) };
+}
+
+/** Across the street the paint and the rest are one, all to be tinted like the paint. The windows can still break. */
+export function parkedCarAcross(kind: Kind) {
+  const { paint, glass, trim } = build(kind, 1);
+  return { whole: welded(mergeGeometries([...paint.map((g) => colorGeo(g, PAINT)), ...trim])), glass: welded(mergeGeometries(glass)) };
 }
 
 /** From further off: all in one piece, to be tinted like the paint */
@@ -212,4 +218,49 @@ export function parkedCarFar(kind: Kind) {
   const { paint, glass, trim } = build(kind, 0);
   for (const g of glass) g.deleteAttribute('aScreen');
   return welded(mergeGeometries([...paint.map((g) => colorGeo(g, PAINT)), ...glass.map((g) => colorGeo(g, GLASS)), ...trim]));
+}
+
+/** Down the street it takes no more than the outline: body, windows, roof and four dark spots */
+export function parkedCarOutline(kind: Kind) {
+  const { long, wide, deck, roof, screens, axles, wheel, lean } = BODIES[kind];
+  const at: number[] = [], color: number[] = [];
+  const c = new THREE.Color();
+  const face = (hex: number, a: number[], b: number[], d: number[], e: number[]) => {
+    c.set(hex);
+    for (const p of [a, b, d, a, d, e]) { at.push(...p); color.push(c.r, c.g, c.b); }
+  };
+  const half = wide / 2, sill = 0.24;
+  const deckAt = curve(deck), roofAt = curve(roof);
+  // The nose and the tail are narrower than the rest
+  const plan = (z: number) => half - 0.12 * THREE.MathUtils.smoothstep(Math.abs(z), long / 2 - 0.5, long / 2);
+  const along = (zs: number[], hex: (z: number) => [top: number, side: number], low: (z: number) => Point, high: (z: number) => Point) => {
+    for (let i = 1; i < zs.length; i++) {
+      const [p, q] = [zs[i - 1], zs[i]];
+      const [top, side] = hex((p + q) / 2);
+      const [[pl, py], [ql, qy], [ph, pt], [qh, qt]] = [low(p), low(q), high(p), high(q)];
+      face(top, [-ph, pt, p], [-qh, qt, q], [qh, qt, q], [ph, pt, p]);
+      face(side, [pl, py, p], [ph, pt, p], [qh, qt, q], [ql, qy, q]);
+      face(side, [-pl, py, p], [-ql, qy, q], [-qh, qt, q], [-ph, pt, p]);
+    }
+  };
+  const [end, back, foot] = [long / 2, roof[0][0], roof[roof.length - 1][0]];
+  along([-end, -end + 0.1, Math.max(back, -end + 0.16), foot, end - 0.45, end], () => [PAINT, PAINT], (z) => [plan(z), sill], (z) => [plan(z) - 0.03, deckAt(z)]);
+  along([back, (back * 0.4 + screens[0] * 0.6), screens[0], screens[1], foot], (z) => [z > screens[0] && z < screens[1] ? PAINT : GLASS, GLASS], (z) => [half - 0.1, deckAt(z) - 0.02], (z) => { const y = Math.max(deckAt(z), roofAt(z)); return [half - 0.12 - lean * (y - deckAt(z)), y]; });
+  for (const s of [-1, 1]) {
+    const [z, y] = [s * end, deckAt(s * end)];
+    const w = plan(z) * s;
+    face(PAINT, [-w, sill, z], [w, sill, z], [w, y, z], [-w, y, z]);
+    // Lamps
+    for (const o of [-1, 1]) face(s > 0 ? LAMP : REAR, [w * o * 0.74 - s * 0.16, y - 0.13, z + s * 0.012], [w * o * 0.74 + s * 0.16, y - 0.13, z + s * 0.012], [w * o * 0.74 + s * 0.16, y - 0.03, z + s * 0.012], [w * o * 0.74 - s * 0.16, y - 0.03, z + s * 0.012]);
+    for (const a of axles) {
+      const x = s * (half + 0.012), r = wheel * 0.94, o = r * 0.55 * s;
+      face(DARK, [x, 0, a + o], [x, 0, a - o], [x, wheel, a - r * s], [x, wheel, a + r * s]);
+      face(DARK, [x, wheel, a + r * s], [x, wheel, a - r * s], [x, r * 2, a - o], [x, r * 2, a + o]);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(at, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(color, 3));
+  g.computeVertexNormals();
+  return welded(g);
 }

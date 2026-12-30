@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { Bodywork, Patch } from '../physics/bodywork';
 
 /** One arm: from the chassis (shell axes) to the upright (axes of the hub, from the middle of the wheel) */
 export interface Arm { wheel: number; inner: THREE.Vector3; outer: THREE.Vector3; height: number; chord: number }
@@ -12,6 +13,9 @@ const noise = (n: number) => {
   const s = Math.sin(n * 127.1 + 311.7) * 43758.5453;
   return s - Math.floor(s);
 };
+
+/** Pushed in further than this, the chassis an arm is bolted to is in pieces, m */
+const GONE = 0.42;
 
 /** Tubes that are laid anew between any two points */
 class Tubes {
@@ -91,6 +95,9 @@ export class SuspensionArms {
   private readonly seen: Float64Array;
   private readonly to = new THREE.Vector3();
   private readonly from = new THREE.Vector3();
+  private readonly moved = new THREE.Vector3();
+  private body?: Bodywork;
+  private holds: Patch[] = [];
 
   constructor(private readonly arms: readonly Arm[], material: THREE.Material, private readonly drop: number) {
     this.tubes = new Tubes(arms.length, 2);
@@ -98,7 +105,7 @@ export class SuspensionArms {
     this.mesh.castShadow = true;
     this.mesh.frustumCulled = false;
     this.mesh.matrixAutoUpdate = false;
-    this.seen = new Float64Array(4 * 7).fill(NaN);
+    this.seen = new Float64Array(4 * 8).fill(NaN);
     for (let wheel = 0; wheel < 4; wheel++) {
       const own = arms.filter((a) => a.wheel === wheel);
       const tubes = new Tubes(own.length, 1);
@@ -125,18 +132,27 @@ export class SuspensionArms {
     for (const { geometry } of [this.mesh, ...this.stumps]) geometry.dispose();
   }
 
+  /** Where the chassis is pushed in, the mounts of the arms go with it */
+  tie(body: Bodywork) {
+    this.body = body;
+    this.holds = this.arms.map(({ inner }) => body.patch(this.from.copy(inner).setY(inner.y - this.drop), 0.4));
+  }
+
   /** @param hub where that wheel is on the car. @param lost whether it has been torn off */
   follow(wheel: number, hub: THREE.Object3D, lost: boolean) {
     const { seen, to, from } = this;
     const { position: p, rotation: r } = hub;
-    const at = wheel * 7;
-    if (lost) {
+    const at = wheel * 8, dents = this.body?.version ?? 0;
+    if (seen[at + 7] !== dents) {
+      // Whatever has not moved is laid again all the same: this happens in a crash and hardly ever else
+    } else if (lost) {
       if (seen[at + 6] === 1) return;
     } else if (seen[at + 6] === 0 && Math.abs(seen[at] - p.x) + Math.abs(seen[at + 1] - p.y) + Math.abs(seen[at + 2] - p.z) < 3e-4
       && Math.abs(seen[at + 3] - r.x) + Math.abs(seen[at + 4] - r.y) + Math.abs(seen[at + 5] - r.z) < 2e-3) return;
     seen[at] = p.x; seen[at + 1] = p.y; seen[at + 2] = p.z;
     seen[at + 3] = r.x; seen[at + 4] = r.y; seen[at + 5] = r.z;
     seen[at + 6] = +lost;
+    seen[at + 7] = dents;
     this.stumps[wheel].visible = lost;
     hub.updateMatrix();
     for (let i = 0; i < this.arms.length; i++) {
@@ -144,17 +160,20 @@ export class SuspensionArms {
       if (a.wheel !== wheel) continue;
       from.copy(a.inner);
       from.y -= this.drop;
+      const pushed = this.body ? this.body.offsetOf(this.holds[i], this.moved).length() : 0;
+      if (pushed) from.add(this.moved);
       to.copy(a.outer).applyMatrix4(hub.matrix);
       if (lost) {
         // A stub of it is left, knocked back and hanging down
         const length = from.distanceTo(to);
-        const left = length * (0.22 + 0.5 * noise(i * 2.3));
+        const left = pushed > GONE ? 1e-4 : length * (0.12 + 0.4 * noise(i * 2.3));
         to.sub(from);
         to.y -= length * (0.05 + 0.4 * noise(i * 4.1));
         to.z -= length * (0.5 * noise(i * 6.7) - 0.05);
         to.setLength(left).add(from);
       }
-      this.tubes.lay(i, from, to, a.height, a.chord, 0, lost ? 0.05 : 0);
+      const none = lost && pushed > GONE;
+      this.tubes.lay(i, from, to, none ? 0 : a.height, none ? 0 : a.chord, 0, lost && !none ? 0.05 : 0);
     }
     this.tubes.done();
   }

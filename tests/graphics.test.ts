@@ -1,9 +1,9 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
-import { installNearShadow, NearShadow } from '../src/render/nearShadow';
 import { photo, type PhotoOptions } from '../src/render/photo';
 import { COST, QUALITIES } from '../src/render/quality';
 import { mirrorStreet, STREET_RADIANCE } from '../src/render/reflections';
+import { installSoftShadows } from '../src/render/softShadows';
 import { expose } from '../src/render/weathered';
 
 // @ts-expect-error node types are not installed; tests run in node
@@ -23,7 +23,7 @@ const wall = () => {
   return new THREE.MeshStandardMaterial({ map, roughnessMap: map });
 };
 
-/** Count active fragment texture samplers under High settings (envMap + dfgLUT + 2 directional shadow maps + built-ins + active custom GLSL samplers). */
+/** Count active fragment texture samplers under High settings (envMap + dfgLUT + the one sheet of shadow maps + built-ins + active custom GLSL samplers). */
 function countActiveFragmentSamplers(mat: THREE.MeshStandardMaterial) {
   const builtinProps = [
     'map', 'normalMap', 'bumpMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap',
@@ -65,8 +65,8 @@ function countActiveFragmentSamplers(mat: THREE.MeshStandardMaterial) {
     shader,
     builtin,
     custom: [...custom],
-    // PBR envMap + dfgLUT (2) + sun & NearShadow directionalShadowMap[2] (2)
-    total: builtin.length + 2 + 2 + custom.size,
+    // PBR envMap + dfgLUT (2) + the sheet of all shadow maps (1)
+    total: builtin.length + 2 + 1 + custom.size,
   };
 }
 
@@ -160,23 +160,10 @@ describe('photographed surfaces', () => {
 
 describe('shadows and reflections', () => {
   it('find their place in three.js', () => {
-    installNearShadow();
-    expect(THREE.ShaderChunk.lights_fragment_begin).toContain('nearEdge');
+    installSoftShadows();
+    expect(THREE.ShaderChunk.lights_fragment_begin).toContain('sunLight( sunAt, sunFace )');
     expect(STREET_RADIANCE).toContain('uStreet');
     expect(compiled(mirrorStreet(new THREE.MeshPhysicalMaterial())).fragmentShader).toContain('samplerCube uStreet');
-  });
-
-  it('keep the fine shadow around the car, in whole steps', () => {
-    const sun = new THREE.DirectionalLight();
-    const direction = new THREE.Vector3(0.6, 0.64, -0.44).normalize();
-    const near = new NearShadow(sun, direction, 240, 2048);
-    const car = new THREE.Vector3(120, 3, -80);
-    near.update(car);
-    expect(near.light.target.position.distanceTo(car)).toBeLessThan(0.03);
-    const before = near.light.target.position.clone();
-    near.update(car.clone().add(new THREE.Vector3(0.002, 0, 0)));
-    expect(near.light.target.position.distanceTo(before)).toBeLessThan(0.022);
-    expect(near.light.intensity).toBe(0);
   });
 
   it('are left out on Low, which never costs more than High', () => {
