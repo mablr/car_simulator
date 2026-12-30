@@ -159,6 +159,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
         import('./multiplayer/raceOverlay'),
         import('./multiplayer/raceCinematic'),
         import('./multiplayer/protocol'),
+        import('./multiplayer/spaRecovery'),
       ])
     : null;
   const world = await openMap(mapId, (name) => {
@@ -494,24 +495,20 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
   }
 
   function restart() {
-    if (car.damage.wheels.some((w) => w.lost)) car.repair(); // it could not drive away
     if (mpRuntime) {
       if (mpRuntime.phase === 'loading' || mpRuntime.phase === 'countdown') {
+        if (car.damage.wheels.some((w) => w.lost)) car.repair();
         toStart();
         car.drivetrain.gear = 0;
         car.drivetrain.targetGear = 0;
       } else if (mpRuntime.phase === 'racing') {
-        if (world.lost(car.position)) {
-          toStart();
-        } else {
-          const q = car.orientation;
-          const heading = Math.atan2(2 * (q.x * q.z + q.w * q.y), 1 - 2 * (q.x * q.x + q.y * q.y));
-          car.reset(car.position.x, car.position.z, heading);
-        }
+        mpRuntime.raceOverlay.triggerRecover();
+        return;
       } else {
         return;
       }
     } else {
+      if (car.damage.wheels.some((w) => w.lost)) car.repair(); // it could not drive away
       toStart();
     }
     rig.snap(car);
@@ -609,6 +606,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
       { RaceOverlay },
       { WinnerCinematic },
       { createEmptyNetState },
+      { findNearestSpaTrackPose },
     ] = await mpModulesPromise;
 
     const remoteCars = new RemoteCarsManager(heightAt);
@@ -618,11 +616,39 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
       remoteCars.addOrUpdatePeer(peer, { x: peer.x, z: peer.z, heading: peer.heading });
     }
 
+    const recoverToTrack = (): boolean => {
+      if (!mpRuntime || mpRuntime.phase !== 'racing') return false;
+      const selfStanding = mpRuntime.standings.find((s) => s.id === mpSession.selfId);
+      const cp = selfStanding?.checkpoint;
+      const pose =
+        world.lost(car.position) && (cp ?? 0) === 0 && myGrid
+          ? { x: myGrid.x, z: myGrid.z, heading: myGrid.heading }
+          : findNearestSpaTrackPose(car.position.x, car.position.z, cp);
+
+      car.repair();
+      car.reset(pose.x, pose.z, pose.heading);
+      car.drivetrain.gear = 1;
+      car.drivetrain.targetGear = 1;
+      rig.snap(car);
+      skids.clear();
+      living.dry();
+      reglaze();
+      debris.clear();
+      straw?.clear();
+      arcs.clear();
+      sparks.clear();
+      smoke.clear();
+      lighting.markShadowDirty();
+      hud.toast('Véhicule réparé et remis en piste');
+      return true;
+    };
+
     const raceOverlay = new RaceOverlay({
       onLeave: () => {
         teardownRender();
         mpSession.onReturnToLobby();
       },
+      onRecover: recoverToTrack,
     });
 
     const initialStandings: RaceStanding[] = [...mpSession.grid]

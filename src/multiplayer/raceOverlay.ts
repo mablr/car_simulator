@@ -3,6 +3,7 @@ import type { CutoffInfo, F1CarId, RaceResults, RaceStanding } from './protocol'
 
 export interface RaceOverlayOptions {
   onLeave?: () => void;
+  onRecover?: () => boolean | void;
 }
 
 const F1_BY_ID = new Map<F1CarId, F1TeamMeta>(F1_2023_CARS.map((c) => [c.id, c]));
@@ -51,6 +52,8 @@ export class RaceOverlay {
   private readonly sectorEls: HTMLElement[] = [];
   private readonly towerListEl: HTMLOListElement;
   private readonly leaveBtn: HTMLButtonElement;
+  private readonly recoverBtn: HTMLButtonElement;
+  private readonly recoverLabelEl: HTMLElement;
   private readonly cutoffEl: HTMLDivElement;
   private readonly cutoffTextEl: HTMLElement;
   private readonly cutoffTimerEl: HTMLElement;
@@ -58,12 +61,15 @@ export class RaceOverlay {
   private readonly resultsEl: HTMLDivElement;
 
   private onLeave?: () => void;
+  private onRecover?: () => boolean | void;
   private audioCtx: AudioContext | null = null;
   private lastLights = 0;
   private lightsFadeTimer: ReturnType<typeof setTimeout> | null = null;
   private lightsHideTimer: ReturnType<typeof setTimeout> | null = null;
   private leaveConfirmArmed = false;
   private leaveConfirmTimer: ReturnType<typeof setTimeout> | null = null;
+  private recoverCooldownUntil = 0;
+  private recoverCooldownTimer: ReturnType<typeof setInterval> | null = null;
   private cutoffInfo: CutoffInfo | null = null;
   private cutoffFallbackTimer: ReturnType<typeof setInterval> | null = null;
   private lastStandingsSig = '';
@@ -77,8 +83,9 @@ export class RaceOverlay {
   constructor(options?: RaceOverlayOptions | (() => void)) {
     if (typeof options === 'function') {
       this.onLeave = options;
-    } else if (options?.onLeave) {
-      this.onLeave = options.onLeave;
+    } else if (options) {
+      if (options.onLeave) this.onLeave = options.onLeave;
+      if (options.onRecover) this.onRecover = options.onRecover;
     }
 
     document.getElementById('f1-race-overlay')?.remove();
@@ -110,6 +117,11 @@ export class RaceOverlay {
           <span data-sector="3">S3</span>
         </div>
         <ol class="f1-tower-list" id="f1-tower-list"></ol>
+        <button type="button" id="f1-recover-btn" class="f1-recover-btn" title="Réparer la voiture et la remettre sur la piste (R)">
+          <span class="f1-recover-icon" aria-hidden="true">↻</span>
+          <span class="f1-recover-label">Réparer &amp; Piste</span>
+          <kbd class="f1-recover-key">R</kbd>
+        </button>
       </aside>
 
       <div id="f1-cutoff" class="f1-cutoff" role="status" aria-live="polite" hidden>
@@ -133,6 +145,8 @@ export class RaceOverlay {
     this.sectorEls = Array.from(root.querySelectorAll<HTMLElement>('.f1-sectors span'));
     this.towerListEl = root.querySelector<HTMLOListElement>('#f1-tower-list')!;
     this.leaveBtn = root.querySelector<HTMLButtonElement>('#f1-leave-btn')!;
+    this.recoverBtn = root.querySelector<HTMLButtonElement>('#f1-recover-btn')!;
+    this.recoverLabelEl = this.recoverBtn.querySelector<HTMLElement>('.f1-recover-label')!;
     this.cutoffEl = root.querySelector<HTMLDivElement>('#f1-cutoff')!;
     this.cutoffTextEl = root.querySelector<HTMLElement>('.f1-cutoff-text')!;
     this.cutoffTimerEl = root.querySelector<HTMLElement>('.f1-cutoff-timer')!;
@@ -140,12 +154,61 @@ export class RaceOverlay {
     this.resultsEl = root.querySelector<HTMLDivElement>('#f1-results')!;
 
     this.leaveBtn.addEventListener('click', () => this.handleLeaveClick());
+    this.recoverBtn.addEventListener('click', () => {
+      this.recoverBtn.blur();
+      this.triggerRecover();
+    });
 
     document.body.append(root);
   }
 
   setOnLeave(cb: (() => void) | undefined): void {
     this.onLeave = cb;
+  }
+
+  setOnRecover(cb: (() => boolean | void) | undefined): void {
+    this.onRecover = cb;
+  }
+
+  triggerRecover(): boolean {
+    if (this.disposed || this.resultsShown || !this.onRecover) return false;
+    const now = Date.now();
+    if (now < this.recoverCooldownUntil) return false;
+
+    const result = this.onRecover();
+    if (result === false) return false;
+
+    this.recoverCooldownUntil = now + 2500;
+    this.updateRecoverCooldownUi();
+    if (this.recoverCooldownTimer !== null) {
+      clearInterval(this.recoverCooldownTimer);
+    }
+    this.recoverCooldownTimer = setInterval(() => this.updateRecoverCooldownUi(), 250);
+    return true;
+  }
+
+  private updateRecoverCooldownUi(): void {
+    if (this.disposed) return;
+    const remaining = this.recoverCooldownUntil - Date.now();
+    if (remaining <= 0) {
+      this.clearRecoverCooldown();
+      return;
+    }
+    const secs = Math.max(1, Math.ceil(remaining / 1000));
+    this.recoverBtn.disabled = true;
+    this.recoverLabelEl.textContent = `Piste (${secs}s)`;
+  }
+
+  private clearRecoverCooldown(): void {
+    this.recoverCooldownUntil = 0;
+    if (this.recoverCooldownTimer !== null) {
+      clearInterval(this.recoverCooldownTimer);
+      this.recoverCooldownTimer = null;
+    }
+    if (!this.disposed) {
+      this.recoverBtn.disabled = false;
+      this.recoverLabelEl.textContent = 'Réparer & Piste';
+    }
   }
 
   private handleLeaveClick(): void {
@@ -453,6 +516,7 @@ export class RaceOverlay {
     this.clearLightsTimers();
     this.stopCutoffFallback();
     this.resetLeaveConfirm();
+    this.clearRecoverCooldown();
 
     this.lightsEl.hidden = true;
     this.lightsWaitEl.hidden = true;
@@ -613,6 +677,7 @@ export class RaceOverlay {
     this.disposed = true;
     this.clearLightsTimers();
     this.stopCutoffFallback();
+    this.clearRecoverCooldown();
     if (this.leaveConfirmTimer !== null) {
       clearTimeout(this.leaveConfirmTimer);
       this.leaveConfirmTimer = null;
