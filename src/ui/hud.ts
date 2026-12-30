@@ -7,7 +7,7 @@ import type { World } from '../world/kit';
 import { addMap, forget, localMaps, pickFile } from '../world/localMaps';
 import { localId, MAPS } from '../world/catalog';
 import { landing, type Pose } from '../world/landing';
-import { Minimap } from './minimap';
+import { Minimap, type RaceTrackMapConfig } from './minimap';
 import { HINTS, STEERING, type Steering, type Touch } from './touch';
 import { CARS, type CarId } from '../physics/carSpec';
 import type { Vehicle } from '../physics/vehicle';
@@ -842,6 +842,15 @@ export class Hud {
 
   setRemotePlayers(peers: readonly { x: number; z: number; heading: number; color: string; name: string }[]): void {
     this.minimap.setRemotePlayers(peers);
+  }
+
+  /** Switch the minimap into full-circuit multiplayer track overview showing every player's dot. */
+  setRaceTrackMap(config: RaceTrackMapConfig | null): void {
+    this.minimap.setRaceTrackMap(config);
+    if (config && !this.mapShown) {
+      this.mapShown = true;
+      this.show();
+    }
   }
 
   private updateLamp(node: LampNode, text: string, enabled: boolean, active: boolean) {

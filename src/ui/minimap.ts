@@ -27,6 +27,70 @@ export interface MinimapPeer {
   name: string;
 }
 
+export interface RaceTrackMapConfig {
+  loop: readonly [number, number][];
+  startFinish: { x: number; z: number; heading: number };
+  selfColor?: string;
+}
+
+export interface TrackMapTransform {
+  cx: number;
+  cy: number;
+  mx: number;
+  mz: number;
+  scale: number;
+}
+
+/** Computes a north-up uniform transform fitting a closed track loop inside width x height with padding. */
+export function computeTrackMapTransform(
+  loop: readonly [number, number][],
+  width: number,
+  height: number,
+  paddingFrac = 0.12,
+): TrackMapTransform {
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+  for (let i = 0; i < loop.length; i++) {
+    const x = loop[i][0];
+    const z = loop[i][1];
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+  }
+  if (!Number.isFinite(minX)) {
+    return { cx: width * 0.5, cy: height * 0.5, mx: 0, mz: 0, scale: 1 };
+  }
+  const pad = Math.max(0, Math.min(0.4, paddingFrac));
+  const spanX = Math.max(1, maxX - minX);
+  const spanZ = Math.max(1, maxZ - minZ);
+  const scale = Math.min(
+    (width * (1 - 2 * pad)) / spanX,
+    (height * (1 - 2 * pad)) / spanZ,
+  );
+  return {
+    cx: width * 0.5,
+    cy: height * 0.5,
+    mx: (minX + maxX) * 0.5,
+    mz: (minZ + maxZ) * 0.5,
+    scale,
+  };
+}
+
+/** Projects a world (x, z) point onto the north-up track map canvas (+X = west/left, +Z = north/up). */
+export function projectTrackPoint(
+  x: number,
+  z: number,
+  tr: TrackMapTransform,
+): { x: number; y: number } {
+  return {
+    x: tr.cx - (x - tr.mx) * tr.scale,
+    y: tr.cy - (z - tr.mz) * tr.scale,
+  };
+}
+
 /** Small map that turns with the car; opened up, the whole area with north at the top. */
 export class Minimap {
   private readonly picture = document.createElement('canvas');
@@ -47,6 +111,12 @@ export class Minimap {
   private largeCacheW = 0;
   private largeCacheH = 0;
   private largeCacheDpr = 0;
+  private readonly raceCache = document.createElement('canvas');
+  private raceCacheW = 0;
+  private raceCacheH = 0;
+  private raceCacheDpr = 0;
+  private raceCacheLarge = false;
+  private raceTrack: RaceTrackMapConfig | null = null;
   private readonly takenX: Float32Array;
   private readonly takenY: Float32Array;
   private readonly takenD: Float32Array;
@@ -219,6 +289,13 @@ export class Minimap {
     if (had !== has) this.dirty = true;
   }
 
+  /** Switch the minimap into full-circuit multiplayer overview showing every player's live dot. */
+  setRaceTrackMap(config: RaceTrackMapConfig | null): void {
+    this.raceTrack = config;
+    this.raceCacheW = 0;
+    this.dirty = true;
+  }
+
   /** Size of the large map that keeps the area's proportions within the given space */
   fit(width: number, height: number): [number, number] {
     const [x0, z0, x1, z1] = this.chart.bounds;
@@ -331,6 +408,194 @@ export class Minimap {
     }
   }
 
+  /** Full-circuit multiplayer track overview showing every player as a colored dot. */
+  private drawRaceTrackMap(dt: number, w: number, h: number) {
+    const track = this.raceTrack!;
+    const { canvas, ctx, car, chart, large, pxPerM } = this;
+    const q = car.orientation;
+    const heading = Math.atan2(2 * (q.x * q.z + q.w * q.y), 1 - 2 * (q.x * q.x + q.y * q.y));
+    const carX = car.position.x;
+    const carZ = car.position.z;
+
+    this.elapsed += dt;
+    const force =
+      this.dirty ||
+      large !== this.lastLarge ||
+      w !== this.lastW ||
+      h !== this.lastH;
+    if (!force) {
+      if (this.remotePlayers.length === 0) {
+        const dx = carX - this.lastX;
+        const dz = carZ - this.lastZ;
+        let turnDiff = Math.abs(heading - this.lastHeading);
+        if (turnDiff > Math.PI) turnDiff = Math.abs(turnDiff - TWO_PI);
+        if (dx * dx + dz * dz < 0.04 && turnDiff < 0.01) return;
+      }
+      if (this.elapsed < this.minDrawInterval) return;
+    }
+
+    this.dirty = false;
+    this.elapsed = 0;
+    this.lastX = carX;
+    this.lastZ = carZ;
+    this.lastHeading = heading;
+    this.lastLarge = large;
+    this.lastW = w;
+    this.lastH = h;
+
+    const dpr = Math.min(devicePixelRatio || 1, 2);
+    const pw = Math.round(w * dpr);
+    const ph = Math.round(h * dpr);
+    if (canvas.width !== pw || canvas.height !== ph) {
+      canvas.width = pw;
+      canvas.height = ph;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const tr = computeTrackMapTransform(track.loop, w, h, large ? 0.08 : 0.12);
+
+    // Pre-render & cache the full Spa circuit backdrop once per size/DPR
+    if (
+      this.raceCacheW !== pw ||
+      this.raceCacheH !== ph ||
+      this.raceCacheDpr !== dpr ||
+      this.raceCacheLarge !== large
+    ) {
+      this.raceCacheW = pw;
+      this.raceCacheH = ph;
+      this.raceCacheDpr = dpr;
+      this.raceCacheLarge = large;
+      this.raceCache.width = pw;
+      this.raceCache.height = ph;
+      const rCtx = this.raceCache.getContext('2d', { alpha: false })!;
+      rCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      rCtx.fillStyle = '#0c1018';
+      rCtx.fillRect(0, 0, w, h);
+
+      // Subtle geography context aligned pixel-for-pixel behind the circuit outline
+      const pic = this.picture;
+      const picCx = (chart.bounds[2] - tr.mx) * pxPerM;
+      const picCy = (chart.bounds[3] - tr.mz) * pxPerM;
+      const ratio = tr.scale / pxPerM;
+      rCtx.save();
+      rCtx.globalAlpha = 0.22;
+      rCtx.translate(tr.cx, tr.cy);
+      rCtx.scale(ratio, ratio);
+      rCtx.drawImage(pic, -picCx, -picCy);
+      rCtx.restore();
+
+      // Full closed Spa circuit outline (dark casing + crisp broadcast ribbon)
+      const loop = track.loop;
+      if (loop.length >= 2) {
+        rCtx.beginPath();
+        for (let i = 0; i < loop.length; i++) {
+          const p = projectTrackPoint(loop[i][0], loop[i][1], tr);
+          if (i === 0) rCtx.moveTo(p.x, p.y);
+          else rCtx.lineTo(p.x, p.y);
+        }
+        rCtx.closePath();
+        rCtx.lineJoin = 'round';
+        rCtx.lineCap = 'round';
+        rCtx.strokeStyle = 'rgba(0, 0, 0, 0.82)';
+        rCtx.lineWidth = large ? 9 : 6;
+        rCtx.stroke();
+        rCtx.strokeStyle = 'rgba(226, 234, 244, 0.92)';
+        rCtx.lineWidth = large ? 5.2 : 3.2;
+        rCtx.stroke();
+      }
+
+      // Start / Finish chequered tick perpendicular to track heading
+      const sf = track.startFinish;
+      const sfPt = projectTrackPoint(sf.x, sf.z, tr);
+      const perpX = -Math.cos(sf.heading);
+      const perpY = Math.sin(sf.heading);
+      const halfTick = large ? 8 : 5.5;
+      rCtx.beginPath();
+      rCtx.moveTo(sfPt.x - perpX * halfTick, sfPt.y - perpY * halfTick);
+      rCtx.lineTo(sfPt.x + perpX * halfTick, sfPt.y + perpY * halfTick);
+      rCtx.strokeStyle = '#ffffff';
+      rCtx.lineWidth = large ? 4 : 3;
+      rCtx.stroke();
+      rCtx.strokeStyle = '#e10600';
+      rCtx.lineWidth = large ? 2 : 1.5;
+      rCtx.stroke();
+
+      this.drawNorth(rCtx, w, h, 0, 1);
+    }
+
+    ctx.drawImage(this.raceCache, 0, 0, w, h);
+
+    // Draw ALL rival players as crisp colored dots anywhere on the circuit
+    const peers = this.remotePlayers;
+    const peerR = large ? 6.5 : 4.5;
+    if (peers.length > 0) {
+      if (large) {
+        ctx.font = FONT_SMALL;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+      }
+      for (let i = 0; i < peers.length; i++) {
+        const peer = peers[i];
+        const pt = projectTrackPoint(peer.x, peer.z, tr);
+        // Dark halo for contrast against the white track ribbon
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, peerR + 1.6, 0, TWO_PI);
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
+        ctx.fill();
+        // Colored player dot + crisp white border
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, peerR, 0, TWO_PI);
+        ctx.fillStyle = peer.color || '#39c5ff';
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = large ? 2 : 1.6;
+        ctx.stroke();
+
+        if (large && peer.name) {
+          const lx = pt.x + peerR + 5;
+          const ly = pt.y;
+          ctx.lineJoin = 'round';
+          ctx.strokeStyle = 'rgba(10, 14, 20, 0.88)';
+          ctx.lineWidth = 3;
+          ctx.strokeText(peer.name, lx, ly);
+          ctx.fillStyle = '#f3f6fb';
+          ctx.fillText(peer.name, lx, ly);
+        }
+      }
+    }
+
+    // Draw local player LAST (always on top) with subtle glow & heading pointer
+    const selfPt = projectTrackPoint(carX, carZ, tr);
+    const selfR = large ? 7.5 : 5.4;
+    const selfColor = track.selfColor || '#ff5a2f';
+
+    ctx.beginPath();
+    ctx.arc(selfPt.x, selfPt.y, selfR + 3.2, 0, TWO_PI);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.24)';
+    ctx.fill();
+
+    // Directional white nose tick showing heading
+    ctx.save();
+    ctx.translate(selfPt.x, selfPt.y);
+    ctx.rotate(-heading);
+    ctx.beginPath();
+    ctx.moveTo(0, -(selfR + 4.2));
+    ctx.lineTo(3.4, -selfR + 1);
+    ctx.lineTo(-3.4, -selfR + 1);
+    ctx.closePath();
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.restore();
+
+    ctx.beginPath();
+    ctx.arc(selfPt.x, selfPt.y, selfR, 0, TWO_PI);
+    ctx.fillStyle = selfColor;
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = large ? 2.4 : 2;
+    ctx.stroke();
+  }
+
   draw(dt: number) {
     const { canvas, ctx, car, chart, large, pxPerM } = this;
     let w = this.cssW;
@@ -339,6 +604,11 @@ export class Minimap {
       w = this.cssW = canvas.clientWidth;
       h = this.cssH = canvas.clientHeight;
       if (!w || !h) return;
+    }
+
+    if (this.raceTrack) {
+      this.drawRaceTrackMap(dt, w, h);
+      return;
     }
 
     const bounds = chart.bounds;

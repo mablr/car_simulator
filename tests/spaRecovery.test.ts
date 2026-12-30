@@ -3,7 +3,12 @@ import { SPA_SCENERY_DATA } from '../src/world/spaSceneryData';
 import {
   findNearestSpaTrackPose,
   SPA_CP_LOOP_INDICES,
+  SPA_TRACK_MAP,
 } from '../src/multiplayer/spaRecovery';
+import {
+  computeTrackMapTransform,
+  projectTrackPoint,
+} from '../src/ui/minimap';
 
 function angleDiff(a: number, b: number): number {
   let d = (a - b) % (Math.PI * 2);
@@ -54,5 +59,28 @@ describe('Spa multiplayer track recovery', () => {
     expect(pose.x).toBe(sf.x);
     expect(pose.z).toBe(sf.z);
     expect(pose.heading).toBe(sf.heading);
+  });
+
+  it('fits the entire 7 km Spa track loop and all player positions inside both desktop and mobile minimaps', () => {
+    for (const size of [208, 110]) {
+      const tr = computeTrackMapTransform(SPA_TRACK_MAP.loop, size, size, 0.12);
+      expect(tr.scale).toBeGreaterThan(0);
+
+      for (const [x, z] of SPA_TRACK_MAP.loop) {
+        const pt = projectTrackPoint(x, z, tr);
+        expect(pt.x).toBeGreaterThanOrEqual(8);
+        expect(pt.x).toBeLessThanOrEqual(size - 8);
+        expect(pt.y).toBeGreaterThanOrEqual(8);
+        expect(pt.y).toBeLessThanOrEqual(size - 8);
+      }
+
+      // North-up orientation: +Z maps toward top (smaller y), +X maps toward left (smaller x)
+      const south = projectTrackPoint(tr.mx, tr.mz - 200, tr);
+      const north = projectTrackPoint(tr.mx, tr.mz + 200, tr);
+      const east = projectTrackPoint(tr.mx - 200, tr.mz, tr);
+      const west = projectTrackPoint(tr.mx + 200, tr.mz, tr);
+      expect(north.y).toBeLessThan(south.y);
+      expect(west.x).toBeLessThan(east.x);
+    }
   });
 });

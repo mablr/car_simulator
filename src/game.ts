@@ -606,7 +606,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
       { RaceOverlay },
       { WinnerCinematic },
       { createEmptyNetState },
-      { findNearestSpaTrackPose },
+      { findNearestSpaTrackPose, SPA_TRACK_MAP },
     ] = await mpModulesPromise;
 
     const remoteCars = new RemoteCarsManager(heightAt);
@@ -850,6 +850,11 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
       rt.raceOverlay.setLights(mpSession.initialLights, preStartMs);
     }
 
+    hud.setRaceTrackMap({
+      loop: SPA_TRACK_MAP.loop,
+      startFinish: SPA_TRACK_MAP.startFinish,
+      selfColor: myGrid?.color ?? '#ff5a2f',
+    });
     hud.setRemotePlayers(rt.remoteCars.getMinimapPeers());
   }
 

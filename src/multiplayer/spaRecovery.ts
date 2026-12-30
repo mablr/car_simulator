@@ -18,6 +18,11 @@ export const SPA_CP_LOOP_INDICES = [
   15, 24, 50, 85, 120, 155, 190, 225, 255, 275, 15,
 ] as const;
 
+export const SPA_TRACK_MAP = {
+  loop: SPA_SCENERY_DATA.trackLoop,
+  startFinish: SPA_SCENERY_DATA.startFinish,
+} as const;
+
 const LEG_PAD_BACK = 20;
 const LEG_PAD_AHEAD = 15;
 const MAX_LEG_DIST_SQ = 250 * 250;
