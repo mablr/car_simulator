@@ -24,11 +24,13 @@ import {
 const WS_CONNECTING = 0;
 const WS_OPEN = 1;
 
-const SEND_INTERVAL_MS = 40; // 25 Hz max
+const SEND_INTERVAL_MS = 33; // 30 Hz state sync
 const HIT_COOLDOWN_MS = 150;
 const MAX_HIT_IMPULSE = 14;
 const PING_INTERVAL_MS = 3000;
 const RECONNECT_DELAYS_MS = [1500, 3000, 6000] as const;
+const RESTART_RECONNECT_DELAYS_MS = [300, 600, 1200, 2000, 3500, 5000] as const;
+const GRACEFUL_RESTART_CLOSE_CODE = 4012;
 const DEFAULT_SELF_COLOR = '#39c5ff';
 
 export interface GridLoadingInfo {
@@ -67,6 +69,25 @@ export interface RacerFinishedInfo {
   finishMs: number;
 }
 
+export interface ResumedSessionInfo {
+  phase: RacePhase;
+  id: number;
+  room: string;
+  raceId: string | null;
+  collisions: boolean;
+  grid: GridAssignment[];
+  lights: number;
+  readyCount: number;
+  totalCount: number;
+  raceStartAt: number | null;
+  raceMs: number;
+  cutoffAt: number | null;
+  cutoff: CutoffInfo | null;
+  standings: RaceStanding[];
+  selfFinished: RacerFinishedInfo | null;
+  results: RaceResults | null;
+}
+
 export interface MultiplayerCallbacks {
   onPhase?: (phase: RacePhase) => void;
   onLobby?: (lobby: LobbyState) => void;
@@ -80,10 +101,12 @@ export interface MultiplayerCallbacks {
   onCutoff?: (info: CutoffInfo) => void;
   onResults?: (results: RaceResults) => void;
   onLocked?: (reason: string) => void;
+  onResumed?: (info: ResumedSessionInfo) => void;
+  onResumeFailed?: (reason: string) => void;
   onPeerJoin?: (peer: PlayerInfo) => void;
   onPeerLeave?: (id: number) => void;
   onPeerMeta?: (peer: PlayerInfo) => void;
-  onPeerState?: (id: number, state: CarNetState, arrivalMs: number) => void;
+  onPeerState?: (id: number, state: CarNetState, arrivalMs: number, sourceTimeMs?: number) => void;
   onHit?: (hit: HitEvent) => void;
   onCollisionsChange?: (collisions: boolean) => void;
 }
@@ -232,6 +255,11 @@ export class MultiplayerClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private manualDisconnect = false;
+  private resumeToken: string | null = null;
+  private activeRaceId: string | null = null;
+  private serverRestarting = false;
+  private restartDelayHintMs: number | null = null;
+  private resumingPhase: RacePhase | null = null;
 
   // Preallocated scratch buffers for zero-GC snapshot decoding
   private readonly scratchState: CarNetState = createEmptyNetState();
@@ -278,6 +306,7 @@ export class MultiplayerClient {
     }
 
     this.resetSessionState();
+    this.clearResumeState();
     this.reconnectAttempts = 0;
     this.setPhase('offline');
     this.emitLobby();
@@ -334,6 +363,7 @@ export class MultiplayerClient {
 
     this.room = normalized;
     this.pendingRaceId = undefined;
+    this.clearResumeState();
     this.clearPeers();
     this.hitCooldowns.clear();
     this.lobbyPlayers = [];
@@ -364,6 +394,7 @@ export class MultiplayerClient {
    */
   leaveRaceToLobby(): void {
     this.pendingRaceId = undefined;
+    this.clearResumeState();
     this.clearPeers();
     this.hitCooldowns.clear();
     this.lobbyPlayers = [];
@@ -400,7 +431,7 @@ export class MultiplayerClient {
       return;
     }
     this.lastStateSendMs = currentMs;
-    this.sendJson({ t: 's', d: packState(state) });
+    this.sendJson({ t: 's', d: packState(state), ct: Math.round(currentMs) });
   }
 
   sendHit(
@@ -539,16 +570,19 @@ export class MultiplayerClient {
     return typeof WebSocket !== 'undefined' ? WebSocket : undefined;
   }
 
-  private openSocket(): void {
+  private openSocket(preserveSession = false): void {
     const targetUrl = this.resolveTargetUrl();
     const Ctor = this.resolveWebSocketCtor();
     if (!targetUrl || !Ctor) {
+      this.clearResumeState();
       this.setPhase('offline');
       this.emitLobby();
       return;
     }
 
-    this.setPhase('connecting');
+    if (!preserveSession) {
+      this.setPhase('connecting');
+    }
 
     let ws: WebSocket;
     try {
@@ -564,7 +598,11 @@ export class MultiplayerClient {
       if (this.ws !== ws) return;
       this.reconnectAttempts = 0;
       this.lastStateSendMs = -Infinity;
-      this.sendJoin();
+      if (this.resumeToken && this.resumingPhase) {
+        this.sendResume();
+      } else {
+        this.sendJoin();
+      }
       this.startPingTimer();
     };
 
@@ -585,22 +623,56 @@ export class MultiplayerClient {
       // Silent: onclose drives bounded reconnect backoff cleanly without console spam
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev: CloseEvent) => {
       if (this.ws !== ws) return;
       this.ws = null;
+      if (ev && typeof ev.code === 'number' && ev.code === GRACEFUL_RESTART_CLOSE_CODE) {
+        this.serverRestarting = true;
+        if (!this.resumingPhase && this.isConnected()) {
+          this.resumingPhase = this.phase;
+        }
+      }
       this.handleDisconnect();
     };
   }
 
   private handleDisconnect(): void {
     this.clearPingTimer();
-    this.resetSessionState();
 
     if (this.manualDisconnect) {
+      this.resetSessionState();
+      this.clearResumeState();
       this.setPhase('offline');
       this.emitLobby();
       return;
     }
+
+    // Seamless backend-restart handover: keep rivals & active race intact while reconnecting fast
+    if (this.serverRestarting && this.resumeToken && this.resumingPhase) {
+      if (this.reconnectAttempts < RESTART_RECONNECT_DELAYS_MS.length) {
+        const delay =
+          this.reconnectAttempts === 0 && this.restartDelayHintMs !== null
+            ? this.restartDelayHintMs
+            : RESTART_RECONNECT_DELAYS_MS[this.reconnectAttempts];
+        this.reconnectAttempts++;
+        this.clearReconnectTimer();
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
+          if (!this.manualDisconnect) {
+            this.openSocket(true);
+          }
+        }, delay);
+        return;
+      }
+      this.clearResumeState();
+      this.resetSessionState();
+      this.setPhase('offline');
+      this.emitLobby();
+      return;
+    }
+
+    this.resetSessionState();
+    this.clearResumeState();
 
     if (this.reconnectAttempts < RECONNECT_DELAYS_MS.length) {
       const delay = RECONNECT_DELAYS_MS[this.reconnectAttempts++];
@@ -616,6 +688,14 @@ export class MultiplayerClient {
       this.setPhase('offline');
       this.emitLobby();
     }
+  }
+
+  private clearResumeState(): void {
+    this.resumeToken = null;
+    this.activeRaceId = null;
+    this.serverRestarting = false;
+    this.restartDelayHintMs = null;
+    this.resumingPhase = null;
   }
 
   private resetSessionState(): void {
@@ -635,6 +715,15 @@ export class MultiplayerClient {
     switch (msg.t) {
       case 'welcome':
         this.handleWelcome(msg);
+        break;
+      case 'server_restarting':
+        this.handleServerRestarting(msg);
+        break;
+      case 'resumed':
+        this.handleResumed(msg);
+        break;
+      case 'resume_failed':
+        this.handleResumeFailed(msg);
         break;
       case 'lobby':
         this.handleLobby(msg);
@@ -709,6 +798,10 @@ export class MultiplayerClient {
     this.selfId = msg.id;
     this.selfColor = sanitizeColor(msg.color);
     this.selfReady = false;
+    this.activeRaceId = null;
+    if (typeof msg.resumeToken === 'string' && msg.resumeToken.length > 0) {
+      this.resumeToken = msg.resumeToken;
+    }
     if (typeof msg.room === 'string') {
       this.room = normalizeRoomCode(msg.room);
     }
@@ -827,6 +920,7 @@ export class MultiplayerClient {
 
   private handleRaceLoading(msg: Record<string, unknown>): void {
     const raceId = typeof msg.raceId === 'string' ? msg.raceId : '';
+    if (raceId) this.activeRaceId = raceId;
 
     const prevCollisions = this.collisions;
     if (msg.collisions !== undefined) {
@@ -885,6 +979,7 @@ export class MultiplayerClient {
 
   private handleRaceCountdown(msg: Record<string, unknown>): void {
     const raceId = typeof msg.raceId === 'string' ? msg.raceId : '';
+    if (raceId) this.activeRaceId = raceId;
     const lights = typeof msg.lights === 'number' && Number.isFinite(msg.lights) ? msg.lights : 0;
 
     const prevCollisions = this.collisions;
@@ -1075,9 +1170,243 @@ export class MultiplayerClient {
     }
   }
 
+  private handleServerRestarting(msg: Record<string, unknown>): void {
+    this.serverRestarting = true;
+    const hint =
+      typeof msg.reconnectMs === 'number' && Number.isFinite(msg.reconnectMs)
+        ? Math.max(100, Math.min(3000, msg.reconnectMs))
+        : 300;
+    this.restartDelayHintMs = hint;
+    if (!this.resumingPhase && this.isConnected()) {
+      this.resumingPhase = this.phase;
+    }
+  }
+
+  private handleResumed(msg: Record<string, unknown>): void {
+    if (typeof msg.id !== 'number' || !Number.isFinite(msg.id)) return;
+
+    this.serverRestarting = false;
+    this.restartDelayHintMs = null;
+    this.resumingPhase = null;
+    this.reconnectAttempts = 0;
+    this.lastStateSendMs = -Infinity;
+
+    const prevCollisions = this.collisions;
+    this.selfId = msg.id;
+    this.selfColor = sanitizeColor(msg.color);
+    if (typeof msg.resumeToken === 'string' && msg.resumeToken.length > 0) {
+      this.resumeToken = msg.resumeToken;
+    }
+    if (typeof msg.room === 'string') {
+      this.room = normalizeRoomCode(msg.room);
+    }
+    this.activeRaceId =
+      typeof msg.raceId === 'string' && msg.raceId.length > 0 ? msg.raceId : null;
+    if (msg.collisions !== undefined) {
+      this.collisions = Boolean(msg.collisions);
+    }
+
+    const rawPhase = typeof msg.phase === 'string' ? msg.phase : 'lobby';
+    const nextPhase: RacePhase =
+      rawPhase === 'lobby' ||
+      rawPhase === 'loading' ||
+      rawPhase === 'countdown' ||
+      rawPhase === 'racing' ||
+      rawPhase === 'results'
+        ? rawPhase
+        : 'lobby';
+
+    const arrival = nowMs();
+    const parsedPlayers: LobbyPlayer[] = [];
+    const peerTuples: { id: number; d: number[] }[] = [];
+    if (Array.isArray(msg.players)) {
+      for (const raw of msg.players) {
+        const player = sanitizeLobbyPlayer(raw);
+        if (!player) continue;
+        parsedPlayers.push(player);
+        if (player.id === this.selfId) {
+          this.selfReady = player.ready;
+          this.selfColor = player.color;
+          this.name = player.name;
+          this.car = player.car;
+        } else {
+          const tup = (raw as Record<string, unknown>).d;
+          if (Array.isArray(tup) && tup.length === 15) {
+            peerTuples.push({ id: player.id, d: tup as number[] });
+          }
+        }
+      }
+    }
+
+    this.syncPeers(parsedPlayers);
+    for (const entry of peerTuples) {
+      const decoded = unpackState(arrival, entry.d, this.scratchState);
+      if (decoded) {
+        this.callbacks.onPeerState?.(entry.id, decoded, arrival);
+      }
+    }
+
+    if (nextPhase === 'lobby') {
+      this.lobbyPlayers = parsedPlayers;
+      this.readyCount =
+        typeof msg.readyCount === 'number' && Number.isFinite(msg.readyCount)
+          ? msg.readyCount
+          : parsedPlayers.reduce((acc, p) => acc + (p.ready ? 1 : 0), 0);
+      this.neededCount =
+        typeof msg.neededCount === 'number' && Number.isFinite(msg.neededCount)
+          ? msg.neededCount
+          : Math.max(1, Math.ceil(parsedPlayers.length * 0.5));
+      this.launchingAt =
+        typeof msg.launchingAt === 'number' && Number.isFinite(msg.launchingAt)
+          ? msg.launchingAt
+          : null;
+    }
+
+    const grid: GridAssignment[] = [];
+    if (Array.isArray(msg.grid)) {
+      for (const raw of msg.grid) {
+        const slot = sanitizeGridAssignment(raw);
+        if (slot) grid.push(slot);
+      }
+    }
+
+    const standings: RaceStanding[] = [];
+    if (Array.isArray(msg.standings)) {
+      for (const raw of msg.standings) {
+        const row = sanitizeStanding(raw);
+        if (row) standings.push(row);
+      }
+    }
+
+    let cutoff: CutoffInfo | null = null;
+    const cutoffAt =
+      typeof msg.cutoffAt === 'number' && Number.isFinite(msg.cutoffAt)
+        ? msg.cutoffAt
+        : null;
+    if (
+      cutoffAt !== null &&
+      typeof msg.winnerId === 'number' &&
+      Number.isFinite(msg.winnerId) &&
+      typeof msg.winnerMs === 'number' &&
+      Number.isFinite(msg.winnerMs)
+    ) {
+      cutoff = {
+        winnerId: msg.winnerId,
+        winnerName:
+          typeof msg.winnerName === 'string'
+            ? sanitizePlayerName(msg.winnerName)
+            : `Driver-${msg.winnerId}`,
+        winnerCar: sanitizeF1Car(msg.winnerCar),
+        winnerMs: msg.winnerMs,
+        cutoffAt,
+      };
+    }
+
+    let selfFinished: RacerFinishedInfo | null = null;
+    if (msg.selfFinished && typeof msg.selfFinished === 'object') {
+      const sf = msg.selfFinished as Record<string, unknown>;
+      if (
+        typeof sf.id === 'number' &&
+        typeof sf.position === 'number' &&
+        typeof sf.finishMs === 'number'
+      ) {
+        selfFinished = {
+          id: sf.id,
+          name: typeof sf.name === 'string' ? sanitizePlayerName(sf.name) : `Driver-${sf.id}`,
+          car: sanitizeF1Car(sf.car),
+          position: sf.position,
+          finishMs: sf.finishMs,
+        };
+      }
+    }
+
+    let results: RaceResults | null = null;
+    if (msg.results && typeof msg.results === 'object') {
+      const resObj = msg.results as Record<string, unknown>;
+      const resStandings: RaceStanding[] = [];
+      if (Array.isArray(resObj.standings)) {
+        for (const raw of resObj.standings) {
+          const row = sanitizeStanding(raw);
+          if (row) resStandings.push(row);
+        }
+      }
+      const leaderboard: LeaderboardEntry[] = [];
+      if (Array.isArray(resObj.leaderboard)) {
+        for (const raw of resObj.leaderboard) {
+          const entry = sanitizeLeaderboardEntry(raw);
+          if (entry) leaderboard.push(entry);
+        }
+      }
+      results = {
+        winnerId:
+          typeof resObj.winnerId === 'number' && Number.isFinite(resObj.winnerId)
+            ? resObj.winnerId
+            : null,
+        standings: resStandings,
+        leaderboard,
+      };
+    }
+
+    this.setPhase(nextPhase);
+    if (this.collisions !== prevCollisions) {
+      this.callbacks.onCollisionsChange?.(this.collisions);
+    }
+
+    if (nextPhase === 'lobby') {
+      this.emitLobby();
+    }
+
+    this.callbacks.onResumed?.({
+      phase: nextPhase,
+      id: this.selfId,
+      room: this.room,
+      raceId: this.activeRaceId,
+      collisions: this.collisions,
+      grid,
+      lights: typeof msg.lights === 'number' && Number.isFinite(msg.lights) ? msg.lights : 0,
+      readyCount:
+        typeof msg.readyCount === 'number' && Number.isFinite(msg.readyCount)
+          ? msg.readyCount
+          : this.readyCount,
+      totalCount:
+        typeof msg.totalCount === 'number' && Number.isFinite(msg.totalCount)
+          ? msg.totalCount
+          : parsedPlayers.length,
+      raceStartAt:
+        typeof msg.raceStartAt === 'number' && Number.isFinite(msg.raceStartAt)
+          ? msg.raceStartAt
+          : null,
+      raceMs:
+        typeof msg.raceMs === 'number' && Number.isFinite(msg.raceMs) ? msg.raceMs : 0,
+      cutoffAt,
+      cutoff,
+      standings,
+      selfFinished,
+      results,
+    });
+  }
+
+  private handleResumeFailed(msg: Record<string, unknown>): void {
+    const reason =
+      typeof msg.reason === 'string' && msg.reason.length > 0
+        ? msg.reason
+        : 'session_expired';
+    const prevPhase = this.resumingPhase;
+    this.clearResumeState();
+    if (!prevPhase || prevPhase === 'lobby') {
+      this.sendJoin();
+      return;
+    }
+    this.clearPeers();
+    this.callbacks.onResumeFailed?.(reason);
+  }
+
   private handleSnap(msg: Record<string, unknown>): void {
     if (!Array.isArray(msg.p)) return;
     const arrival = nowMs();
+    const ctArr = Array.isArray(msg.ct) ? msg.ct : null;
+    const serverTime =
+      typeof msg.st === 'number' && Number.isFinite(msg.st) ? msg.st : undefined;
 
     for (let i = 0; i < msg.p.length; i++) {
       const row = msg.p[i];
@@ -1089,9 +1418,12 @@ export class MultiplayerClient {
       for (let j = 0; j < 15; j++) {
         this.scratchTuple[j] = row[j + 1] as number;
       }
+      const rawCt = ctArr ? ctArr[i] : undefined;
+      const sourceTimeMs =
+        typeof rawCt === 'number' && Number.isFinite(rawCt) ? rawCt : serverTime;
       const decoded = unpackState(arrival, this.scratchTuple, this.scratchState);
       if (decoded) {
-        this.callbacks.onPeerState?.(peerId, decoded, arrival);
+        this.callbacks.onPeerState?.(peerId, decoded, arrival, sourceTimeMs);
       }
     }
   }
@@ -1172,6 +1504,24 @@ export class MultiplayerClient {
         this.callbacks.onPeerLeave?.(id);
       }
     }
+  }
+
+  private sendResume(): void {
+    if (!this.resumeToken) {
+      this.sendJoin();
+      return;
+    }
+    const payload: Record<string, unknown> = {
+      t: 'resume',
+      token: this.resumeToken,
+      room: this.room,
+      car: this.car,
+      name: this.name,
+    };
+    if (this.activeRaceId) {
+      payload.raceId = this.activeRaceId;
+    }
+    this.sendJson(payload);
   }
 
   private sendJoin(): void {

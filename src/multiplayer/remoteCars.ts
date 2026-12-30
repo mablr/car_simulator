@@ -32,6 +32,15 @@ const MAX_IMPULSE = 14;
 
 const TIRE_SMOKE_TINT = [0.58, 0.61, 0.67] as const;
 const SMOKE_EMIT_INTERVAL_S = 0.12;
+const PLANK_SPARK_INTERVAL_S = 0.07;
+const TWO_PI = Math.PI * 2;
+const ERROR_SNAP_MIN_SQ = 0.12 * 0.12;
+const ERROR_SNAP_MAX_SQ = 14.0 * 14.0;
+const MAX_ERROR_OFFSET = 4.0;
+const ERROR_DECAY_RATE = 12;
+const QUAT_SMOOTH_RATE = 14;
+const SUSP_MIN_TRAVEL = -0.055;
+const SUSP_MAX_TRAVEL = 0.065;
 
 export interface MinimapPeer {
   id: number;
@@ -63,9 +72,27 @@ interface RemotePeerEntry {
   nametagMat: THREE.SpriteMaterial;
   hasState: boolean;
   smokeTimer: number;
+  plankSparkTimer: number;
   lastSlip: number;
   lastOnDirt: boolean;
   lastSpeed: number;
+  errPos: THREE.Vector3;
+  visQuat: THREE.Quaternion;
+  lastTargetPos: THREE.Vector3;
+  lastTargetVel: THREE.Vector3;
+  lastSampleT: number;
+  wheelSpin: number;
+  smoothSteer: number;
+  smoothBrake: number;
+  prevFwdSpeed: number;
+  smoothAccelZ: number;
+}
+
+function wrapAngle(a: number): number {
+  let diff = a % TWO_PI;
+  if (diff > Math.PI) diff -= TWO_PI;
+  else if (diff < -Math.PI) diff += TWO_PI;
+  return diff;
 }
 
 function headingFromQuat(q: THREE.Quaternion): number {
@@ -195,6 +222,9 @@ export class RemoteCarsManager {
   private readonly smokePos = new THREE.Vector3();
   private readonly contactPos = new THREE.Vector3();
   private readonly sparkVel = new THREE.Vector3();
+  private readonly targetQuat = new THREE.Quaternion();
+  private readonly wheelLocal = new THREE.Vector3();
+  private readonly wheelWorld = new THREE.Vector3();
   private readonly minimapPool: MinimapPeer[] = [];
   private readonly minimapView: MinimapPeer[] = [];
   private readonly heightAt?: (x: number, z: number) => number;
@@ -271,9 +301,20 @@ export class RemoteCarsManager {
       nametagMat,
       hasState: false,
       smokeTimer: SMOKE_EMIT_INTERVAL_S,
+      plankSparkTimer: PLANK_SPARK_INTERVAL_S,
       lastSlip: 0,
       lastOnDirt: false,
       lastSpeed: 0,
+      errPos: new THREE.Vector3(),
+      visQuat: vehicle.orientation.clone(),
+      lastTargetPos: vehicle.position.clone(),
+      lastTargetVel: new THREE.Vector3(),
+      lastSampleT: -Infinity,
+      wheelSpin: 0,
+      smoothSteer: 0,
+      smoothBrake: 0,
+      prevFwdSpeed: 0,
+      smoothAccelZ: 0,
     };
 
     if (initialPos) {
@@ -308,11 +349,23 @@ export class RemoteCarsManager {
     peer.lastSlip = 0;
     peer.lastOnDirt = false;
     peer.lastSpeed = 0;
+    peer.errPos.set(0, 0, 0);
+    peer.wheelSpin = 0;
+    peer.smoothSteer = 0;
+    peer.smoothBrake = 0;
+    peer.prevFwdSpeed = 0;
+    peer.smoothAccelZ = 0;
+    peer.plankSparkTimer = PLANK_SPARK_INTERVAL_S;
 
     vehicle.position.set(x, y, z);
     setHeadingQuat(vehicle.orientation, heading);
+    peer.visQuat.copy(vehicle.orientation);
+    peer.lastTargetPos.set(x, y, z);
+    peer.lastTargetVel.set(0, 0, 0);
+    peer.lastSampleT = -Infinity;
     vehicle.velocity.set(0, 0, 0);
     vehicle.angularVelocity.set(0, 0, 0);
+    vehicle.acceleration.set(0, 0, 0);
     vehicle.drivetrain.gear = 1;
     for (let i = 0; i < 4; i++) {
       const w = vehicle.wheels[i];
@@ -326,10 +379,10 @@ export class RemoteCarsManager {
     nametag.position.set(x, y + NAMETAG_Y_OFFSET, z);
   }
 
-  pushState(id: number, state: CarNetState, arrivalMs: number): void {
+  pushState(id: number, state: CarNetState, arrivalMs: number, sourceTimeMs?: number): void {
     const peer = this.peers.get(id);
     if (!peer) return;
-    peer.interp.push(state, arrivalMs);
+    peer.interp.push(state, arrivalMs, sourceTimeMs);
   }
 
   removePeer(id: number): void {
@@ -378,17 +431,137 @@ export class RemoteCarsManager {
       const { vehicle, model, nametag, nametagMat } = peer;
 
       if (peer.interp.sample(nowMs, s)) {
+        const firstFrame = !peer.hasState;
         peer.hasState = true;
-        vehicle.position.set(s.x, s.y, s.z);
-        vehicle.orientation.set(s.qx, s.qy, s.qz, s.qw);
-        vehicle.velocity.set(s.vx, s.vy, s.vz);
 
-        vehicle.wheels[0].steerAngle = s.steer;
-        vehicle.wheels[1].steerAngle = s.steer;
+        this.targetQuat.set(s.qx, s.qy, s.qz, s.qw);
+        if (this.targetQuat.lengthSq() > 1e-12) this.targetQuat.normalize();
+        else this.targetQuat.identity();
+
+        // Signed forward velocity along car nose for physical wheel rotation & ERS harvesting
+        const tq = this.targetQuat;
+        let pfx = 2 * (tq.x * tq.z + tq.w * tq.y);
+        let pfz = 1 - 2 * (tq.x * tq.x + tq.y * tq.y);
+        const pfLen = Math.hypot(pfx, pfz);
+        if (pfLen > 1e-5) {
+          pfx /= pfLen;
+          pfz /= pfLen;
+        } else {
+          pfx = 0;
+          pfz = 1;
+        }
+        const fwdSpeed = s.vx * pfx + s.vz * pfz;
+
+        const jumpDx = s.x - peer.lastTargetPos.x;
+        const jumpDy = s.y - peer.lastTargetPos.y;
+        const jumpDz = s.z - peer.lastTargetPos.z;
+        const jumpSq = jumpDx * jumpDx + jumpDy * jumpDy + jumpDz * jumpDz;
+
+        if (firstFrame || safeDt <= 0 || jumpSq >= ERROR_SNAP_MAX_SQ) {
+          peer.errPos.set(0, 0, 0);
+          peer.visQuat.copy(this.targetQuat);
+          peer.wheelSpin = s.spin;
+          peer.smoothSteer = s.steer;
+          peer.smoothBrake = s.brake;
+          peer.prevFwdSpeed = fwdSpeed;
+          peer.smoothAccelZ = 0;
+        } else {
+          // Fold any sudden network/extrapolation snap into a smooth exponentially decaying offset
+          const sampleDt =
+            peer.lastSampleT > -Infinity ? clamp((s.t - peer.lastSampleT) * 0.001, 0, 0.1) : 0;
+          const predX = peer.lastTargetPos.x + peer.lastTargetVel.x * sampleDt;
+          const predY = peer.lastTargetPos.y + peer.lastTargetVel.y * sampleDt;
+          const predZ = peer.lastTargetPos.z + peer.lastTargetVel.z * sampleDt;
+          const resX = s.x - predX;
+          const resY = s.y - predY;
+          const resZ = s.z - predZ;
+          const resSq = resX * resX + resY * resY + resZ * resZ;
+          if (resSq > ERROR_SNAP_MIN_SQ && resSq < ERROR_SNAP_MAX_SQ) {
+            peer.errPos.x -= resX;
+            peer.errPos.y -= resY;
+            peer.errPos.z -= resZ;
+            const errLen = peer.errPos.length();
+            if (errLen > MAX_ERROR_OFFSET) {
+              peer.errPos.multiplyScalar(MAX_ERROR_OFFSET / errLen);
+            }
+          }
+
+          const decay = Math.exp(-ERROR_DECAY_RATE * safeDt);
+          peer.errPos.multiplyScalar(decay);
+          if (peer.errPos.lengthSq() < 1e-8) peer.errPos.set(0, 0, 0);
+
+          // Smoothly slerp orientation across sudden angle corrections
+          const qDot = Math.abs(peer.visQuat.dot(this.targetQuat));
+          if (qDot < 0.9992 && qDot > 0.5) {
+            peer.visQuat.slerp(this.targetQuat, 1 - Math.exp(-QUAT_SMOOTH_RATE * safeDt));
+          } else {
+            peer.visQuat.copy(this.targetQuat);
+          }
+
+          // Continuous physical wheel spin (eliminates high-speed > 42 km/h backwards aliasing)
+          const wheelRadius = vehicle.wheels[2].tire.radius;
+          peer.wheelSpin = (peer.wheelSpin + (fwdSpeed / wheelRadius) * safeDt) % TWO_PI;
+          if (peer.wheelSpin < 0) peer.wheelSpin += TWO_PI;
+          if (Math.abs(fwdSpeed) < 3) {
+            peer.wheelSpin += wrapAngle(s.spin - peer.wheelSpin) * (1 - Math.exp(-10 * safeDt));
+          }
+
+          // Smooth front steering & braking so wheels and brake glow never step-twitch
+          const ctrlAlpha = 1 - Math.exp(-20 * safeDt);
+          peer.smoothSteer += (s.steer - peer.smoothSteer) * ctrlAlpha;
+          peer.smoothBrake += (s.brake - peer.smoothBrake) * ctrlAlpha;
+
+          // Longitudinal acceleration feeds CarModel's FIA ERS rear harvest blinking LED
+          const instAccel = clamp((fwdSpeed - peer.prevFwdSpeed) / safeDt, -55, 25);
+          peer.smoothAccelZ += (instAccel - peer.smoothAccelZ) * (1 - Math.exp(-8 * safeDt));
+          peer.prevFwdSpeed = fwdSpeed;
+        }
+
+        peer.lastTargetPos.set(s.x, s.y, s.z);
+        peer.lastTargetVel.set(s.vx, s.vy, s.vz);
+        peer.lastSampleT = s.t;
+
+        vehicle.position.set(
+          s.x + peer.errPos.x,
+          s.y + peer.errPos.y,
+          s.z + peer.errPos.z,
+        );
+        vehicle.orientation.copy(peer.visQuat);
+        vehicle.velocity.set(s.vx, s.vy, s.vz);
+        vehicle.acceleration.set(0, 0, peer.smoothAccelZ);
+
+        // Ground conformity & dynamic 4-wheel F1 suspension travel
+        if (this.heightAt) {
+          const centerGround = this.heightAt(vehicle.position.x, vehicle.position.z);
+          const minY = centerGround + vehicle.spec.cgHeight - 0.04;
+          if (vehicle.position.y < minY && vehicle.position.y > centerGround - 1.5) {
+            vehicle.position.y = minY;
+          }
+
+          const suspAlpha = firstFrame || safeDt <= 0 ? 1 : 1 - Math.exp(-24 * safeDt);
+          for (let i = 0; i < 4; i++) {
+            const w = vehicle.wheels[i];
+            this.wheelLocal.set(w.side * w.axle.halfTrack, w.hubY, w.axle.z);
+            this.wheelWorld
+              .copy(this.wheelLocal)
+              .applyQuaternion(vehicle.orientation)
+              .add(vehicle.position);
+            const gy = this.heightAt(this.wheelWorld.x, this.wheelWorld.z);
+            const rawTravel = gy - (this.wheelWorld.y - w.tire.radius);
+            const targetTravel = clamp(rawTravel, SUSP_MIN_TRAVEL, SUSP_MAX_TRAVEL);
+            w.travel += (targetTravel - w.travel) * suspAlpha;
+            w.onGround = rawTravel > -0.06;
+          }
+        } else {
+          for (let i = 0; i < 4; i++) {
+            vehicle.wheels[i].onGround = true;
+          }
+        }
+
+        vehicle.wheels[0].steerAngle = peer.smoothSteer;
+        vehicle.wheels[1].steerAngle = peer.smoothSteer;
         for (let i = 0; i < 4; i++) {
-          const w = vehicle.wheels[i];
-          w.spinAngle = s.spin;
-          w.onGround = true;
+          vehicle.wheels[i].spinAngle = peer.wheelSpin;
         }
 
         vehicle.drivetrain.gear = s.rev ? -1 : 1;
@@ -397,7 +570,7 @@ export class RemoteCarsManager {
         peer.lastOnDirt = s.onDirt;
         peer.lastSpeed = s.speed;
 
-        model.update(s.brake);
+        model.update(peer.smoothBrake);
       } else {
         model.update(0);
       }
@@ -424,23 +597,49 @@ export class RemoteCarsManager {
         nametagMat.opacity = nearFade * farFade * 0.94;
       }
 
-      // Subtle tire smoke / dust trail for slipping or off-track remote F1 cars
+      // Dual rear-wheel tire smoke / gravel dust trail for slipping or off-track remote F1 cars
       if (opts.smoke && peer.hasState && (peer.lastSlip > 0.5 || (peer.lastOnDirt && peer.lastSpeed > 8))) {
         peer.smokeTimer += safeDt;
         if (peer.smokeTimer >= SMOKE_EMIT_INTERVAL_S) {
           peer.smokeTimer = 0;
-          this.smokePos
-            .set(0, -vehicle.spec.cgHeight + 0.14, vehicle.spec.rear.z)
-            .applyQuaternion(vehicle.orientation)
-            .add(vehicle.position);
           const tint = peer.lastOnDirt ? GRAVEL_DUST : TIRE_SMOKE_TINT;
           const strength = peer.lastOnDirt
             ? clamp(0.18 + peer.lastSpeed * 0.008, 0.2, 0.42)
             : clamp(0.2 + peer.lastSlip * 0.16, 0.2, 0.4);
-          opts.smoke.burst(this.smokePos, vehicle.velocity, tint, strength);
+          const halfTrack = vehicle.spec.rear.halfTrack;
+          for (const side of [-1, 1]) {
+            this.smokePos
+              .set(side * halfTrack, -vehicle.spec.cgHeight + 0.14, vehicle.spec.rear.z)
+              .applyQuaternion(vehicle.orientation)
+              .add(vehicle.position);
+            opts.smoke.burst(this.smokePos, vehicle.velocity, tint, strength * 0.85);
+          }
         }
       } else {
         peer.smokeTimer = SMOKE_EMIT_INTERVAL_S;
+      }
+
+      // Subtle high-speed F1 titanium skid-block sparks under heavy Spa compressions
+      const avgRearTravel = (vehicle.wheels[2].travel + vehicle.wheels[3].travel) * 0.5;
+      if (opts.sparks && this.heightAt && peer.hasState && peer.lastSpeed > 55 && avgRearTravel > 0.025) {
+        peer.plankSparkTimer += safeDt;
+        if (peer.plankSparkTimer >= PLANK_SPARK_INTERVAL_S) {
+          peer.plankSparkTimer = 0;
+          this.contactPos
+            .set(0, -vehicle.spec.cgHeight + 0.05, vehicle.spec.rear.z * 0.65)
+            .applyQuaternion(vehicle.orientation)
+            .add(vehicle.position);
+          this.sparkVel.set(
+            vehicle.velocity.x * 0.22,
+            0.55 + Math.random() * 0.45,
+            vehicle.velocity.z * 0.22,
+          );
+          for (let k = 0; k < 3; k++) {
+            opts.sparks.emit(this.contactPos, this.sparkVel, 3.2);
+          }
+        }
+      } else {
+        peer.plankSparkTimer = PLANK_SPARK_INTERVAL_S;
       }
 
       // Horizontal 2-circle capsule car-to-car collision resolution

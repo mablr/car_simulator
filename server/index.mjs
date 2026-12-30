@@ -42,10 +42,13 @@ const COMPRESSIBLE_EXTS = new Set([
 ]);
 
 const GZIP_MIN_BYTES = 1024;
-const TICK_INTERVAL_MS = 40; // 25 Hz
+const TICK_INTERVAL_MS = 20; // 50 Hz relay tick for low-jitter car sync
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 30_000;
 const MAX_WS_PAYLOAD = 8192;
+const GRACEFUL_CLOSE_CODE = 4012;
+const GRACEFUL_PERSIST_TIMEOUT_MS = 3000;
+const GRACEFUL_FLUSH_WAIT_MS = 350;
 
 function hasPathEscape(rawPath) {
   if (rawPath.includes('\0') || rawPath.includes('\\')) return true;
@@ -124,6 +127,7 @@ export function createAppServer({
     maxPayload: MAX_WS_PAYLOAD,
   });
 
+  let draining = false;
   const lastSeen = new WeakMap();
 
   wss.on('connection', (ws) => {
@@ -260,9 +264,10 @@ export function createAppServer({
       const summary = manager.getSummary();
       sendJson(
         res,
-        200,
+        draining ? 503 : 200,
         {
-          ok: true,
+          ok: !draining,
+          draining,
           redis: dataStore.isRedisConnected(),
           lobbies: summary.lobbies,
           activeRaces: summary.activeRaces,
@@ -352,6 +357,13 @@ export function createAppServer({
       return;
     }
 
+    if (draining) {
+      socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    socket.setNoDelay?.(true);
     wss.handleUpgrade(req, socket, head, (ws) => {
       wss.emit('connection', ws, req);
     });
@@ -379,7 +391,12 @@ export function createAppServer({
 
   let closingPromise = null;
 
-  function start() {
+  async function start() {
+    try {
+      await manager.hydrate();
+    } catch {
+      // Never block startup if Redis hydration fails
+    }
     return new Promise((resolve, reject) => {
       const onError = (err) => {
         server.off('listening', onListening);
@@ -406,31 +423,71 @@ export function createAppServer({
     });
   }
 
-  function close() {
+  function close({ graceful = false } = {}) {
     if (closingPromise) return closingPromise;
-    closingPromise = new Promise((resolve) => {
+    closingPromise = (async () => {
       clearInterval(tickTimer);
       clearInterval(heartbeatTimer);
+
+      if (graceful) {
+        draining = true;
+        manager.beginShutdown();
+        await Promise.race([
+          manager.persistNow().catch(() => {}),
+          new Promise((r) => setTimeout(r, GRACEFUL_PERSIST_TIMEOUT_MS)),
+        ]);
+
+        const notice = JSON.stringify({ t: 'server_restarting', reconnectMs: 300 });
+        for (const ws of wss.clients) {
+          try {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(notice);
+              ws.close(GRACEFUL_CLOSE_CODE, 'server_restarting');
+            } else {
+              ws.terminate();
+            }
+          } catch {
+            ws.terminate();
+          }
+        }
+
+        if (wss.clients.size > 0) {
+          await new Promise((resolve) => {
+            const deadline = setTimeout(resolve, GRACEFUL_FLUSH_WAIT_MS);
+            const checkDone = () => {
+              if (wss.clients.size === 0) {
+                clearTimeout(deadline);
+                resolve();
+              }
+            };
+            for (const ws of wss.clients) {
+              ws.once('close', checkDone);
+            }
+          });
+        }
+      }
 
       for (const ws of wss.clients) {
         ws.terminate();
       }
 
-      wss.close(() => {
-        const finish = () => {
-          if (ownsStore) {
-            dataStore.close().finally(resolve);
-          } else {
-            resolve();
+      await new Promise((resolve) => {
+        wss.close(() => {
+          const finish = () => {
+            if (ownsStore) {
+              dataStore.close().finally(resolve);
+            } else {
+              resolve();
+            }
+          };
+          if (!server.listening) {
+            finish();
+            return;
           }
-        };
-        if (!server.listening) {
-          finish();
-          return;
-        }
-        server.close(finish);
+          server.close(finish);
+        });
       });
-    });
+    })();
     return closingPromise;
   }
 
@@ -461,7 +518,7 @@ if (isMain) {
     });
 
   const shutdown = () => {
-    app.close().finally(() => process.exit(0));
+    app.close({ graceful: true }).finally(() => process.exit(0));
   };
   process.on('SIGTERM', shutdown);
   process.on('SIGINT', shutdown);

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import {
   SPA_GRID_SLOTS,
   advanceCheckpoint,
@@ -75,15 +76,26 @@ export class RoomManager {
       typeof options.cutoffMs === 'number' ? options.cutoffMs : 60_000;
     this.standingsIntervalMs =
       typeof options.standingsIntervalMs === 'number' ? options.standingsIntervalMs : 250;
+    this.reconnectGraceMs =
+      typeof options.reconnectGraceMs === 'number' ? options.reconnectGraceMs : 30_000;
+    this.persistIntervalMs =
+      typeof options.persistIntervalMs === 'number' ? options.persistIntervalMs : 2000;
 
     this.openLobbies = new Map(); // roomCode -> Room (phase === 'lobby')
-    this.lockedRooms = new Map(); // raceId -> Room (phase === 'countdown' | 'racing' | 'results')
+    this.lockedRooms = new Map(); // raceId -> Room (phase === 'loading' | 'countdown' | 'racing' | 'results')
     this.knownRaceIds = new Set(); // tracks all locked raceIds forever to forbid rejoining
     this.connections = new Map(); // connId -> Connection
 
     this._nextConnId = 1;
     this._nextPeerId = 1;
     this._nextRaceSeq = 1;
+    this._migrating = false;
+    this._lastPersistAt = 0;
+    this._snapshotRev = 0;
+  }
+
+  beginShutdown() {
+    this._migrating = true;
   }
 
   attach(sendFn) {
@@ -103,6 +115,21 @@ export class RoomManager {
   detach(connId, now = this._now()) {
     const conn = this.connections.get(connId);
     if (!conn) return;
+    if (this._migrating) {
+      const room = conn.room;
+      const peerId = conn.peerId;
+      conn.room = null;
+      conn.peerId = null;
+      if (room && peerId !== null) {
+        const peer = room.peers.get(peerId);
+        if (peer && peer.connId === connId) {
+          peer.connId = null;
+          peer.reconnectDeadlineAt = now + this.reconnectGraceMs;
+        }
+      }
+      this.connections.delete(connId);
+      return;
+    }
     this._leaveRoom(conn, now);
     this.connections.delete(connId);
   }
@@ -122,6 +149,16 @@ export class RoomManager {
 
       case 'join': {
         this._handleJoin(conn, msg, now);
+        return;
+      }
+
+      case 'resume': {
+        void this._handleResume(conn, msg, now).catch(() => {});
+        return;
+      }
+
+      case 'leave_race': {
+        this._leaveRoom(conn, now);
         return;
       }
 
@@ -161,6 +198,9 @@ export class RoomManager {
   }
 
   flushTick(now = this._now()) {
+    // 0. Expire hydrated peers that never reconnected within the migration grace window
+    this._expireDisconnectedPeers(now);
+
     // 1. Check open lobbies ready to launch into synced loading phase
     for (const room of Array.from(this.openLobbies.values())) {
       if (room.launchingAt !== null && now >= room.launchingAt) {
@@ -181,7 +221,7 @@ export class RoomManager {
       }
     }
 
-    // 3. Flush dirty 25 Hz state snapshots across all rooms (zero self-echo)
+    // 3. Flush dirty state snapshots across all rooms (zero self-echo)
     for (const room of this._allRooms()) {
       if (room.dirty.size === 0) continue;
 
@@ -192,6 +232,7 @@ export class RoomManager {
         dirtyEntries.push({
           id: peer.id,
           tuple: [peer.id, ...peer.state],
+          ct: peer.clientTime,
         });
       }
       room.dirty.clear();
@@ -199,14 +240,41 @@ export class RoomManager {
       if (dirtyEntries.length === 0) continue;
 
       for (const recipient of room.peers.values()) {
+        if (recipient.connId === null) continue;
         const payload = [];
+        const ctPayload = [];
+        let hasClientTime = false;
         for (let i = 0; i < dirtyEntries.length; i++) {
           const entry = dirtyEntries[i];
           if (entry.id === recipient.id) continue;
           payload.push(entry.tuple);
+          if (entry.ct !== null && entry.ct !== undefined) {
+            hasClientTime = true;
+            ctPayload.push(entry.ct);
+          } else {
+            ctPayload.push(now);
+          }
         }
         if (payload.length === 0) continue;
-        this._sendToPeer(recipient, { t: 'snap', st: now, p: payload });
+        const snapMsg = hasClientTime
+          ? { t: 'snap', st: now, p: payload, ct: ctPayload }
+          : { t: 'snap', st: now, p: payload };
+        this._sendToPeer(recipient, snapMsg);
+      }
+    }
+
+    // 4. Periodically persist active locked races to Redis so backend deploys never break them
+    if (
+      this.store &&
+      typeof this.store.saveLiveRoom === 'function' &&
+      this.lockedRooms.size > 0 &&
+      now - this._lastPersistAt >= this.persistIntervalMs
+    ) {
+      this._lastPersistAt = now;
+      for (const room of this.lockedRooms.values()) {
+        if (room.peers.size > 0) {
+          this._persistRoom(room, now);
+        }
       }
     }
   }
@@ -288,6 +356,7 @@ export class RoomManager {
         winnerMs: null,
         finishedCount: 0,
         resultsSent: false,
+        resultsLeaderboard: [],
       };
       this.openLobbies.set(roomCode, room);
     }
@@ -296,6 +365,7 @@ export class RoomManager {
     const color = this._pickColor(room);
     const name = sanitizeName(msg.name, id);
     const car = sanitizeCar(msg.car);
+    const resumeToken = this._allocResumeToken();
 
     const existingPlayers = [];
     for (const existing of room.peers.values()) {
@@ -315,6 +385,7 @@ export class RoomManager {
     const peer = {
       id,
       connId: conn.connId,
+      resumeToken,
       name,
       car,
       color,
@@ -322,6 +393,7 @@ export class RoomManager {
       gridReady: false,
       slot: null,
       state: null,
+      clientTime: null,
       lastHitAt: -Infinity,
       checkpoint: 0,
       progress: 0,
@@ -329,6 +401,7 @@ export class RoomManager {
       finishMs: null,
       finishOrder: null,
       dnf: false,
+      reconnectDeadlineAt: null,
     };
 
     room.peers.set(id, peer);
@@ -344,6 +417,7 @@ export class RoomManager {
       room: room.room,
       map: 'spa',
       collisions: room.collisions,
+      resumeToken,
       players: existingPlayers,
     });
 
@@ -357,6 +431,7 @@ export class RoomManager {
     }
 
     this._broadcastLobby(room);
+    this._persistRoom(room, now);
   }
 
   _handleReady(conn, msg, now) {
@@ -368,6 +443,7 @@ export class RoomManager {
     peer.ready = Boolean(msg.ready);
     this._recomputeLobbyLaunch(room, now);
     this._broadcastLobby(room);
+    this._persistRoom(room, now);
   }
 
   _handleGridReady(conn, now) {
@@ -386,8 +462,11 @@ export class RoomManager {
 
     if (readyCount >= totalCount) {
       this._startCountdown(room, now);
-    } else if (readyCount === 1 && room.gridReadyDeadlineAt !== null) {
-      room.gridReadyDeadlineAt = Math.min(room.gridReadyDeadlineAt, now + this.gridReadyGraceMs);
+    } else {
+      if (readyCount === 1 && room.gridReadyDeadlineAt !== null) {
+        room.gridReadyDeadlineAt = Math.min(room.gridReadyDeadlineAt, now + this.gridReadyGraceMs);
+      }
+      this._persistRoom(room, now);
     }
   }
 
@@ -458,10 +537,12 @@ export class RoomManager {
     // Permanently detach from openLobbies so future joiners get a brand-new lobby
     if (this.openLobbies.get(room.room) === room) {
       this.openLobbies.delete(room.room);
+      this._deletePersistedRoom('lobby', room.room);
     }
 
-    const raceId = `race-${this._nextRaceSeq++}`;
+    const raceId = this._allocRaceId(now);
     this.knownRaceIds.add(raceId);
+    this._persistKnownRace(raceId);
 
     room.phase = 'loading';
     room.raceId = raceId;
@@ -511,6 +592,7 @@ export class RoomManager {
     for (const peer of room.peers.values()) {
       this._sendToPeer(peer, loadingMsg);
     }
+    this._persistRoom(room, now);
   }
 
   _startCountdown(room, now) {
@@ -519,9 +601,11 @@ export class RoomManager {
     if (room.phase === 'lobby') {
       if (this.openLobbies.get(room.room) === room) {
         this.openLobbies.delete(room.room);
+        this._deletePersistedRoom('lobby', room.room);
       }
-      const raceId = `race-${this._nextRaceSeq++}`;
+      const raceId = this._allocRaceId(now);
       this.knownRaceIds.add(raceId);
+      this._persistKnownRace(raceId);
       room.raceId = raceId;
 
       const grid = [];
@@ -572,6 +656,7 @@ export class RoomManager {
     for (const peer of room.peers.values()) {
       this._sendToPeer(peer, countdownMsg);
     }
+    this._persistRoom(room, now);
   }
 
   _tickCountdown(room, now) {
@@ -592,6 +677,7 @@ export class RoomManager {
             : 500 + Math.floor(Math.random() * 401);
         room.lightsOutAt = now + holdMs;
       }
+      this._persistRoom(room, now);
       return;
     }
 
@@ -605,6 +691,7 @@ export class RoomManager {
       for (const peer of room.peers.values()) {
         this._sendToPeer(peer, goMsg);
       }
+      this._persistRoom(room, now);
     }
   }
 
@@ -641,17 +728,23 @@ export class RoomManager {
     }
 
     peer.state = d.slice();
+    peer.clientTime =
+      typeof msg.ct === 'number' && Number.isFinite(msg.ct) ? msg.ct : null;
     room.dirty.add(peer.id);
 
     if (room.phase === 'racing' && !peer.finished) {
       const x = d[0];
       const z = d[2];
+      const prevCp = peer.checkpoint;
       const res = advanceCheckpoint(x, z, peer.checkpoint);
       peer.checkpoint = res.checkpoint;
       if (res.finished) {
         this._handleRacerFinish(room, peer, now);
       } else {
         peer.progress = trackProgress(x, z, peer.checkpoint);
+        if (peer.checkpoint !== prevCp) {
+          this._persistRoom(room, now);
+        }
       }
     }
   }
@@ -700,6 +793,8 @@ export class RoomManager {
     const allFinished = Array.from(room.peers.values()).every((p) => p.finished);
     if (allFinished) {
       this._finishRace(room, now);
+    } else {
+      this._persistRoom(room, now);
     }
   }
 
@@ -725,6 +820,7 @@ export class RoomManager {
     };
 
     const broadcastResults = (leaderboard) => {
+      room.resultsLeaderboard = leaderboard;
       const msg = {
         t: 'race_results',
         winnerId: room.winnerId,
@@ -734,6 +830,7 @@ export class RoomManager {
       for (const peer of room.peers.values()) {
         this._sendToPeer(peer, msg);
       }
+      this._persistRoom(room, now);
     };
 
     if (this.store && typeof this.store.recordRaceResult === 'function') {
@@ -824,6 +921,7 @@ export class RoomManager {
 
     if (room.phase === 'lobby') {
       this._broadcastLobby(room);
+      this._persistRoom(room, this._now());
     }
   }
 
@@ -844,6 +942,7 @@ export class RoomManager {
 
     if (room.phase === 'lobby') {
       this._broadcastLobby(room);
+      this._persistRoom(room, this._now());
     }
   }
 
@@ -900,6 +999,10 @@ export class RoomManager {
     conn.peerId = null;
 
     if (!room || peerId === null) return;
+    this._removePeerFromRoom(room, peerId, now);
+  }
+
+  _removePeerFromRoom(room, peerId, now) {
     room.peers.delete(peerId);
     room.dirty.delete(peerId);
 
@@ -907,9 +1010,11 @@ export class RoomManager {
       if (room.phase === 'lobby') {
         if (this.openLobbies.get(room.room) === room) {
           this.openLobbies.delete(room.room);
+          this._deletePersistedRoom('lobby', room.room);
         }
       } else if (room.raceId) {
         this.lockedRooms.delete(room.raceId);
+        this._deletePersistedRoom('race', room.raceId);
       }
       return;
     }
@@ -922,6 +1027,7 @@ export class RoomManager {
     if (room.phase === 'lobby') {
       this._recomputeLobbyLaunch(room, now);
       this._broadcastLobby(room);
+      this._persistRoom(room, now);
       return;
     }
 
@@ -935,6 +1041,8 @@ export class RoomManager {
       }
       if (readyCount >= totalCount) {
         this._startCountdown(room, now);
+      } else {
+        this._persistRoom(room, now);
       }
       return;
     }
@@ -943,8 +1051,491 @@ export class RoomManager {
       const allFinished = Array.from(room.peers.values()).every((p) => p.finished);
       if (allFinished && room.finishedCount > 0) {
         this._finishRace(room, now);
+        return;
       }
     }
+
+    this._persistRoom(room, now);
+  }
+
+  _expireDisconnectedPeers(now) {
+    for (const room of this._allRooms()) {
+      const expired = [];
+      for (const peer of room.peers.values()) {
+        if (
+          peer.connId === null &&
+          peer.reconnectDeadlineAt !== null &&
+          now >= peer.reconnectDeadlineAt
+        ) {
+          expired.push(peer.id);
+        }
+      }
+      for (const peerId of expired) {
+        this._removePeerFromRoom(room, peerId, now);
+      }
+    }
+  }
+
+  exportRoomSnapshot(room, now = this._now()) {
+    const isLobby = room.phase === 'lobby';
+    const peers = [];
+    for (const peer of room.peers.values()) {
+      peers.push({
+        id: peer.id,
+        resumeToken: peer.resumeToken,
+        name: peer.name,
+        car: peer.car,
+        color: peer.color,
+        ready: peer.ready,
+        gridReady: peer.gridReady,
+        slot: peer.slot,
+        state: peer.state ? peer.state.slice() : null,
+        clientTime: peer.clientTime ?? null,
+        checkpoint: peer.checkpoint,
+        progress: peer.progress,
+        finished: peer.finished,
+        finishMs: peer.finishMs,
+        finishOrder: peer.finishOrder,
+        dnf: peer.dnf,
+      });
+    }
+    return {
+      kind: isLobby ? 'lobby' : 'race',
+      savedAt: now,
+      migratedAt: this._migrating ? now : null,
+      rev: ++this._snapshotRev,
+      room: room.room,
+      map: 'spa',
+      phase: room.phase,
+      raceId: room.raceId,
+      collisions: room.collisions,
+      launchingAt: room.launchingAt,
+      gridReadyDeadlineAt: room.gridReadyDeadlineAt,
+      lights: room.lights,
+      nextLightAt: room.nextLightAt,
+      lightsOutAt: room.lightsOutAt,
+      grid: Array.isArray(room.grid) ? room.grid.map((g) => ({ ...g })) : [],
+      raceStartAt: room.raceStartAt,
+      lastStandingsAt: room.lastStandingsAt,
+      cutoffAt: room.cutoffAt,
+      winnerId: room.winnerId,
+      winnerName: room.winnerName,
+      winnerCar: room.winnerCar,
+      winnerMs: room.winnerMs,
+      finishedCount: room.finishedCount,
+      resultsSent: room.resultsSent,
+      resultsLeaderboard: Array.isArray(room.resultsLeaderboard)
+        ? room.resultsLeaderboard.map((e) => ({ ...e }))
+        : [],
+      peers,
+    };
+  }
+
+  importRoomSnapshot(snapshot, now = this._now()) {
+    if (!snapshot || typeof snapshot !== 'object') return null;
+    const savedAt = Number(snapshot.savedAt);
+    if (!Number.isFinite(savedAt) || now - savedAt > 600_000) return null;
+    if (!Array.isArray(snapshot.peers) || snapshot.peers.length === 0) return null;
+
+    const isLobby = snapshot.phase === 'lobby';
+    const roomCode = normalizeRoom(snapshot.room);
+    const raceId = typeof snapshot.raceId === 'string' && snapshot.raceId ? snapshot.raceId : null;
+    if (!isLobby && !raceId) return null;
+
+    const buildPeer = (raw, overrideId) => {
+      const id = overrideId ?? Number(raw.id);
+      if (id >= this._nextPeerId) {
+        this._nextPeerId = id >= 65535 ? 1 : id + 1;
+      }
+      const token =
+        typeof raw.resumeToken === 'string' && raw.resumeToken.length >= 8
+          ? raw.resumeToken
+          : this._allocResumeToken();
+      return {
+        id,
+        connId: null,
+        resumeToken: token,
+        name: sanitizeName(raw.name, id),
+        car: sanitizeCar(raw.car),
+        color: typeof raw.color === 'string' && raw.color ? raw.color : PALETTE[0],
+        ready: Boolean(raw.ready),
+        gridReady: Boolean(raw.gridReady),
+        slot: typeof raw.slot === 'number' && Number.isFinite(raw.slot) ? raw.slot : null,
+        state: Array.isArray(raw.state) && raw.state.length === STATE_TUPLE_LENGTH
+          ? raw.state.slice()
+          : null,
+        clientTime:
+          typeof raw.clientTime === 'number' && Number.isFinite(raw.clientTime)
+            ? raw.clientTime
+            : null,
+        lastHitAt: -Infinity,
+        checkpoint: typeof raw.checkpoint === 'number' && Number.isFinite(raw.checkpoint) ? raw.checkpoint : 0,
+        progress: typeof raw.progress === 'number' && Number.isFinite(raw.progress) ? raw.progress : 0,
+        finished: Boolean(raw.finished),
+        finishMs: typeof raw.finishMs === 'number' && Number.isFinite(raw.finishMs) ? raw.finishMs : null,
+        finishOrder: typeof raw.finishOrder === 'number' && Number.isFinite(raw.finishOrder) ? raw.finishOrder : null,
+        dnf: Boolean(raw.dnf),
+        reconnectDeadlineAt: now + this.reconnectGraceMs,
+      };
+    };
+
+    const countConnected = (room) => {
+      let n = 0;
+      for (const p of room.peers.values()) {
+        if (p.connId !== null) n += 1;
+      }
+      return n;
+    };
+
+    if (!isLobby) {
+      this.knownRaceIds.add(raceId);
+      const existing = this.lockedRooms.get(raceId);
+      if (existing) {
+        if (countConnected(existing) > 0) return existing;
+        if (savedAt <= (existing._hydratedSavedAt ?? 0)) return existing;
+      }
+
+      const peers = new Map();
+      for (const raw of snapshot.peers) {
+        if (!raw || typeof raw.id !== 'number' || !Number.isFinite(raw.id)) continue;
+        const peer = buildPeer(raw);
+        peers.set(peer.id, peer);
+      }
+      if (peers.size === 0) return null;
+
+      const room = {
+        room: roomCode,
+        map: 'spa',
+        phase: snapshot.phase,
+        raceId,
+        collisions: Boolean(snapshot.collisions),
+        peers,
+        dirty: new Set(),
+        launchingAt: null,
+        gridReadyDeadlineAt:
+          typeof snapshot.gridReadyDeadlineAt === 'number' ? snapshot.gridReadyDeadlineAt : null,
+        lights: typeof snapshot.lights === 'number' ? snapshot.lights : 0,
+        nextLightAt: typeof snapshot.nextLightAt === 'number' ? snapshot.nextLightAt : null,
+        lightsOutAt: typeof snapshot.lightsOutAt === 'number' ? snapshot.lightsOutAt : null,
+        grid: Array.isArray(snapshot.grid) ? snapshot.grid.map((g) => ({ ...g })) : [],
+        raceStartAt: typeof snapshot.raceStartAt === 'number' ? snapshot.raceStartAt : null,
+        lastStandingsAt: typeof snapshot.lastStandingsAt === 'number' ? snapshot.lastStandingsAt : now,
+        cutoffAt: typeof snapshot.cutoffAt === 'number' ? snapshot.cutoffAt : null,
+        winnerId: typeof snapshot.winnerId === 'number' ? snapshot.winnerId : null,
+        winnerName: typeof snapshot.winnerName === 'string' ? snapshot.winnerName : null,
+        winnerCar: typeof snapshot.winnerCar === 'string' ? snapshot.winnerCar : null,
+        winnerMs: typeof snapshot.winnerMs === 'number' ? snapshot.winnerMs : null,
+        finishedCount: typeof snapshot.finishedCount === 'number' ? snapshot.finishedCount : 0,
+        resultsSent: Boolean(snapshot.resultsSent),
+        resultsLeaderboard: Array.isArray(snapshot.resultsLeaderboard)
+          ? snapshot.resultsLeaderboard.map((e) => ({ ...e }))
+          : [],
+        _hydratedSavedAt: savedAt,
+      };
+      this.lockedRooms.set(raceId, room);
+      return room;
+    }
+
+    // Lobby room import / merge
+    const existingLobby = this.openLobbies.get(roomCode);
+    if (existingLobby && countConnected(existingLobby) > 0) {
+      const existingTokens = new Set();
+      for (const p of existingLobby.peers.values()) existingTokens.add(p.resumeToken);
+      for (const raw of snapshot.peers) {
+        if (!raw || typeof raw.resumeToken !== 'string') continue;
+        if (existingTokens.has(raw.resumeToken)) continue;
+        if (existingLobby.peers.size >= MAX_PLAYERS_PER_ROOM) break;
+        const id = existingLobby.peers.has(raw.id) ? this._allocPeerId(existingLobby) : raw.id;
+        const peer = buildPeer(raw, id);
+        existingLobby.peers.set(peer.id, peer);
+        existingTokens.add(peer.resumeToken);
+      }
+      this._recomputeLobbyLaunch(existingLobby, now);
+      return existingLobby;
+    }
+
+    if (existingLobby && savedAt <= (existingLobby._hydratedSavedAt ?? 0)) {
+      return existingLobby;
+    }
+
+    const peers = new Map();
+    for (const raw of snapshot.peers) {
+      if (!raw || typeof raw.id !== 'number' || !Number.isFinite(raw.id)) continue;
+      const peer = buildPeer(raw);
+      peers.set(peer.id, peer);
+    }
+    if (peers.size === 0) return null;
+
+    const lobby = {
+      room: roomCode,
+      map: 'spa',
+      phase: 'lobby',
+      raceId: null,
+      collisions: Boolean(snapshot.collisions),
+      peers,
+      dirty: new Set(),
+      launchingAt: typeof snapshot.launchingAt === 'number' ? snapshot.launchingAt : null,
+      gridReadyDeadlineAt: null,
+      lights: 0,
+      nextLightAt: null,
+      lightsOutAt: null,
+      grid: [],
+      raceStartAt: null,
+      lastStandingsAt: 0,
+      cutoffAt: null,
+      winnerId: null,
+      winnerName: null,
+      winnerCar: null,
+      winnerMs: null,
+      finishedCount: 0,
+      resultsSent: false,
+      resultsLeaderboard: [],
+      _hydratedSavedAt: savedAt,
+    };
+    this.openLobbies.set(roomCode, lobby);
+    return lobby;
+  }
+
+  async persistNow(now = this._now()) {
+    if (!this.store || typeof this.store.saveLiveRoom !== 'function') return;
+    const tasks = [];
+    for (const room of this.openLobbies.values()) {
+      if (room.peers.size > 0) {
+        tasks.push(this.store.saveLiveRoom('lobby', room.room, this.exportRoomSnapshot(room, now), 300));
+      }
+    }
+    for (const room of this.lockedRooms.values()) {
+      if (room.peers.size > 0 && room.raceId) {
+        tasks.push(this.store.saveLiveRoom('race', room.raceId, this.exportRoomSnapshot(room, now), 600));
+      }
+    }
+    if (typeof this.store.addKnownRace === 'function') {
+      for (const raceId of this.knownRaceIds) {
+        tasks.push(this.store.addKnownRace(raceId));
+      }
+    }
+    await Promise.allSettled(tasks);
+  }
+
+  async hydrate(now = this._now()) {
+    if (!this.store) return;
+    if (typeof this.store.listKnownRaces === 'function') {
+      try {
+        const known = await this.store.listKnownRaces();
+        for (const raceId of known) {
+          if (typeof raceId === 'string' && raceId) this.knownRaceIds.add(raceId);
+        }
+      } catch {
+        // Ignore Redis hiccup on startup
+      }
+    }
+    if (typeof this.store.listLiveRooms === 'function') {
+      try {
+        const [lobbies, races] = await Promise.all([
+          this.store.listLiveRooms('lobby'),
+          this.store.listLiveRooms('race'),
+        ]);
+        for (const snap of lobbies) this.importRoomSnapshot(snap, now);
+        for (const snap of races) this.importRoomSnapshot(snap, now);
+      } catch {
+        // Ignore Redis hiccup on startup
+      }
+    }
+  }
+
+  async _handleResume(conn, msg, now) {
+    const token =
+      typeof msg.token === 'string' && msg.token.length >= 8 ? msg.token : null;
+    if (!token) {
+      this._send(conn, { t: 'resume_failed', reason: 'invalid_token' });
+      return;
+    }
+
+    if (conn.room) {
+      this._leaveRoom(conn, now);
+    }
+
+    const raceId = typeof msg.raceId === 'string' && msg.raceId ? msg.raceId : null;
+    const roomCode = normalizeRoom(msg.room);
+
+    const findLocal = () => {
+      if (raceId) {
+        const r = this.lockedRooms.get(raceId);
+        if (r) {
+          for (const p of r.peers.values()) {
+            if (p.resumeToken === token) return { room: r, peer: p };
+          }
+        }
+      }
+      for (const r of this.lockedRooms.values()) {
+        for (const p of r.peers.values()) {
+          if (p.resumeToken === token) return { room: r, peer: p };
+        }
+      }
+      const lob = this.openLobbies.get(roomCode);
+      if (lob) {
+        for (const p of lob.peers.values()) {
+          if (p.resumeToken === token) return { room: lob, peer: p };
+        }
+      }
+      for (const r of this.openLobbies.values()) {
+        for (const p of r.peers.values()) {
+          if (p.resumeToken === token) return { room: r, peer: p };
+        }
+      }
+      return null;
+    };
+
+    const hasConnectedSockets = (room) => {
+      for (const p of room.peers.values()) {
+        if (p.connId !== null) return true;
+      }
+      return false;
+    };
+
+    let match = findLocal();
+
+    // Lazy-load fresher snapshot from Redis when container just took over after old container's SIGTERM flush
+    if (
+      this.store &&
+      typeof this.store.loadLiveRoom === 'function' &&
+      (!match || !hasConnectedSockets(match.room))
+    ) {
+      try {
+        if (raceId) {
+          const snap = await this.store.loadLiveRoom('race', raceId);
+          if (snap) this.importRoomSnapshot(snap, now);
+        } else {
+          const snap = await this.store.loadLiveRoom('lobby', roomCode);
+          if (snap) this.importRoomSnapshot(snap, now);
+        }
+      } catch {
+        // Ignore Redis blip
+      }
+      if (!this.connections.has(conn.connId)) return;
+      match = findLocal();
+    }
+
+    if (!match) {
+      this._send(conn, { t: 'resume_failed', reason: 'session_expired' });
+      return;
+    }
+
+    const { room, peer } = match;
+    if (peer.connId !== null && peer.connId !== conn.connId) {
+      // Detach stale duplicate socket for same token if still lingering
+      const oldConn = this.connections.get(peer.connId);
+      if (oldConn) {
+        oldConn.room = null;
+        oldConn.peerId = null;
+      }
+    }
+
+    peer.connId = conn.connId;
+    peer.reconnectDeadlineAt = null;
+    conn.room = room;
+    conn.peerId = peer.id;
+
+    const players = [];
+    let readyCount = 0;
+    for (const p of room.peers.values()) {
+      if (p.ready) readyCount += 1;
+      const entry = {
+        id: p.id,
+        name: p.name,
+        car: p.car,
+        color: p.color,
+        ready: p.ready,
+      };
+      if (p.state) entry.d = p.state.slice();
+      players.push(entry);
+    }
+
+    const payload = {
+      t: 'resumed',
+      phase: room.phase,
+      id: peer.id,
+      selfId: peer.id,
+      color: peer.color,
+      room: room.room,
+      raceId: room.raceId,
+      resumeToken: peer.resumeToken,
+      collisions: room.collisions,
+      players,
+    };
+
+    if (room.phase === 'lobby') {
+      payload.readyCount = readyCount;
+      payload.neededCount = Math.max(1, Math.ceil(players.length * 0.5));
+      payload.launchingAt = room.launchingAt;
+    } else {
+      payload.grid = room.grid;
+      payload.lights = room.lights;
+      payload.readyCount = this._countGridReady(room);
+      payload.totalCount = room.peers.size;
+      payload.raceStartAt = room.raceStartAt;
+      payload.raceMs = room.raceStartAt !== null ? Math.max(0, now - room.raceStartAt) : 0;
+      payload.cutoffAt = room.cutoffAt;
+      payload.winnerId = room.winnerId;
+      payload.winnerName = room.winnerName;
+      payload.winnerCar = room.winnerCar;
+      payload.winnerMs = room.winnerMs;
+      payload.standings = this._computeStandings(room);
+      payload.selfFinished = peer.finished
+        ? {
+            id: peer.id,
+            name: peer.name,
+            car: peer.car,
+            position: peer.finishOrder,
+            finishMs: peer.finishMs,
+          }
+        : null;
+      payload.results =
+        room.phase === 'results'
+          ? {
+              winnerId: room.winnerId,
+              standings: payload.standings,
+              leaderboard: room.resultsLeaderboard ?? [],
+            }
+          : null;
+    }
+
+    this._send(conn, payload);
+
+    if (room.phase === 'lobby') {
+      this._broadcastLobby(room);
+    }
+    this._persistRoom(room, now);
+  }
+
+  _persistRoom(room, now) {
+    if (!this.store || typeof this.store.saveLiveRoom !== 'function') return;
+    if (room.peers.size === 0) return;
+    const isLobby = room.phase === 'lobby';
+    const key = isLobby ? room.room : room.raceId;
+    if (!key) return;
+    const ttl = isLobby ? 300 : 600;
+    Promise.resolve(
+      this.store.saveLiveRoom(isLobby ? 'lobby' : 'race', key, this.exportRoomSnapshot(room, now), ttl),
+    ).catch(() => {});
+  }
+
+  _deletePersistedRoom(kind, key) {
+    if (!this.store || typeof this.store.deleteLiveRoom !== 'function' || !key) return;
+    Promise.resolve(this.store.deleteLiveRoom(kind, key)).catch(() => {});
+  }
+
+  _persistKnownRace(raceId) {
+    if (!this.store || typeof this.store.addKnownRace !== 'function' || !raceId) return;
+    Promise.resolve(this.store.addKnownRace(raceId)).catch(() => {});
+  }
+
+  _allocRaceId(now) {
+    return `race-${now.toString(36)}-${this._nextRaceSeq++}-${crypto.randomBytes(2).toString('hex')}`;
+  }
+
+  _allocResumeToken() {
+    return crypto.randomBytes(12).toString('hex');
   }
 
   _getPeerContext(conn) {

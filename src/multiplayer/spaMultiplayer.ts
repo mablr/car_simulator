@@ -4,6 +4,7 @@ import {
   type GridLoadingInfo,
   type GridReadyStatus,
   type RacerFinishedInfo,
+  type ResumedSessionInfo,
   type StandingsInfo,
 } from './client';
 import { LobbyUi } from './lobbyUi';
@@ -37,10 +38,12 @@ export interface SpaRaceListeners {
   onRacerFinished?: (info: RacerFinishedInfo) => void;
   onCutoff?: (info: CutoffInfo) => void;
   onResults?: (results: RaceResults) => void;
+  onResumed?: (info: ResumedSessionInfo) => void;
+  onResumeFailed?: (reason: string) => void;
   onPeerJoin?: (peer: PlayerInfo) => void;
   onPeerLeave?: (id: number) => void;
   onPeerMeta?: (peer: PlayerInfo) => void;
-  onPeerState?: (id: number, state: CarNetState, arrivalMs: number) => void;
+  onPeerState?: (id: number, state: CarNetState, arrivalMs: number, sourceTimeMs?: number) => void;
   onHit?: (hit: HitEvent) => void;
   onCollisionsChange?: (collisions: boolean) => void;
 }
@@ -116,7 +119,10 @@ export function runSpaMultiplayer(): void {
   let activeListeners: SpaRaceListeners | null = null;
   const bufferedPeerJoins = new Map<number, PlayerInfo>();
   const bufferedPeerLeaves = new Set<number>();
-  const bufferedPeerStates = new Map<number, { state: CarNetState; arrivalMs: number }>();
+  const bufferedPeerStates = new Map<
+    number,
+    { state: CarNetState; arrivalMs: number; sourceTimeMs?: number }
+  >();
 
   const updateRoomUrl = (room: string) => {
     const search = buildLobbyUrlSearch(room, location.search);
@@ -192,7 +198,7 @@ export function runSpaMultiplayer(): void {
         }
         bufferedPeerLeaves.clear();
         for (const [id, entry] of bufferedPeerStates) {
-          listeners.onPeerState?.(id, entry.state, entry.arrivalMs);
+          listeners.onPeerState?.(id, entry.state, entry.arrivalMs, entry.sourceTimeMs);
         }
         bufferedPeerStates.clear();
       },
@@ -316,6 +322,35 @@ export function runSpaMultiplayer(): void {
           activeSession.bufferedResults = results;
         }
       },
+      onResumed: (info) => {
+        if (activeListeners) {
+          activeListeners.onResumed?.(info);
+        } else if (activeSession) {
+          activeSession.collisions = info.collisions;
+          if (info.grid.length > 0) activeSession.grid = info.grid;
+          if (info.phase === 'countdown') {
+            activeSession.initialPhase = 'countdown';
+            activeSession.initialLights = info.lights;
+          } else if (info.phase === 'loading') {
+            activeSession.gridReadyCount = info.readyCount;
+            activeSession.gridTotalCount = info.totalCount;
+          } else if (info.phase === 'racing') {
+            activeSession.startedAt = info.raceStartAt ?? Date.now() - info.raceMs;
+            activeSession.bufferedStandings = {
+              raceMs: info.raceMs,
+              cutoffAt: info.cutoffAt,
+              list: info.standings,
+            };
+            if (info.cutoff) activeSession.bufferedCutoff = info.cutoff;
+            if (info.selfFinished) activeSession.bufferedSelfFinished = info.selfFinished;
+          } else if (info.phase === 'results' && info.results) {
+            activeSession.bufferedResults = info.results;
+          }
+        }
+      },
+      onResumeFailed: (reason) => {
+        activeListeners?.onResumeFailed?.(reason);
+      },
       onPeerJoin: (peer) => {
         if (activeListeners) {
           activeListeners.onPeerJoin?.(peer);
@@ -348,12 +383,12 @@ export function runSpaMultiplayer(): void {
           }
         }
       },
-      onPeerState: (id, state, arrivalMs) => {
+      onPeerState: (id, state, arrivalMs, sourceTimeMs) => {
         if (activeListeners) {
-          activeListeners.onPeerState?.(id, state, arrivalMs);
+          activeListeners.onPeerState?.(id, state, arrivalMs, sourceTimeMs);
         } else if (activeSession && !bufferedPeerLeaves.has(id)) {
           // Copy fields because MultiplayerClient reuses its scratchState across frames
-          bufferedPeerStates.set(id, { state: { ...state }, arrivalMs });
+          bufferedPeerStates.set(id, { state: { ...state }, arrivalMs, sourceTimeMs });
         }
       },
       onHit: (hit) => {

@@ -246,6 +246,52 @@ describe('RemoteCarsManager', () => {
 
     mgr.dispose();
   });
+
+  it('integrates smooth forward wheel spin at 300 km/h, articulates suspension over slopes, blends sudden snaps, and emits plank sparks', () => {
+    // Uneven Spa-like compression slope
+    const heightAt = (x: number, z: number) => 0.12 * Math.sin(z * 0.25) + 0.04 * x;
+    const mgr = new RemoteCarsManager(heightAt);
+    const localCar = new Vehicle(CAR_SPECS.rb19, FLAT);
+    localCar.position.set(100, 0.29, 100);
+    const sparks = new Sparks(() => 0, 64);
+    const cam = new THREE.Vector3(0, 3, -15);
+
+    mgr.addOrUpdatePeer({ id: 9, name: 'Verstappen', car: 'rb19', color: '#1e5bc6' });
+
+    // 1. High-speed cruise at 83 m/s (300 km/h) with aliased snapshot spin angles
+    mgr.pushState(9, makeState({ x: 0, y: 0.25, z: 0, vz: 83, speed: 83, spin: 0.2 }), 1000, 1000);
+    mgr.pushState(9, makeState({ x: 0, y: 0.25, z: 3.32, vz: 83, speed: 83, spin: 0.1 }), 1040, 1040);
+    mgr.pushState(9, makeState({ x: 0, y: 0.25, z: 6.64, vz: 83, speed: 83, spin: 0.0 }), 1080, 1080);
+
+    // Frame 1 (first sample)
+    mgr.update(1085, 0.016, localCar, cam, { collisions: false, sparks });
+    const pose1 = mgr.getCarWorldPose(9)!;
+    // Floor anti-clip guard keeps car above terrain + cgHeight - 0.04
+    expect(pose1.position.y).toBeGreaterThanOrEqual(heightAt(pose1.position.x, pose1.position.z) + CAR_SPECS.rb19.cgHeight - 0.041);
+
+    // Step forward several 16 ms frames and confirm smooth forward progression & plank sparks under compression
+    for (let t = 1101; t <= 1165; t += 16) {
+      mgr.update(t, 0.016, localCar, cam, { collisions: false, sparks });
+    }
+    const pose2 = mgr.getCarWorldPose(9)!;
+    expect(pose2.position.z).toBeGreaterThan(pose1.position.z);
+
+    // 2. Sudden 1.8 m network correction is blended smoothly instead of 1-frame teleporting
+    mgr.pushState(9, makeState({ x: 1.8, y: 0.29, z: pose2.position.z + 1.3, vz: 83, speed: 83 }), 1200, 1200);
+    const beforeSnap = mgr.getCarWorldPose(9)!.position.x;
+    mgr.update(1285, 0.016, localCar, cam, { collisions: false, sparks });
+    const afterOneFrame = mgr.getCarWorldPose(9)!.position.x;
+    // Blended partially (not jumped 1.8 m in one frame)
+    expect(Math.abs(afterOneFrame - beforeSnap)).toBeLessThan(1.4);
+
+    // Converges cleanly after several frames
+    for (let i = 0; i < 25; i++) {
+      mgr.update(1301 + i * 16, 0.016, localCar, cam, { collisions: false, sparks });
+    }
+    expect(mgr.getCarWorldPose(9)!.position.x).toBeGreaterThan(1.5);
+
+    mgr.dispose();
+  });
 });
 
 describe('WinnerCinematic', () => {

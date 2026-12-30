@@ -771,4 +771,160 @@ describe('createAppServer live HTTP + WebSocket Spa F1 GP E2E', () => {
 
     await Promise.all([c1.close(), c2.close()]);
   });
+
+  it('migrates an active mid-lap Spa race seamlessly across a graceful server restart without breaking checkpoints or standings', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'car-sim-migrate-'));
+    cleanups.push(() => fs.rm(tmpDir, { recursive: true, force: true }));
+    await fs.writeFile(path.join(tmpDir, 'index.html'), '<!doctype html><html></html>');
+
+    // Shared store simulates Railway Redis persisting across container restart
+    const sharedStore = createStore('');
+    cleanups.push(() => sharedStore.close());
+
+    const roomOptions = {
+      launchDelayMs: 40,
+      lightStepMs: 20,
+      lightsOutHoldMs: 20,
+      cutoffMs: 4000,
+      standingsIntervalMs: 80,
+      reconnectGraceMs: 15_000,
+    };
+
+    const server1 = createAppServer({
+      port: 0,
+      host: '127.0.0.1',
+      distDir: tmpDir,
+      store: sharedStore,
+      roomOptions,
+    });
+    const s1 = await server1.start();
+
+    const c1 = await openWsClient(s1.wsUrl);
+    const c2 = await openWsClient(s1.wsUrl);
+
+    c1.send({ t: 'join', room: 'MIG1', car: 'rb19', name: 'Max' });
+    const w1 = await c1.nextMsg((m) => m.t === 'welcome');
+    const id1 = w1.id as number;
+    const tok1 = w1.resumeToken as string;
+    expect(typeof tok1).toBe('string');
+
+    c2.send({ t: 'join', room: 'MIG1', car: 'sf23', name: 'Charles' });
+    const w2 = await c2.nextMsg((m) => m.t === 'welcome');
+    const id2 = w2.id as number;
+    const tok2 = w2.resumeToken as string;
+
+    c1.send({ t: 'ready', ready: true });
+    const [load1] = await Promise.all([
+      c1.nextMsg((m) => m.t === 'race_loading'),
+      c2.nextMsg((m) => m.t === 'race_loading'),
+    ]);
+    const raceId = load1.raceId as string;
+
+    c1.send({ t: 'grid_ready' });
+    c2.send({ t: 'grid_ready' });
+    const [go1] = await Promise.all([
+      c1.nextMsg((m) => m.t === 'race_go'),
+      c2.nextMsg((m) => m.t === 'race_go'),
+    ]);
+    const origStartAt = go1.raceStartAt as number;
+
+    // Drive through first 4 Spa checkpoints on Server 1 (including sender timestamp ct)
+    for (let i = 0; i < 4; i++) {
+      const cp = SPA_CHECKPOINTS[i];
+      c1.send({ t: 's', d: makeState(cp.x, 0.5, cp.z), ct: 1000 + i * 33 });
+      c2.send({ t: 's', d: makeState(cp.x, 0.5, cp.z), ct: 2000 + i * 33 });
+    }
+    // Confirm Server 1 relays ct cleanly alongside snap
+    const snapOnS1 = await c2.nextMsg((m) => m.t === 'snap');
+    expect(Array.isArray(snapOnS1.ct)).toBe(true);
+
+    // Track close codes on graceful Server 1 restart
+    const c1Closed = new Promise<number>((res) => c1.ws.once('close', (code: unknown) => res(Number(code))));
+    const c2Closed = new Promise<number>((res) => c2.ws.once('close', (code: unknown) => res(Number(code))));
+
+    await server1.close({ graceful: true });
+
+    const [restart1, restart2, code1, code2] = await Promise.all([
+      c1.nextMsg((m) => m.t === 'server_restarting'),
+      c2.nextMsg((m) => m.t === 'server_restarting'),
+      c1Closed,
+      c2Closed,
+    ]);
+    expect(restart1.t).toBe('server_restarting');
+    expect(restart2.t).toBe('server_restarting');
+    expect(code1).toBe(4012);
+    expect(code2).toBe(4012);
+
+    // Boot Server 2 using the same Redis-backed store
+    const server2 = createAppServer({
+      port: 0,
+      host: '127.0.0.1',
+      distDir: tmpDir,
+      store: sharedStore,
+      roomOptions,
+    });
+    cleanups.push(() => server2.close());
+    const s2 = await server2.start();
+
+    const r1 = await openWsClient(s2.wsUrl);
+    const r2 = await openWsClient(s2.wsUrl);
+    cleanups.push(() => r1.close());
+    cleanups.push(() => r2.close());
+
+    r1.send({ t: 'resume', token: tok1, raceId, room: 'MIG1', car: 'rb19', name: 'Max' });
+    r2.send({ t: 'resume', token: tok2, raceId, room: 'MIG1', car: 'sf23', name: 'Charles' });
+
+    const [resumed1, resumed2] = await Promise.all([
+      r1.nextMsg((m) => m.t === 'resumed'),
+      r2.nextMsg((m) => m.t === 'resumed'),
+    ]);
+
+    expect(resumed1.phase).toBe('racing');
+    expect(resumed1.id).toBe(id1);
+    expect(resumed1.raceId).toBe(raceId);
+    expect(resumed1.raceStartAt).toBe(origStartAt);
+    expect(resumed2.phase).toBe('racing');
+    expect(resumed2.id).toBe(id2);
+    expect(resumed2.raceStartAt).toBe(origStartAt);
+
+    // Standings preserved checkpoints 0..3 (checkpoint === 4)
+    const standings1 = resumed1.standings as Array<{ id: number; checkpoint: number }>;
+    expect(standings1.find((s) => s.id === id1)?.checkpoint).toBe(4);
+    expect(standings1.find((s) => s.id === id2)?.checkpoint).toBe(4);
+
+    // Drive remaining Spa checkpoints (4..8) and cross Start/Finish on Server 2!
+    for (let i = 4; i < SPA_CHECKPOINTS.length; i++) {
+      const cp = SPA_CHECKPOINTS[i];
+      r1.send({ t: 's', d: makeState(cp.x, 0.5, cp.z), ct: 3000 + i * 33 });
+      r2.send({ t: 's', d: makeState(cp.x, 0.5, cp.z), ct: 4000 + i * 33 });
+    }
+    r1.send({ t: 's', d: makeState(SPA_START_FINISH.x, 0.5, SPA_START_FINISH.z), ct: 5000 });
+    await r2.nextMsg((m) => m.t === 'cutoff' && m.winnerId === id1);
+
+    r2.send({ t: 's', d: makeState(SPA_START_FINISH.x, 0.5, SPA_START_FINISH.z), ct: 5100 });
+    const [fin1, fin2] = await Promise.all([
+      r1.nextMsg((m) => m.t === 'race_results'),
+      r2.nextMsg((m) => m.t === 'race_results'),
+    ]);
+    expect(fin1.winnerId).toBe(id1);
+    expect(fin2.winnerId).toBe(id1);
+    expect((fin1.standings as Array<{ id: number; finished: boolean }>).every((s) => s.finished)).toBe(true);
+
+    // Voluntary quit still forbids resuming/rejoining!
+    const quitter = await openWsClient(s2.wsUrl);
+    cleanups.push(() => quitter.close());
+    quitter.send({ t: 'join', room: 'QUIT1', car: 'w14', name: 'George' });
+    const qw = await quitter.nextMsg((m) => m.t === 'welcome');
+    const qTok = qw.resumeToken as string;
+    quitter.send({ t: 'ready', ready: true });
+    const qLoad = await quitter.nextMsg((m) => m.t === 'race_loading');
+    const qRaceId = qLoad.raceId as string;
+    // Voluntary quit via leave_race
+    quitter.send({ t: 'leave_race' });
+    quitter.send({ t: 'resume', token: qTok, raceId: qRaceId, room: 'QUIT1' });
+    const failed = await quitter.nextMsg((m) => m.t === 'resume_failed');
+    expect(failed.t).toBe('resume_failed');
+
+    await Promise.all([r1.close(), r2.close(), quitter.close()]);
+  });
 });

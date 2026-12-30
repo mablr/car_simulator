@@ -725,6 +725,37 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
       onResults: (results) => {
         enterMpResults(rt, results);
       },
+      onResumed: (info) => {
+        rt.collisions = info.collisions;
+        if (info.standings.length > 0) rt.standings = info.standings;
+        if (info.cutoffAt !== null) rt.cutoffAt = info.cutoffAt;
+        if (info.phase === 'results' && info.results) {
+          enterMpResults(rt, info.results);
+          return;
+        }
+        if (info.phase === 'racing') {
+          if (rt.phase === 'loading' || rt.phase === 'countdown') {
+            releaseGridHold(info.raceStartAt ?? Date.now() - info.raceMs);
+          } else {
+            rt.phase = 'racing';
+            rt.raceStartPerfMs = performance.now() - Math.max(0, info.raceMs);
+          }
+          if (info.cutoff) rt.raceOverlay.setCutoff(info.cutoff);
+          if (info.selfFinished) {
+            rt.raceOverlay.showSelfFinished(
+              info.selfFinished.position,
+              info.selfFinished.finishMs,
+            );
+          }
+        } else if (info.phase === 'countdown') {
+          rt.phase = 'countdown';
+          rt.raceOverlay.setLights(info.lights);
+        } else if (info.phase === 'loading') {
+          rt.phase = 'loading';
+          rt.raceOverlay.setWaitingForGrid(info.readyCount, info.totalCount);
+          mpSession.client.sendGridReady();
+        }
+      },
       onPeerJoin: (peer) => {
         if (peer.id !== mpSession.selfId) rt.remoteCars.addOrUpdatePeer(peer);
       },
@@ -734,8 +765,8 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
       onPeerLeave: (id) => {
         rt.remoteCars.removePeer(id);
       },
-      onPeerState: (id, state, arrivalMs) => {
-        rt.remoteCars.pushState(id, state, arrivalMs);
+      onPeerState: (id, state, arrivalMs, sourceTimeMs) => {
+        rt.remoteCars.pushState(id, state, arrivalMs, sourceTimeMs);
       },
       onHit: (hit) => {
         if (!rt.collisions || rt.phase !== 'racing') return;

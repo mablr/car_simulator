@@ -79,9 +79,9 @@ class FakeWebSocket {
     this.onmessage?.({ data } as MessageEvent);
   }
 
-  simulateClose(): void {
+  simulateClose(code = 1006): void {
     this.readyState = 3; // CLOSED
-    this.onclose?.({} as CloseEvent);
+    this.onclose?.({ code } as CloseEvent);
   }
 
   simulateErrorAndClose(): void {
@@ -396,6 +396,58 @@ describe('CarInterpolator', () => {
     expect(interp.sample(1740 + INTERP_DELAY_MS, out)).toBe(true);
     expect(out.x).toBeCloseTo(18.5, 4);
   });
+
+  it('de-jitters bursty Wi-Fi arrivals using sender sourceTimeMs without velocity spikes', () => {
+    const interp = new CarInterpolator();
+    const out = createEmptyNetState();
+    // F1 car cruising at 80 m/s (288 km/h) sending every 33 ms:
+    // Packet 2 hits a 45 ms Wi-Fi stall, Packet 3 arrives only 5 ms after Packet 2
+    interp.push(makeState({ x: 0, vx: 80, speed: 80 }), 1000, 5000);
+    interp.push(makeState({ x: 2.64, vx: 80, speed: 80 }), 1078, 5033);
+    interp.push(makeState({ x: 5.28, vx: 80, speed: 80 }), 1083, 5066);
+    interp.push(makeState({ x: 7.92, vx: 80, speed: 80 }), 1100, 5099);
+
+    let prevX = -Infinity;
+    for (let t = 1100; t <= 1185; t += 10) {
+      expect(interp.sample(t, out)).toBe(true);
+      if (prevX > -Infinity) {
+        const dx = out.x - prevX;
+        expect(dx).toBeGreaterThanOrEqual(-0.01);
+        expect(dx).toBeLessThan(1.4); // never spikes to 1700 km/h!
+      }
+      prevX = out.x;
+    }
+  });
+
+  it('does not falsely teleport a 340 km/h F1 car across a 220 ms packet gap', () => {
+    const interp = new CarInterpolator();
+    const out = createEmptyNetState();
+    // 95 m/s over 220 ms = 20.9 m (> 18 m legacy constant, but valid for 340 km/h)
+    interp.push(makeState({ x: 0, vx: 95, speed: 95 }), 1000, 1000);
+    interp.push(makeState({ x: 20.9, vx: 95, speed: 95 }), 1220, 1220);
+
+    // Midpoint at 1110 + INTERP_DELAY_MS should smoothly interpolate ~10.45 m instead of wiping buffer to 20.9 m
+    expect(interp.sample(1110 + INTERP_DELAY_MS, out)).toBe(true);
+    expect(out.x).toBeGreaterThan(8.0);
+    expect(out.x).toBeLessThan(13.0);
+  });
+
+  it('rotates yaw smoothly along corners during short extrapolation when >= 2 snapshots exist', () => {
+    const interp = new CarInterpolator();
+    const out = createEmptyNetState();
+    const q0 = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), 0);
+    const q1 = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), 0.1);
+    interp.push(makeState({ x: 0, z: 0, vx: 0, vz: 50, qx: q0.x, qy: q0.y, qz: q0.z, qw: q0.w, speed: 50 }), 1000);
+    interp.push(makeState({ x: 0.25, z: 5, vx: 5, vz: 49.7, qx: q1.x, qy: q1.y, qz: q1.z, qw: q1.w, speed: 50 }), 1100);
+
+    // Extrapolate 100 ms past latest snapshot
+    expect(interp.sample(1200 + INTERP_DELAY_MS, out)).toBe(true);
+    const yawOut = Math.atan2(
+      2 * (out.qx * out.qz + out.qw * out.qy),
+      1 - 2 * (out.qx * out.qx + out.qy * out.qy),
+    );
+    expect(yawOut).toBeGreaterThan(0.14); // continued turning instead of freezing at 0.10
+  });
 });
 
 describe('MultiplayerClient (Spa F1 GP)', () => {
@@ -559,15 +611,17 @@ describe('MultiplayerClient (Spa F1 GP)', () => {
     expect(client.getPhase()).toBe('racing');
     expect(raceStarts).toEqual([123456]);
 
-    // Outgoing state rate-limited at 25 Hz (>= 40 ms)
+    // Outgoing state rate-limited at 30 Hz (>= 33 ms) with sender simulation clock ct
     ws.sent = [];
     client.sendState(makeState({ x: 10 }), 1000);
-    client.sendState(makeState({ x: 11 }), 1020);
-    client.sendState(makeState({ x: 12 }), 1039);
-    client.sendState(makeState({ x: 13 }), 1040);
+    client.sendState(makeState({ x: 11 }), 1015);
+    client.sendState(makeState({ x: 12 }), 1032);
+    client.sendState(makeState({ x: 13 }), 1033);
     expect(ws.sent).toHaveLength(2);
     expect(ws.sent[0].t).toBe('s');
+    expect(ws.sent[0].ct).toBe(1000);
     expect((ws.sent[0].d as number[])[0]).toBe(10);
+    expect(ws.sent[1].ct).toBe(1033);
     expect((ws.sent[1].d as number[])[0]).toBe(13);
 
     // Incoming snap: decodes peer 2, skips self 7 and malformed entries
@@ -858,6 +912,107 @@ describe('MultiplayerClient (Spa F1 GP)', () => {
     expect(client.getPhase()).toBe('offline');
     vi.advanceTimersByTime(60_000);
     expect(FakeWebSocket.instances).toHaveLength(4);
+  });
+
+  it('resumes an active race seamlessly across a graceful server_restarting handover without dropping rival peers', () => {
+    const left: number[] = [];
+    const resumed: unknown[] = [];
+    const client = new MultiplayerClient({
+      room: 'public',
+      car: 'rb19',
+      name: 'Max',
+      url: 'wss://sim.example/ws',
+      WebSocketCtor: FakeWebSocket as unknown as typeof WebSocket,
+      callbacks: {
+        onPeerLeave: (id) => left.push(id),
+        onResumed: (info) => resumed.push(info),
+      },
+    });
+
+    client.connect();
+    const ws1 = FakeWebSocket.instances[0];
+    ws1.simulateOpen();
+    ws1.simulateMessage({
+      t: 'welcome',
+      id: 1,
+      color: '#39c5ff',
+      room: 'public',
+      map: 'spa',
+      collisions: true,
+      resumeToken: 'tok-abcdef123456',
+      players: [{ id: 2, name: 'Lewis', car: 'w14', color: '#35d07f', ready: true }],
+    });
+    ws1.simulateMessage({
+      t: 'race_countdown',
+      raceId: 'race-live-99',
+      lights: 5,
+      collisions: true,
+      grid: [
+        { id: 1, slot: 0, x: 251.5, z: 810.9, heading: 0.515, name: 'Max', car: 'rb19', color: '#39c5ff' },
+        { id: 2, slot: 1, x: 245.2, z: 804.1, heading: 0.515, name: 'Lewis', car: 'w14', color: '#35d07f' },
+      ],
+    });
+    ws1.simulateMessage({ t: 'race_go', raceStartAt: 50000 });
+    expect(client.getPhase()).toBe('racing');
+
+    // Backend triggers graceful deploy restart
+    ws1.simulateMessage({ t: 'server_restarting', reconnectMs: 300 });
+    ws1.simulateClose(4012);
+
+    // Rival car must NOT be wiped and phase stays racing during the brief handover
+    expect(left).toEqual([]);
+    expect(client.getPhase()).toBe('racing');
+
+    // Fast reconnect fires at 300 ms
+    vi.advanceTimersByTime(300);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    const ws2 = FakeWebSocket.instances[1];
+    ws2.simulateOpen();
+    expect(ws2.sent).toEqual([
+      {
+        t: 'resume',
+        token: 'tok-abcdef123456',
+        raceId: 'race-live-99',
+        room: 'public',
+        car: 'rb19',
+        name: 'Max',
+      },
+    ]);
+
+    ws2.simulateMessage({
+      t: 'resumed',
+      phase: 'racing',
+      id: 1,
+      selfId: 1,
+      color: '#39c5ff',
+      room: 'public',
+      raceId: 'race-live-99',
+      resumeToken: 'tok-abcdef123456',
+      collisions: true,
+      raceStartAt: 50000,
+      raceMs: 25000,
+      cutoffAt: null,
+      lights: 5,
+      readyCount: 2,
+      totalCount: 2,
+      grid: [
+        { id: 1, slot: 0, x: 251.5, z: 810.9, heading: 0.515, name: 'Max', car: 'rb19', color: '#39c5ff' },
+        { id: 2, slot: 1, x: 245.2, z: 804.1, heading: 0.515, name: 'Lewis', car: 'w14', color: '#35d07f' },
+      ],
+      players: [
+        { id: 1, name: 'Max', car: 'rb19', color: '#39c5ff', ready: true },
+        { id: 2, name: 'Lewis', car: 'w14', color: '#35d07f', ready: true },
+      ],
+      standings: [
+        { pos: 1, id: 1, name: 'Max', car: 'rb19', color: '#39c5ff', checkpoint: 3, progress: 0.4, finished: false, finishMs: null, gapMs: null, dnf: false },
+        { pos: 2, id: 2, name: 'Lewis', car: 'w14', color: '#35d07f', checkpoint: 3, progress: 0.38, finished: false, finishMs: null, gapMs: null, dnf: false },
+      ],
+    });
+
+    expect(left).toEqual([]);
+    expect(client.getPhase()).toBe('racing');
+    expect(resumed).toHaveLength(1);
+    client.disconnect();
   });
 
   it('stays offline without creating a WebSocket when url is explicitly null', () => {
