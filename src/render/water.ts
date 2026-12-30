@@ -382,7 +382,8 @@ vec3 waterN;`)
 	vec3 r = reflect( - v, waterN );
 	r.y = abs( r.y ) + 0.05 * blur;
 	r = normalize( r );
-	vec3 mirrored = skyFull( r );
+	vec3 mirrored = vec3( 0.0 );
+	float found = 0.0;
 	if ( uPlanarOn > 0.5 && vPlanarCoord.w > 0.0001 && cameraPosition.y > ${(body.level + 0.02).toFixed(3)} ) {
 		vec2 planarUv = vPlanarCoord.xy / max( vPlanarCoord.w, 0.0001 );
 		// Multi-scale wave normal UV perturbation, gently damped with distance so distant ripples stay crisp without stretching
@@ -390,19 +391,21 @@ vec3 waterN;`)
 		vec2 rawMargin = min( planarUv, 1.0 - planarUv );
 		float edgeSafe = smoothstep( 0.0, 0.06, min( rawMargin.x, rawMargin.y ) );
 		vec2 sampleUv = clamp( planarUv + vec2( waterN.x, waterN.z ) * distort * edgeSafe, vec2( 0.002 ), vec2( 0.998 ) );
-		vec3 planarCol = min( texture2D( uPlanarMap, sampleUv ).rgb, vec3( 30.0 ) );
+		mirrored = min( fromSheet( textureLod( uPlanarMap, sampleUv, 0.0 ).rgb ), vec3( 30.0 ) );
 		// Soft edge fade when projected coordinate approaches or leaves the reflection frustum
-		float edgeFade = smoothstep( 0.0, 0.025, min( rawMargin.x, rawMargin.y ) );
-		mirrored = mix( mirrored, planarCol, edgeFade );
+		found = smoothstep( 0.0, 0.025, min( rawMargin.x, rawMargin.y ) );
 	} else if ( uStreetOn > 0.0 ) {
 		vec3 off = vec3( vFlat.x, ${body.level.toFixed(3)}, vFlat.y ) - uStreetAt;
 		float near = uStreetOn * ( 1.0 - smoothstep( 70.0, 170.0, length( off ) ) );
 		if ( near > 0.0 ) {
 			float along = dot( off, r );
 			vec3 way = off + r * ( - along + sqrt( max( along * along - dot( off, off ) + 32400.0, 0.0 ) ) );
-			mirrored = mix( mirrored, min( textureLod( uStreet, way, 0.6 + 1.4 * blur ).rgb, vec3( 30.0 ) ), near );
+			mirrored = min( fromSheet( textureLod( uStreet, way, 0.6 + 1.4 * blur ).rgb ), vec3( 30.0 ) );
+			found = near;
 		}
 	}
+	// The sky with its clouds is the dearest part, and mostly the mirror already holds it
+	if ( found < 0.999 ) mirrored = mix( skyFull( r ), mirrored, found );
 	// Whether the sun reaches this spot, from what the lamp has just done here
 	float direct = 1.0;
 	#if NUM_DIR_LIGHTS > 0

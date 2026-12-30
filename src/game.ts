@@ -16,6 +16,7 @@ import { ForceArrows } from './render/forceArrows';
 import { setupLighting } from './render/lighting';
 import { takeLate } from './render/late';
 import { airThickness, Lens } from './render/lens';
+import { GpuClock } from './render/gpuQueries';
 import { Living } from './render/living';
 import { CAR_SHADE, loadPhotos, reglaze, shatter } from './render/photo';
 import { chosenQuality, effectiveCost, isHandheld, type Quality, saveQuality, Sharpness, Thrift } from './render/quality';
@@ -73,12 +74,15 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     stencil: false,
   });
   const maxDpr = Math.min(devicePixelRatio || 1, handheld ? 1.5 : 2);
-  const minDpr = handheld ? 0.7 : 1;
+  // The lens draws a smaller picture larger, along its edges. Without it the browser does, and that is not pretty.
+  const minDpr = handheld ? 0.7 : cost.air ? maxDpr * 0.55 : 1;
   const thrift = new Thrift(handheld);
   // A phone begins a little below its best, and gets there once it has shown that it can
-  const startDpr = handheld ? Math.min(maxDpr, 1.15) : maxDpr;
+  // and a huge screen starts with about as many dots as a common one
+  const startDpr = handheld ? Math.min(maxDpr, 1.15) : cost.air ? Math.max(minDpr, maxDpr * Math.min(1, Math.sqrt(4.2e6 / (innerWidth * innerHeight * maxDpr ** 2 || 1)))) : maxDpr;
   const sharpness = new Sharpness(startDpr, minDpr, maxDpr, handheld);
-  renderer.setPixelRatio(sharpness.ratio);
+  const clock = new GpuClock(renderer);
+  renderer.setPixelRatio(cost.air ? maxDpr : sharpness.ratio);
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.autoUpdate = false;
   // Near things first, whatever they are made of: what they hide is not painted at all
@@ -180,12 +184,16 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     haze: world.haze,
     handheld,
     nearShadow: cost.nearShadow,
+    sheet: cost.air > 0,
   });
   const mirror = cost.reflections ? new StreetMirror(renderer, scene, cost.reflections) : undefined;
   let blur = readBlur();
   let bloomPref = readBloom();
-  let lens = cost.air ? new Lens(renderer, lighting.sun, handheld ? 4 : 3, handheld ? 8 : cost.air, handheld ? 5 : cost.blur, cost.bloom && bloomPref) : undefined;
-  if (lens) lens.blur = blur;
+  const lens = cost.air ? new Lens(renderer, lighting.sun, handheld ? 4 : 3, handheld ? 8 : cost.air, handheld ? 5 : cost.blur, cost.bloom && bloomPref, cost.shade) : undefined;
+  if (lens) {
+    lens.blur = blur;
+    lens.scale = sharpness.ratio / maxDpr;
+  }
   let shadowHold = 0;
 
   // --- World and car
@@ -249,7 +257,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
       get: () => blur,
       set: (on) => {
         blur = on;
-        if (lens) lens.blur = on;
+        lens.blur = on;
         try { localStorage.setItem(BLUR, on ? 'on' : 'off'); } catch { /* private window */ }
       },
     });
@@ -260,7 +268,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
         get: () => bloomPref,
         set: (on) => {
           bloomPref = on;
-          if (lens) lens.setBloom(cost.bloom && bloomPref && thrift.level <= 1);
+          lens.bloom = on;
           try { localStorage.setItem(BLOOM, on ? 'on' : 'off'); } catch { /* private window */ }
         },
       });
@@ -480,7 +488,6 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
 
   function repaint(quality: Quality) {
     if (quality === chosenQuality()) return;
-    lens?.setBloom(effectiveCost(quality, handheld).bloom && bloomPref);
     saveQuality(quality);
     saveSpot();
     teardownRender();
@@ -549,7 +556,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
 
   function resize() {
     if (contextLost) return;
-    renderer.setPixelRatio(sharpness.ratio);
+    renderer.setPixelRatio(lens ? maxDpr : sharpness.ratio);
     renderer.setSize(innerWidth, innerHeight, false);
     rig.camera.aspect = innerWidth / innerHeight;
     rig.camera.updateProjectionMatrix();
@@ -1060,10 +1067,13 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
   scene.add(backstage);
   living.settle();
   if (!contextLost) {
+    // Made for the target they will be used on
+    if (lens) renderer.setRenderTarget(lens.prepare());
     renderer.compile(scene, rig.camera);
     // Shadows have programs of their own, made at the first drawing
     renderer.shadowMap.needsUpdate = true;
     renderer.render(scene, rig.camera);
+    renderer.setRenderTarget(null);
   }
   scene.remove(backstage);
   for (let i = 0; i < hiddenDuringCompile.length; i++) hiddenDuringCompile[i].visible = false;
@@ -1114,6 +1124,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
   };
   onContextRestoredHook = () => {
     resetClock = true;
+    clock.reset();
     last = performance.now();
     resize();
     lighting.markShadowDirty();
@@ -1158,16 +1169,13 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     last = now;
     // Cap simulation step at 50 ms (50 substeps max) to prevent spiral-of-death lag spikes after hiccups
     const dt = rawMs > 0 ? Math.min(rawMs * 0.001, 0.05) : 0;
-    if (sharpness.frame(rawMs)) renderer.setPixelRatio(sharpness.ratio);
-    if (thrift.frame(rawMs, sharpness.spent)) living.trim(thrift.level);
-    if (lens && handheld && sharpness.ratio < startDpr) {
-      // A phone that has trouble goes back to drawing straight onto the screen, for good
-      lens.dispose();
-      lens = undefined;
-    } else if (lens) {
-      const bloomActive = cost.bloom && bloomPref && thrift.level <= 1;
-      lens.plain = thrift.level > 0 && !bloomActive;
-      lens.setBloom(bloomActive);
+    if (sharpness.frame(rawMs, clock.read())) {
+      if (lens) lens.scale = sharpness.ratio / maxDpr;
+      else renderer.setPixelRatio(sharpness.ratio);
+    }
+    if (thrift.frame(rawMs, sharpness.spent)) {
+      living.trim(thrift.level);
+      if (lens) lens.airy = false;
     }
 
     wheelHost?.poll(now);
@@ -1242,6 +1250,8 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
       brakeVisual,
       headlightsOn,
     );
+    // The lens already finds the light of the lamps in the air
+    if (lens?.airy) beams.group.visible = false;
     hud.update(dt);
     if (wheelHost) {
       const g = car.drivetrain.shifting ? car.drivetrain.targetGear : car.drivetrain.gear;
@@ -1256,15 +1266,32 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
       }, now);
     }
     shade();
+    clock.begin();
     living.updateReflections(rig.camera, thrift.level);
     if (lens) lens.render(scene, rig.camera, car, lighting.climate.light, rig.view, dt);
     else renderer.render(scene, rig.camera);
     if (thrift.level < 2) mirror?.update(car.position, unseen, lighting.sky);
+    clock.end();
     scheduleFrame();
   }
   // Whoever looks, be it the driver, the mirror or a reflection, gets the trees in view
   const lamps = [lighting.sun, scene.children.find((o): o is THREE.DirectionalLight => o instanceof THREE.DirectionalLight && o !== lighting.sun)];
   scene.onBeforeRender = (_renderer, _scene, camera) => world.trees?.view(camera, lamps);
+  // How fast the screen is can only be seen while there is nothing to draw
+  const beat = await new Promise<number>((done) => {
+    const gaps: number[] = [];
+    let before = 0;
+    const look = (now: number) => {
+      if (before) gaps.push(now - before);
+      before = now;
+      if (gaps.length < 12) requestAnimationFrame(look);
+      else done(gaps.sort((a, b) => a - b)[4]);
+    };
+    requestAnimationFrame(look);
+    // No frames come while the page is hidden
+    setTimeout(() => done(1000 / 60), 900);
+  });
+  sharpness.watch(beat);
   requestAnimationFrame((now) => {
     started = true;
     last = now;

@@ -48,3 +48,28 @@ it('a crawling picture gets coarser sooner than a slow one', () => {
   };
   expect(until(45)).toBeLessThan(until(24) / 2);
 });
+
+it('works the sharpness out where the browser tells how long the graphics chip took', () => {
+  // A chip that needs `full` ms for all the dots, on a screen that shows `rate` pictures a second
+  const settle = (full: number, rate: number, most = 2) => {
+    const s = new Sharpness(most, most * 0.55, most);
+    s.watch(1000 / rate);
+    expect(s.refresh).toBe(rate);
+    let changes = 0;
+    for (let i = 0; i < rate * 40; i++) {
+      const chip = full * (s.ratio / most) ** 2;
+      if (s.frame(Math.max(1, Math.ceil(chip * rate / 1000)) * 1000 / rate, chip)) changes++;
+    }
+    return { share: s.ratio / most, ms: full * (s.ratio / most) ** 2, changes };
+  };
+  expect(settle(8, 60)).toMatchObject({ share: 1, changes: 0 });
+  // Too much for 60: coarser until it fits, and then it stays
+  const heavy = settle(24, 60);
+  expect(heavy.ms).toBeLessThan(1000 / 60);
+  expect(heavy.ms).toBeGreaterThan(11);
+  expect(heavy.changes).toBeLessThan(6);
+  // A fast screen is worth some sharpness, but not all of it
+  const fast = settle(11, 144);
+  expect(fast.ms).toBeLessThan(1000 / 144);
+  expect(settle(14, 240).share).toBeGreaterThan(0.68);
+});

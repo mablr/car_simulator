@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { asSheet } from './grade';
+import { CAR_LAYER } from './nearShadow';
 
 /**
  * Shared GPU uniforms for real-time planar mirror reflections on water.
@@ -22,6 +24,11 @@ function pickRenderTargetType(renderer: THREE.WebGLRenderer): THREE.TextureDataT
   );
   return hasHalfFloatRender ? THREE.HalfFloatType : THREE.UnsignedByteType;
 }
+
+/** Beyond this the air and the waves leave little of a reflection, m */
+const FAR = 900;
+/** A little more than the picture shows, for the frames until it is drawn anew */
+const WIDER = 1.07;
 
 /**
  * Real-time planar mirror reflections across a horizontal water plane (`y = waterLevel`).
@@ -56,7 +63,11 @@ export class PlanarReflection {
   private readonly clipPlane = new THREE.Vector4();
   private readonly clipQ = new THREE.Vector4();
   private readonly normalMatrix = new THREE.Matrix3();
+  private readonly tilt: THREE.Mesh;
+  private readonly tilted = new THREE.Matrix4();
+  private readonly hidden: boolean[] = [];
   private hasRendered = false;
+  private wait = 0;
 
   constructor(renderer: THREE.WebGLRenderer, waterLevel: number, size = 512) {
     this.renderer = renderer;
@@ -64,16 +75,23 @@ export class PlanarReflection {
 
     const clampedSize = Math.max(64, Math.round(size));
     const type = pickRenderTargetType(renderer);
-    this.target = new THREE.WebGLRenderTarget(clampedSize, clampedSize, {
+    this.target = asSheet(new THREE.WebGLRenderTarget(clampedSize, clampedSize, {
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
       generateMipmaps: false,
       type,
       depthBuffer: true,
       stencilBuffer: false,
-    });
+    }));
 
     this.mirrorCam = new THREE.PerspectiveCamera();
+    this.mirrorCam.layers.enable(CAR_LAYER);
+    // The tilted near plane spoils the far one, and three.js would leave out nothing however far away. So it sorts with
+    // the plain frustum, and the first thing drawn, which nobody sees, tilts it.
+    this.tilt = new THREE.Mesh(new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(9, 3)), new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false, depthTest: false }));
+    this.tilt.frustumCulled = false;
+    this.tilt.renderOrder = -1e6;
+    this.tilt.onBeforeRender = (_r, _s, camera) => { camera.projectionMatrix.copy(this.tilted); };
     if (renderer.coordinateSystem !== undefined) {
       this.mirrorCam.coordinateSystem = renderer.coordinateSystem;
     }
@@ -81,15 +99,19 @@ export class PlanarReflection {
 
   /**
    * Renders the mirrored scene into `this.target` and updates `PLANAR_UNIFORMS`.
-   * Pass `skip = true` on throttled frames to reuse the previous valid reflection at zero GPU cost.
+   * Pass `skip = true` on throttled frames to reuse the previous valid reflection at zero GPU cost: it hangs on the
+   * world and not on the picture, so it stays in place. Otherwise it is drawn for every other frame.
+   * @param without what the water has no use for
    */
   update(
     scene: THREE.Scene,
     camera: THREE.PerspectiveCamera,
     waterMesh: THREE.Object3D | null,
     skip = false,
+    without: readonly THREE.Object3D[] = [],
   ): void {
-    if (skip || !waterMesh) {
+    if (this.wait > 0) this.wait--;
+    if (skip || !waterMesh || this.wait > 0) {
       if (!this.hasRendered) {
         PLANAR_UNIFORMS.uPlanarOn.value = 0;
       }
@@ -125,10 +147,10 @@ export class PlanarReflection {
     mirrorCam.position.copy(mirrorPos);
     mirrorCam.up.copy(mirrorUp);
     mirrorCam.lookAt(mirrorTarget);
-    mirrorCam.fov = camera.fov;
+    mirrorCam.fov = 2 * THREE.MathUtils.RAD2DEG * Math.atan(Math.tan((camera.fov * THREE.MathUtils.DEG2RAD) / 2) * WIDER);
     mirrorCam.aspect = camera.aspect;
     mirrorCam.near = camera.near;
-    mirrorCam.far = camera.far;
+    mirrorCam.far = Math.min(camera.far, FAR);
     mirrorCam.zoom = camera.zoom;
     mirrorCam.updateMatrixWorld(true);
     mirrorCam.updateProjectionMatrix();
@@ -145,7 +167,7 @@ export class PlanarReflection {
     const clipD = -this.planePoint.dot(this.planeNormal);
     this.clipPlane.set(this.planeNormal.x, this.planeNormal.y, this.planeNormal.z, clipD);
 
-    const e = mirrorCam.projectionMatrix.elements;
+    const e = this.tilted.copy(mirrorCam.projectionMatrix).elements;
     const cp = this.clipPlane;
     const q = this.clipQ;
     q.x = (Math.sign(cp.x) + e[8]) / e[0];
@@ -165,7 +187,7 @@ export class PlanarReflection {
     // Projective texture matrix: worldPos -> [0, 1] reflection texture coordinates
     PLANAR_UNIFORMS.uPlanarMatrix.value
       .copy(this.biasMatrix)
-      .multiply(mirrorCam.projectionMatrix)
+      .multiply(this.tilted)
       .multiply(mirrorCam.matrixWorldInverse);
 
     const { renderer } = this;
@@ -179,6 +201,13 @@ export class PlanarReflection {
     PLANAR_UNIFORMS.uPlanarMap.value = null;
     PLANAR_UNIFORMS.uPlanarOn.value = 0;
 
+    const prevMatrixAuto = scene.matrixWorldAutoUpdate;
+    const prevExposure = renderer.toneMappingExposure;
+    for (let i = 0; i < without.length; i++) {
+      this.hidden[i] = without[i].visible;
+      without[i].visible = false;
+    }
+
     try {
       waterMesh.visible = false;
       if (renderer.xr) renderer.xr.enabled = false;
@@ -187,8 +216,17 @@ export class PlanarReflection {
 
       renderer.setRenderTarget(this.target);
       renderer.clear();
+      // Whoever has moved since the last frame has to be told once, and that is here, before the picture
+      scene.updateMatrixWorld();
+      scene.matrixWorldAutoUpdate = false;
+      renderer.toneMappingExposure = 1;
+      scene.add(this.tilt);
       renderer.render(scene, mirrorCam);
     } finally {
+      scene.remove(this.tilt);
+      for (let i = 0; i < without.length; i++) without[i].visible = this.hidden[i];
+      scene.matrixWorldAutoUpdate = prevMatrixAuto;
+      renderer.toneMappingExposure = prevExposure;
       waterMesh.visible = prevWaterVisible;
       renderer.shadowMap.autoUpdate = prevShadowAuto;
       renderer.shadowMap.needsUpdate = prevShadowNeeds;
@@ -197,6 +235,7 @@ export class PlanarReflection {
     }
 
     this.hasRendered = true;
+    this.wait = 2;
     PLANAR_UNIFORMS.uPlanarMap.value = this.target.texture;
     PLANAR_UNIFORMS.uPlanarOn.value = 1;
   }
@@ -207,6 +246,7 @@ export class PlanarReflection {
     if (this.target.width === clampedSize && this.target.height === clampedSize) return;
     this.target.setSize(clampedSize, clampedSize);
     this.hasRendered = false;
+    this.wait = 0;
     PLANAR_UNIFORMS.uPlanarOn.value = 0;
   }
 
@@ -214,6 +254,8 @@ export class PlanarReflection {
     PLANAR_UNIFORMS.uPlanarMap.value = null;
     PLANAR_UNIFORMS.uPlanarOn.value = 0;
     this.hasRendered = false;
+    this.tilt.geometry.dispose();
+    (this.tilt.material as THREE.Material).dispose();
     this.target.dispose();
   }
 }

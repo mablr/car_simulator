@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { asSheet, SHEET } from './grade';
 import { consumeGpuBusyForReflection, effectiveCost } from './quality';
 import { chainOnBeforeCompile } from './shaders';
 
@@ -15,7 +16,7 @@ uniform samplerCube uStreet;
 uniform float uStreetOn;
 uniform vec3 uStreetAt;
 uniform float uStreetMips;
-`;
+${SHEET}`;
 
 const LINE = 'vec4 envMapColor = textureLod( envMap, envMapRotation * reflectVec, roughnessToMip( roughness ) );';
 /** three.js's own lookup, with the street laid over the sky where the car is near */
@@ -29,7 +30,7 @@ export const STREET_RADIANCE = THREE.ShaderChunk.envmap_physical_pars_fragment.r
 			float streetB = dot( streetOff, reflectVec );
 			float streetT = - streetB + sqrt( max( streetB * streetB - dot( streetOff, streetOff ) + 4900.0, 0.0 ) );
 			vec3 streetWay = streetOff + reflectVec * streetT;
-			envMapColor.rgb = mix( envMapColor.rgb, min( textureLod( uStreet, streetWay, roughness * uStreetMips ).rgb, vec3( 40.0 ) ) * 1.3, streetNear );
+			envMapColor.rgb = mix( envMapColor.rgb, min( fromSheet( textureLod( uStreet, streetWay, roughness * uStreetMips ).rgb ), vec3( 40.0 ) ) * 1.3, streetNear );
 		}
 	}`);
 
@@ -61,7 +62,8 @@ export class StreetMirror {
   // STREET_RADIANCE fades out completely by 70 m, and Sky renders at z = w regardless of `far`.
   // Culling beyond 110 m skips far terrain chunks & distant `trees:far` (> 168 m) from every reflection pass!
   constructor(private readonly renderer: THREE.WebGLRenderer, private readonly scene: THREE.Scene, size: number, far = 110) {
-    this.target = new THREE.WebGLCubeRenderTarget(size, { type: THREE.HalfFloatType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });
+    // Written as on the lens's sheet, so every material needs one shader and not two
+    this.target = asSheet(new THREE.WebGLCubeRenderTarget(size, { type: THREE.HalfFloatType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter }));
     // Generate full cubemap mipmaps ONLY on face 5 instead of regenerating all 6 faces every frame (6x savings).
     this.target.texture.mipmapsAutoUpdate = false;
     this.camera = new THREE.CubeCamera(0.4, far, this.target);
@@ -138,7 +140,11 @@ export class StreetMirror {
     // Everything stands where the picture itself has just drawn it
     const prevMatrixAuto = scene.matrixWorldAutoUpdate;
     scene.matrixWorldAutoUpdate = false;
+    // Light as it is; the eye opens or closes only once, in front of the finished picture
+    const { toneMappingExposure } = renderer;
+    renderer.toneMappingExposure = 1;
     renderer.render(scene, camera.children[this.side] as THREE.PerspectiveCamera);
+    renderer.toneMappingExposure = toneMappingExposure;
     scene.matrixWorldAutoUpdate = prevMatrixAuto;
     this.lastDrawn = performance.now();
     renderer.setRenderTarget(null);

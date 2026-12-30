@@ -260,40 +260,6 @@ const AIR: Record<Weather, Air> = {
   storm: { cover: 1.1, rain: 1, sun: 0.03, grey: 1, near: 0.015, far: 0.12, wind: 2.6 },
 };
 
-/** AgX as in three.js, then this game's print: what `installGrade` does to a colour, worked out here for the haze */
-export function graded(r: number, g: number, b: number, exposure: number): [number, number, number] {
-  r *= exposure; g *= exposure; b *= exposure;
-  const [x, y, z] = [0.6274 * r + 0.3293 * g + 0.0433 * b, 0.0691 * r + 0.9195 * g + 0.0113 * b, 0.0164 * r + 0.088 * g + 0.8956 * b];
-  const curve = (v: number) => {
-    const t = Math.min(1, Math.max(0, (Math.log2(Math.max(v, 1e-10)) + 12.47393) / (4.026069 + 12.47393)));
-    const t2 = t * t, t4 = t2 * t2;
-    return 15.5 * t4 * t2 - 40.14 * t4 * t + 31.96 * t4 - 6.868 * t2 * t + 0.4298 * t2 + 0.1191 * t - 0.00232;
-  };
-  const p = curve(0.856627153315983 * x + 0.0951212405381588 * y + 0.0482516061458583 * z);
-  const q = curve(0.137318972929847 * x + 0.761241990602591 * y + 0.101439036467562 * z);
-  const s = curve(0.11189821299995 * x + 0.0767994186031903 * y + 0.811302368396859 * z);
-  const lin = (v: number) => Math.max(0, v) ** 2.2;
-  const [u, v, w] = [lin(1.1271005818144368 * p - 0.11060664309660323 * q - 0.016493938717834573 * s), lin(-0.1413297634984383 * p + 1.157823702216272 * q - 0.016493938717834257 * s), lin(-0.14132976349843826 * p - 0.11060664309660294 * q + 1.2519364065950405 * s)];
-  const out = [1.6605 * u - 0.5876 * v - 0.0728 * w, -0.1246 * u + 1.1329 * v - 0.0083 * w, -0.0182 * u - 0.1006 * v + 1.1187 * w].map((c) => {
-    const base = Math.max((Math.max(0, c) + 0.002) ** 1.32 * 1.22 - 0.0015, 0);
-    const over = Math.max(base - 0.72, 0);
-    return Math.min(base, 0.72) + over / (1 + over * 1.55);
-  });
-  const grey = 0.2126 * out[0] + 0.7152 * out[1] + 0.0722 * out[2];
-  const maxC = Math.max(out[0], out[1], out[2]);
-  const minC = Math.min(out[0], out[1], out[2]);
-  const sat = (maxC - minC) / Math.max(maxC, 1e-4);
-  const vib = (1.28 + (1.12 - 1.28) * sat) * (0.92 + 0.08 * (1 - THREE.MathUtils.smoothstep(grey, 0.68, 0.96)));
-  const shadowW = THREE.MathUtils.smoothstep(grey, 0.005, 0.06) * (1 - THREE.MathUtils.smoothstep(grey, 0.08, 0.34));
-  const highW = THREE.MathUtils.smoothstep(grey, 0.26, 0.72) * (1 - 0.55 * THREE.MathUtils.smoothstep(grey, 0.85, 1.0));
-  const tint: [number, number, number] = [
-    (1 - 0.045 * shadowW) * (1 + 0.045 * highW),
-    (1 - 0.01 * shadowW) * (1 + 0.005 * highW),
-    (1 + 0.055 * shadowW) * (1 - 0.055 * highW),
-  ];
-  return out.map((c, idx) => Math.min(1, Math.max(0, (grey + (c - grey) * vib) * tint[idx]))) as [number, number, number];
-}
-
 /** The light a moment and a weather give, ready for the lamps of the scene */
 export interface Daylight {
   /** To the sun or, once it is down, the moon */
@@ -304,9 +270,6 @@ export interface Daylight {
   hemiGround: THREE.Color;
   hemi: number;
   exposure: number;
-  /** As the eye sees it, after grading */
-  haze: THREE.Color;
-  scatter: THREE.Color;
   near: number;
   far: number;
   /** Light the ground throws back, 1 on a clear day */
@@ -332,7 +295,7 @@ export class Climate {
   hour: number;
   readonly light: Daylight = {
     toLight: new THREE.Vector3(), sun: new THREE.Color(), power: 9.2, hemiSky: new THREE.Color(), hemiGround: new THREE.Color(), hemi: 0.85,
-    exposure: 0.95, haze: new THREE.Color(), scatter: new THREE.Color(), near: 1, far: 1, bounce: 1,
+    exposure: 0.95, near: 1, far: 1, bounce: 1,
   };
   private readonly air: Air;
   private from = 0;
@@ -463,13 +426,5 @@ export class Climate {
     light.far = air.far;
     light.bounce = Math.min(1.15, (num('power') * air.sun) / 9.2 * 0.82 + light.hemi * 0.26);
     u.uSunLight.value.copy(light.sun).multiplyScalar(light.power / 9.2);
-
-    const h = u.uSkyHorizon.value, w = u.uSkyAway.value;
-    // Blend slightly toward the anti-solar horizon for ambient haze (aerial shader lifts it at horizon and mixes scatter toward the sun)
-    const dim = 0.94 * (1 - 0.24 * air.grey);
-    const haze = graded((h.r * 0.42 + w.r * 0.58) * dim, (h.g * 0.42 + w.g * 0.58) * dim, (h.b * 0.42 + w.b * 0.58) * dim, light.exposure);
-    light.haze.setRGB(...haze);
-    const g = u.uSkyGlow.value;
-    light.scatter.setRGB(...graded(h.r + g.r * 0.34, h.g + g.g * 0.34, h.b + g.b * 0.34, light.exposure));
   }
 }

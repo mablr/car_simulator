@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Vehicle } from '../src/physics/vehicle';
 import { CLIMATE, type Daylight } from '../src/render/climate';
+import { toSheet } from '../src/render/grade';
 import { airThickness, bloomStrength, Lens, shutter } from '../src/render/lens';
 import { COST } from '../src/render/quality';
 
@@ -41,8 +42,6 @@ function makeLight(sunY: number): Daylight {
     hemiGround: new THREE.Color(0.48, 0.35, 0.21),
     hemi: 0.84,
     exposure: 0.95,
-    haze: new THREE.Color(0.8, 0.85, 0.92),
-    scatter: new THREE.Color(1, 0.95, 0.88),
     near: 1,
     far: 1,
     bounce: 1,
@@ -85,151 +84,79 @@ it('asks nothing of a device with low graphics', () => {
   expect([COST.low.air, COST.low.blur]).toEqual([0, 0]);
 });
 
-describe('multi-mip HDR bloom pyramid', () => {
-  it('lazily allocates 1/4, 1/8, 1/16 HalfFloat targets only when bloom is enabled, resizes cleanly, and disposes all resources', () => {
+describe('the sheet and what is made of it', () => {
+  const setUp = (bloom: boolean, shade = false) => {
     const { renderer, bufSize, targetsDrawn } = createMockRenderer(1280, 720);
-    const sun = new THREE.DirectionalLight();
-    const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(60, 16 / 9, 0.2, 5000);
     camera.updateMatrixWorld();
-    const car = makeCar();
-    const light = makeLight(0.64);
-
-    // Start with bloom disabled: zero bloom targets allocated or drawn
-    const lens = new Lens(renderer, sun, 3, 12, 8, false);
-    const internals = lens as unknown as {
-      bloom4A?: THREE.WebGLRenderTarget;
-      bloom4B?: THREE.WebGLRenderTarget;
-      bloom8A?: THREE.WebGLRenderTarget;
-      bloom8B?: THREE.WebGLRenderTarget;
-      bloom16A?: THREE.WebGLRenderTarget;
-      bloom16B?: THREE.WebGLRenderTarget;
-      bloomExtract?: { dispose: () => void };
-      bloomDown?: { dispose: () => void };
-      bloomBlur?: { dispose: () => void };
-      show: { material: THREE.ShaderMaterial };
+    const lens = new Lens(renderer, new THREE.DirectionalLight(), 3, 12, 8, bloom, shade);
+    const inside = lens as unknown as { pyramid: THREE.WebGLRenderTarget[]; eye: THREE.WebGLRenderTarget; flat?: THREE.WebGLRenderTarget; show: { material: THREE.ShaderMaterial }; corners?: THREE.WebGLRenderTarget };
+    const draw = (sunY = 0.64) => {
+      targetsDrawn.length = 0;
+      lens.render(new THREE.Scene(), camera, makeCar(), makeLight(sunY), 'chase', 1 / 60);
+      return targetsDrawn.slice();
     };
+    return { lens, inside, draw, bufSize };
+  };
 
-    lens.render(scene, camera, car, light, 'chase', 1 / 60);
-    expect(internals.bloom4A).toBeUndefined();
-    expect(internals.bloom8A).toBeUndefined();
-    expect(internals.bloom16A).toBeUndefined();
-    expect(internals.show.material.uniforms.uBloomOn.value).toBe(false);
-    // Only scene -> sheet and show -> null (no shadow map so no air gather/smooth)
-    expect(targetsDrawn.length).toBe(2);
+  it('keeps light as light: a small format with room above white, finished in one pass', () => {
+    const { lens, draw } = setUp(false);
+    expect(lens.sheet.texture.type).toBe(THREE.UnsignedInt101111Type);
+    expect(lens.sheet.texture.colorSpace).toBe(THREE.LinearSRGBColorSpace);
+    // No shadow map yet, so no light in the air either
+    expect(draw()).toEqual([lens.sheet, null]);
+  });
 
-    // Enable bloom via setBloom(true): allocates all 6 HalfFloat targets across 3 mip levels
-    targetsDrawn.length = 0;
-    lens.setBloom(true);
-    expect(lens.bloom).toBe(true);
-    lens.render(scene, camera, car, light, 'chase', 1 / 60);
-
-    const targets = [
-      internals.bloom4A, internals.bloom4B,
-      internals.bloom8A, internals.bloom8B,
-      internals.bloom16A, internals.bloom16B,
-    ];
-    for (const t of targets) {
-      expect(t).toBeDefined();
-      expect(t!.texture.type).toBe(THREE.HalfFloatType);
-      expect(t!.texture.minFilter).toBe(THREE.LinearFilter);
-      expect(t!.texture.magFilter).toBe(THREE.LinearFilter);
-      expect(t!.texture.generateMipmaps).toBe(false);
-      expect(t!.depthBuffer).toBe(false);
-    }
-    expect([internals.bloom4A!.width, internals.bloom4A!.height]).toEqual([320, 180]);
-    expect([internals.bloom8A!.width, internals.bloom8A!.height]).toEqual([160, 90]);
-    expect([internals.bloom16A!.width, internals.bloom16A!.height]).toEqual([80, 45]);
-
-    const showU = internals.show.material.uniforms;
-    expect(showU.uBloomOn.value).toBe(true);
-    expect(showU.uBloom4.value).toBe(internals.bloom4A!.texture);
-    expect(showU.uBloom8.value).toBe(internals.bloom8A!.texture);
-    expect(showU.uBloom16.value).toBe(internals.bloom16A!.texture);
-    // 1 scene->sheet + 9 pyramid passes (extract, 4H, 4V, down8, 8H, 8V, down16, 16H, 16V) + 1 show->null
-    expect(targetsDrawn.length).toBe(11);
-
-    // Viewport resize updates all 3 mip levels cleanly (using ceil)
+  it('works through the pyramid for glare and light meter, and leaves it out when asked to', () => {
+    const { lens, inside, draw, bufSize } = setUp(true);
+    const { pyramid, eye } = inside;
+    expect(draw()).toEqual([lens.sheet, ...pyramid, eye, ...pyramid.slice(0, -1).reverse(), null]);
+    expect(pyramid.map((t) => [t.width, t.height])).toEqual([[320, 180], [160, 90], [80, 45], [40, 23], [20, 12]]);
     bufSize.set(1921, 1081);
-    lens.render(scene, camera, car, light, 'chase', 1 / 60);
-    expect([internals.bloom4A!.width, internals.bloom4A!.height]).toEqual([481, 271]);
-    expect([internals.bloom4B!.width, internals.bloom4B!.height]).toEqual([481, 271]);
-    expect([internals.bloom8A!.width, internals.bloom8A!.height]).toEqual([241, 136]);
-    expect([internals.bloom8B!.width, internals.bloom8B!.height]).toEqual([241, 136]);
-    expect([internals.bloom16A!.width, internals.bloom16A!.height]).toEqual([121, 68]);
-    expect([internals.bloom16B!.width, internals.bloom16B!.height]).toEqual([121, 68]);
+    draw();
+    expect([pyramid[0].width, pyramid[0].height]).toEqual([481, 271]);
+    lens.bloom = false;
+    expect(draw()).toEqual([lens.sheet, null]);
+  });
 
-    // Toggling off via setBloom(false) skips bloom passes cleanly
-    targetsDrawn.length = 0;
-    lens.setBloom(false);
-    expect(lens.bloom).toBe(false);
-    lens.render(scene, camera, car, light, 'chase', 1 / 60);
-    expect(showU.uBloomOn.value).toBe(false);
-    expect(targetsDrawn.length).toBe(2);
+  it('draws fewer dots than the screen has, and enlarges them in a pass of its own', () => {
+    const { lens, inside, draw } = setUp(false);
+    lens.scale = 0.6;
+    expect(draw()).toEqual([lens.sheet, inside.flat, null]);
+    expect([lens.sheet.width, lens.sheet.height, inside.flat!.width]).toEqual([768, 432, 768]);
+    lens.scale = 1;
+    expect(draw()).toEqual([lens.sheet, null]);
+  });
 
-    // plain === true bypasses the entire Lens pipeline even when bloom is enabled
-    targetsDrawn.length = 0;
-    lens.setBloom(true);
-    lens.plain = true;
-    lens.render(scene, camera, car, light, 'chase', 1 / 60);
-    expect(targetsDrawn).toEqual([null]);
+  it('looks for corners on half the dots, until the machine is too slow for it', () => {
+    const { lens, inside, draw } = setUp(false, true);
+    expect(draw()).toHaveLength(4);
+    expect([inside.corners!.width, inside.corners!.height]).toEqual([640, 360]);
+    lens.airy = false;
+    expect(draw()).toHaveLength(2);
+  });
 
-    // dispose() cleanly disposes all 6 targets and all 3 bloom passes
-    const spies = [
-      ...targets.map((t) => vi.spyOn(t!, 'dispose')),
-      vi.spyOn(internals.bloomExtract!, 'dispose'),
-      vi.spyOn(internals.bloomDown!, 'dispose'),
-      vi.spyOn(internals.bloomBlur!, 'dispose'),
-    ];
+  it('disposes of everything', () => {
+    const { lens, inside } = setUp(true, true);
+    const spies = [lens.sheet, inside.eye, inside.corners!, ...inside.pyramid].map((t) => vi.spyOn(t, 'dispose'));
     lens.dispose();
     for (const spy of spies) expect(spy).toHaveBeenCalledTimes(1);
   });
+});
 
-  it('scales uBloomStrength dynamically from crisp 0.48 midday up to 0.78–0.88 in golden hour, dusk, night, and rain', () => {
-    // Clear midday
-    expect(bloomStrength(0.64, 0, 0)).toBeCloseTo(0.48, 4);
-    // Golden hour (~11 deg elevation, sin(11 deg) ~= 0.191)
-    const golden = bloomStrength(0.191, 0, 0);
-    expect(golden).toBeGreaterThanOrEqual(0.78);
-    expect(golden).toBeLessThanOrEqual(0.88);
-    // Dusk (uNight ~= 0.55)
-    const dusk = bloomStrength(0.62, 0.55, 0);
-    expect(dusk).toBeGreaterThanOrEqual(0.78);
-    expect(dusk).toBeLessThanOrEqual(0.88);
-    // Night (uNight = 1)
-    const night = bloomStrength(0.62, 1, 0);
-    expect(night).toBeGreaterThanOrEqual(0.78);
-    expect(night).toBeLessThanOrEqual(0.88);
-    // Daytime rain (uRain = 0.62)
-    const rain = bloomStrength(0.64, 0, 0.62);
-    expect(rain).toBeGreaterThanOrEqual(0.78);
-    expect(rain).toBeLessThanOrEqual(0.88);
-    // Night storm stays bounded at <= 0.88
-    const nightStorm = bloomStrength(0.62, 1, 1);
-    expect(nightStorm).toBeGreaterThanOrEqual(night);
-    expect(nightStorm).toBeLessThanOrEqual(0.88);
+it('spreads about twice as much light in the lens when it is dark, low or wet', () => {
+  const noon = bloomStrength(0.64, 0, 0);
+  expect(noon).toBeLessThan(0.05);
+  for (const [sun, night, rain] of [[0.191, 0, 0], [0.62, 0.55, 0], [0.62, 1, 0], [0.64, 0, 0.62], [0.62, 1, 1]]) {
+    expect(bloomStrength(sun, night, rain)).toBeGreaterThan(noon * 1.7);
+    expect(bloomStrength(sun, night, rain)).toBeLessThanOrEqual(0.1);
+  }
+});
 
-    // Verify Lens.render() drives show.material.uniforms.uBloomStrength dynamically
-    const { renderer } = createMockRenderer(1280, 720);
-    const sun = new THREE.DirectionalLight();
-    const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(60, 16 / 9, 0.2, 5000);
-    camera.updateMatrixWorld();
-    const car = makeCar();
-    const lens = new Lens(renderer, sun, 3, 12, 8, true);
-    const showU = (lens as unknown as { show: { material: THREE.ShaderMaterial } }).show.material.uniforms;
-
-    CLIMATE.uNight.value = 0;
-    CLIMATE.uRain.value = 0;
-    lens.render(scene, camera, car, makeLight(0.8), 'chase', 1 / 60);
-    expect(showU.uBloomStrength.value).toBeCloseTo(0.48, 4);
-
-    CLIMATE.uNight.value = 1;
-    CLIMATE.uRain.value = 0.62;
-    lens.render(scene, camera, car, makeLight(0.62), 'chase', 1 / 60);
-    expect(showU.uBloomStrength.value).toBeGreaterThanOrEqual(0.82);
-    expect(showU.uBloomStrength.value).toBeLessThanOrEqual(0.88);
-
-    lens.dispose();
-  });
+it('writes light down without losing the sun, and in order', () => {
+  expect(toSheet(0.4)).toBe(0.4);
+  expect(toSheet(1)).toBeCloseTo(1, 6);
+  expect(toSheet(5000)).toBeLessThan(10);
+  expect(Math.exp(toSheet(5000) - 1)).toBeCloseTo(5000, 0);
+  expect(toSheet(-1)).toBe(0);
 });

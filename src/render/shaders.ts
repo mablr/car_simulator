@@ -1,26 +1,7 @@
 import * as THREE from 'three';
 import { CLIMATE } from './climate';
 
-/** Shared uniform block for altitude- & sun-aware aerial perspective. */
-export interface AerialPerspectiveUniforms {
-  uSunDir: { value: THREE.Vector3 };
-  uFogNear: { value: number };
-  uFogFar: { value: number };
-  uHazeColor: { value: THREE.Color };
-  uSunScatterColor: { value: THREE.Color };
-  uHeightFalloff: { value: number };
-}
-
-export interface AerialPerspectiveOptions {
-  /** Haze [near, far] in metres (e.g. [1500, 7500] on horizon maps, [180, 1250] on compact maps) */
-  haze?: readonly [number, number];
-  /** Base coastal aerial blue tint */
-  hazeColor?: THREE.ColorRepresentation;
-  /** Warm forward Mie scattering color when looking toward the sun */
-  sunScatterColor?: THREE.ColorRepresentation;
-  /** Exponential height attenuation factor (1/m). Higher peaks emerge clearer through thinner upper air. */
-  heightFalloff?: number;
-}
+export { SHARED_FOG_UNIFORMS } from './aerial';
 
 export interface WaterShaderOptions {
   /** Steep look-down coastal turquoise-teal tint */
@@ -65,57 +46,13 @@ export const DEFAULT_SUN_DIRECTION = new THREE.Vector3().setFromSphericalCoords(
   THREE.MathUtils.degToRad(125),
 );
 
-/** Crisp coastal azure haze color calibrated to the Preetham coastal sky. */
-export const DEFAULT_HAZE_COLOR = 0xa8cae6;
-/** Warm golden-peach forward sun scattering tint. */
-export const DEFAULT_SUN_SCATTER_COLOR = 0xf7dfc2;
-/** Default height falloff (1/m): Sugarloaf (~396 m) & Corcovado (~701 m) emerge cleanly above low sea mist. */
-export const DEFAULT_HEIGHT_FALLOFF = 0.0028;
-
 /**
- * Shared zero-allocation singletons updated in-place by `setupLighting` / `installAerialPerspective`.
+ * Shared zero-allocation singletons updated in-place by `setupLighting`.
  * Materials constructed before `setupLighting` (e.g. inside `openMap` / `cityMaterials`) reference
  * these directly so they automatically stay in sync with zero extra wiring.
  */
 export const SHARED_SUN_DIRECTION = DEFAULT_SUN_DIRECTION.clone();
 export const SHARED_TIME_UNIFORM: { value: number } = { value: 0 };
-
-/** Create a standalone `AerialPerspectiveUniforms` block. */
-export function createFogUniforms(
-  fogColor: THREE.ColorRepresentation = DEFAULT_HAZE_COLOR,
-  sunDirection: THREE.Vector3 = SHARED_SUN_DIRECTION,
-  options: AerialPerspectiveOptions = {},
-): AerialPerspectiveUniforms {
-  const [near, far] = options.haze ?? [1500, 7500];
-  return {
-    uSunDir: { value: sunDirection.clone().normalize() },
-    uFogNear: { value: near },
-    uFogFar: { value: far },
-    uHazeColor: { value: new THREE.Color(options.hazeColor ?? fogColor) },
-    uSunScatterColor: { value: new THREE.Color(options.sunScatterColor ?? DEFAULT_SUN_SCATTER_COLOR) },
-    uHeightFalloff: { value: options.heightFalloff ?? DEFAULT_HEIGHT_FALLOFF },
-  };
-}
-
-export const SHARED_FOG_UNIFORMS: AerialPerspectiveUniforms = createFogUniforms(
-  DEFAULT_HAZE_COLOR,
-  SHARED_SUN_DIRECTION,
-);
-
-/** Update an existing `AerialPerspectiveUniforms` block in-place (zero allocations). */
-export function updateFogUniforms(
-  uniforms: AerialPerspectiveUniforms,
-  haze: readonly [number, number],
-  fogColor?: THREE.ColorRepresentation,
-  sunDirection?: THREE.Vector3,
-  heightFalloff?: number,
-): void {
-  uniforms.uFogNear.value = haze[0];
-  uniforms.uFogFar.value = haze[1];
-  if (fogColor !== undefined) uniforms.uHazeColor.value.set(fogColor);
-  if (sunDirection !== undefined) uniforms.uSunDir.value.copy(sunDirection).normalize();
-  if (heightFalloff !== undefined) uniforms.uHeightFalloff.value = heightFalloff;
-}
 
 // ---------------------------------------------------------------------------
 // Composable `onBeforeCompile` chaining (safe alongside Painter's colorByPart)
@@ -150,222 +87,8 @@ export function chainOnBeforeCompile<T extends PatchableMaterial>(mat: T, tag: s
   return mat;
 }
 
-function glslVec3(v: THREE.Vector3): string {
-  return `vec3(${v.x.toFixed(5)}, ${v.y.toFixed(5)}, ${v.z.toFixed(5)})`;
-}
-
 function glslColorLinear(c: THREE.Color): string {
   return `vec3(${c.r.toFixed(5)}, ${c.g.toFixed(5)}, ${c.b.toFixed(5)})`;
-}
-
-function glslColorSRGB(c: THREE.Color): string {
-  const sr = c.r <= 0.0031308 ? c.r * 12.92 : 1.055 * Math.pow(c.r, 1 / 2.4) - 0.055;
-  const sg = c.g <= 0.0031308 ? c.g * 12.92 : 1.055 * Math.pow(c.g, 1 / 2.4) - 0.055;
-  const sb = c.b <= 0.0031308 ? c.b * 12.92 : 1.055 * Math.pow(c.b, 1 / 2.4) - 0.055;
-  return `vec3(${sr.toFixed(5)}, ${sg.toFixed(5)}, ${sb.toFixed(5)})`;
-}
-
-// ---------------------------------------------------------------------------
-// 1. Altitude- & Sun-Aware Atmospheric Aerial Perspective
-// ---------------------------------------------------------------------------
-
-const ORIGINAL_FOG_CHUNKS = {
-  fog_pars_vertex: THREE.ShaderChunk.fog_pars_vertex,
-  fog_vertex: THREE.ShaderChunk.fog_vertex,
-  fog_pars_fragment: THREE.ShaderChunk.fog_pars_fragment,
-  fog_fragment: THREE.ShaderChunk.fog_fragment,
-};
-
-let aerialChunksInstalled = false;
-
-function buildAerialChunks(
-  sunDir: THREE.Vector3,
-  sunScatterColor: THREE.Color,
-  heightFalloff: number,
-) {
-  const fog_pars_vertex = /* glsl */ `
-#ifdef USE_FOG
-	varying float vFogDepth;
-	varying vec3 vAerialOffset;
-#endif
-`;
-
-  // Uses mvPosition and viewMatrix, which exist in 100% of Three.js vertex shaders
-  // (MeshStandard, MeshPhysical, MeshLambert, MeshBasic, InstancedMesh, Sprite, Points).
-  // Since viewMatrix rotation is orthonormal, (vec4(mvPosition.xyz, 0.0) * viewMatrix).xyz
-  // yields exact (worldPos - cameraPosition) with zero extra matrices or attributes.
-  const fog_vertex = /* glsl */ `
-#ifdef USE_FOG
-	vFogDepth = - mvPosition.z;
-	vAerialOffset = ( vec4( mvPosition.xyz, 0.0 ) * viewMatrix ).xyz;
-#endif
-`;
-
-  const fog_pars_fragment = /* glsl */ `
-#ifdef USE_FOG
-	uniform vec3 fogColor;
-	varying float vFogDepth;
-	varying vec3 vAerialOffset;
-	#ifdef FOG_EXP2
-		uniform float fogDensity;
-	#else
-		uniform float fogNear;
-		uniform float fogFar;
-	#endif
-	#ifdef USE_AERIAL_UNIFORMS
-		uniform vec3 uSunDir;
-		uniform float uFogNear;
-		uniform float uFogFar;
-		uniform vec3 uHazeColor;
-		uniform vec3 uSunScatterColor;
-		uniform float uHeightFalloff;
-	#endif
-#endif
-`;
-
-  const fog_fragment = /* glsl */ `
-#ifdef USE_FOG
-	#ifdef FOG_EXP2
-		float fogFactor = 1.0 - exp( - fogDensity * fogDensity * vFogDepth * vFogDepth );
-		gl_FragColor.rgb = mix( gl_FragColor.rgb, fogColor, fogFactor );
-	#else
-		#ifdef USE_AERIAL_UNIFORMS
-			float apNear = uFogNear;
-			float apFar = uFogFar;
-			vec3 apSunDir = uSunDir;
-			vec3 apHazeBase = linearToOutputTexel( vec4( uHazeColor, 1.0 ) ).rgb;
-			vec3 apSunTint = linearToOutputTexel( vec4( uSunScatterColor, 1.0 ) ).rgb;
-			float apHeightScale = uHeightFalloff;
-		#else
-			float apNear = fogNear;
-			float apFar = fogFar;
-			vec3 apSunDir = ${glslVec3(sunDir)};
-			vec3 apHazeBase = fogColor;
-			vec3 apSunTint = ${glslColorSRGB(sunScatterColor)};
-			float apHeightScale = ${heightFalloff.toFixed(6)};
-		#endif
-
-		float apDist = length( vAerialOffset );
-		// No veil at all before apNear, which is most of the picture
-		if ( apDist > apNear ) {
-			vec3 apViewDir = vAerialOffset / max( apDist, 1e-4 );
-
-			// Smooth radial distance falloff: crystal-clear foreground/midground, gradual aerial veil far out,
-			// reaching seamless horizon blend past apFar so compact maps also hide far edges cleanly.
-			float apSpan = max( apFar - apNear, 1.0 );
-			float apNorm = clamp( ( apDist - apNear ) / apSpan, 0.0, 1.35 );
-			float apDistFactor = 1.0 - exp( -2.6 * apNorm * apNorm );
-
-			// Altitude attenuation: peaks (Sugarloaf 396m, Corcovado 701m) emerge clearer through thinner upper air,
-			// while sea-level valley & ocean horizon carry realistic light coastal mist.
-			float apFragY = cameraPosition.y + vAerialOffset.y;
-			float apAvgY = max( 0.0, 0.5 * ( max( 0.0, cameraPosition.y ) + max( 0.0, apFragY ) ) );
-			float apHeightFactor = mix( 0.34, 1.0, exp( -apAvgY * apHeightScale ) );
-			float apFactor = clamp( apDistFactor * apHeightFactor, 0.0, 0.99 );
-
-			// Directional atmosphere color:
-			// - Away from sun: crisp coastal azure-blue
-			// - Near horizon: gentle airy bright-coastal blend matching the Preetham sky horizon
-			// - Toward sun: warm golden-peach Mie forward in-scattering
-			float apSunCos = max( 0.0, dot( apViewDir, apSunDir ) );
-			float apSunCos2 = apSunCos * apSunCos;
-			float apSunScatter = apSunCos2 * apSunCos2 * apSunCos2 * 0.50 + apSunCos2 * 0.16;
-			float apHorizonMask = 1.0 - smoothstep( 0.0, 0.08, max( 0.0, apViewDir.y ) );
-			float apElevMask = clamp( apViewDir.y * 3.0, 0.0, 1.0 );
-
-			vec3 apColor = mix( apHazeBase, apHazeBase * ( 2.0 - apHazeBase ), apHorizonMask * 0.36 );
-			apColor = mix( apColor, apHazeBase * vec3( 0.85, 0.94, 1.08 ), apElevMask * 0.45 );
-			apColor = mix( apColor, apSunTint, clamp( apSunScatter, 0.0, 0.65 ) );
-
-			gl_FragColor.rgb = mix( gl_FragColor.rgb, apColor, apFactor );
-		}
-	#endif
-#endif
-`;
-
-  return { fog_pars_vertex, fog_vertex, fog_pars_fragment, fog_fragment };
-}
-
-/**
- * Globally upgrades Three.js's built-in `fog_*` ShaderChunks with altitude- & sun-aware
- * aerial perspective so every material in the scene (buildings, hills, favelas, ocean,
- * trees, roads, car) shares one seamless, zero-extra-pass atmospheric model.
- *
- * Call once before `renderer.compile(scene, camera)` (handled automatically by `setupLighting`).
- */
-export function installAerialPerspective(
-  fogColor: THREE.ColorRepresentation = DEFAULT_HAZE_COLOR,
-  sunDirection: THREE.Vector3 = SHARED_SUN_DIRECTION,
-  options: AerialPerspectiveOptions = {},
-): AerialPerspectiveUniforms {
-  const dir = SHARED_SUN_DIRECTION.copy(sunDirection).normalize();
-  const hazeCol = new THREE.Color(options.hazeColor ?? fogColor);
-  const scatterCol = new THREE.Color(options.sunScatterColor ?? DEFAULT_SUN_SCATTER_COLOR);
-  const heightFalloff = options.heightFalloff ?? DEFAULT_HEIGHT_FALLOFF;
-
-  SHARED_FOG_UNIFORMS.uSunDir.value.copy(dir);
-  SHARED_FOG_UNIFORMS.uHazeColor.value.copy(hazeCol);
-  SHARED_FOG_UNIFORMS.uSunScatterColor.value.copy(scatterCol);
-  SHARED_FOG_UNIFORMS.uHeightFalloff.value = heightFalloff;
-  if (options.haze) {
-    SHARED_FOG_UNIFORMS.uFogNear.value = options.haze[0];
-    SHARED_FOG_UNIFORMS.uFogFar.value = options.haze[1];
-  }
-
-  const chunks = buildAerialChunks(dir, scatterCol, heightFalloff);
-  THREE.ShaderChunk.fog_pars_vertex = chunks.fog_pars_vertex;
-  THREE.ShaderChunk.fog_vertex = chunks.fog_vertex;
-  THREE.ShaderChunk.fog_pars_fragment = chunks.fog_pars_fragment;
-  THREE.ShaderChunk.fog_fragment = chunks.fog_fragment;
-  aerialChunksInstalled = true;
-
-  return SHARED_FOG_UNIFORMS;
-}
-
-/** Restore Three.js's original stock fog ShaderChunks (useful for clean test isolation). */
-export function resetAerialPerspective(): void {
-  THREE.ShaderChunk.fog_pars_vertex = ORIGINAL_FOG_CHUNKS.fog_pars_vertex;
-  THREE.ShaderChunk.fog_vertex = ORIGINAL_FOG_CHUNKS.fog_vertex;
-  THREE.ShaderChunk.fog_pars_fragment = ORIGINAL_FOG_CHUNKS.fog_pars_fragment;
-  THREE.ShaderChunk.fog_fragment = ORIGINAL_FOG_CHUNKS.fog_fragment;
-  aerialChunksInstalled = false;
-}
-
-/**
- * Per-material aerial perspective hook bound to a live `AerialPerspectiveUniforms` object.
- * Works both standalone (even if `installAerialPerspective` was not called globally) and
- * alongside `installAerialPerspective` when you want live uniform updates per material.
- */
-export function applyAerialPerspective<T extends PatchableMaterial>(
-  mat: T,
-  uniforms: AerialPerspectiveUniforms = SHARED_FOG_UNIFORMS,
-): T {
-  return chainOnBeforeCompile<T>(mat, 'aerial-perspective-v1', (shader) => {
-    shader.uniforms.uSunDir = uniforms.uSunDir;
-    shader.uniforms.uFogNear = uniforms.uFogNear;
-    shader.uniforms.uFogFar = uniforms.uFogFar;
-    shader.uniforms.uHazeColor = uniforms.uHazeColor;
-    shader.uniforms.uSunScatterColor = uniforms.uSunScatterColor;
-    shader.uniforms.uHeightFalloff = uniforms.uHeightFalloff;
-
-    if (!aerialChunksInstalled) {
-      const chunks = buildAerialChunks(
-        uniforms.uSunDir.value,
-        uniforms.uSunScatterColor.value,
-        uniforms.uHeightFalloff.value,
-      );
-      shader.vertexShader = shader.vertexShader
-        .replace('#include <fog_pars_vertex>', chunks.fog_pars_vertex)
-        .replace('#include <fog_vertex>', chunks.fog_vertex);
-      shader.fragmentShader = shader.fragmentShader
-        .replace('#include <fog_pars_fragment>', chunks.fog_pars_fragment)
-        .replace('#include <fog_fragment>', chunks.fog_fragment);
-    }
-
-    if (!shader.fragmentShader.includes('#define USE_AERIAL_UNIFORMS')) {
-      shader.fragmentShader = `#define USE_AERIAL_UNIFORMS\n${shader.fragmentShader}`;
-    }
-  });
 }
 
 // ---------------------------------------------------------------------------

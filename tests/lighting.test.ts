@@ -10,20 +10,14 @@ import {
 } from '../src/render/lighting';
 import { SkyDome } from '../src/render/sky';
 import {
-  applyAerialPerspective,
-  createFogUniforms,
-  DEFAULT_SUN_DIRECTION,
   enhanceBackdropMaterial,
   enhanceCarPaint,
   enhanceTerrainMaterial,
   enhanceWaterMaterial,
-  installAerialPerspective,
-  resetAerialPerspective,
-  SHARED_FOG_UNIFORMS,
   SHARED_SUN_DIRECTION,
   SHARED_TIME_UNIFORM,
-  updateFogUniforms,
 } from '../src/render/shaders';
+import { AERIAL, installAerialPerspective, resetAerialPerspective, setAir } from '../src/render/aerial';
 
 type ShaderKind = 'standard' | 'physical' | 'lambert' | 'basic' | 'sprite';
 
@@ -119,11 +113,7 @@ afterEach(() => {
 
 describe('aerial perspective shader chunks', () => {
   it('installs cleanly into Three.js ShaderChunk and expands validly across every material class', () => {
-    const uniforms = installAerialPerspective(0xa8cae6, DEFAULT_SUN_DIRECTION, { haze: [1500, 7500] });
-    expect(uniforms).toBe(SHARED_FOG_UNIFORMS);
-    expect(uniforms.uFogNear.value).toBe(1500);
-    expect(uniforms.uFogFar.value).toBe(7500);
-    expect(uniforms.uSunDir.value.length()).toBeCloseTo(1, 5);
+    installAerialPerspective();
 
     const kinds: ShaderKind[] = ['standard', 'physical', 'lambert', 'basic', 'sprite'];
     for (const kind of kinds) {
@@ -131,12 +121,15 @@ describe('aerial perspective shader chunks', () => {
       const { expandedVert, expandedFrag } = compileSimulated(mat, kind);
       assertValidGlsl(expandedVert, STOCK_EXPANDED[kind].vert, `${kind} vert`);
       assertValidGlsl(expandedFrag, STOCK_EXPANDED[kind].frag, `${kind} frag`);
-      assertVaryingsMatch(expandedVert, expandedFrag, ['vFogDepth', 'vAerialOffset']);
+      assertVaryingsMatch(expandedVert, expandedFrag, ['vAerialOffset']);
       // Must NOT depend on worldPosition (which sprite & non-envmap shaders do not declare)
       expect(THREE.ShaderChunk.fog_vertex).not.toContain('worldPosition');
       expect(THREE.ShaderChunk.fog_vertex).toContain('mvPosition');
-      expect(THREE.ShaderChunk.fog_fragment).toContain('apHeightFactor');
-      expect(THREE.ShaderChunk.fog_fragment).toContain('apSunScatter');
+      expect(THREE.ShaderChunk.fog_pars_fragment).toContain('apHeightFactor');
+      expect(THREE.ShaderChunk.fog_pars_fragment).toContain('apSunScatter')
+      // Light passes through the air before it is developed
+      expect(expandedFrag.indexOf('= throughAir(')).toBeGreaterThan(0);
+      expect(expandedFrag.indexOf('= throughAir(')).toBeLessThan(expandedFrag.indexOf('= toneMapping('));
     }
   });
 
@@ -148,46 +141,13 @@ describe('aerial perspective shader chunks', () => {
     expect(THREE.ShaderChunk.fog_fragment).toBe(beforeFrag);
   });
 
-  it('applyAerialPerspective works standalone (without global install) and chains with existing onBeforeCompile', () => {
-    const mat = new THREE.MeshStandardMaterial();
-    let prevCalled = false;
-    mat.onBeforeCompile = (shader) => {
-      prevCalled = true;
-      shader.fragmentShader = shader.fragmentShader.replace('#include <color_fragment>', '#include <color_fragment>\n// existing-hook');
-    };
-
-    const uniforms = createFogUniforms(0x9fc2de, new THREE.Vector3(1, 1, 0), { haze: [1200, 7000] });
-    applyAerialPerspective(mat, uniforms);
-    // Calling twice must be idempotent
-    applyAerialPerspective(mat, uniforms);
-
-    const { shader, expandedVert, expandedFrag } = compileSimulated(mat, 'standard');
-    expect(prevCalled).toBe(true);
-    expect(expandedFrag).toContain('// existing-hook');
-    expect(expandedFrag).toContain('#define USE_AERIAL_UNIFORMS');
-    assertValidGlsl(expandedVert, STOCK_EXPANDED.standard.vert, 'standalone aerial vert');
-    assertValidGlsl(expandedFrag, STOCK_EXPANDED.standard.frag, 'standalone aerial frag');
-    assertVaryingsMatch(expandedVert, expandedFrag, ['vFogDepth', 'vAerialOffset']);
-
-    expect(shader.uniforms.uSunDir).toBe(uniforms.uSunDir);
-    expect(shader.uniforms.uFogNear).toBe(uniforms.uFogNear);
-    expect(shader.uniforms.uFogFar).toBe(uniforms.uFogFar);
-    expect(shader.uniforms.uHazeColor).toBe(uniforms.uHazeColor);
-    expect(shader.uniforms.uSunScatterColor).toBe(uniforms.uSunScatterColor);
-    expect(shader.uniforms.uHeightFalloff).toBe(uniforms.uHeightFalloff);
-    expect(mat.customProgramCacheKey()).toContain('aerial-perspective-v1');
-  });
-
-  it('updates shared fogUniforms in-place with zero new wrapper allocations', () => {
-    const u = createFogUniforms(0xa8cae6, DEFAULT_SUN_DIRECTION, { haze: [400, 4200] });
-    const sunRef = u.uSunDir;
-    const colorRef = u.uHazeColor;
-    updateFogUniforms(u, [1500, 7500], 0x99bfe0, new THREE.Vector3(0, 1, 1));
-    expect(u.uSunDir).toBe(sunRef);
-    expect(u.uHazeColor).toBe(colorRef);
-    expect(u.uFogNear.value).toBe(1500);
-    expect(u.uFogFar.value).toBe(7500);
-    expect(u.uSunDir.value.length()).toBeCloseTo(1, 5);
+  it('reaches every material with one array that three.js does not copy', () => {
+    installAerialPerspective();
+    setAir({ sun: new THREE.Vector3(0, 1, 0), away: new THREE.Color(0.1, 0.2, 0.3), horizon: new THREE.Color(1, 2, 3), glow: new THREE.Color(4, 5, 6) }, 400, 4200);
+    const one = THREE.UniformsUtils.clone(THREE.ShaderLib.standard.uniforms), other = THREE.UniformsUtils.clone(THREE.ShaderLib.basic.uniforms);
+    expect(one.uAerial.value).toBe(AERIAL);
+    expect(other.uAerial.value).toBe(AERIAL);
+    expect([AERIAL[7], AERIAL[11], AERIAL[9]]).toEqual([400, 4200, 2]);
   });
 });
 
@@ -265,12 +225,12 @@ describe('zero-cost material shader enhancers', () => {
     expect(expandedFrag).toContain('cpFlop');
   });
 
-  it('composes material enhancers with applyAerialPerspective cleanly with unique cache keys', () => {
-    const u = createFogUniforms(0xa8cae6, DEFAULT_SUN_DIRECTION, { haze: [1500, 7500] });
-    const water = applyAerialPerspective(enhanceWaterMaterial(new THREE.MeshStandardMaterial()), u);
-    const terrain = applyAerialPerspective(enhanceTerrainMaterial(new THREE.MeshStandardMaterial({ vertexColors: true })), u);
-    const backdrop = applyAerialPerspective(enhanceBackdropMaterial(new THREE.MeshLambertMaterial({ vertexColors: true })), u);
-    const paint = applyAerialPerspective(enhanceCarPaint(new THREE.MeshPhysicalMaterial({ clearcoat: 1 })), u);
+  it('composes material enhancers with the air cleanly with unique cache keys', () => {
+    installAerialPerspective();
+    const water = enhanceWaterMaterial(new THREE.MeshStandardMaterial());
+    const terrain = enhanceTerrainMaterial(new THREE.MeshStandardMaterial({ vertexColors: true }));
+    const backdrop = enhanceBackdropMaterial(new THREE.MeshLambertMaterial({ vertexColors: true }));
+    const paint = enhanceCarPaint(new THREE.MeshPhysicalMaterial({ clearcoat: 1 }));
 
     const keys = new Set([
       water.customProgramCacheKey(),
@@ -289,7 +249,7 @@ describe('zero-cost material shader enhancers', () => {
       const { expandedVert, expandedFrag } = compileSimulated(mat, kind);
       assertValidGlsl(expandedVert, STOCK_EXPANDED[kind].vert, `${label} vert`);
       assertValidGlsl(expandedFrag, STOCK_EXPANDED[kind].frag, `${label} frag`);
-      expect(expandedFrag).toContain('#define USE_AERIAL_UNIFORMS');
+      expect(expandedFrag).toContain('= throughAir(');
     }
   });
 });

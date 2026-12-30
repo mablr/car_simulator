@@ -131,6 +131,7 @@ describe('effectiveCost() mobile budgets & desktop invariance', () => {
       waves: 64,
       puddles: 64,
       mud: 0,
+      shade: false,
       air: 0,
       blur: 0,
       birds: 10,

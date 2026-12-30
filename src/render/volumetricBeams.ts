@@ -173,6 +173,8 @@ void main() {
 	// Crisp bright lens core transitioning to warm/cool atmospheric cone scatter
 	vec3 col = mix( uColor, uCoreColor, clamp( innerCore * 0.65 + emitterHot * 0.5, 0.0, 1.0 ) );
 	gl_FragColor = vec4( col * alpha, 1.0 );
+	#include <tonemapping_fragment>
+	#include <colorspace_fragment>
 }
 `;
 
@@ -213,6 +215,8 @@ void main() {
 	float alpha = shape * camFade * shimmer * uIntensity;
 	vec3 col = mix( uColor, vec3( 1.0, 0.38, 0.18 ), coreGlow * ( 1.0 - vAxial ) * 0.45 );
 	gl_FragColor = vec4( col * alpha, 1.0 );
+	#include <tonemapping_fragment>
+	#include <colorspace_fragment>
 }
 `;
 
@@ -247,6 +251,7 @@ export class VolumetricBeams {
       depthTest: true,
       blending: THREE.AdditiveBlending,
       side: THREE.DoubleSide,
+      forceSinglePass: true,
       uniforms: {
         uColor: { value: new THREE.Color(r, g, b) },
         uCoreColor: { value: new THREE.Color(Math.min(1, r + 0.08), Math.min(1, g + 0.06), Math.min(1, b + 0.04)) },
@@ -265,6 +270,7 @@ export class VolumetricBeams {
       depthTest: true,
       blending: THREE.AdditiveBlending,
       side: THREE.DoubleSide,
+      forceSinglePass: true,
       uniforms: {
         uColor: { value: new THREE.Color(1.0, 0.09, 0.03) },
         uIntensity: { value: 0 },

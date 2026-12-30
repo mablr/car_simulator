@@ -3,7 +3,7 @@ import { CLIMATE } from './climate';
 import { MUD, MUD_LOOK, MUD_PARS } from './mud';
 import { PUDDLE_PARS, PUDDLES } from './puddles';
 import { STREET, STREET_RADIANCE, STREET_UNIFORMS } from './reflections';
-import { applyAerialPerspective, chainOnBeforeCompile } from './shaders';
+import { chainOnBeforeCompile } from './shaders';
 
 /** Rings where drops fall: slopes along x and z. Each cell of the grid gets a drop at its own moment. */
 export const RINGS = /* glsl */ `
@@ -259,7 +259,6 @@ export function expose(mat: THREE.Material, { soaks = false, puddles = false, le
   if (seen.has(mat)) return;
   seen.add(mat);
   if ((mat as THREE.ShaderMaterial).isShaderMaterial) return;
-  if ((mat as THREE.MeshBasicMaterial).fog) applyAerialPerspective(mat as Lit);
   if (!lit(mat)) return;
   const standard = (mat as THREE.MeshStandardMaterial).isMeshStandardMaterial;
   const wet = soaks && standard;

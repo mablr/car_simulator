@@ -151,6 +151,10 @@ describe('PlanarReflection & PLANAR_UNIFORMS lifecycle', () => {
     expect(renderer.shadowMap.autoUpdate).toBe(true);
     expect(renderer.shadowMap.needsUpdate).toBe(true);
 
+    // It hangs on the world, so every other frame can do without a new one
+    planar.update(scene, camera, waterMesh, false);
+    expect(renderer.render).toHaveBeenCalledTimes(1);
+
     // Skipping on a heavy shadow frame preserves previous valid reflection without re-rendering
     planar.update(scene, camera, waterMesh, true);
     expect(renderer.render).toHaveBeenCalledTimes(1);
@@ -217,7 +221,7 @@ describe('VolumetricBeams across Alpine, Quattro, and RB19', () => {
 });
 
 describe('Lens bloom flag wiring', () => {
-  it('accepts cost.bloom in constructor and toggles dynamically via setBloom()', () => {
+  it('accepts cost.bloom in constructor and can be switched while driving', () => {
     const renderer = createMockRenderer();
     const sun = new THREE.DirectionalLight();
     const highCost = effectiveCost('high', false);
@@ -225,9 +229,9 @@ describe('Lens bloom flag wiring', () => {
 
     const desktopLens = new Lens(renderer, sun, 3, highCost.air, highCost.blur, highCost.bloom);
     expect(desktopLens.bloom).toBe(true);
-    desktopLens.setBloom(false);
+    desktopLens.bloom = false;
     expect(desktopLens.bloom).toBe(false);
-    desktopLens.setBloom(true);
+    desktopLens.bloom = true;
     expect(desktopLens.bloom).toBe(true);
     desktopLens.dispose();
 

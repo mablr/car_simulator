@@ -16,8 +16,12 @@ export class Pass {
     const before = renderer.getRenderTarget();
     const { autoUpdate, needsUpdate } = renderer.shadowMap;
     renderer.shadowMap.autoUpdate = renderer.shadowMap.needsUpdate = false;
+    // What is laid over something must find it still there
+    const { autoClear } = renderer;
+    renderer.autoClear = !this.material.transparent;
     renderer.setRenderTarget(target);
     renderer.render(this.scene, this.camera);
+    renderer.autoClear = autoClear;
     renderer.setRenderTarget(before);
     renderer.shadowMap.autoUpdate = autoUpdate;
     renderer.shadowMap.needsUpdate = needsUpdate;

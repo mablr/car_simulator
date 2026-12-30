@@ -5,17 +5,8 @@ import { installNearShadow, NearShadow } from './nearShadow';
 import { beginGpuFrame, chosenQuality, effectiveCost, isHandheld, markHeavyShadowFrame } from './quality';
 import { drawClouds, SkyDome } from './sky';
 import { installSoftShadows } from './softShadows';
-import {
-  type AerialPerspectiveUniforms,
-  DEFAULT_HAZE_COLOR,
-  DEFAULT_HEIGHT_FALLOFF,
-  DEFAULT_SUN_SCATTER_COLOR,
-  installAerialPerspective,
-  SHARED_FOG_UNIFORMS,
-  SHARED_SUN_DIRECTION,
-  SHARED_TIME_UNIFORM,
-  updateFogUniforms,
-} from './shaders';
+import { AERIAL, DEFAULT_HEIGHT_FALLOFF, installAerialPerspective, setAir } from './aerial';
+import { SHARED_SUN_DIRECTION, SHARED_TIME_UNIFORM } from './shaders';
 
 /** Default coastal sky dome scale (m) — fits cleanly inside camera.far = 10000 with zero clipping at 5 km+. */
 export const DEFAULT_SKY_SCALE = 9000;
@@ -43,14 +34,12 @@ export interface LightingOptions {
   sun?: THREE.DirectionalLight;
   /** Sky box scale in metres (default 9000). */
   skyScale?: number;
-  /** Horizon aerial haze color (default 0xa8cae6). */
-  fogColor?: THREE.ColorRepresentation;
-  /** Sun forward-scatter glow color in aerial perspective (default 0xf7dfc2). */
-  sunScatterColor?: THREE.ColorRepresentation;
   /** Aerial altitude attenuation factor in 1/m (default 0.0028). */
   heightFalloff?: number;
   /** Exposure override (default 0.95). */
   exposure?: number;
+  /** Whether the picture is first drawn onto the lens's sheet, as light, and only then graded */
+  sheet?: boolean;
 }
 
 export interface LightingRig {
@@ -61,10 +50,9 @@ export interface LightingRig {
   readonly climate: Climate;
   readonly envTexture: THREE.Texture;
   readonly fog: THREE.Fog;
-  readonly fogUniforms: AerialPerspectiveUniforms;
   readonly timeUniform: { value: number };
-  /** Update haze distances and optional fog color on map load (zero allocations). */
-  setHaze(haze: readonly [number, number], fogColor?: THREE.ColorRepresentation): void;
+  /** Update haze distances on map load (zero allocations). */
+  setHaze(haze: readonly [number, number]): void;
   /** Force a shadow map refresh on the next `update()` call (e.g. after restart/repair/teleport). */
   markShadowDirty(): void;
   /**
@@ -182,12 +170,10 @@ export function setupLighting(
   const haze = opts.haze ?? ([1500, 7500] as const);
   const handheld = opts.handheld ?? isHandheld();
   const skyScale = opts.skyScale ?? DEFAULT_SKY_SCALE;
-  const fogColor = opts.fogColor ?? DEFAULT_HAZE_COLOR;
-  const sunScatterColor = opts.sunScatterColor ?? DEFAULT_SUN_SCATTER_COLOR;
   const heightFalloff = opts.heightFalloff ?? DEFAULT_HEIGHT_FALLOFF;
 
   // --- Tone mapping & soft shadow renderer setup
-  installGrade(renderer, opts.exposure ?? DEFAULT_EXPOSURE);
+  installGrade(renderer, opts.exposure ?? DEFAULT_EXPOSURE, opts.sheet);
   installSoftShadows(handheld);
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFShadowMap;
@@ -197,15 +183,10 @@ export function setupLighting(
   const { light } = climate;
   const sunDirection = SHARED_SUN_DIRECTION.copy(light.toLight);
 
-  // --- Altitude- & sun-aware aerial perspective (global ShaderChunk upgrade + synced Fog)
-  const fog = new THREE.Fog(fogColor, haze[0], haze[1]);
+  // --- Air in front of far things. The fog of the scene only tells three.js which materials want it.
+  const fog = new THREE.Fog(0xffffff, haze[0], haze[1]);
   scene.fog = fog;
-  const fogUniforms = installAerialPerspective(fogColor, sunDirection, {
-    haze,
-    hazeColor: fogColor,
-    sunScatterColor,
-    heightFalloff,
-  });
+  installAerialPerspective();
 
   // --- Sky dome, and what it lights things with: a small filtered picture of it, taken again when the hour changes
   const clouds = drawClouds(renderer);
@@ -262,9 +243,7 @@ export function setupLighting(
     renderer.toneMappingExposure = light.exposure * ((opts.exposure ?? DEFAULT_EXPOSURE) / DEFAULT_EXPOSURE);
     fog.near = clearHaze[0] * light.near;
     fog.far = Math.min(clearHaze[1], 5200) * light.far + (clearHaze[1] - Math.min(clearHaze[1], 5200)) * light.far ** 2;
-    fog.color.copy(light.haze);
-    fogUniforms.uSunScatterColor.value.copy(light.scatter);
-    updateFogUniforms(SHARED_FOG_UNIFORMS, [fog.near, fog.far], fog.color, CLIMATE.uSkySun.value, heightFalloff);
+    setAir({ sun: CLIMATE.uSkySun.value, away: CLIMATE.uSkyAway.value, horizon: CLIMATE.uSkyHorizon.value, glow: CLIMATE.uSkyGlow.value, flash: CLIMATE.uFlash.value }, fog.near, fog.far, heightFalloff);
   };
   relight();
   const nearShadowRes = opts.nearShadow ?? 0;
@@ -306,13 +285,9 @@ export function setupLighting(
   let farWasActive = false;
   let shadowDirty = true;
 
-  const setHaze = (nextHaze: readonly [number, number], nextColor?: THREE.ColorRepresentation) => {
+  const setHaze = (nextHaze: readonly [number, number]) => {
     clearHaze = nextHaze;
     relight();
-    if (nextColor !== undefined) {
-      fog.color.set(nextColor);
-      SHARED_FOG_UNIFORMS.uHazeColor.value.set(nextColor);
-    }
   };
 
   const markShadowDirty = () => {
@@ -349,6 +324,7 @@ export function setupLighting(
         // Lightning lights everything from above, without a shadow
         pictured = CLIMATE.uFlash.value;
         hemi.intensity = light.hemi + pictured * 7;
+        AERIAL[15] = pictured;
       }
     }
 
@@ -365,7 +341,7 @@ export function setupLighting(
     // until we actually schedule a far-shadow render (keeps world shadows 100% pixel-locked!).
     desiredFar.copy(carPos);
     if (wide) {
-      if (hasAhead) desiredFar.addScaledVector(camAhead, shadowReach * 0.55);
+      if (hasAhead) desiredFar.addScaledVector(camAhead, shadowReach * 0.42);
       desiredFar.applyQuaternion(sunTurnInv);
       desiredFar.set(
         Math.round(desiredFar.x / sunTexel) * sunTexel,
@@ -491,7 +467,6 @@ export function setupLighting(
     climate,
     get envTexture() { return environment!.texture; },
     fog,
-    fogUniforms,
     timeUniform: SHARED_TIME_UNIFORM,
     setHaze,
     markShadowDirty,
