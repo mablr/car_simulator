@@ -4,6 +4,7 @@ import { installNearShadow, NearShadow } from '../src/render/nearShadow';
 import { photo, type PhotoOptions } from '../src/render/photo';
 import { COST, QUALITIES } from '../src/render/quality';
 import { mirrorStreet, STREET_RADIANCE } from '../src/render/reflections';
+import { expose } from '../src/render/weathered';
 
 // @ts-expect-error node types are not installed; tests run in node
 const { existsSync, readFileSync, statSync } = await import('node:fs');
@@ -21,6 +22,53 @@ const wall = () => {
   map.userData.tile = [10, 12];
   return new THREE.MeshStandardMaterial({ map, roughnessMap: map });
 };
+
+/** Count active fragment texture samplers under High settings (envMap + dfgLUT + 2 directional shadow maps + built-ins + active custom GLSL samplers). */
+function countActiveFragmentSamplers(mat: THREE.MeshStandardMaterial) {
+  const builtinProps = [
+    'map', 'normalMap', 'bumpMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap',
+    'alphaMap', 'lightMap', 'displacementMap', 'clearcoatMap', 'clearcoatNormalMap', 'clearcoatRoughnessMap',
+  ] as const;
+  const builtin = builtinProps.filter((prop) => Boolean((mat as unknown as Record<string, unknown>)[prop]));
+  const shader = compiled(mat);
+  const defines = new Set<string>();
+  const stack = [true];
+  const custom = new Set<string>();
+  for (const raw of shader.fragmentShader.split('\n')) {
+    const line = raw.trim();
+    const def = line.match(/^#define\s+(\w+)/);
+    if (def && stack.every(Boolean)) { defines.add(def[1]); continue; }
+    const ifdef = line.match(/^#ifdef\s+(\w+)/);
+    if (ifdef) { stack.push(defines.has(ifdef[1])); continue; }
+    const ifndef = line.match(/^#ifndef\s+(\w+)/);
+    if (ifndef) { stack.push(!defines.has(ifndef[1])); continue; }
+    const ifexpr = line.match(/^#if\s+(.+)/);
+    if (ifexpr) {
+      const expr = ifexpr[1].replace(/defined\s*\(\s*(\w+)\s*\)/g, (_, n) => (defines.has(n) ? '1' : '0'));
+      let val = true;
+      try { val = Boolean(Function(`return (${expr})`)()); } catch { /* leave true for unknown built-in macros */ }
+      stack.push(val);
+      continue;
+    }
+    if (/^#else\b/.test(line)) { stack[stack.length - 1] = !stack[stack.length - 1]; continue; }
+    if (/^#endif\b/.test(line)) { if (stack.length > 1) stack.pop(); continue; }
+    if (!stack.every(Boolean)) continue;
+    const m = line.match(/uniform\s+(?:lowp\s+|mediump\s+|highp\s+)?sampler(?:2D|Cube|2DArray|3D)\s+([^;]+);/);
+    if (m) {
+      for (const part of m[1].split(',')) {
+        const name = part.trim().split(/[\s[]/)[0];
+        if (name) custom.add(name);
+      }
+    }
+  }
+  return {
+    shader,
+    builtin,
+    custom: [...custom],
+    // PBR envMap + dfgLUT (2) + sun & NearShadow directionalShadowMap[2] (2)
+    total: builtin.length + 2 + 2 + custom.size,
+  };
+}
 
 describe('photographed surfaces', () => {
   const kinds: [string, PhotoOptions][] = [
@@ -42,6 +90,56 @@ describe('photographed surfaces', () => {
   it('are different programs when they differ', () => {
     const keys = kinds.map(([, o]) => photo(wall(), 'stone', o).customProgramCacheKey());
     expect(new Set(keys).size).toBe(keys.length);
+  });
+
+  it('stay strictly under the WebGL2 16-unit fragment sampler limit on High settings', () => {
+    const makeTex = () => {
+      const t = new THREE.Texture();
+      t.userData.tile = [9, 9];
+      return t;
+    };
+    const cases: [string, THREE.MeshStandardMaterial][] = [
+      [
+        'field (Spa/village terrain)',
+        (() => {
+          const mat = photo(new THREE.MeshStandardMaterial({ map: makeTex(), vertexColors: true }), 'meadow', { loose: true, ground: true, colour: 0.65, relief: 1.12, shade: 'litter' });
+          expose(mat, { soaks: true, puddles: true, soft: 'grown', mirrors: false });
+          return mat;
+        })(),
+      ],
+      [
+        'dirt (Portugal rally)',
+        (() => {
+          const mat = photo(new THREE.MeshStandardMaterial({ map: makeTex(), bumpMap: makeTex(), roughnessMap: makeTex() }), 'earth', { loose: true, ground: true, colour: 1.15, relief: 1.38 });
+          expose(mat, { soaks: true, puddles: true, soft: 'bare', mirrors: false });
+          return mat;
+        })(),
+      ],
+      [
+        'haussmann/plaza (facade + normal + roughness + mirrors)',
+        (() => {
+          const mat = photo(new THREE.MeshStandardMaterial({ map: makeTex(), normalMap: makeTex(), roughnessMap: makeTex() }), 'stone', { bay: [2.6, 3.15], colour: 0.7, relief: 0.7 });
+          expose(mat, { soaks: true, puddles: true, mirrors: true });
+          return mat;
+        })(),
+      ],
+      [
+        'asphalt (road + mirrors)',
+        (() => {
+          const mat = photo(new THREE.MeshStandardMaterial({ map: makeTex() }), 'asphalt', { replace: true, loose: true, ground: true, road: true });
+          expose(mat, { soaks: true, puddles: true, mirrors: true });
+          return mat;
+        })(),
+      ],
+    ];
+    for (const [label, mat] of cases) {
+      const { shader, total, builtin, custom } = countActiveFragmentSamplers(mat);
+      expect(shader.fragmentShader, `${label}: no uPhotoDips`).not.toContain('uPhotoDips');
+      expect(shader.fragmentShader, `${label}: no uPhotoDice`).not.toContain('uPhotoDice');
+      expect(shader.uniforms, `${label}: no uPhotoDips uniform`).not.toHaveProperty('uPhotoDips');
+      expect(shader.uniforms, `${label}: no uPhotoDice uniform`).not.toHaveProperty('uPhotoDice');
+      expect(total, `${label} (${builtin.join(',')} + ${custom.join(',')})`).toBeLessThanOrEqual(15);
+    }
   });
 
   // A map only fetches the ones it shows

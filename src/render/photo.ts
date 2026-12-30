@@ -2,7 +2,6 @@ import * as THREE from 'three';
 import { chosenQuality, effectiveCost, isHandheld, isHeavyShadowFrame, markPhotoUpload } from './quality';
 import { chainOnBeforeCompile } from './shaders';
 import { CLIMATE } from './climate';
-import { PUDDLES } from './puddles';
 import { STREET, STREET_RADIANCE, STREET_UNIFORMS } from './reflections';
 
 /**
@@ -160,7 +159,7 @@ export function photo<T extends THREE.MeshStandardMaterial>(mat: T, name: Photo,
 
   const flags = [fine && 'PHOTO_FINE', replace && 'PHOTO_REPLACE', loose && 'PHOTO_LOOSE', ground && 'PHOTO_GROUND', road && 'PHOTO_ROAD', options.wall && 'PHOTO_WALL', options.shade && 'PHOTO_SHADE', rooms && 'PHOTO_ROOMS', bay && !rooms && 'PHOTO_BAYS'].filter(Boolean) as string[];
   return chainOnBeforeCompile<T>(mat, `photo-${flags.join('-')}`, (shader) => {
-    Object.assign(shader.uniforms, own, { uPhoto: s.map, uPhotoNr: s.relief, uPhotoMean: s.mean, uPhotoOn: s.on, uPhotoDice: { value: photoDice() }, uPhotoWet: CLIMATE.uWet, uPhotoDips: PUDDLES.uDips, uCarShade: CAR_SHADE, uShattered: SHATTERED }, dark && { uShade: dark.map, uShadeNr: dark.relief, uShadeMean: dark.mean, uShadeSpan: { value: SPAN[name] / SPAN[options.shade!] } }, bay && { uDusk: CLIMATE.uNight }, rooms ? STREET_UNIFORMS : {});
+    Object.assign(shader.uniforms, own, { uPhoto: s.map, uPhotoNr: s.relief, uPhotoMean: s.mean, uPhotoOn: s.on, uPhotoWet: CLIMATE.uWet, uCarShade: CAR_SHADE, uShattered: SHATTERED }, dark && { uShade: dark.map, uShadeNr: dark.relief, uShadeMean: dark.mean, uShadeSpan: { value: SPAN[name] / SPAN[options.shade!] } }, bay && { uDusk: CLIMATE.uNight }, rooms ? STREET_UNIFORMS : {});
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', '#include <common>\nvarying vec3 vPhotoAt;\nvarying vec3 vPhotoWorldN;')
       .replace('#include <project_vertex>', /* glsl */ `#include <project_vertex>
@@ -188,17 +187,6 @@ vPhotoWorldN = normalize( mat3( modelMatrix ) * photoWn );`);
   });
 }
 
-let dice: THREE.DataTexture | undefined;
-/** 256 by 256 random numbers, each its own dot */
-function photoDice() {
-  if (dice) return dice;
-  dice = new THREE.DataTexture(Uint8Array.from({ length: 65536 }, () => Math.random() * 256), 256, 256, THREE.RedFormat);
-  dice.wrapS = dice.wrapT = THREE.RepeatWrapping;
-  dice.magFilter = dice.minFilter = THREE.LinearFilter;
-  dice.needsUpdate = true;
-  return dice;
-}
-
 const PARS = /* glsl */ `
 varying vec3 vPhotoAt;
 varying vec3 vPhotoWorldN;
@@ -215,7 +203,6 @@ uniform vec4 uPbrRough;
 uniform vec4 uPbrDetail;
 uniform vec4 uPbrFlags;
 uniform float uPhotoWet;
-uniform sampler2D uPhotoDips;
 #ifdef PHOTO_SHADE
 	uniform sampler2D uShade;
 	uniform sampler2D uShadeNr;
@@ -234,14 +221,18 @@ float photoHash( vec2 p ) {
 	q += dot( q, q.yzx + 33.33 );
 	return fract( ( q.x + q.y ) * q.z );
 }
-uniform sampler2D uPhotoDice;
-/** Random numbers on a grid, smoothly joined: the graphics chip does the joining while it reads them */
+/** Pure-ALU 2D smooth value noise using 4-corner vectorized hash (keeps fragment sampler count under the WebGL2 16-unit hardware limit) */
 float photoNoise( vec2 p ) {
 	vec2 i = floor( p ), f = p - i;
-	return textureLod( uPhotoDice, ( i + f * f * ( 3.0 - 2.0 * f ) + 0.5 ) / 256.0, 0.0 ).r;
+	vec2 u = f * f * ( 3.0 - 2.0 * f );
+	vec4 qx = fract( ( i.x + vec4( 0.0, 1.0, 0.0, 1.0 ) ) * 0.1031 );
+	vec4 qy = fract( ( i.y + vec4( 0.0, 0.0, 1.0, 1.0 ) ) * 0.1031 );
+	vec4 d = qx * ( qy + 33.33 ) + qy * ( qx + 33.33 ) + qx * ( qx + 33.33 );
+	vec4 h = fract( ( qx + qy + 2.0 * d ) * ( qx + d ) );
+	return mix( mix( h.x, h.y, u.x ), mix( h.z, h.w, u.x ), u.y );
 }
 #ifdef PHOTO_FINE
-/** Fast 2-octave FBM built on hardware-filtered uPhotoDice */
+/** Fast 2-octave FBM built on ALU photoNoise */
 float photoFbm2( vec2 p ) {
 	return photoNoise( p ) * 0.64 + photoNoise( p * 2.13 + vec2( 17.3, 9.1 ) ) * 0.36;
 }
@@ -278,7 +269,6 @@ vec3 photoWorldN = normalize( vPhotoWorldN );
 float photoMicroVar = 0.5;
 float photoTireRut = 0.0;
 float photoCrackAo = 0.0;
-float photoRimWick = 0.0;
 float photoSlopeRock = 0.0;
 vec4 photoNr = vec4( 0.5, 0.5, uPhotoMean.w, 1.0 );
 {
@@ -403,12 +393,6 @@ vec4 photoNr = vec4( 0.5, 0.5, uPhotoMean.w, 1.0 );
 				diffuseColor.rgb = mix( diffuseColor.rgb, mix( diffuseColor.rgb * 0.85, mineralTone, 0.62 ), photoSlopeRock * 0.68 );
 				photoCrackAo = max( photoCrackAo, ( 1.0 - strata ) * photoSlopeRock * 0.32 );
 			}
-			// Smooth capillary wet-edge darkening where standing puddles meet dry porous asphalt/stone
-			if ( uPhotoWet > 0.28 && photoWorldN.y > 0.92 && photoAway < 95.0 ) {
-				float pDip = texture2D( uPhotoDips, vPhotoAt.xz / 80.0 ).r + ( texture2D( uPhotoDips, vPhotoAt.xz / 13.7 + vec2( 0.37, 0.61 ) ).r - 0.5 ) * 0.036 - 1.0 + 0.30 * smoothstep( 0.3, 0.95, uPhotoWet );
-				photoRimWick = smoothstep( - 0.085, - 0.002, pDip ) * ( 1.0 - smoothstep( 0.0, 0.032, pDip ) ) * ( 1.0 - smoothstep( 55.0, 95.0, photoAway ) );
-				diffuseColor.rgb *= 1.0 - photoRimWick * 0.26;
-			}
 		#else
 			// Grounded wall-base rising damp & street-splash weathering over bottom 0.0–0.9 m
 			float baseWall = uPbrFlags.x + uPbrFlags.z * ( 1.0 - smoothstep( 0.25, 0.55, abs( photoWorldN.y ) ) );
@@ -479,7 +463,6 @@ float roughnessFactor = roughness;
 		float skyExpose = smoothstep( 0.25, 0.82, photoWorldN.y );
 		float wetAmt = uPhotoWet * ( 0.22 + 0.78 * skyExpose );
 		calRough = mix( calRough, uPbrRough.z, wetAmt * 0.82 );
-		calRough = mix( calRough, 0.11, photoRimWick * 0.78 );
 	}
 	#ifdef USE_ROUGHNESSMAP
 		// Preserve crisp glossy window glass (0.06–0.12) and painted metal/wood frames; apply calibration to walls
