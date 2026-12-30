@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { PANELS, panelsFor, type LoosePart } from '../physics/parts';
-import type { TireSpec } from '../physics/carSpec';
+import { isF1Car, type F1CarId, type TireSpec } from '../physics/carSpec';
 import type { Vehicle } from '../physics/vehicle';
 import { smoothstep } from '../physics/util';
 import { Deformer } from './deform';
@@ -14,7 +14,8 @@ import { CAR_LAYER } from './nearShadow';
 import { clearCabin, cutOpenings } from './openings';
 import { RB19_EYE, Rb19Interior } from './rb19Interior';
 import { SuspensionArms } from './suspensionArms';
-import { buildRb19Exterior, rb19Encloses, rb19PanelAt } from './rb19Model';
+import { buildF12023Exterior } from './f12023Models';
+import { rb19Encloses, rb19PanelAt } from './rb19Model';
 import { mirrorStreet } from './reflections';
 import {
   bakeNormalFromCanvas,
@@ -756,6 +757,16 @@ interface CockpitView {
   update(now: number, close: boolean): void;
 }
 
+const makeRemoteInteriorStub = (): CockpitView => ({
+  group: new THREE.Group(),
+  frame: new THREE.Mesh(),
+  update: () => {},
+});
+
+export interface CarModelOptions {
+  remote?: boolean;
+}
+
 export class CarModel {
   /** Driver eye position in car axes with y = 0 on the road */
   readonly eye: readonly [number, number, number];
@@ -809,11 +820,16 @@ export class CarModel {
     bridge: THREE.MeshStandardMaterial;
     dark: THREE.MeshStandardMaterial;
   };
+  private readonly remote: boolean;
+  private disposeInterior?: () => void;
+  private disposed = false;
 
-  constructor(private readonly car: Vehicle) {
+  constructor(private readonly car: Vehicle, options: CarModelOptions = {}) {
     const { spec } = car;
+    const remote = Boolean(options.remote);
+    this.remote = remote;
     const isQuattro = spec.id === 'quattro';
-    const isRb19 = spec.id === 'rb19';
+    const isRb19 = isF1Car(spec);
     this.isQuattro = isQuattro;
     this.isRb19 = isRb19;
     this.eye = isRb19 ? RB19_EYE : isQuattro ? QUATTRO_EYE : EYE;
@@ -933,7 +949,8 @@ export class CarModel {
     this.body.add(shell);
 
     if (isRb19) {
-      const rb19 = buildRb19Exterior({
+      const f1Id: F1CarId = (spec.id as F1CarId) ?? 'rb19';
+      const rb19 = buildF12023Exterior(f1Id, {
         car,
         shell,
         windows,
@@ -941,8 +958,13 @@ export class CarModel {
         headlights: this.headlights,
         reverseLights: this.reverseLights,
       });
-      const r = new Rb19Interior(rb19.makeInteriorShell());
-      this.interior = { group: r.group, frame: r.frame, update: (now, close) => { if (close) r.update(car, now, car.damage.glass[0] > 0); } };
+      if (remote) {
+        this.interior = makeRemoteInteriorStub();
+      } else {
+        const r = new Rb19Interior(rb19.makeInteriorShell(), f1Id);
+        this.interior = { group: r.group, frame: r.frame, update: (now, close) => { if (close) r.update(car, now, car.damage.glass[0] > 0); } };
+        this.disposeInterior = () => r.dispose();
+      }
 
       this.deformer = new Deformer(car.bodywork, spec.cgHeight, true);
       for (const part of merged(shell.children as THREE.Mesh[], rb19PanelAt, rb19Encloses)) {
@@ -952,7 +974,7 @@ export class CarModel {
         this.deformer.bind(part, part.userData.owners);
         if (!this.glazing.fit(part)) this.skins.push(part);
       }
-      this.furnish(shell);
+      if (!remote) this.furnish(shell);
       this.interior.group.visible = false;
       shell.matrixAutoUpdate = false;
       shell.updateMatrix();
@@ -999,8 +1021,12 @@ export class CarModel {
         headlights: this.headlights,
         reverseLights: this.reverseLights,
       });
-      const q = new QuattroInterior(quattro.interiorShell);
-      this.interior = { group: q.group, frame: q.frame, update: (now, close) => q.update(car, now, close) };
+      if (remote) {
+        this.interior = makeRemoteInteriorStub();
+      } else {
+        const q = new QuattroInterior(quattro.interiorShell);
+        this.interior = { group: q.group, frame: q.frame, update: (now, close) => q.update(car, now, close) };
+      }
 
       this.deformer = new Deformer(car.bodywork, spec.cgHeight);
       for (const part of merged(shell.children as THREE.Mesh[], quattroPanelAt, quattroEncloses)) {
@@ -1010,7 +1036,7 @@ export class CarModel {
         this.deformer.bind(part, part.userData.owners);
         if (!this.glazing.fit(part)) this.skins.push(part);
       }
-      this.furnish(shell);
+      if (!remote) this.furnish(shell);
       shell.matrixAutoUpdate = false;
       shell.updateMatrix();
       this.body.matrixAutoUpdate = false;
@@ -1254,7 +1280,7 @@ export class CarModel {
     };
     const openings = { screen: SCREEN, rear: REAR, side: SIDE };
     add(assignBodyUvs(cutOpenings(fine(110), openings)), paint).userData = { panel: 'skin', cabin: true };
-    this.interior = new Interior(car, { glasshouse: fine(200), paint, ...openings });
+    this.interior = remote ? makeRemoteInteriorStub() : new Interior(car, { glasshouse: fine(200), paint, ...openings });
 
     // --- Details laid onto the skins
     const views = new Map<View, Projector>();
@@ -1624,7 +1650,7 @@ export class CarModel {
       this.deformer.bind(part, part.userData.owners);
       if (!this.glazing.fit(part)) this.skins.push(part);
     }
-    this.furnish(shell);
+    if (!remote) this.furnish(shell);
     shell.matrixAutoUpdate = false;
     shell.updateMatrix();
     this.body.matrixAutoUpdate = false;
@@ -1978,5 +2004,78 @@ export class CarModel {
       this.beams[i] = broken ? 0 : 1;
       m.color.setHex(broken ? 0x3a3d40 : this.headlightColor);
     }
+  }
+
+  /** Remove car meshes from their parents and dispose owned geometries, materials, and contact AO map. */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+
+    this.root.removeFromParent();
+    this.loose.removeFromParent();
+
+    const geometries = new Set<THREE.BufferGeometry>();
+    const materials = new Set<THREE.Material>();
+
+    const collect = (obj: THREE.Object3D) => {
+      obj.traverse((child) => {
+        if (child instanceof THREE.Mesh) {
+          if (child.geometry) geometries.add(child.geometry);
+          const mat = child.material;
+          if (Array.isArray(mat)) {
+            for (const m of mat) materials.add(m);
+          } else if (mat) {
+            materials.add(mat);
+          }
+        }
+      });
+    };
+
+    collect(this.root);
+    collect(this.loose);
+    if (this.remote) {
+      collect(this.interior.group);
+      if (this.interior.frame.geometry) geometries.add(this.interior.frame.geometry);
+      const fm = this.interior.frame.material;
+      if (Array.isArray(fm)) {
+        for (const m of fm) materials.add(m);
+      } else if (fm) {
+        materials.add(fm);
+      }
+    }
+
+    for (const w of this.wheels) {
+      geometries.add(w.whole);
+      if (w.torn) geometries.add(w.torn);
+    }
+    if (this.arms) {
+      geometries.add(this.arms.mesh.geometry);
+      for (const stump of this.arms.stumps) geometries.add(stump.geometry);
+    }
+
+    for (const m of this.brakeLights) materials.add(m);
+    for (const m of this.headlights) materials.add(m);
+    materials.add(this.reverseLights);
+    materials.add(this.contactAoMat);
+    materials.add(this.wheelMaterials.rubber);
+    materials.add(this.wheelMaterials.alloy);
+    materials.add(this.wheelMaterials.steel);
+    materials.add(this.wheelMaterials.caliper);
+    if (this.alpineWheelTrim) {
+      materials.add(this.alpineWheelTrim.chrome);
+      materials.add(this.alpineWheelTrim.bridge);
+      materials.add(this.alpineWheelTrim.dark);
+    }
+
+    this.glazing.dispose();
+    this.disposeInterior?.();
+    this.contactAoMat.map?.dispose();
+
+    for (const g of geometries) g.dispose();
+    for (const m of materials) m.dispose();
+
+    this.shown.clear();
+    this.root.clear();
+    this.loose.clear();
   }
 }

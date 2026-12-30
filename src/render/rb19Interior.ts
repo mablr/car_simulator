@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import type { F1CarId } from '../physics/carSpec';
 import type { Vehicle } from '../physics/vehicle';
 import { stepWheelSpring, type Shell, type WheelSpring } from './interior';
 import { alcantaraPbr, brushedMetalPbr, carbonTwillPbr } from './pbrTextures';
@@ -20,6 +21,130 @@ const STEERING_RATIO = 5.2;
 const RB_NAVY = 0x0c1630;
 const RB_YELLOW = 0xfcd700;
 const RB_CRIMSON = 0xdc143c;
+
+interface CockpitTheme {
+  readonly primary: number;
+  readonly accent: number;
+  readonly secondary: number;
+  readonly noseTip: number;
+  readonly primaryCss: string;
+  readonly accentCss: string;
+  readonly secondaryCss: string;
+  readonly noseTipCss: string;
+  readonly paintRoughness: number;
+  readonly paintMetalness: number;
+  readonly paintClearcoat: number;
+  readonly paintClearcoatRoughness: number;
+  readonly oledHeader: string;
+  readonly numberText: string;
+  readonly numberOutlineCss: string;
+  readonly numberFillCss: string;
+  readonly noseBrand: string;
+  readonly fallbackRgba: [number, number, number, number];
+}
+
+const COCKPIT_THEMES: Record<F1CarId, CockpitTheme> = {
+  rb19: {
+    primary: RB_NAVY,
+    accent: RB_YELLOW,
+    secondary: RB_CRIMSON,
+    noseTip: RB_YELLOW,
+    primaryCss: '#0c1630',
+    accentCss: '#fcd700',
+    secondaryCss: '#dc143c',
+    noseTipCss: '#fcd700',
+    paintRoughness: 0.50,
+    paintMetalness: 0.18,
+    paintClearcoat: 0.22,
+    paintClearcoatRoughness: 0.38,
+    oledHeader: 'RB19 · RACE',
+    numberText: '1',
+    numberOutlineCss: '#dc143c',
+    numberFillCss: '#f5f7fb',
+    noseBrand: 'ORACLE',
+    fallbackRgba: [12, 22, 48, 255],
+  },
+  w14: {
+    primary: 0x111317,
+    accent: 0x00d2be,
+    secondary: 0xc8102e,
+    noseTip: 0x111317,
+    primaryCss: '#111317',
+    accentCss: '#00d2be',
+    secondaryCss: '#c8102e',
+    noseTipCss: '#111317',
+    paintRoughness: 0.42,
+    paintMetalness: 0.22,
+    paintClearcoat: 0.34,
+    paintClearcoatRoughness: 0.26,
+    oledHeader: 'W14 · PETRONAS',
+    numberText: '44',
+    numberOutlineCss: '#00d2be',
+    numberFillCss: '#e8ff00',
+    noseBrand: 'PETRONAS',
+    fallbackRgba: [17, 19, 23, 255],
+  },
+  sf23: {
+    primary: 0xdc0000,
+    accent: 0xffeb00,
+    secondary: 0x14161a,
+    noseTip: 0xdc0000,
+    primaryCss: '#dc0000',
+    accentCss: '#ffeb00',
+    secondaryCss: '#14161a',
+    noseTipCss: '#dc0000',
+    paintRoughness: 0.44,
+    paintMetalness: 0.16,
+    paintClearcoat: 0.26,
+    paintClearcoatRoughness: 0.34,
+    oledHeader: 'SF-23 · SCUDERIA',
+    numberText: '16',
+    numberOutlineCss: '#14161a',
+    numberFillCss: '#ffffff',
+    noseBrand: 'Santander',
+    fallbackRgba: [220, 0, 0, 255],
+  },
+  mcl60: {
+    primary: 0xff8000,
+    accent: 0x47c7fc,
+    secondary: 0x14161a,
+    noseTip: 0xff8000,
+    primaryCss: '#ff8000',
+    accentCss: '#47c7fc',
+    secondaryCss: '#14161a',
+    noseTipCss: '#ff8000',
+    paintRoughness: 0.42,
+    paintMetalness: 0.16,
+    paintClearcoat: 0.30,
+    paintClearcoatRoughness: 0.30,
+    oledHeader: 'MCL60 · PAPAYA',
+    numberText: '4',
+    numberOutlineCss: '#14161a',
+    numberFillCss: '#d8ff00',
+    noseBrand: 'OKX',
+    fallbackRgba: [255, 128, 0, 255],
+  },
+  amr23: {
+    primary: 0x00594f,
+    accent: 0xcedc00,
+    secondary: 0xdce4e2,
+    noseTip: 0x00594f,
+    primaryCss: '#00594f',
+    accentCss: '#cedc00',
+    secondaryCss: '#dce4e2',
+    noseTipCss: '#00594f',
+    paintRoughness: 0.24,
+    paintMetalness: 0.48,
+    paintClearcoat: 0.80,
+    paintClearcoatRoughness: 0.14,
+    oledHeader: 'AMR23 · ARAMCO',
+    numberText: '14',
+    numberOutlineCss: '#003830',
+    numberFillCss: '#cedc00',
+    noseBrand: 'aramco',
+    fallbackRgba: [0, 89, 79, 255],
+  },
+};
 const CARBON_DARK = 0x9aa2b0;
 const CARBON_MID = 0xd8dfe8;
 const ALCANTARA = 0xc8ccd4;
@@ -135,122 +260,227 @@ function cloneTiled(src: THREE.Texture, repeatX: number, repeatY = repeatX): THR
 }
 
 /**
- * Procedural 2023 RB19 forward nose deck & yellow nose cone livery texture.
+ * Procedural 2023 F1 forward nose deck & nose cone livery texture tailored per team.
  * UV convention: u in [0, 1] across width (+X left to -X right), v in [0, 1] from rear cockpit lip (z=0.56) to nose tip (z=2.52).
  */
-function drawNoseLivery(ctx: CanvasRenderingContext2D) {
+function drawNoseLivery(ctx: CanvasRenderingContext2D, carId: F1CarId = 'rb19') {
   const W = 512;
   const H = 1024;
-  // Matte midnight-navy monocoque base
-  ctx.fillStyle = '#0c1630';
+  const theme = COCKPIT_THEMES[carId];
+  ctx.fillStyle = theme.primaryCss;
   ctx.fillRect(0, 0, W, H);
 
   // Subtle longitudinal aero shading along outer shoulders
   const sideShade = ctx.createLinearGradient(0, 0, W, 0);
-  sideShade.addColorStop(0, 'rgba(0,0,0,0.28)');
+  sideShade.addColorStop(0, 'rgba(0,0,0,0.30)');
   sideShade.addColorStop(0.16, 'rgba(0,0,0,0)');
-  sideShade.addColorStop(0.5, 'rgba(255,255,255,0.03)');
+  sideShade.addColorStop(0.5, 'rgba(255,255,255,0.05)');
   sideShade.addColorStop(0.84, 'rgba(0,0,0,0)');
-  sideShade.addColorStop(1, 'rgba(0,0,0,0.28)');
+  sideShade.addColorStop(1, 'rgba(0,0,0,0.30)');
   ctx.fillStyle = sideShade;
   ctx.fillRect(0, 0, W, H);
 
-  // Note: CanvasTexture flipY = true by default -> v = 0 is bottom (y = H), v = 1 is top (y = 0)
-  // Nose tip (v = 0.72..1.0 -> y = 0..286): vibrant Red Bull yellow nose cone (#fcd700)
-  const yellowEnd = Math.round(H * 0.28);
-  ctx.fillStyle = '#fcd700';
-  ctx.fillRect(0, 0, W, yellowEnd);
-
-  // Swept curved seam between yellow nose tip and midnight navy nose deck
-  ctx.fillStyle = '#fcd700';
-  ctx.beginPath();
-  ctx.moveTo(0, yellowEnd - 24);
-  ctx.quadraticCurveTo(W * 0.5, yellowEnd + 54, W, yellowEnd - 24);
-  ctx.lineTo(W, yellowEnd - 44);
-  ctx.lineTo(0, yellowEnd - 44);
-  ctx.closePath();
-  ctx.fill();
-
-  // Crisp crimson accent stripe edging the yellow nose cone
-  ctx.strokeStyle = '#dc143c';
-  ctx.lineWidth = 10;
-  ctx.beginPath();
-  ctx.moveTo(0, yellowEnd - 22);
-  ctx.quadraticCurveTo(W * 0.5, yellowEnd + 56, W, yellowEnd - 22);
-  ctx.stroke();
-
-  // Subtle yellow sun + stylized twin charging crimson bulls on upper nose cone (v ≈ 0.54..0.72)
-  const emblemY = Math.round(H * 0.38);
-  ctx.fillStyle = '#fcd700';
-  ctx.beginPath();
-  ctx.arc(W * 0.5, emblemY, 44, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Left & right charging bull silhouettes
-  for (const s of [-1, 1]) {
-    ctx.save();
-    ctx.translate(W * 0.5, emblemY);
-    ctx.scale(s, 1);
-    ctx.fillStyle = '#dc143c';
+  if (carId === 'rb19') {
+    const yellowEnd = Math.round(H * 0.28);
+    ctx.fillStyle = '#fcd700';
+    ctx.fillRect(0, 0, W, yellowEnd);
     ctx.beginPath();
-    ctx.moveTo(8, -14);
-    ctx.quadraticCurveTo(46, -28, 92, -16);
-    ctx.quadraticCurveTo(118, -8, 128, 14);
-    ctx.lineTo(106, 22);
-    ctx.quadraticCurveTo(72, 12, 42, 22);
-    ctx.lineTo(18, 12);
-    ctx.quadraticCurveTo(4, 2, 8, -14);
+    ctx.moveTo(0, yellowEnd - 24);
+    ctx.quadraticCurveTo(W * 0.5, yellowEnd + 54, W, yellowEnd - 24);
+    ctx.lineTo(W, yellowEnd - 44);
+    ctx.lineTo(0, yellowEnd - 44);
     ctx.closePath();
     ctx.fill();
-    // Horns
+
     ctx.strokeStyle = '#dc143c';
+    ctx.lineWidth = 10;
+    ctx.beginPath();
+    ctx.moveTo(0, yellowEnd - 22);
+    ctx.quadraticCurveTo(W * 0.5, yellowEnd + 56, W, yellowEnd - 22);
+    ctx.stroke();
+
+    const emblemY = Math.round(H * 0.38);
+    ctx.fillStyle = '#fcd700';
+    ctx.beginPath();
+    ctx.arc(W * 0.5, emblemY, 44, 0, Math.PI * 2);
+    ctx.fill();
+    for (const s of [-1, 1]) {
+      ctx.save();
+      ctx.translate(W * 0.5, emblemY);
+      ctx.scale(s, 1);
+      ctx.fillStyle = '#dc143c';
+      ctx.beginPath();
+      ctx.moveTo(8, -14);
+      ctx.quadraticCurveTo(46, -28, 92, -16);
+      ctx.quadraticCurveTo(118, -8, 128, 14);
+      ctx.lineTo(106, 22);
+      ctx.quadraticCurveTo(72, 12, 42, 22);
+      ctx.lineTo(18, 12);
+      ctx.quadraticCurveTo(4, 2, 8, -14);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = '#dc143c';
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.moveTo(14, -12);
+      ctx.quadraticCurveTo(2, -26, 12, -32);
+      ctx.stroke();
+      ctx.restore();
+    }
+  } else if (carId === 'w14') {
+    // Sweeping Petronas teal flank pinstripes converging down the exposed carbon nose
+    ctx.strokeStyle = '#00d2be';
+    ctx.lineWidth = 16;
+    for (const s of [-1, 1]) {
+      ctx.beginPath();
+      ctx.moveTo(W * 0.5 + s * 220, H);
+      ctx.quadraticCurveTo(W * 0.5 + s * 170, H * 0.48, W * 0.5 + s * 90, 0);
+      ctx.stroke();
+    }
+    // Silver 3-pointed Mercedes-Benz star on nose tip
+    const sy = Math.round(H * 0.24);
+    ctx.save();
+    ctx.translate(W * 0.5, sy);
+    ctx.strokeStyle = '#dce2ea';
+    ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.arc(0, 0, 56, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = '#eef3fa';
+    for (let i = 0; i < 3; i++) {
+      const a = -Math.PI / 2 + (i * Math.PI * 2) / 3;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(Math.cos(a - 0.16) * 14, Math.sin(a - 0.16) * 14);
+      ctx.lineTo(Math.cos(a) * 52, Math.sin(a) * 52);
+      ctx.lineTo(Math.cos(a + 0.16) * 14, Math.sin(a + 0.16) * 14);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+  } else if (carId === 'sf23') {
+    // Subtle Italian tricolore accent near nose tip + yellow Scuderia Ferrari shield
+    ctx.fillStyle = '#009246';
+    ctx.fillRect(W * 0.34, H * 0.12, W * 0.32, 9);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(W * 0.34, H * 0.13, W * 0.32, 9);
+    ctx.fillStyle = '#ce2b37';
+    ctx.fillRect(W * 0.34, H * 0.14, W * 0.32, 9);
+    // Yellow Scuderia Ferrari shield crest
+    const sy = Math.round(H * 0.30);
+    ctx.save();
+    ctx.translate(W * 0.5, sy);
+    ctx.fillStyle = '#ffeb00';
+    ctx.strokeStyle = '#14161a';
     ctx.lineWidth = 5;
     ctx.beginPath();
-    ctx.moveTo(14, -12);
-    ctx.quadraticCurveTo(2, -26, 12, -32);
+    ctx.moveTo(-42, -52);
+    ctx.lineTo(42, -52);
+    ctx.lineTo(38, 12);
+    ctx.quadraticCurveTo(22, 48, 0, 58);
+    ctx.quadraticCurveTo(-22, 48, -38, 12);
+    ctx.closePath();
+    ctx.fill();
     ctx.stroke();
+    ctx.fillStyle = '#14161a';
+    ctx.beginPath();
+    ctx.arc(0, 2, 16, 0, Math.PI * 2);
+    ctx.fill();
     ctx.restore();
+  } else if (carId === 'mcl60') {
+    // Exposed carbon flank triangles + vibrant Cerulean Blue geometric accent chevrons on Papaya nose
+    ctx.fillStyle = '#14161a';
+    ctx.beginPath();
+    ctx.moveTo(0, H * 0.24);
+    ctx.lineTo(W * 0.24, H * 0.52);
+    ctx.lineTo(0, H * 0.92);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(W, H * 0.24);
+    ctx.lineTo(W * 0.76, H * 0.52);
+    ctx.lineTo(W, H * 0.92);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#47c7fc';
+    ctx.fillRect(W * 0.18, H * 0.16, W * 0.64, 24);
+    // McLaren speedmark swoosh near tip
+    ctx.fillStyle = '#14161a';
+    ctx.beginPath();
+    ctx.moveTo(W * 0.34, H * 0.34);
+    ctx.quadraticCurveTo(W * 0.54, H * 0.27, W * 0.68, H * 0.31);
+    ctx.quadraticCurveTo(W * 0.54, H * 0.33, W * 0.38, H * 0.38);
+    ctx.closePath();
+    ctx.fill();
+  } else {
+    // Aston Martin AMR23: neon lime-yellow pinstripes tracing the metallic British Racing Green nose + silver wings
+    ctx.strokeStyle = '#cedc00';
+    ctx.lineWidth = 14;
+    for (const s of [-1, 1]) {
+      ctx.beginPath();
+      ctx.moveTo(W * 0.5 + s * 224, H);
+      ctx.quadraticCurveTo(W * 0.5 + s * 176, H * 0.50, W * 0.5 + s * 86, 0);
+      ctx.stroke();
+    }
+    const wy = Math.round(H * 0.28);
+    ctx.fillStyle = '#e8eff2';
+    ctx.beginPath();
+    ctx.moveTo(W * 0.5 - 88, wy - 14);
+    ctx.lineTo(W * 0.5 + 88, wy - 14);
+    ctx.lineTo(W * 0.5 + 56, wy + 16);
+    ctx.lineTo(W * 0.5 - 56, wy + 16);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#00594f';
+    ctx.fillRect(W * 0.5 - 52, wy - 4, 104, 8);
   }
 
-  // Iconic World Champion "#1" racing number on the forward nose deck (clearly readable from driver's eye!)
-  // Oriented upright when seen from the driver looking forward along +Z (top of number toward v=1 / y=0)
+  // Forward racing number (upright looking forward along +Z)
   const numY = Math.round(H * 0.59);
   ctx.save();
   ctx.translate(W * 0.5, numY);
-  ctx.transform(1, 0, -0.14, 1, 0, 0); // motorsport forward italic slant
-  // Crimson racing drop-outline behind the white "1"
-  ctx.fillStyle = '#dc143c';
-  ctx.beginPath();
-  ctx.moveTo(-28, -96);
-  ctx.lineTo(44, -96);
-  ctx.lineTo(44, 98);
-  ctx.lineTo(-14, 98);
-  ctx.lineTo(-14, -44);
-  ctx.lineTo(-56, -24);
-  ctx.lineTo(-56, -64);
-  ctx.closePath();
-  ctx.fill();
-
-  // Crisp bright white inner "#1"
-  ctx.fillStyle = '#f5f7fb';
-  ctx.beginPath();
-  ctx.moveTo(-22, -88);
-  ctx.lineTo(34, -88);
-  ctx.lineTo(34, 88);
-  ctx.lineTo(-6, 88);
-  ctx.lineTo(-6, -50);
-  ctx.lineTo(-48, -32);
-  ctx.lineTo(-48, -60);
-  ctx.closePath();
-  ctx.fill();
-
-  // Subtle yellow championship speed underline beneath #1
-  ctx.fillStyle = '#fcd700';
-  ctx.fillRect(-52, 108, 108, 10);
+  ctx.transform(1, 0, -0.14, 1, 0, 0);
+  if (carId === 'rb19') {
+    ctx.fillStyle = '#dc143c';
+    ctx.beginPath();
+    ctx.moveTo(-28, -96);
+    ctx.lineTo(44, -96);
+    ctx.lineTo(44, 98);
+    ctx.lineTo(-14, 98);
+    ctx.lineTo(-14, -44);
+    ctx.lineTo(-56, -24);
+    ctx.lineTo(-56, -64);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#f5f7fb';
+    ctx.beginPath();
+    ctx.moveTo(-22, -88);
+    ctx.lineTo(34, -88);
+    ctx.lineTo(34, 88);
+    ctx.lineTo(-6, 88);
+    ctx.lineTo(-6, -50);
+    ctx.lineTo(-48, -32);
+    ctx.lineTo(-48, -60);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#fcd700';
+    ctx.fillRect(-52, 108, 108, 10);
+  } else {
+    ctx.font = '900 176px "Helvetica Neue", Helvetica, Arial, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineWidth = 14;
+    ctx.strokeStyle = theme.numberOutlineCss;
+    ctx.strokeText(theme.numberText, 0, 0);
+    ctx.fillStyle = theme.numberFillCss;
+    ctx.fillText(theme.numberText, 0, 0);
+    ctx.fillStyle = theme.accentCss;
+    ctx.fillRect(-76, 98, 152, 10);
+  }
   ctx.restore();
 
   // Subtle panel-line seams & carbon inspection hatch ahead of cockpit
-  ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+  ctx.strokeStyle = 'rgba(255,255,255,0.09)';
   ctx.lineWidth = 3;
   ctx.beginPath();
   ctx.moveTo(W * 0.24, H * 0.78);
@@ -259,8 +489,7 @@ function drawNoseLivery(ctx: CanvasRenderingContext2D) {
   ctx.lineTo(W * 0.86, H * 0.48);
   ctx.stroke();
 
-  // Crisp ORACLE branding bar near rear cockpit bulkhead (readable in peripheral lower view)
-  lettering(ctx, 'ORACLE', '800 34px', '#e8edf5', W * 0.5, Math.round(H * 0.86));
+  lettering(ctx, theme.noseBrand, '800 34px', '#f0f4fa', W * 0.5, Math.round(H * 0.86));
 }
 
 /** Parametric indexed quad-strip surface through at(u, v) for u, v in [0, 1]. */
@@ -422,6 +651,7 @@ function drawPcu8dOled(
   gx: number,
   gz: number,
   limiting: boolean,
+  theme: CockpitTheme = COCKPIT_THEMES.rb19,
 ) {
   // Deep high-contrast OLED black
   ctx.fillStyle = '#04060b';
@@ -436,17 +666,17 @@ function drawPcu8dOled(
   ctx.fillStyle = '#0b1224';
   ctx.fillRect(6, 6, OLED_W - 12, 34);
 
-  // Red Bull accent corner pips
-  ctx.fillStyle = '#fcd700';
+  // Team accent corner pips
+  ctx.fillStyle = theme.accentCss;
   ctx.fillRect(10, 11, 5, 24);
-  ctx.fillStyle = '#dc143c';
+  ctx.fillStyle = theme.secondaryCss;
   ctx.fillRect(17, 11, 5, 24);
 
   ctx.font = '800 17px "Helvetica Neue", Helvetica, Arial, sans-serif';
   ctx.fillStyle = '#b9c6dc';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  ctx.fillText('RB19 · RACE', 30, 23);
+  ctx.fillText(theme.oledHeader, 30, 23);
 
   const rpmText = `${Math.round(rpm)} RPM`;
   ctx.textAlign = 'right';
@@ -638,9 +868,10 @@ function drawPcu8dOled(
  */
 export class Rb19Interior {
   readonly group = new THREE.Group();
-  /** Indexed carbon/navy monocoque cockpit coaming frame bound to `CarModel`'s `Deformer`. */
+  /** Indexed carbon/team-painted monocoque cockpit coaming frame bound to `CarModel`'s `Deformer`. */
   readonly frame: THREE.Mesh;
 
+  private readonly theme: CockpitTheme;
   private readonly wheel = new THREE.Group();
   private readonly shiftLedMats: THREE.MeshBasicMaterial[] = [];
   private readonly sideLedMats: THREE.MeshBasicMaterial[] = [];
@@ -663,7 +894,10 @@ export class Rb19Interior {
   private lastOledGzBin = 999;
   private lastOledLimit = -1;
 
-  constructor(_shell?: Shell) {
+  constructor(_shell?: Shell, carId: F1CarId = 'rb19') {
+    const theme = COCKPIT_THEMES[carId] ?? COCKPIT_THEMES.rb19;
+    this.theme = theme;
+
     // --- Shared procedural PBR texture sets (clones owned locally so shared `pbrTextures` cache is never disposed)
     const carbonPbr = carbonTwillPbr(10, 10);
     const tubCarbonPbr = carbonTwillPbr(14, 14);
@@ -676,9 +910,9 @@ export class Rb19Interior {
     const tiNormal = cloneTiled(tiBase.normalMap, 3, 3);
     const tiRough = cloneTiled(tiBase.roughnessMap, 3, 3);
 
-    const noseLiveryTex = safeDrawn(512, 1024, drawNoseLivery, 8, [12, 22, 48, 255]);
+    const noseLiveryTex = safeDrawn(512, 1024, (ctx) => drawNoseLivery(ctx, carId), 8, theme.fallbackRgba);
     const oled = makeDynamicTexture(OLED_W, OLED_H, (ctx) =>
-      drawPcu8dOled(ctx, 1, 0, 4200, 13200, 0.35, 0, 0, false),
+      drawPcu8dOled(ctx, 1, 0, 4200, 13200, 0.35, 0, 0, false, theme),
     );
     this.oledTex = oled.texture;
     this.oledCtx = oled.ctx;
@@ -696,10 +930,10 @@ export class Rb19Interior {
     // --- Shared PBR materials (low draw calls via Kit batching)
     const navyPaint = new THREE.MeshPhysicalMaterial({
       vertexColors: true,
-      roughness: 0.50,
-      metalness: 0.18,
-      clearcoat: 0.22,
-      clearcoatRoughness: 0.38,
+      roughness: theme.paintRoughness,
+      metalness: theme.paintMetalness,
+      clearcoat: theme.paintClearcoat,
+      clearcoatRoughness: theme.paintClearcoatRoughness,
       side: THREE.DoubleSide,
       envMapIntensity: 0.78,
     });
@@ -768,10 +1002,10 @@ export class Rb19Interior {
     });
     const noseDeckMat = new THREE.MeshPhysicalMaterial({
       map: noseLiveryTex,
-      roughness: 0.48,
-      metalness: 0.16,
-      clearcoat: 0.24,
-      clearcoatRoughness: 0.36,
+      roughness: theme.paintRoughness,
+      metalness: theme.paintMetalness,
+      clearcoat: theme.paintClearcoat,
+      clearcoatRoughness: theme.paintClearcoatRoughness,
       side: THREE.DoubleSide,
       polygonOffset: true,
       polygonOffsetFactor: -1,
@@ -785,11 +1019,11 @@ export class Rb19Interior {
       fog: false,
     });
     const frameMat = new THREE.MeshPhysicalMaterial({
-      color: RB_NAVY,
-      roughness: 0.52,
-      metalness: 0.16,
-      clearcoat: 0.18,
-      clearcoatRoughness: 0.42,
+      color: theme.primary,
+      roughness: theme.paintRoughness,
+      metalness: theme.paintMetalness,
+      clearcoat: theme.paintClearcoat,
+      clearcoatRoughness: theme.paintClearcoatRoughness,
       side: THREE.DoubleSide,
       envMapIntensity: 0.72,
     });
@@ -913,7 +1147,7 @@ export class Rb19Interior {
       CARBON_DARK,
     );
 
-    // Subtle matte midnight-navy upper aero fairing cap riding along the top half of the Halo hoop
+    // Subtle team-painted upper aero fairing cap riding along the top half of the Halo hoop
     const fairingPoints: Spot[] = hoopPoints.map(([x, y, z]) => [x * 1.01, y + 0.014, z]);
     kit.add(
       navyPaint,
@@ -926,10 +1160,10 @@ export class Rb19Interior {
         44,
         10,
       ),
-      RB_NAVY,
+      this.theme.primary,
     );
 
-    // Subtle Red Bull yellow/crimson accent collar bands near the side-rear Halo shoulders
+    // Team accent collar bands near the side-rear Halo shoulders
     for (const s of [-1, 1]) {
       const bandPts: Spot[] = [
         [s * 0.306, 0.822, 0.02],
@@ -939,7 +1173,7 @@ export class Rb19Interior {
       kit.add(
         navyPaint,
         sweptProfile(bandPts, () => [0.0245, 0.0205, 0.3], 10, 10),
-        RB_YELLOW,
+        this.theme.accent,
       );
       // Machined titanium rear chassis mounting clevis
       kit.add(metalMat, move(block(0.056, 0.048, 0.075, 0.008), s * 0.275, 0.72, -0.35), TITANIUM);
@@ -1104,15 +1338,15 @@ export class Rb19Interior {
         ),
         FOAM_BLACK,
       );
-      // Carbon pad retention lip + tiny red FIA extraction tab
+      // Carbon pad retention lip + team-colored headrest accent & FIA extraction tab
       kit.add(carbonMat, move(block(0.016, 0.012, 0.045, 0.003), s * 0.244, 0.634, 0.12), CARBON_MID);
-      kit.add(matteMat, move(block(0.012, 0.008, 0.028, 0.002), s * 0.240, 0.640, -0.04), RB_CRIMSON);
+      kit.add(matteMat, move(block(0.012, 0.008, 0.028, 0.002), s * 0.240, 0.640, -0.04), this.theme.accent);
     }
 
     // 3. Subtle FIA overhead airbox / roll-hoop surround behind the headrest (for rear/side camera pans)
-    kit.add(navyPaint, move(block(0.34, 0.24, 0.18, 0.04), 0, 0.78, -0.44), RB_NAVY);
+    kit.add(navyPaint, move(block(0.34, 0.24, 0.18, 0.04), 0, 0.78, -0.44), this.theme.primary);
     kit.add(carbonMat, move(block(0.22, 0.15, 0.05, 0.02), 0, 0.87, -0.35), CARBON_DARK);
-    kit.add(navyPaint, move(block(0.26, 0.022, 0.06, 0.008), 0, 0.948, -0.36), RB_YELLOW);
+    kit.add(navyPaint, move(block(0.26, 0.022, 0.06, 0.008), 0, 0.948, -0.36), this.theme.accent);
 
     // 4. Subtle cockpit steering column shaft & titanium quick-release coupling
     // Connects front bulkhead (0, 0.505, 0.66) straight to steering wheel hub (0, 0.57, 0.38)
@@ -1122,7 +1356,7 @@ export class Rb19Interior {
       .translate(0, 0.533, 0.515);
     kit.add(carbonMat, shaftGeo, CARBON_MID);
 
-    // Machined titanium quick-release collar + anodized gold/crimson release ring right behind the wheel
+    // Machined titanium quick-release collar + anodized team-accent release ring right behind the wheel
     const collarGeo = new THREE.CylinderGeometry(0.026, 0.024, 0.044, 18)
       .rotateX(Math.PI / 2 - 0.244)
       .translate(0, 0.562, 0.394);
@@ -1130,7 +1364,7 @@ export class Rb19Interior {
     const ringGeo = new THREE.TorusGeometry(0.0275, 0.0035, 8, 24)
       .rotateX(-0.244)
       .translate(0, 0.564, 0.386);
-    kit.add(metalMat, ringGeo, RB_YELLOW);
+    kit.add(metalMat, ringGeo, this.theme.accent);
 
     // Subtle cockpit bulkhead cable looms & drink tube on inner carbon flanks
     for (const s of [-1, 1]) {
@@ -1204,7 +1438,7 @@ export class Rb19Interior {
       const body = block(0.118, 0.044, 0.072, 0.014)
         .rotateY(yaw)
         .translate(s * 0.46, 0.67, 0.42);
-      kit.add(navyPaint, body, RB_NAVY);
+      kit.add(navyPaint, body, this.theme.primary);
 
       // Sleek carbon upper aero vortex generator brow over mirror housing
       const brow = block(0.126, 0.006, 0.056, 0.002)
@@ -1212,11 +1446,11 @@ export class Rb19Interior {
         .translate(s * 0.462, 0.695, 0.424);
       kit.add(carbonMat, brow, CARBON_MID);
 
-      // Red Bull yellow accent stripe on outer mirror cap lip
+      // Team accent stripe on outer mirror cap lip
       const accent = block(0.012, 0.036, 0.052, 0.004)
         .rotateY(yaw)
         .translate(s * 0.516, 0.67, 0.428);
-      kit.add(navyPaint, accent, RB_YELLOW);
+      kit.add(navyPaint, accent, this.theme.accent);
 
       // Recessed metallic reflective mirror glass facing driver (-Z local)
       const glass = new THREE.PlaneGeometry(0.098, 0.031)
@@ -1263,11 +1497,11 @@ export class Rb19Interior {
       ),
     );
 
-    // Rounded yellow nose-tip end cap closing the very front edge cleanly
+    // Rounded team-colored nose-tip end cap closing the very front edge cleanly
     const noseCap = new THREE.SphereGeometry(0.058, 14, 10)
       .scale(1.05, 0.52, 1.35)
       .translate(0, 0.352, 2.52);
-    kit.add(navyPaint, noseCap, RB_YELLOW);
+    kit.add(navyPaint, noseCap, this.theme.noseTip);
 
     // Authentic slender F1 pitot tube / aero sensor mast on the forward deck (z = 0.92, offset barely left)
     kit.add(
@@ -1380,15 +1614,20 @@ export class Rb19Interior {
         ),
         ALCANTARA,
       );
-      // Subtle Red Bull crimson & yellow grip collar bands
-      wKit.add(dialMat, move(block(0.024, 0.0045, 0.024, 0.002), s * 0.123, 0.050, 0.003), RB_CRIMSON);
-      wKit.add(dialMat, move(block(0.024, 0.0045, 0.024, 0.002), s * 0.121, -0.056, 0.002), RB_YELLOW);
+      // Team accent grip collar bands
+      wKit.add(dialMat, move(block(0.024, 0.0045, 0.024, 0.002), s * 0.123, 0.050, 0.003), this.theme.secondary);
+      wKit.add(dialMat, move(block(0.024, 0.0045, 0.024, 0.002), s * 0.121, -0.056, 0.002), this.theme.accent);
     }
 
-    // --- 3. Color-Coded Center Rotary Dials (Yellow, Crimson, Cyan) below the OLED screen
+    // Center steering wheel team emblem medallion just below the OLED bezel
+    wKit.add(metalMat, disc(0.0095, 0.004, 18).translate(0, -0.0285, 0.0135), TITANIUM);
+    wKit.add(dialMat, disc(0.0076, 0.0042, 18).translate(0, -0.0285, 0.0142), this.theme.primary);
+    wKit.add(dialMat, move(block(0.010, 0.0026, 0.002, 0.0008), 0, -0.0285, 0.0168), this.theme.accent);
+
+    // --- 3. Color-Coded Center Rotary Dials (team accent + secondary + cyan) below the OLED screen
     const centerDials: [x: number, y: number, color: number][] = [
-      [-0.038, -0.046, RB_YELLOW],
-      [0.0, -0.049, RB_CRIMSON],
+      [-0.038, -0.046, this.theme.accent],
+      [0.0, -0.049, this.theme.secondary === 0x14161a ? this.theme.primary : this.theme.secondary],
       [0.038, -0.046, DIAL_CYAN],
     ];
     for (const [dx, dy, col] of centerDials) {
@@ -1639,6 +1878,7 @@ export class Rb19Interior {
       gx,
       gz,
       atShiftFlash,
+      this.theme,
     );
     this.oledTex.needsUpdate = true;
   }

@@ -414,7 +414,9 @@ body.touch {
 }
 html.portrait-blocked #touch,
 html.portrait-blocked #hud,
-html.portrait-blocked #home {
+html.portrait-blocked #home,
+html.portrait-blocked #mp-lobby,
+html.portrait-blocked #f1-race-overlay {
   visibility: hidden !important;
   pointer-events: none !important;
 }
@@ -424,4 +426,1382 @@ html.portrait-blocked #view {
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; }
   #landscape-gate .lg-phone { animation: none !important; transform: rotate(-90deg); }
+}
+
+/* =========================================================================
+   Multiplayer · Spa-Francorchamps Grand Prix F1
+   ========================================================================= */
+
+/* --- Home entry button (sits cleanly beside/above #play, solo untouched) --- */
+#home-playbar {
+  display: grid;
+  gap: 10px;
+}
+#home-mp-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 46px;
+  padding: 8px 16px;
+  border-radius: 9px;
+  border: 1px solid rgb(255 106 61 / 0.58);
+  background: linear-gradient(135deg, rgb(220 20 36 / 0.34), rgb(16 24 38 / 0.86));
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.32);
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+}
+#home-mp-btn:hover {
+  background: linear-gradient(135deg, rgb(235 36 52 / 0.48), rgb(24 34 52 / 0.94));
+  border-color: rgb(255 130 88 / 0.85);
+}
+#home-mp-btn:active {
+  transform: scale(0.99);
+}
+.home-mp-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#home-mp-count {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgb(53 178 107 / 0.24);
+  border: 1px solid rgb(53 178 107 / 0.6);
+  color: #8bf0b3;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+@media (max-width: 760px), (max-height: 540px) {
+  #home-playbar {
+    display: flex;
+    justify-content: center;
+    align-items: stretch;
+    gap: 10px;
+  }
+  #home-playbar #play,
+  #home-playbar #home-mp-btn {
+    pointer-events: auto;
+    flex: 1 1 0;
+    min-width: 0;
+    max-width: 535px;
+    margin: 0;
+  }
+  #home-playbar #home-mp-btn {
+    min-height: 50px;
+    font-size: 14px;
+    padding: 6px 12px;
+    box-shadow: 0 6px 20px rgb(0 0 0 / 0.45);
+  }
+}
+@media (max-height: 540px) {
+  #home-playbar #home-mp-btn {
+    min-height: 46px;
+    font-size: 13.5px;
+  }
+}
+
+/* --- Full-screen Spa F1 Grand Prix Lobby (#mp-lobby, z-index: 20) --- */
+#mp-lobby {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow: hidden;
+  padding:
+    max(14px, env(safe-area-inset-top))
+    max(18px, env(safe-area-inset-right))
+    max(14px, env(safe-area-inset-bottom))
+    max(18px, env(safe-area-inset-left));
+  background:
+    radial-gradient(110% 75% at 12% 0%, rgb(220 20 36 / 0.22), transparent 52%),
+    radial-gradient(95% 80% at 88% 100%, rgb(30 82 168 / 0.24), transparent 56%),
+    linear-gradient(160deg, #111927 0%, #0a0f17 55%, #070a0f 100%);
+  color: var(--ink);
+}
+#mp-lobby button {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+#mp-lobby input {
+  font: inherit;
+  color: var(--ink);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.mp-header {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgb(16 21 29 / 0.78);
+  border: 1px solid var(--line);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+.mp-pill-btn {
+  flex-shrink: 0;
+  padding: 7px 12px;
+  border-radius: 8px;
+  background: rgb(255 255 255 / 0.1);
+  border: 1px solid var(--line);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.mp-pill-btn:hover {
+  background: rgb(255 255 255 / 0.18);
+}
+.mp-title-wrap {
+  flex: 1;
+  min-width: 0;
+}
+.mp-title-wrap h1 {
+  margin: 0;
+  font-size: clamp(15px, 2.2vw, 20px);
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mp-lap-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgb(255 106 61 / 0.2);
+  border: 1px solid rgb(255 106 61 / 0.5);
+  color: #ffb198;
+  font-size: 11px;
+  font-weight: 700;
+  vertical-align: middle;
+}
+.mp-header-meta {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mp-room-badge {
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgb(57 135 229 / 0.2);
+  border: 1px solid rgb(57 135 229 / 0.5);
+  color: #9dc8ff;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.mp-conn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.08);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.mp-conn-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--warn);
+}
+.mp-conn[data-state="lobby"] .mp-conn-dot,
+.mp-conn[data-state="loading"] .mp-conn-dot,
+.mp-conn[data-state="countdown"] .mp-conn-dot,
+.mp-conn[data-state="racing"] .mp-conn-dot,
+.mp-conn[data-state="results"] .mp-conn-dot {
+  background: var(--good);
+  box-shadow: 0 0 8px rgb(53 178 107 / 0.8);
+}
+.mp-conn[data-state="offline"] .mp-conn-dot {
+  background: var(--bad);
+}
+
+.mp-notice {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  background: rgb(240 180 41 / 0.16);
+  border: 1px solid rgb(240 180 41 / 0.55);
+  color: #ffe299;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.mp-notice-close {
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  font-size: 18px;
+  line-height: 1;
+  color: inherit;
+}
+.mp-notice-close:hover {
+  background: rgb(255 255 255 / 0.14);
+}
+
+.mp-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr);
+  gap: 14px;
+  overflow: hidden;
+  width: min(1240px, 100%);
+  margin: 0 auto;
+}
+.mp-col {
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.mp-col-left {
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 2px;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+}
+.mp-col-right {
+  overflow: hidden;
+}
+.mp-right-scroll {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 2px;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+}
+
+.mp-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.mp-section-head h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+.mp-section-sub {
+  font-size: 11.5px;
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+
+/* --- Left column: 5 F1 2023 Cards --- */
+.f1-cards {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+.f1-card {
+  position: relative;
+  display: grid;
+  grid-template-columns: 7px minmax(0, 1fr);
+  width: 100%;
+  overflow: hidden;
+  border-radius: 12px;
+  background: linear-gradient(100deg, color-mix(in srgb, var(--team-primary, #141c2c) 52%, #0e1420), rgb(16 21 30 / 0.84));
+  border: 1px solid rgb(255 255 255 / 0.12);
+  text-align: left;
+  transition: transform 0.1s ease, border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+}
+.f1-card:hover {
+  border-color: rgb(255 255 255 / 0.28);
+}
+.f1-card:active {
+  transform: scale(0.992);
+}
+.f1-card[aria-pressed="true"] {
+  border-color: var(--team-accent, var(--accent));
+  box-shadow: 0 0 0 1.5px var(--team-accent, var(--accent)), 0 8px 22px rgb(0 0 0 / 0.4);
+  background: linear-gradient(100deg, color-mix(in srgb, var(--team-primary, #141c2c) 76%, #141d2e), rgb(22 29 42 / 0.94));
+}
+.f1-card-stripe {
+  background: linear-gradient(180deg, var(--team-accent, #ff6a3d), var(--team-primary, #0c1630));
+}
+.f1-card-main {
+  min-width: 0;
+  padding: 9px 12px;
+  display: grid;
+  gap: 5px;
+}
+.f1-card-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+}
+.f1-rank {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgb(255 255 255 / 0.12);
+  color: var(--ink);
+  font-weight: 700;
+}
+.f1-number {
+  font-weight: 800;
+  color: var(--team-accent, #ff6a3d);
+  font-size: 12.5px;
+}
+.f1-driver {
+  color: var(--ink-2);
+  margin-left: auto;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.f1-card-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.f1-card-title strong {
+  font-size: 14.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.f1-card-title small {
+  font-size: 11.5px;
+  color: var(--ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.f1-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.f1-stat {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  color: var(--ink-2);
+}
+.f1-stat b {
+  font-size: 10.5px;
+  color: var(--ink);
+  font-weight: 700;
+}
+.f1-stat-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.14);
+  overflow: hidden;
+}
+.f1-stat-bar i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+}
+
+/* --- Right column: Salon, Roster, Leaderboard & Launch --- */
+.mp-panel {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgb(16 21 29 / 0.74);
+  border: 1px solid var(--line);
+}
+.mp-field-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 10px;
+  margin-bottom: 9px;
+}
+.mp-field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.mp-field span {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.mp-field input {
+  width: 100%;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: rgb(0 0 0 / 0.34);
+  font-size: 13.5px;
+}
+.mp-switch {
+  width: auto !important;
+  margin: 0 !important;
+  padding: 6px 10px !important;
+  height: 34px;
+  border-radius: 8px !important;
+  background: rgb(255 255 255 / 0.06);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.mp-room-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.mp-seg-btn {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 7px;
+  background: rgb(255 255 255 / 0.09);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.mp-seg-btn:hover {
+  background: rgb(255 255 255 / 0.16);
+}
+.mp-seg-btn[aria-pressed="true"] {
+  background: var(--ink);
+  color: #12161c;
+  border-color: var(--ink);
+}
+.mp-room-join-wrap {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 120px;
+  min-width: 110px;
+}
+#mp-room-code {
+  width: 100%;
+  min-width: 58px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: rgb(0 0 0 / 0.34);
+  text-transform: uppercase;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+.mp-copy-btn.copied {
+  background: rgb(53 178 107 / 0.28);
+  border-color: rgb(53 178 107 / 0.7);
+  color: #9ff7c2;
+}
+
+.mp-roster {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 5px;
+}
+.mp-roster-empty,
+.mp-lb-empty {
+  padding: 6px 2px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.mp-roster-item {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: rgb(255 255 255 / 0.05);
+}
+.mp-roster-item.is-self {
+  background: rgb(255 255 255 / 0.11);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.18);
+}
+.mp-roster-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+}
+.mp-roster-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mp-roster-car {
+  font-size: 11px;
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.mp-ready-pill {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: rgb(255 255 255 / 0.1);
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.mp-ready-pill.is-ready {
+  background: rgb(53 178 107 / 0.25);
+  color: #8bf0b3;
+}
+
+.mp-leaderboard {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+.mp-lb-row {
+  display: grid;
+  grid-template-columns: 24px 8px minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 6px;
+  border-radius: 7px;
+  background: rgb(255 255 255 / 0.04);
+  font-size: 11.5px;
+}
+.mp-lb-rank {
+  font-weight: 700;
+  color: var(--ink-2);
+}
+.mp-lb-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+.mp-lb-name {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mp-lb-car {
+  font-size: 10.5px;
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.mp-lb-time {
+  font-weight: 700;
+  color: #ffd166;
+  white-space: nowrap;
+}
+
+.mp-launch-box {
+  flex-shrink: 0;
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgb(14 19 27 / 0.9);
+  border: 1px solid rgb(255 255 255 / 0.16);
+}
+.mp-launch-banner {
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: linear-gradient(90deg, rgb(220 20 36 / 0.85), rgb(255 106 61 / 0.85));
+  color: #fff;
+  font-size: 13px;
+  font-weight: 800;
+  text-align: center;
+  letter-spacing: 0.01em;
+}
+.mp-progress {
+  display: grid;
+  gap: 5px;
+}
+.mp-progress-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.mp-progress-track {
+  height: 7px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.12);
+  overflow: hidden;
+}
+.mp-progress-track i {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #ff6a3d, #ffd166);
+  transition: width 0.25s ease;
+}
+.mp-progress-track i.is-full {
+  background: linear-gradient(90deg, #2ecc71, #6ee7a8);
+}
+.mp-ready-btn {
+  width: 100%;
+  min-height: 44px;
+  padding: 9px 16px;
+  border-radius: 9px;
+  background: linear-gradient(135deg, #e10600, #ff5e2b);
+  color: #fff;
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: 0.01em;
+  box-shadow: 0 6px 18px rgb(225 6 0 / 0.35);
+  transition: filter 0.15s ease, transform 0.1s ease, background 0.15s ease;
+}
+.mp-ready-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+.mp-ready-btn:active:not(:disabled) {
+  transform: scale(0.99);
+}
+.mp-ready-btn.is-ready {
+  background: linear-gradient(135deg, #1f7a4c, #2eb872);
+  box-shadow: 0 6px 18px rgb(46 184 114 / 0.3);
+}
+.mp-ready-btn:disabled {
+  background: rgb(255 255 255 / 0.14);
+  color: var(--ink-2);
+  box-shadow: none;
+  cursor: default;
+}
+
+/* Mobile landscape (e.g. 844×390) lobby tuning: ZERO horizontal overflow, ZERO overlap */
+@media (max-height: 520px) {
+  #mp-lobby {
+    gap: 6px;
+    padding:
+      max(6px, env(safe-area-inset-top))
+      max(10px, env(safe-area-inset-right))
+      max(6px, env(safe-area-inset-bottom))
+      max(10px, env(safe-area-inset-left));
+  }
+  .mp-header {
+    padding: 5px 10px;
+    gap: 8px;
+  }
+  .mp-pill-btn {
+    padding: 5px 9px;
+    font-size: 11.5px;
+  }
+  .mp-title-wrap h1 {
+    font-size: 13.5px;
+  }
+  .mp-lap-tag {
+    font-size: 10px;
+    padding: 1px 6px;
+  }
+  .mp-room-badge,
+  .mp-conn {
+    font-size: 11px;
+    padding: 3px 8px;
+  }
+  .mp-notice {
+    padding: 5px 10px;
+    font-size: 11.5px;
+  }
+  .mp-grid {
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+    gap: 8px;
+  }
+  .mp-section-head {
+    margin-bottom: 4px;
+  }
+  .mp-section-head h2 {
+    font-size: 11.5px;
+  }
+  .mp-section-sub {
+    font-size: 10.5px;
+  }
+  .f1-cards {
+    gap: 5px;
+  }
+  .f1-card-main {
+    padding: 6px 9px;
+    gap: 3px;
+  }
+  .f1-card-title strong {
+    font-size: 12.5px;
+  }
+  .f1-card-title small {
+    font-size: 10.5px;
+  }
+  .f1-stats {
+    gap: 6px;
+  }
+  .f1-stat {
+    font-size: 9.5px;
+    gap: 4px;
+  }
+  .f1-stat b {
+    font-size: 9.5px;
+  }
+  .mp-panel {
+    padding: 7px 9px;
+  }
+  .mp-right-scroll {
+    gap: 6px;
+  }
+  .mp-field-row {
+    gap: 6px;
+    margin-bottom: 6px;
+  }
+  .mp-field input,
+  .mp-switch {
+    height: 30px;
+    font-size: 11.5px;
+  }
+  .mp-seg-btn,
+  #mp-room-code {
+    height: 28px;
+    font-size: 11px;
+    padding: 0 8px;
+  }
+  .mp-roster-item {
+    padding: 4px 6px;
+    gap: 6px;
+  }
+  .mp-roster-name {
+    font-size: 11.5px;
+  }
+  .mp-launch-box {
+    gap: 5px;
+    padding: 7px 9px;
+  }
+  .mp-launch-banner {
+    padding: 4px 8px;
+    font-size: 11.5px;
+  }
+  .mp-progress-head {
+    font-size: 11px;
+  }
+  .mp-ready-btn {
+    min-height: 36px;
+    padding: 6px 12px;
+    font-size: 13.5px;
+  }
+}
+
+@media (max-width: 700px) and (min-height: 521px) {
+  .mp-grid {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
+  }
+  .mp-col-left,
+  .mp-col-right,
+  .mp-right-scroll {
+    overflow: visible;
+  }
+}
+
+/* =========================================================================
+   In-Race F1 Broadcast Overlays (#f1-race-overlay)
+   ========================================================================= */
+#f1-race-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 6;
+  pointer-events: none;
+}
+#f1-race-overlay button,
+#f1-race-overlay .f1-results-card {
+  pointer-events: auto;
+}
+
+/* --- A. 5-Red-Lights Starting Gantry (#f1-lights) --- */
+#f1-lights {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  transition: opacity 0.35s ease;
+}
+#f1-lights.fading {
+  opacity: 0;
+}
+.f1-gantry {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: linear-gradient(180deg, #1b2028, #0c0f14);
+  border: 1px solid rgb(255 255 255 / 0.16);
+  box-shadow: 0 10px 28px rgb(0 0 0 / 0.55);
+}
+.f1-pod {
+  display: grid;
+  gap: 6px;
+  padding: 6px 7px;
+  border-radius: 8px;
+  background: #07090d;
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.09);
+}
+.f1-pod i {
+  display: block;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 35%, #3a1719, #1c0b0d 72%);
+  box-shadow: inset 0 2px 4px rgb(0 0 0 / 0.8);
+  transition: background 0.06s ease, box-shadow 0.06s ease;
+}
+.f1-pod.lit i {
+  background: radial-gradient(circle at 35% 35%, #ff8585, #ff1724 52%, #b0000d 100%);
+  box-shadow: 0 0 14px #ff1a24, 0 0 28px rgb(255 26 36 / 0.72), inset 0 1px 3px rgb(255 230 230 / 0.75);
+}
+.f1-lights-wait {
+  padding: 5px 14px;
+  border-radius: 999px;
+  background: rgb(12 16 23 / 0.86);
+  border: 1px solid rgb(255 255 255 / 0.18);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  box-shadow: 0 6px 20px rgb(0 0 0 / 0.45);
+}
+.f1-lights-go {
+  padding: 6px 18px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #1ea85d, #35d07f);
+  color: #06140d;
+  font-size: 15px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  box-shadow: 0 6px 24px rgb(53 208 127 / 0.55);
+}
+body:has(#f1-lights:not([hidden])) #toast {
+  opacity: 0 !important;
+  visibility: hidden !important;
+  pointer-events: none;
+}
+
+/* --- B. Live F1 Timing Tower & Lap Clock (#f1-tower) --- */
+#f1-tower {
+  position: absolute;
+  top: 16px;
+  left: 16px;
+  width: 232px;
+  padding: 9px 10px;
+  display: grid;
+  gap: 6px;
+  box-shadow: 0 0 0 1px var(--line), 0 8px 24px rgb(0 0 0 / 0.35);
+}
+.f1-tower-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.f1-tower-pos {
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: #e10600;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 800;
+  white-space: nowrap;
+}
+.f1-tower-clock {
+  flex: 1;
+  font-size: 13.5px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  text-align: center;
+  white-space: nowrap;
+}
+.f1-leave-btn {
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: rgb(255 255 255 / 0.1);
+  border: 1px solid var(--line);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.f1-leave-btn:hover {
+  background: rgb(255 255 255 / 0.18);
+  color: var(--ink);
+}
+.f1-leave-btn.armed {
+  background: #d92626;
+  border-color: #ff6b6b;
+  color: #fff;
+}
+.f1-sectors {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+}
+.f1-sectors span {
+  padding: 2px 0;
+  border-radius: 4px;
+  background: rgb(255 255 255 / 0.08);
+  color: var(--ink-2);
+  font-size: 10px;
+  font-weight: 700;
+  text-align: center;
+}
+.f1-sectors span.done {
+  background: rgb(53 178 107 / 0.28);
+  color: #9ff7c2;
+}
+.f1-sectors span.active {
+  background: rgb(255 209 102 / 0.28);
+  color: #ffe399;
+  box-shadow: inset 0 0 0 1px rgb(255 209 102 / 0.55);
+}
+.f1-tower-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 3px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.f1-tower-row {
+  display: grid;
+  grid-template-columns: 16px 4px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: rgb(255 255 255 / 0.04);
+  font-size: 11.5px;
+}
+.f1-tower-row.is-self {
+  background: rgb(255 255 255 / 0.14);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.22);
+}
+.f1-tower-row.is-dnf {
+  opacity: 0.65;
+}
+.f1-t-pos {
+  font-weight: 800;
+  text-align: center;
+}
+.f1-t-stripe {
+  width: 4px;
+  height: 14px;
+  border-radius: 2px;
+}
+.f1-t-name {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.f1-t-gap {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.f1-tower-row.is-finished .f1-t-gap {
+  color: #8bf0b3;
+}
+.f1-tower-row.is-dnf .f1-t-gap {
+  color: #ff8080;
+}
+
+/* --- C. 60-Second Cutoff Banner (#f1-cutoff) & Post-Finish Pill --- */
+#f1-cutoff {
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100% - 520px);
+  padding: 8px 16px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgb(22 27 36 / 0.92), rgb(44 18 24 / 0.92));
+  border: 1px solid rgb(255 106 61 / 0.72);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.45);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+#f1-cutoff.urgent {
+  border-color: #ff4747;
+  background: linear-gradient(90deg, rgb(130 14 20 / 0.94), rgb(180 22 22 / 0.94));
+}
+.f1-cutoff-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.f1-cutoff-timer {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgb(255 255 255 / 0.16);
+  color: #ffd166;
+  font-size: 14px;
+  font-weight: 800;
+}
+
+#f1-self-finished {
+  position: absolute;
+  top: 62px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 7px 16px;
+  border-radius: 999px;
+  border: 1px solid rgb(53 178 107 / 0.65);
+  color: #c2fbd7;
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+  max-width: calc(100% - 32px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* --- D. Winner Cinematic Banner + Final Scoreboard (#f1-results) --- */
+#f1-results {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.f1-winner-banner {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  max-width: calc(100% - 28px);
+  padding: 10px 18px;
+  border-radius: 12px;
+  border: 1px solid var(--team-accent, #ffd166);
+  box-shadow: 0 10px 30px rgb(0 0 0 / 0.5), inset 4px 0 0 var(--team-accent, #ffd166);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.f1-winner-trophy {
+  flex-shrink: 0;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #f5b800, #ffe066);
+  color: #1a1200;
+  font-size: 11.5px;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+}
+.f1-winner-name {
+  font-size: 15px;
+  font-weight: 800;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.f1-results-card {
+  position: absolute;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  width: min(720px, calc(100% - 32px));
+  max-height: 44dvh;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid rgb(255 255 255 / 0.16);
+  box-shadow: 0 14px 40px rgb(0 0 0 / 0.55);
+}
+.f1-results-head h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+}
+.f1-results-table-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.f1-results-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.f1-results-table th {
+  text-align: left;
+  padding: 5px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-2);
+  border-bottom: 1px solid var(--line);
+}
+.f1-results-table th:last-child,
+.f1-results-table td:last-child {
+  text-align: right;
+}
+.f1-results-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid rgb(255 255 255 / 0.06);
+  white-space: nowrap;
+}
+.f1-results-table tr.is-self {
+  background: rgb(255 255 255 / 0.1);
+}
+.f1-results-table tr.is-winner .f1-res-pos {
+  color: #ffd166;
+}
+.f1-res-pos {
+  font-weight: 800;
+}
+.f1-res-name {
+  font-weight: 600;
+}
+.f1-res-car {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-2);
+}
+.f1-res-chip {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.f1-res-time {
+  font-weight: 700;
+}
+.f1-dnf-badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgb(239 83 80 / 0.25);
+  border: 1px solid rgb(239 83 80 / 0.6);
+  color: #ff9e9c;
+  font-size: 10.5px;
+  font-weight: 800;
+}
+
+.f1-results-records {
+  flex-shrink: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.f1-records-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-2);
+}
+.f1-records-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.f1-record-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.08);
+  font-size: 11px;
+  font-weight: 600;
+}
+.f1-record-pill i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+.f1-results-actions {
+  flex-shrink: 0;
+  display: flex;
+  justify-content: flex-end;
+}
+#f1-back-lobby-btn {
+  width: auto;
+  min-width: 190px;
+  min-height: 40px;
+  font-size: 14px;
+}
+
+/* --- Touch / Mobile Landscape positioning (ZERO overlap with #map, #bar, #t-actions, #touch) --- */
+body.touch #f1-lights {
+  top: calc(var(--top) + 58px);
+}
+body.touch .f1-gantry {
+  gap: 7px;
+  padding: 7px 10px;
+}
+body.touch .f1-pod {
+  gap: 4px;
+  padding: 4px 5px;
+}
+body.touch .f1-pod i {
+  width: 16px;
+  height: 16px;
+}
+body.touch .f1-lights-wait {
+  font-size: 11px;
+  padding: 3px 11px;
+}
+body.touch .f1-lights-go {
+  font-size: 12.5px;
+  padding: 4px 14px;
+}
+
+body.touch #f1-tower {
+  left: var(--left);
+  top: calc(var(--top) + var(--map) + 6px);
+  width: clamp(156px, 23vw, 200px);
+  max-height: calc(100dvh - var(--top) - var(--map) - var(--low) - var(--pad) - 20px);
+  padding: 6px 8px;
+  gap: 4px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+body.touch .f1-tower-pos {
+  font-size: 10.5px;
+  padding: 2px 5px;
+}
+body.touch .f1-tower-clock {
+  font-size: 11.5px;
+}
+body.touch .f1-leave-btn {
+  font-size: 10px;
+  padding: 3px 6px;
+  min-height: 24px;
+}
+body.touch .f1-sectors span {
+  font-size: 9px;
+  padding: 1px 0;
+}
+body.touch .f1-tower-list {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  gap: 2px;
+}
+body.touch .f1-tower-row {
+  padding: 2px 4px;
+  font-size: 10.5px;
+  gap: 4px;
+}
+body.touch .f1-t-stripe {
+  height: 11px;
+}
+body.touch .f1-t-gap {
+  font-size: 9.5px;
+}
+
+body.touch #f1-cutoff {
+  top: calc(var(--top) + 58px);
+  max-width: calc(100% - 2 * max(var(--left) + var(--map) + 16px, var(--right) + 166px));
+  padding: 5px 12px;
+  font-size: 11.5px;
+  gap: 6px;
+}
+body.touch .f1-cutoff-timer {
+  font-size: 12px;
+  padding: 1px 6px;
+}
+body.touch #f1-self-finished {
+  top: calc(var(--top) + 94px);
+  max-width: calc(100% - 2 * max(var(--left) + var(--map) + 16px, var(--right) + 166px));
+  font-size: 11.5px;
+  padding: 5px 12px;
+}
+
+@media (max-height: 520px) {
+  .f1-winner-banner {
+    top: max(8px, env(safe-area-inset-top));
+    padding: 6px 12px;
+    gap: 8px;
+  }
+  .f1-winner-trophy {
+    font-size: 10px;
+    padding: 2px 7px;
+  }
+  .f1-winner-name {
+    font-size: 12.5px;
+  }
+  .f1-results-card {
+    top: calc(max(8px, env(safe-area-inset-top)) + 44px);
+    right: max(10px, env(safe-area-inset-right));
+    bottom: max(10px, env(safe-area-inset-bottom));
+    left: auto;
+    transform: none;
+    width: min(390px, 50vw);
+    max-height: none;
+    padding: 10px 12px;
+    gap: 7px;
+  }
+  .f1-results-head h2 {
+    font-size: 12.5px;
+  }
+  .f1-results-table {
+    font-size: 11px;
+  }
+  .f1-results-table th,
+  .f1-results-table td {
+    padding: 4px 5px;
+  }
+  .f1-record-pill {
+    font-size: 10px;
+    padding: 2px 6px;
+  }
+  #f1-back-lobby-btn {
+    width: 100%;
+    min-height: 36px;
+    font-size: 13px;
+  }
 }

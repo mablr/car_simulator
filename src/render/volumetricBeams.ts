@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { CarSpec } from '../physics/carSpec';
+import { isF1Car, type CarSpec } from '../physics/carSpec';
 import { CLIMATE } from './climate';
 
 interface BeamLayout {
@@ -46,8 +46,8 @@ function layoutFor(spec: CarSpec): BeamLayout {
       rearGain: 1.0,
     };
   }
-  if (spec.id === 'rb19') {
-    // Red Bull RB19 (F1): sleek narrow nose track beams at night + prominent rear wing rain-light mist halos
+  if (isF1Car(spec)) {
+    // 2023 Formula 1 cars: sleek narrow nose track beams at night + prominent rear wing rain-light mist halos
     return {
       frontX: 0.34,
       frontY: 0.44 - cg,

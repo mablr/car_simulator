@@ -2,5 +2,6 @@ node_modules
 dist
 .DS_Store
 .claude
+.railway
 # Private maps, to load from the game's Maps menu
 /maps

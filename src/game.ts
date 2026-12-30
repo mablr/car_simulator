@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { CarAudio } from './audio/carAudio';
 import { Driver } from './input';
-import { CAR_SPECS, CARS, type CarId } from './physics/carSpec';
+import { CAR_SPECS, CARS, F1_2023_CARS, type CarId } from './physics/carSpec';
+import type { Controls } from './physics/vehicle';
 import { createGroundSample, type Ground } from './physics/ground';
 import type { Obstacle } from './physics/obstacles';
 import { Timber } from './physics/timber';
@@ -27,6 +28,11 @@ import { Hud, NAMES, type Option } from './ui/hud';
 import { LandscapeGuard, tryLockLandscape } from './ui/landscapeGuard';
 import { Touch } from './ui/touch';
 import type { WheelHost } from './wheel/link';
+import type { SpaRaceSession } from './multiplayer/spaMultiplayer';
+import type { CarNetState, RaceResults, RaceStanding } from './multiplayer/protocol';
+import type { CarPose, RemoteCarsManager, RemoteCarsUpdateOptions } from './multiplayer/remoteCars';
+import type { RaceOverlay } from './multiplayer/raceOverlay';
+import type { WinnerCinematic } from './multiplayer/raceCinematic';
 import type { Break } from './world/breakage';
 import type { Pose } from './world/landing';
 import { chosenCar, chosenMap, openMap } from './world/maps';
@@ -54,7 +60,7 @@ function readBloom() {
   return true;
 }
 
-export async function startGame(): Promise<void> {
+export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
   const canvas = document.getElementById('view') as HTMLCanvasElement;
   // Phones and tablets have dense screens but less power to fill them
   const handheld = isHandheld();
@@ -136,7 +142,7 @@ export async function startGame(): Promise<void> {
 
   const scene = new THREE.Scene();
 
-  const mapId = chosenMap();
+  const mapId = mpSession ? 'spa' : chosenMap();
   const loading = document.getElementById('loading')!;
   const status = loading.querySelector('p')!;
   /** Say what is going on, and give the browser time to show it. No frames come while the page is hidden. */
@@ -147,6 +153,14 @@ export async function startGame(): Promise<void> {
       setTimeout(shown, 100);
     });
   };
+  const mpModulesPromise = mpSession
+    ? Promise.all([
+        import('./multiplayer/remoteCars'),
+        import('./multiplayer/raceOverlay'),
+        import('./multiplayer/raceCinematic'),
+        import('./multiplayer/protocol'),
+      ])
+    : null;
   const world = await openMap(mapId, (name) => {
     loading.querySelector('h1')!.textContent = name;
     return say('Building the streets');
@@ -174,11 +188,19 @@ export async function startGame(): Promise<void> {
   let shadowHold = 0;
 
   // --- World and car
-  const carId = chosenCar(mapId);
-  const carName = CARS.find((c) => c.id === carId)?.name ?? carId;
+  const carId: CarId = mpSession ? mpSession.car : chosenCar(mapId);
+  const carName = CARS.find((c) => c.id === carId)?.name ?? CAR_SPECS[carId].name ?? carId;
   const car = new Vehicle(CAR_SPECS[carId], world.ground, world.obstacles);
-  const toStart = () => car.reset(world.start.x, world.start.z, world.start.heading);
+  const myGrid = mpSession
+    ? (mpSession.grid.find((g) => g.id === mpSession.selfId) ?? mpSession.grid[0])
+    : undefined;
+  const toStart = () =>
+    myGrid
+      ? car.reset(myGrid.x, myGrid.z, myGrid.heading)
+      : car.reset(world.start.x, world.start.z, world.start.heading);
   toStart();
+  const gridPos = mpSession ? car.position.clone() : null;
+  const gridQuat = mpSession ? car.orientation.clone() : null;
   const model = new CarModel(car);
   const beams = new VolumetricBeams(car.spec);
   model.root.add(beams.group);
@@ -349,10 +371,45 @@ export async function startGame(): Promise<void> {
   const suspendWheel = () => wheelHost?.suspend();
   addEventListener('pagehide', suspendWheel);
   addEventListener('beforeunload', suspendWheel);
+
+  interface MpRuntime {
+    phase: 'loading' | 'countdown' | 'racing' | 'results';
+    collisions: boolean;
+    raceStartPerfMs: number;
+    cutoffAt: number | null;
+    standings: RaceStanding[];
+    remoteCars: RemoteCarsManager;
+    raceOverlay: RaceOverlay;
+    winnerCinematic: WinnerCinematic | null;
+    WinnerCinematicCtor: new () => WinnerCinematic;
+    winnerId: number;
+    winnerPose: CarPose;
+    netState: CarNetState;
+    frameNow: number;
+    gridPos: THREE.Vector3;
+    gridQuat: THREE.Quaternion;
+    gridControls: Controls;
+    resultsControls: Controls;
+    remoteUpdateOpts: RemoteCarsUpdateOptions;
+  }
+  let mpRuntime: MpRuntime | null = null;
+  let rafId = 0;
+
   let tornDown = false;
   function teardownRender() {
     if (tornDown) return;
     tornDown = true;
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    if (mpRuntime) {
+      mpSession?.attachListeners?.(null);
+      mpRuntime.remoteCars.dispose();
+      mpRuntime.raceOverlay.dispose();
+      mpRuntime.winnerCinematic?.dispose();
+      mpSession?.client.disconnect();
+    }
     landscape.dispose();
     model.root.remove(beams.group);
     beams.dispose();
@@ -430,7 +487,7 @@ export async function startGame(): Promise<void> {
   }
 
   function chooseCar(nextCar: CarId) {
-    if (nextCar === carId) return;
+    if (mpSession || nextCar === carId) return;
     saveSpot();
     teardownRender();
     location.search = `?map=${encodeURIComponent(mapId)}&car=${encodeURIComponent(nextCar)}`;
@@ -438,10 +495,28 @@ export async function startGame(): Promise<void> {
 
   function restart() {
     if (car.damage.wheels.some((w) => w.lost)) car.repair(); // it could not drive away
-    toStart();
+    if (mpRuntime) {
+      if (mpRuntime.phase === 'loading' || mpRuntime.phase === 'countdown') {
+        toStart();
+        car.drivetrain.gear = 0;
+        car.drivetrain.targetGear = 0;
+      } else if (mpRuntime.phase === 'racing') {
+        if (world.lost(car.position)) {
+          toStart();
+        } else {
+          const q = car.orientation;
+          const heading = Math.atan2(2 * (q.x * q.z + q.w * q.y), 1 - 2 * (q.x * q.x + q.y * q.y));
+          car.reset(car.position.x, car.position.z, heading);
+        }
+      } else {
+        return;
+      }
+    } else {
+      toStart();
+    }
     rig.snap(car);
     skids.clear();
-    world.reset();
+    if (!mpRuntime) world.reset();
     living.dry();
     reglaze();
     debris.clear();
@@ -454,6 +529,7 @@ export async function startGame(): Promise<void> {
 
   /** To a spot picked on the map, in the state the car is in unless it could not drive on */
   function go(to: Pose) {
+    if (mpSession) return;
     if (car.damage.wheels.some((w) => w.lost)) car.repair();
     car.reset(to.x, to.z, to.heading);
     living.afloat?.dry();
@@ -484,11 +560,228 @@ export async function startGame(): Promise<void> {
   addEventListener('resize', resize);
   resize();
 
-  try {
-    const spot = JSON.parse(sessionStorage.getItem(SPOT) ?? 'null');
-    sessionStorage.removeItem(SPOT);
-    if (spot?.map === mapId) go(spot);
-  } catch { /* from the start */ }
+  if (!mpSession) {
+    try {
+      const spot = JSON.parse(sessionStorage.getItem(SPOT) ?? 'null');
+      sessionStorage.removeItem(SPOT);
+      if (spot?.map === mapId) go(spot);
+    } catch { /* from the start */ }
+  }
+
+  const resolveWinnerPose = (rt: MpRuntime): CarPose => {
+    if (rt.winnerId !== mpSession!.selfId) {
+      const remotePose = rt.remoteCars.getCarWorldPose(rt.winnerId, rt.winnerPose);
+      if (remotePose) return remotePose;
+    }
+    const q = car.orientation;
+    rt.winnerPose.position.copy(car.position);
+    rt.winnerPose.heading = Math.atan2(2 * (q.x * q.z + q.w * q.y), 1 - 2 * (q.x * q.x + q.y * q.y));
+    return rt.winnerPose;
+  };
+
+  const enterMpResults = (rt: MpRuntime, results: RaceResults) => {
+    if (rt.phase === 'results') return;
+    rt.phase = 'results';
+    touch.release();
+    const winnerRow =
+      (results.winnerId !== null
+        ? results.standings.find((s) => s.id === results.winnerId)
+        : undefined) ?? results.standings[0];
+    rt.winnerId = winnerRow?.id ?? results.winnerId ?? mpSession!.selfId;
+    const winnerMeta = F1_2023_CARS.find((c) => c.id === (winnerRow?.car ?? mpSession!.car));
+    const accentHex = winnerMeta?.accentHex ?? '#ffd13b';
+
+    const pose = resolveWinnerPose(rt);
+    if (!rt.winnerCinematic) {
+      rt.winnerCinematic = new rt.WinnerCinematicCtor();
+      scene.add(rt.winnerCinematic.group);
+    }
+    rt.winnerCinematic.start(pose.position, pose.heading, accentHex);
+    rt.raceOverlay.showResults(results, mpSession!.selfId, () => {
+      teardownRender();
+      mpSession!.onReturnToLobby();
+    });
+  };
+
+  if (mpSession && mpModulesPromise && gridPos && gridQuat) {
+    const [
+      { RemoteCarsManager },
+      { RaceOverlay },
+      { WinnerCinematic },
+      { createEmptyNetState },
+    ] = await mpModulesPromise;
+
+    const remoteCars = new RemoteCarsManager(heightAt);
+    scene.add(remoteCars.group);
+    for (const peer of mpSession.grid) {
+      if (peer.id === mpSession.selfId) continue;
+      remoteCars.addOrUpdatePeer(peer, { x: peer.x, z: peer.z, heading: peer.heading });
+    }
+
+    const raceOverlay = new RaceOverlay({
+      onLeave: () => {
+        teardownRender();
+        mpSession.onReturnToLobby();
+      },
+    });
+
+    const initialStandings: RaceStanding[] = [...mpSession.grid]
+      .sort((a, b) => a.slot - b.slot)
+      .map((g, idx) => ({
+        id: g.id,
+        name: g.name,
+        car: g.car,
+        color: g.color,
+        pos: idx + 1,
+        checkpoint: 0,
+        progress: 0,
+        finished: false,
+        finishMs: null,
+        gapMs: null,
+        dnf: false,
+      }));
+
+    const rt: MpRuntime = {
+      phase: mpSession.startedAt !== null ? 'racing' : mpSession.initialPhase,
+      collisions: mpSession.collisions,
+      raceStartPerfMs:
+        mpSession.startedAt !== null
+          ? performance.now() - Math.max(0, Date.now() - mpSession.startedAt)
+          : performance.now(),
+      cutoffAt: mpSession.bufferedCutoff?.cutoffAt ?? null,
+      standings: mpSession.bufferedStandings?.list ?? initialStandings,
+      remoteCars,
+      raceOverlay,
+      winnerCinematic: null,
+      WinnerCinematicCtor: WinnerCinematic,
+      winnerId: mpSession.selfId,
+      winnerPose: { position: car.position.clone(), heading: 0 },
+      netState: createEmptyNetState(),
+      frameNow: performance.now(),
+      gridPos,
+      gridQuat,
+      gridControls: { throttle: 0, brake: 1, steer: 0, handbrake: 1 },
+      resultsControls: { throttle: 0, brake: 0.35, steer: 0, handbrake: 0 },
+      remoteUpdateOpts: {
+        collisions: mpSession.collisions,
+        smoke,
+        sparks,
+        onBump: (peerId, ix, iy, iz, impactSpeed) => {
+          mpSession.client.sendHit(peerId, ix, iy, iz, rt.frameNow);
+          if (impactSpeed > 1.5) {
+            audio.impact(Math.min(1, impactSpeed / 22), 'metal');
+            rig.crash(impactSpeed * 1.4);
+          }
+        },
+      },
+    };
+    mpRuntime = rt;
+
+    const releaseGridHold = (raceStartAt?: number) => {
+      if (rt.phase !== 'loading' && rt.phase !== 'countdown') return;
+      rt.phase = 'racing';
+      car.drivetrain.gear = 1;
+      car.drivetrain.targetGear = 1;
+      const elapsed = typeof raceStartAt === 'number' ? Math.max(0, Date.now() - raceStartAt) : 0;
+      rt.raceStartPerfMs = performance.now() - elapsed;
+      rt.raceOverlay.showLightsOut();
+    };
+
+    // Attach live listeners immediately so zero events are missed
+    mpSession.attachListeners?.({
+      onGridReadyStatus: (status) => {
+        if (rt.phase === 'loading') {
+          rt.raceOverlay.setWaitingForGrid(status.readyCount, status.totalCount);
+        }
+      },
+      onCountdown: (info) => {
+        if (rt.phase === 'loading') {
+          rt.phase = 'countdown';
+          rt.raceOverlay.setLights(info.lights);
+        }
+      },
+      onLights: (lights) => {
+        if (rt.phase === 'countdown') rt.raceOverlay.setLights(lights);
+      },
+      onRaceGo: (raceStartAt) => {
+        releaseGridHold(raceStartAt);
+      },
+      onStandings: (info) => {
+        rt.standings = info.list;
+        if (info.cutoffAt !== null) rt.cutoffAt = info.cutoffAt;
+        if (rt.phase === 'racing') {
+          rt.raceStartPerfMs = performance.now() - Math.max(0, info.raceMs);
+        }
+      },
+      onRacerFinished: (info) => {
+        if (info.id === mpSession.selfId) {
+          rt.raceOverlay.showSelfFinished(info.position, info.finishMs);
+        }
+      },
+      onCutoff: (info) => {
+        rt.cutoffAt = info.cutoffAt;
+        rt.raceOverlay.setCutoff(info);
+      },
+      onResults: (results) => {
+        enterMpResults(rt, results);
+      },
+      onPeerJoin: (peer) => {
+        if (peer.id !== mpSession.selfId) rt.remoteCars.addOrUpdatePeer(peer);
+      },
+      onPeerMeta: (peer) => {
+        if (peer.id !== mpSession.selfId) rt.remoteCars.addOrUpdatePeer(peer);
+      },
+      onPeerLeave: (id) => {
+        rt.remoteCars.removePeer(id);
+      },
+      onPeerState: (id, state, arrivalMs) => {
+        rt.remoteCars.pushState(id, state, arrivalMs);
+      },
+      onHit: (hit) => {
+        if (!rt.collisions || rt.phase !== 'racing') return;
+        rt.remoteCars.applyIncomingHit(car, hit);
+        const mag = Math.hypot(hit.ix, hit.iy, hit.iz);
+        if (mag > 1.2) {
+          audio.impact(Math.min(1, mag / 14), 'metal');
+          rig.crash(mag * 1.2);
+        }
+      },
+      onCollisionsChange: (on) => {
+        rt.collisions = on;
+      },
+    });
+
+    // Replay any buffered race state that arrived while Spa was loading
+    if (mpSession.bufferedResults) {
+      enterMpResults(rt, mpSession.bufferedResults);
+    } else if (rt.phase === 'racing') {
+      rt.raceOverlay.showLightsOut();
+      if (mpSession.bufferedStandings) {
+        rt.standings = mpSession.bufferedStandings.list;
+        rt.raceStartPerfMs = performance.now() - Math.max(0, mpSession.bufferedStandings.raceMs);
+      }
+      if (mpSession.bufferedCutoff) {
+        rt.cutoffAt = mpSession.bufferedCutoff.cutoffAt;
+        rt.raceOverlay.setCutoff(mpSession.bufferedCutoff);
+      }
+      if (mpSession.bufferedSelfFinished) {
+        rt.raceOverlay.showSelfFinished(
+          mpSession.bufferedSelfFinished.position,
+          mpSession.bufferedSelfFinished.finishMs,
+        );
+      }
+    } else if (rt.phase === 'loading') {
+      car.drivetrain.gear = 0;
+      car.drivetrain.targetGear = 0;
+      rt.raceOverlay.setWaitingForGrid(mpSession.gridReadyCount, mpSession.gridTotalCount);
+    } else {
+      car.drivetrain.gear = 0;
+      car.drivetrain.targetGear = 0;
+      rt.raceOverlay.setLights(mpSession.initialLights);
+    }
+
+    hud.setRemotePlayers(rt.remoteCars.getMinimapPeers());
+  }
 
   /** Everything on the map that breaks, falls or rustles, and tells of it */
   const breaking = [world.breakage, ...(world.trees ? [world.trees] : []), ...(world.lines ?? [])];
@@ -567,8 +860,30 @@ export async function startGame(): Promise<void> {
   const still = new THREE.Vector3();
   const chaff = new THREE.Vector3();
   function tick(dt: number) {
-    driver.update(dt);
-    if (!living.afloat?.floating) car.update(driver.controls, dt);
+    if (mpRuntime) {
+      if (mpRuntime.phase === 'loading' || mpRuntime.phase === 'countdown') {
+        driver.update(dt);
+        // Hold F1 car locked in its grid box while letting the V6 hybrid rev audibly in neutral
+        car.drivetrain.gear = 0;
+        car.drivetrain.targetGear = 0;
+        mpRuntime.gridControls.throttle = driver.controls.throttle;
+        mpRuntime.gridControls.steer = driver.controls.steer;
+        car.update(mpRuntime.gridControls, dt);
+        car.position.copy(mpRuntime.gridPos);
+        car.orientation.copy(mpRuntime.gridQuat);
+        car.velocity.set(0, 0, 0);
+        car.angularVelocity.set(0, 0, 0);
+        car.wheelSpeeds[0] = car.wheelSpeeds[1] = car.wheelSpeeds[2] = car.wheelSpeeds[3] = 0;
+      } else if (mpRuntime.phase === 'results') {
+        car.update(mpRuntime.resultsControls, dt);
+      } else {
+        driver.update(dt);
+        if (!living.afloat?.floating) car.update(driver.controls, dt);
+      }
+    } else {
+      driver.update(dt);
+      if (!living.afloat?.floating) car.update(driver.controls, dt);
+    }
     living.tick(dt, audio);
     if (car.crash.frameG > 2) {
       const strength = Math.min(car.crash.frameG / 35, 1);
@@ -682,7 +997,6 @@ export async function startGame(): Promise<void> {
   let paused = document.hidden;
   let resetClock = false;
   let started = false;
-  let rafId = 0;
 
   const isSuspended = () => paused || portraitBlocked || contextLost;
 
@@ -783,21 +1097,74 @@ export async function startGame(): Promise<void> {
 
     wheelHost?.poll(now);
     tick(dt);
-    model.update(driver.controls.brake);
-    model.sit(rig.view === 'cockpit', now / 1000);
+    const brakeVisual = mpRuntime?.phase === 'results' ? mpRuntime.resultsControls.brake : driver.controls.brake;
+    model.update(brakeVisual);
+    model.sit(mpRuntime?.phase === 'results' ? false : rig.view === 'cockpit', now / 1000);
     arrows.update(car);
     audio.update(car);
-    rig.update(car, dt);
-    // Not under water
-    if (world.water && rig.view !== 'cockpit' && rig.camera.position.y < world.water.level + 0.45 && world.covered?.(rig.camera.position.x, rig.camera.position.z)) rig.camera.position.y = world.water.level + 0.45;
-    living.update(dt, driver.controls.brake, rig.camera.position, (innerHeight * sharpness.ratio) / (2 * Math.tan((rig.camera.fov * Math.PI) / 360)));
+    if (mpRuntime) {
+      mpRuntime.frameNow = now;
+      if (mpRuntime.phase !== 'results') {
+        rig.update(car, dt);
+        if (world.water && rig.view !== 'cockpit' && rig.camera.position.y < world.water.level + 0.45 && world.covered?.(rig.camera.position.x, rig.camera.position.z)) rig.camera.position.y = world.water.level + 0.45;
+      }
+      if (
+        mpRuntime.phase === 'loading' ||
+        mpRuntime.phase === 'countdown' ||
+        mpRuntime.phase === 'racing'
+      ) {
+        const ns = mpRuntime.netState;
+        ns.t = now;
+        ns.x = car.position.x;
+        ns.y = car.position.y;
+        ns.z = car.position.z;
+        ns.qx = car.orientation.x;
+        ns.qy = car.orientation.y;
+        ns.qz = car.orientation.z;
+        ns.qw = car.orientation.w;
+        ns.vx = car.velocity.x;
+        ns.vy = car.velocity.y;
+        ns.vz = car.velocity.z;
+        ns.steer = (car.wheels[0].steerAngle + car.wheels[1].steerAngle) * 0.5;
+        ns.spin = car.wheels[2].spinAngle;
+        ns.speed = car.speed;
+        ns.brake = driver.controls.brake;
+        ns.rev = car.drivetrain.gear < 0;
+        ns.lamps = model.lampsOn;
+        ns.onDirt = car.surfaceKind === 'dirt' || car.surfaceKind === 'grass';
+        const r2 = car.wheels[2].tire;
+        const r3 = car.wheels[3].tire;
+        ns.slip = (r2.slideSpeed > 1.2 && r2.rho > 1.05) || (r3.slideSpeed > 1.2 && r3.rho > 1.05) ? 1 : 0;
+        mpSession!.client.sendState(ns, now);
+      }
+      mpRuntime.remoteUpdateOpts.collisions = mpRuntime.collisions && mpRuntime.phase === 'racing';
+      mpRuntime.remoteCars.update(now, dt, car, rig.camera.position, mpRuntime.remoteUpdateOpts);
+      hud.setRemotePlayers(mpRuntime.remoteCars.getMinimapPeers());
+      if (mpRuntime.phase === 'racing') {
+        mpRuntime.raceOverlay.updateRace(
+          Math.max(0, now - mpRuntime.raceStartPerfMs),
+          mpRuntime.standings,
+          mpSession!.selfId,
+          mpRuntime.cutoffAt,
+          Date.now(),
+        );
+      } else if (mpRuntime.phase === 'results' && mpRuntime.winnerCinematic) {
+        const pose = resolveWinnerPose(mpRuntime);
+        mpRuntime.winnerCinematic.update(dt, pose.position, pose.heading, rig.camera);
+      }
+    } else {
+      rig.update(car, dt);
+      // Not under water
+      if (world.water && rig.view !== 'cockpit' && rig.camera.position.y < world.water.level + 0.45 && world.covered?.(rig.camera.position.x, rig.camera.position.z)) rig.camera.position.y = world.water.level + 0.45;
+    }
+    living.update(dt, brakeVisual, rig.camera.position, (innerHeight * sharpness.ratio) / (2 * Math.tan((rig.camera.fov * Math.PI) / 360)));
     updateLighting(dt);
     const headlightsOn = model.lampsOn && (model.beams[0] + model.beams[1]) > 0;
     beams.update(
       CLIMATE.uNight.value,
       lighting.climate.rain,
       airThickness(lighting.climate.light.far),
-      driver.controls.brake,
+      brakeVisual,
       headlightsOn,
     );
     hud.update(dt);
@@ -829,6 +1196,9 @@ export async function startGame(): Promise<void> {
     if (!isSuspended()) frame(now);
     // The first picture takes longest. Once it is there, the loading screen fades.
     loading.classList.add('done');
+    if (mpSession && mpRuntime && mpRuntime.phase === 'loading') {
+      mpSession.client.sendGridReady();
+    }
     setTimeout(() => loading.remove(), 600);
     void loadPhotos(renderer);
     world.opened?.();

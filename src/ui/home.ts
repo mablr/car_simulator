@@ -32,13 +32,18 @@ export function showHome() {
         <h2>Graphics</h2>
         <div class="choice" id="home-graphics">${Object.entries(QUALITIES).map(([q, label]) => `<button type="button" data-quality="${q}">${label}</button>`).join('')}</div>
         <p class="home-quality-note" id="home-quality-note"></p>
-        <div id="home-playbar"><button type="button" id="play" class="solid">Drive</button></div>
+        <div id="home-playbar">
+          <button type="button" id="home-mp-btn"><span class="home-mp-title">Multijoueur · Spa F1 GP</span><span id="home-mp-count" hidden></span></button>
+          <button type="button" id="play" class="solid">Drive</button>
+        </div>
       </div>
     </section>`;
 
   const addButton = home.querySelector<HTMLElement>('#home-add')!;
   const problem = home.querySelector<HTMLElement>('#home-problem')!;
   const qualityNote = home.querySelector<HTMLElement>('#home-quality-note')!;
+  const mpCountBadge = home.querySelector<HTMLElement>('#home-mp-count')!;
+  const mpRoomsController = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const qualityNotes: Record<Quality, string> = {
     low: 'Recommended on phones for smooth 60 FPS.',
     high: 'Sharper textures and shadows; best on newer devices.',
@@ -56,6 +61,7 @@ export function showHome() {
     const b = (e.target as Element).closest<HTMLElement>('button');
     if (!b) return;
     if (b.id === 'play') return play();
+    if (b.id === 'home-mp-btn') return openMultiplayer();
     if (b.id === 'home-add') return void add();
     if (b.dataset.map) {
       map = b.dataset.map;
@@ -94,9 +100,26 @@ export function showHome() {
     }
   }
 
+  function openMultiplayer() {
+    if (landscape.blocked) return;
+    if (handheld) void tryLockLandscape(true);
+    mpRoomsController?.abort();
+    const current = new URLSearchParams(location.search);
+    const next = new URLSearchParams();
+    next.set('mode', 'multiplayer');
+    const room = current.get('room');
+    if (room) next.set('room', room);
+    const mp = current.get('mp');
+    if (mp) next.set('mp', mp);
+    const url = new URL(location.href);
+    url.search = next.toString();
+    location.assign(url.toString());
+  }
+
   function play() {
     if (landscape.blocked) return;
     if (handheld) void tryLockLandscape(true);
+    mpRoomsController?.abort();
     try {
       localStorage.setItem(STORE, JSON.stringify({ map, ...(picked && { car }) }));
     } catch { /* private window */ }
@@ -116,5 +139,15 @@ export function showHome() {
   setTimeout(() => {
     void listOwn().catch(() => { /* private windows may refuse */ });
     void import('../game');
+    if (typeof fetch === 'function') {
+      fetch('/api/rooms', mpRoomsController ? { signal: mpRoomsController.signal } : undefined)
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: { players?: unknown } | null) => {
+          if (!data || typeof data.players !== 'number' || !Number.isFinite(data.players)) return;
+          mpCountBadge.textContent = data.players > 0 ? `${data.players} en ligne` : 'En ligne';
+          mpCountBadge.hidden = false;
+        })
+        .catch(() => { /* offline or static hosting */ });
+    }
   }, 300);
 }

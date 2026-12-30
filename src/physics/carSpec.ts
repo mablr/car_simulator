@@ -65,7 +65,23 @@ export interface AxleSpec {
   handbrakeTorque: number;
 }
 
-export type CarId = 'a110' | 'quattro' | 'rb19';
+export type F1CarId = 'rb19' | 'w14' | 'sf23' | 'mcl60' | 'amr23';
+
+export type CarId = 'a110' | 'quattro' | F1CarId;
+
+export const isF1Car = (spec: Pick<CarSpec, 'bodyProfile'>): boolean => spec.bodyProfile === 'rb19';
+
+export interface F1TeamMeta {
+  id: F1CarId;
+  name: string;
+  team: string;
+  driver: string;
+  number: number;
+  rank: 1 | 2 | 3 | 4 | 5;
+  primaryHex: string;
+  accentHex: string;
+  stats: { speed: number; aero: number; traction: number };
+}
 
 export interface CarSpec {
   id?: CarId;
@@ -540,14 +556,224 @@ export const RED_BULL_RB19: CarSpec = {
   },
 };
 
+function deriveF1Spec(
+  base: CarSpec,
+  overrides: {
+    id: F1CarId;
+    name: string;
+    topSpeed: number;
+    aero: CarSpec['aero'];
+    torqueCurve: [number, number][];
+    redlineRpm?: number;
+    limiterRpm?: number;
+    response?: number;
+    frontSpringRate?: number;
+    frontAntiRollRate?: number;
+    frontBrakeTorque?: number;
+    rearSpringRate?: number;
+    rearAntiRollRate?: number;
+    rearBrakeTorque?: number;
+    lsdPreload?: number;
+    lsdRampPower?: number;
+  },
+): CarSpec {
+  return {
+    ...base,
+    id: overrides.id,
+    name: overrides.name,
+    inertia: { ...base.inertia },
+    front: {
+      ...base.front,
+      brakeTorque: overrides.frontBrakeTorque ?? base.front.brakeTorque,
+      suspension: {
+        ...base.front.suspension,
+        springRate: overrides.frontSpringRate ?? base.front.suspension.springRate,
+        antiRollRate: overrides.frontAntiRollRate ?? base.front.suspension.antiRollRate,
+      },
+      tire: { ...base.front.tire },
+    },
+    rear: {
+      ...base.rear,
+      brakeTorque: overrides.rearBrakeTorque ?? base.rear.brakeTorque,
+      handbrakeTorque: overrides.rearBrakeTorque ?? base.rear.handbrakeTorque,
+      suspension: {
+        ...base.rear.suspension,
+        springRate: overrides.rearSpringRate ?? base.rear.suspension.springRate,
+        antiRollRate: overrides.rearAntiRollRate ?? base.rear.suspension.antiRollRate,
+      },
+      tire: { ...base.rear.tire },
+    },
+    steering: { ...base.steering },
+    topSpeed: overrides.topSpeed,
+    aero: { ...overrides.aero },
+    engine: {
+      ...base.engine,
+      torqueCurve: overrides.torqueCurve,
+      redlineRpm: overrides.redlineRpm ?? base.engine.redlineRpm,
+      limiterRpm: overrides.limiterRpm ?? base.engine.limiterRpm,
+      response: overrides.response ?? base.engine.response,
+      turbo: base.engine.turbo ? { ...base.engine.turbo } : undefined,
+    },
+    drivetrain: {
+      ...base.drivetrain,
+      gears: [...base.drivetrain.gears],
+      lsdPreload: overrides.lsdPreload ?? base.drivetrain.lsdPreload,
+      lsdRampPower: overrides.lsdRampPower ?? base.drivetrain.lsdRampPower,
+    },
+  };
+}
+
+/**
+ * Mercedes-AMG F1 W14 E Performance (2023 P2 Constructors, #44 Hamilton).
+ * Planted rear downforce and smooth Mercedes-AMG M14 E Performance hybrid delivery.
+ */
+export const MERCEDES_W14: CarSpec = deriveF1Spec(RED_BULL_RB19, {
+  id: 'w14',
+  name: 'Mercedes-AMG W14 (F1)',
+  topSpeed: 353 / 3.6,
+  aero: { dragArea: 1.20, liftAreaFront: -1.56, liftAreaRear: -2.09, height: 0.36 },
+  torqueCurve: [
+    [0, 120], [3000, 315], [4200, 418], [5500, 526], [7000, 606], [8500, 642],
+    [9500, 636], [10500, 618], [11500, 588], [12000, 580], [12500, 560],
+    [13000, 536], [13500, 492], [14200, 378],
+  ],
+  rearAntiRollRate: 43500,
+  lsdPreload: 112,
+});
+
+/**
+ * Scuderia Ferrari SF-23 (2023 P3 Constructors, #16 Leclerc).
+ * Low-drag Kemmel Straight rocket with punchy Ferrari 066/10 top-end power.
+ */
+export const FERRARI_SF23: CarSpec = deriveF1Spec(RED_BULL_RB19, {
+  id: 'sf23',
+  name: 'Ferrari SF-23 (F1)',
+  topSpeed: 358 / 3.6,
+  aero: { dragArea: 1.155, liftAreaFront: -1.52, liftAreaRear: -2.00, height: 0.36 },
+  torqueCurve: [
+    [0, 120], [3000, 308], [4200, 408], [5500, 518], [7000, 598], [8500, 638],
+    [9500, 638], [10500, 622], [11500, 594], [12000, 588], [12500, 570],
+    [13000, 548], [13500, 505], [14200, 390],
+  ],
+  redlineRpm: 13300,
+  limiterRpm: 13900,
+  frontAntiRollRate: 47000,
+  lsdPreload: 115,
+});
+
+/**
+ * McLaren MCL60 (2023 P4 Constructors, #4 Norris — Austria/Spa upgrade spec).
+ * Razor-sharp Eau Rouge / Pouhon high-speed downforce and crisp aero balance.
+ */
+export const MCLAREN_MCL60: CarSpec = deriveF1Spec(RED_BULL_RB19, {
+  id: 'mcl60',
+  name: 'McLaren MCL60 (F1)',
+  topSpeed: 352 / 3.6,
+  aero: { dragArea: 1.21, liftAreaFront: -1.61, liftAreaRear: -2.11, height: 0.36 },
+  torqueCurve: [
+    [0, 120], [3000, 312], [4200, 414], [5500, 524], [7000, 604], [8500, 640],
+    [9500, 636], [10500, 617], [11500, 587], [12000, 581], [12500, 562],
+    [13000, 538], [13500, 494], [14200, 380],
+  ],
+  response: 0.023,
+  frontSpringRate: 149000,
+  rearSpringRate: 179000,
+});
+
+/**
+ * Aston Martin Aramco AMR23 (2023 P5 Constructors, #14 Alonso).
+ * Strong La Source / Bus Stop low-speed mechanical traction, braking confidence, and firmer LSD lock.
+ */
+export const ASTON_AMR23: CarSpec = deriveF1Spec(RED_BULL_RB19, {
+  id: 'amr23',
+  name: 'Aston Martin AMR23 (F1)',
+  topSpeed: 352 / 3.6,
+  aero: { dragArea: 1.20, liftAreaFront: -1.58, liftAreaRear: -2.07, height: 0.36 },
+  torqueCurve: [
+    [0, 122], [3000, 320], [4200, 424], [5500, 532], [7000, 610], [8500, 646],
+    [9500, 637], [10500, 615], [11500, 584], [12000, 578], [12500, 558],
+    [13000, 535], [13500, 490], [14200, 376],
+  ],
+  frontSpringRate: 141000,
+  rearSpringRate: 171000,
+  frontBrakeTorque: 3680,
+  rearBrakeTorque: 2460,
+  lsdPreload: 125,
+  lsdRampPower: 0.58,
+});
+
 export const CAR_SPECS: Record<CarId, CarSpec> = {
   a110: ALPINE_A110,
   quattro: AUDI_QUATTRO,
   rb19: RED_BULL_RB19,
+  w14: MERCEDES_W14,
+  sf23: FERRARI_SF23,
+  mcl60: MCLAREN_MCL60,
+  amr23: ASTON_AMR23,
 };
 
+/** Solo-mode car selector list (strictly untouched: Alpine A110, Audi Quattro S1, Red Bull RB19). */
 export const CARS: readonly { id: CarId; name: string }[] = [
   { id: 'a110', name: 'Alpine A110' },
   { id: 'quattro', name: 'Audi Sport Quattro S1' },
   { id: 'rb19', name: 'Red Bull RB19 (F1)' },
+];
+
+/** Top 5 2023 Formula 1 Constructors' Championship cars selectable in Spa Multiplayer. */
+export const F1_2023_CARS: readonly F1TeamMeta[] = [
+  {
+    id: 'rb19',
+    name: 'Red Bull RB19',
+    team: 'Oracle Red Bull Racing',
+    driver: 'M. Verstappen',
+    number: 1,
+    rank: 1,
+    primaryHex: '#0c1630',
+    accentHex: '#fcd700',
+    stats: { speed: 95, aero: 97, traction: 94 },
+  },
+  {
+    id: 'w14',
+    name: 'Mercedes-AMG W14',
+    team: 'Mercedes-AMG PETRONAS F1',
+    driver: 'L. Hamilton',
+    number: 44,
+    rank: 2,
+    primaryHex: '#111317',
+    accentHex: '#00d2be',
+    stats: { speed: 92, aero: 95, traction: 95 },
+  },
+  {
+    id: 'sf23',
+    name: 'Ferrari SF-23',
+    team: 'Scuderia Ferrari',
+    driver: 'C. Leclerc',
+    number: 16,
+    rank: 3,
+    primaryHex: '#dc0000',
+    accentHex: '#ffeb00',
+    stats: { speed: 99, aero: 91, traction: 93 },
+  },
+  {
+    id: 'mcl60',
+    name: 'McLaren MCL60',
+    team: 'McLaren Formula 1 Team',
+    driver: 'L. Norris',
+    number: 4,
+    rank: 4,
+    primaryHex: '#ff8000',
+    accentHex: '#47c7fc',
+    stats: { speed: 91, aero: 99, traction: 92 },
+  },
+  {
+    id: 'amr23',
+    name: 'Aston Martin AMR23',
+    team: 'Aston Martin Aramco Cognizant',
+    driver: 'F. Alonso',
+    number: 14,
+    rank: 5,
+    primaryHex: '#00594f',
+    accentHex: '#cedc00',
+    stats: { speed: 92, aero: 94, traction: 98 },
+  },
 ];

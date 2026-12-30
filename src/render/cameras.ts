@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { isF1Car } from '../physics/carSpec';
 import { createGroundSample, type Ground } from '../physics/ground';
 import type { Obstacle } from '../physics/obstacles';
 import type { Vehicle } from '../physics/vehicle';
@@ -191,7 +192,7 @@ export class CameraRig {
     this.heading = Math.atan2(f.x, f.z);
     this.turnRate = this.lag = this.jolt = 0;
     this.height = car.position.y;
-    this.distance = car.spec.id === 'rb19' ? 5.15 : 5.5;
+    this.distance = isF1Car(car.spec) ? 5.15 : 5.5;
     this.look.yaw = this.look.pitch = 0;
   }
 
@@ -278,7 +279,7 @@ export class CameraRig {
     const cam = this.camera;
     const { look } = this;
     const speed = car.speed;
-    const isRb19 = car.spec.id === 'rb19';
+    const isRb19 = isF1Car(car.spec);
     let fov = 58;
     cam.up.set(0, 1, 0);
     this.settleLook(car, dt);

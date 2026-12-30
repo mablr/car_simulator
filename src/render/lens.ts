@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { isF1Car } from '../physics/carSpec';
 import type { Vehicle } from '../physics/vehicle';
 import { CLIMATE, type Daylight } from './climate';
 import { Pass } from './pass';
@@ -533,7 +534,7 @@ void main() {
       const toCar = (u.uToCar.value as THREE.Matrix4).copy(body).invert().multiply(unview);
       (u.uBackCar.value as THREE.Matrix4).multiplyMatrices(viewBefore, bodyBefore).multiply(toCar);
       u.uCar.value.set(0.03 - car.spec.cgHeight, (car.spec.id === 'quattro' ? 1.44 : 1.35) - car.spec.cgHeight);
-      (u.uCarBounds.value as THREE.Vector2).set(1.08, car.spec.id === 'rb19' ? 2.88 : 2.35);
+      (u.uCarBounds.value as THREE.Vector2).set(1.08, isF1Car(car.spec) ? 2.88 : 2.35);
     }
     viewBefore.copy(now);
     bodyBefore.copy(body);

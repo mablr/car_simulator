@@ -830,6 +830,10 @@ export class Hud {
     this.toastTimer = seconds;
   }
 
+  setRemotePlayers(peers: readonly { x: number; z: number; heading: number; color: string; name: string }[]): void {
+    this.minimap.setRemotePlayers(peers);
+  }
+
   private updateLamp(node: LampNode, text: string, enabled: boolean, active: boolean) {
     const cls = active ? 'active' : enabled ? '' : 'off';
     if (cls !== node.lastClass) {

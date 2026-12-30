@@ -19,6 +19,14 @@ const MIN_DRAW_INTERVAL_HANDHELD = 1 / 18;
 const TWO_PI = Math.PI * 2;
 const isCoarsePointer = () => typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
 
+export interface MinimapPeer {
+  x: number;
+  z: number;
+  heading: number;
+  color: string;
+  name: string;
+}
+
 /** Small map that turns with the car; opened up, the whole area with north at the top. */
 export class Minimap {
   private readonly picture = document.createElement('canvas');
@@ -57,6 +65,7 @@ export class Minimap {
   private lastHasPin = false;
   private lastPinX = NaN;
   private lastPinZ = NaN;
+  private remotePlayers: readonly MinimapPeer[] = [];
   large = false;
   /** Point picked on the large map */
   pin: { x: number; z: number } | null = null;
@@ -200,6 +209,14 @@ export class Minimap {
 
   invalidate() {
     this.dirty = true;
+  }
+
+  /** Optional remote multiplayer peers to display on both small and large minimaps. */
+  setRemotePlayers(peers: readonly { x: number; z: number; heading: number; color: string; name: string }[]): void {
+    const had = this.remotePlayers.length > 0;
+    const has = peers.length > 0;
+    this.remotePlayers = peers;
+    if (had !== has) this.dirty = true;
   }
 
   /** Size of the large map that keeps the area's proportions within the given space */
@@ -351,13 +368,15 @@ export class Minimap {
       hasPin !== this.lastHasPin ||
       (hasPin && (pinX !== this.lastPinX || pinZ !== this.lastPinZ));
     if (!force) {
-      const dx = carX - this.lastX;
-      const dz = carZ - this.lastZ;
-      const movePxSq = (dx * dx + dz * dz) * scale * scale;
-      let turnDiff = Math.abs(heading - this.lastHeading);
-      if (turnDiff > Math.PI) turnDiff = Math.abs(turnDiff - TWO_PI);
-      const scaleDiff = Math.abs(scale - this.lastScale);
-      if (movePxSq < 0.0625 && turnDiff < 0.003 && scaleDiff < 0.001) return;
+      if (this.remotePlayers.length === 0) {
+        const dx = carX - this.lastX;
+        const dz = carZ - this.lastZ;
+        const movePxSq = (dx * dx + dz * dz) * scale * scale;
+        let turnDiff = Math.abs(heading - this.lastHeading);
+        if (turnDiff > Math.PI) turnDiff = Math.abs(turnDiff - TWO_PI);
+        const scaleDiff = Math.abs(scale - this.lastScale);
+        if (movePxSq < 0.0625 && turnDiff < 0.003 && scaleDiff < 0.001) return;
+      }
       if (this.elapsed < this.minDrawInterval) return;
     }
     this.dirty = false;
@@ -458,6 +477,33 @@ export class Minimap {
       ctx.strokeStyle = '#fff';
       ctx.lineWidth = 3;
       ctx.stroke();
+    }
+
+    const peers = this.remotePlayers;
+    if (peers.length > 0) {
+      for (let i = 0; i < peers.length; i++) {
+        const peer = peers[i];
+        const ru = -(peer.x - mx) * scale;
+        const rv = -(peer.z - mz) * scale;
+        const rx = cx + ru * c - rv * s;
+        const ry = cy + ru * s + rv * c;
+        if (rx < -14 || rx > w + 14 || ry < -14 || ry > h + 14) continue;
+        ctx.save();
+        ctx.translate(rx, ry);
+        ctx.rotate(turn - peer.heading);
+        ctx.beginPath();
+        ctx.moveTo(0, -8);
+        ctx.lineTo(5.5, 6.5);
+        ctx.lineTo(0, 3);
+        ctx.lineTo(-5.5, 6.5);
+        ctx.closePath();
+        ctx.strokeStyle = '#fff';
+        ctx.lineWidth = 2.4;
+        ctx.stroke();
+        ctx.fillStyle = peer.color || '#39c5ff';
+        ctx.fill();
+        ctx.restore();
+      }
     }
 
     const au = -(carX - mx) * scale;
