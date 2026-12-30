@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { isHeavyShadowFrame } from '../render/quality';
 
 export interface ThinTask { id: number; index: Uint32Array; position: Float32Array; color?: Float32Array; errors: readonly number[] }
 export interface ThinReply { id: number; levels: Uint32Array[] }
@@ -35,9 +36,18 @@ export class Thin {
     } catch { return; }
     this.worker.onerror = () => this.stop();
     this.worker.onmessage = ({ data }: { data: ThinReply }) => {
-      this.take(this.waiting[data.id], data.levels);
-      // Not all at once: each new list has to go to the graphics chip
-      setTimeout(() => this.ask(), 30);
+      const target = this.waiting[data.id];
+      const apply = () => {
+        if (!target) return;
+        this.take(target, data.levels);
+        // Space out GPU index-buffer uploads so LOD thinning never causes mid-drive frame hitches
+        setTimeout(() => this.ask(), 90);
+      };
+      if (isHeavyShadowFrame() && typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(apply);
+      } else {
+        apply();
+      }
     };
     this.ask();
   }

@@ -59,6 +59,8 @@ export class Living {
   private readonly drip = [0, 0, 0, 0];
   private readonly around: Parameters<Ambience['update']>[1] = { wind: 0, rain: 0, surf: 0, night: 0, green: 0, speed: 0 };
   private trimmed = 0;
+  private planarInitialized = false;
+  private planarTick = 0;
   private sinceShore = 0;
   private bubbles = 0;
   private readonly side = new THREE.Vector3();
@@ -354,13 +356,19 @@ export class Living {
     this.water?.update(dt, camera, this.climate.light.toLight, this.climate.wind, car.position);
   }
 
-  /** Renders real-time planar water reflections before the main scene pass; yields under shadow/thrift pressure. */
+  /** Renders real-time planar water reflections before the main scene pass; paces to 30 Hz and yields under shadow/thrift pressure. */
   updateReflections(camera: THREE.PerspectiveCamera, thriftLevel = this.trimmed) {
     if (!this.planarReflection || !this.water) return;
     // Behind the houses nobody misses it. What was mirrored when it was last in view would be wrong when it comes back.
     const seen = this.waterSeen!.update();
-    if (!seen) PLANAR_UNIFORMS.uPlanarOn.value = 0;
-    this.planarReflection.update(this.scene, camera, this.water.mesh, !seen || isHeavyShadowFrame() || thriftLevel >= 2, this.unmirrored);
+    if (!seen) {
+      PLANAR_UNIFORMS.uPlanarOn.value = 0;
+      this.planarInitialized = false;
+    }
+    const pacedSkip = this.planarInitialized && (this.planarTick++ & 1) === 1;
+    const skip = !seen || isHeavyShadowFrame() || thriftLevel >= 2 || pacedSkip;
+    this.planarReflection.update(this.scene, camera, this.water.mesh, skip, this.unmirrored);
+    if (!skip) this.planarInitialized = true;
   }
 
   /** Releases GPU resources owned by Living and resets shared planar reflection uniforms. */

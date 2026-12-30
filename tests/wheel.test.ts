@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   buildWheelUrl,
   clearWheelSession,
+  DIRECT_WS_BROKER_IDX,
+  directWheelWsUrl,
   loadWheelSession,
   saveWheelSession,
   WHEEL_SESSION_KEY,
@@ -516,6 +518,45 @@ describe('Phone wheel persistence & seamless reconnect across map/car/quality re
     expect(host.input.active).toBe(true);
     expect(host.rawSteer).toBe(0.5);
     expect(broker.published.some((p) => p.topic.includes(started.room) && JSON.parse(p.payload).t === 'host_ready')).toBe(true);
+    host.close();
+  });
+
+  it('builds same-origin /wheel-ws URLs on Railway/localhost and skips them on GitHub Pages', () => {
+    expect(DIRECT_WS_BROKER_IDX).toBe(99);
+    expect(directWheelWsUrl('ab12cd34', 'host', 'https://carsimulator-production.up.railway.app/?map=spa'))
+      .toBe('wss://carsimulator-production.up.railway.app/wheel-ws?room=ab12cd34&role=host');
+    expect(directWheelWsUrl('ab12cd34', 'phone', 'http://localhost:3000/?wheel=ab12cd34&b=99'))
+      .toBe('ws://localhost:3000/wheel-ws?room=ab12cd34&role=phone');
+    expect(directWheelWsUrl('ab12cd34', 'host', 'https://mablr.github.io/car_simulator/?map=spa')).toBeNull();
+
+    const qrUrl = buildWheelUrl('ab12cd34', DIRECT_WS_BROKER_IDX, 'https://carsimulator-production.up.railway.app/?map=spa');
+    expect(qrUrl).toBe('https://carsimulator-production.up.railway.app/?wheel=ab12cd34&b=99');
+  });
+
+  it('flushes discrete pedal press/release edges immediately with zero throttle delay', async () => {
+    const broker = makeInMemoryBroker();
+    const host = new WheelHost();
+    const started = await host.start({ brokerIdx: DIRECT_WS_BROKER_IDX, connect: broker.connect });
+    const phone = new WheelController(started.room, DIRECT_WS_BROKER_IDX, {}, { connect: broker.connect });
+    await phone.start();
+
+    broker.published.length = 0;
+    // Immediately press gas -> must transmit on the exact synchronous call (0 ms gate)
+    phone.setControls(0, 0.75, 0, false);
+    expect(broker.published.some((p) => {
+      const m = JSON.parse(p.payload);
+      return m.t === 'c' && m.g === 0.75;
+    })).toBe(true);
+
+    broker.published.length = 0;
+    // Immediately release gas and slam brake within the same millisecond -> 0 ms edge flush
+    phone.setControls(0, 0, 0.9, false);
+    expect(broker.published.some((p) => {
+      const m = JSON.parse(p.payload);
+      return m.t === 'c' && m.g === 0 && m.b === 0.9;
+    })).toBe(true);
+
+    phone.close();
     host.close();
   });
 });

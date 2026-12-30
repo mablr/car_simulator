@@ -91,8 +91,10 @@ export class Lens {
     const light: THREE.RenderTargetOptions = has('EXT_color_buffer_float')
       ? { type: THREE.UnsignedInt101111Type, format: THREE.RGBFormat }
       : { type: has('EXT_color_buffer_half_float') ? THREE.HalfFloatType : THREE.UnsignedByteType };
-    // Phones draw tile by tile, where two looks a dot cost little; four would eat their memory
-    this.sheet = asSheet(new THREE.WebGLRenderTarget(1, 1, { ...light, samples: isHandheld() ? 2 : 4, depthTexture: new THREE.DepthTexture(1, 1, THREE.UnsignedIntType), generateMipmaps: false }));
+    // Phones draw tile by tile, where two looks a dot cost little; four would eat their memory.
+    // On HiDPI desktop screens (> 1.2 DPR), 2x MSAA halves resolve bandwidth with crisp edges.
+    const dpr = renderer.getPixelRatio?.() ?? 1;
+    this.sheet = asSheet(new THREE.WebGLRenderTarget(1, 1, { ...light, samples: isHandheld() ? 2 : (dpr > 1.2 ? 2 : 4), depthTexture: new THREE.DepthTexture(1, 1, THREE.UnsignedIntType), generateMipmaps: false }));
     const small = (more: THREE.RenderTargetOptions = {}) => new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false, ...more });
     this.air = small();
     this.soft = small();
@@ -604,8 +606,9 @@ void main() {
     u.uThick.value = airThickness(light.far);
     u.uGround.value = car.position.y;
     u.uExposure.value = light.exposure;
-    // Active whenever sun shafts, street lamps, or headlight beams can scatter in the air
-    const glow = this.airy && !!u.uShade.value && (CLIMATE.uNight.value > 0.02 || CLIMATE.uBeam.value.x > 0.01 || light.power * u.uThick.value > 0.003);
+    // Active whenever sun shafts (golden hour/mist/rain), street lamps, or headlight beams can scatter in the air;
+    // skipped in crystal-clear midday where volumetric tint is negligible (saves 2 full post passes/frame).
+    const glow = this.airy && !!u.uShade.value && (CLIMATE.uNight.value > 0.02 || CLIMATE.uBeam.value.x > 0.01 || light.power * u.uThick.value > 0.015);
     show.uGlow.value = glow;
     if (glow) {
       this.gather.run(renderer, this.air);

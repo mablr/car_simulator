@@ -672,7 +672,17 @@ export class Trees {
   }
 
   private setPlanes(f: THREE.Frustum) {
-    f.planes.forEach(({ normal: n, constant }, i) => { this.planes[i * 4] = n.x; this.planes[i * 4 + 1] = n.y; this.planes[i * 4 + 2] = n.z; this.planes[i * 4 + 3] = constant; });
+    const planes = this.planes;
+    const src = f.planes;
+    for (let i = 0; i < 6; i++) {
+      const p = src[i];
+      const n = p.normal;
+      const o = i * 4;
+      planes[o] = n.x;
+      planes[o + 1] = n.y;
+      planes[o + 2] = n.z;
+      planes[o + 3] = p.constant;
+    }
   }
 
   private sees(id: number) {
@@ -719,64 +729,103 @@ export class Trees {
   /**
    * Call before each picture is drawn: only trees that this camera sees are sent to be drawn, and only those whose
    * shadow falls into a map that is about to be renewed. `lamps` are the wide light and the fine one around the car.
+   * Secondary reflection cameras pass `lamps = []` and `skipFull = true` so reflections stay cheap and never clobber shadows.
    */
-  view(camera: THREE.Camera, lamps: readonly (THREE.DirectionalLight | undefined)[]) {
+  view(camera: THREE.Camera, lamps: readonly (THREE.DirectionalLight | undefined)[], skipFull = false) {
     const { frustum, around, balls, counts, crownCounts, trees } = this;
     this.setPlanes(frustum.setFromProjectionMatrix(this.m.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse), camera.coordinateSystem, camera.reversedDepth));
     const { x: fx, y: fz, z: edge } = TREE_FOCUS.value;
-    for (const f of this.full) {
-      if (!f) continue;
-      let n = 0;
-      const { shown } = f;
-      for (let i = 0; i < shown.length; i++) {
-        const t = shown[i];
-        if ((t.x - fx) ** 2 + (t.z - fz) ** 2 >= edge * edge || !this.sees(t.id)) continue;
-        this.put(f, n, t.id);
-        // A blow bends the whole tree
-        const { shake } = t;
-        const k = 1 / (t.height * t.height);
-        if (shake) f.push.setXYZ(n, shake.x * k, shake.z * k, shake.rattle);
-        else f.push.setXYZ(n, 0, 0, 0);
-        n++;
+    if (skipFull) {
+      for (let fi = 0; fi < this.full.length; fi++) {
+        const f = this.full[fi];
+        if (!f) continue;
+        f.bark.visible = false;
+        f.leaves.visible = false;
       }
-      if (n || f.bark.count) this.send(f, n, n);
+    } else {
+      const edgeSq = edge * edge;
+      for (let fi = 0; fi < this.full.length; fi++) {
+        const f = this.full[fi];
+        if (!f) continue;
+        let n = 0;
+        const { shown } = f;
+        for (let i = 0; i < shown.length; i++) {
+          const t = shown[i];
+          const dx = t.x - fx;
+          const dz = t.z - fz;
+          if (dx * dx + dz * dz >= edgeSq || !this.sees(t.id)) continue;
+          this.put(f, n, t.id);
+          // A blow bends the whole tree
+          const { shake } = t;
+          const k = 1 / (t.height * t.height);
+          if (shake) f.push.setXYZ(n, shake.x * k, shake.z * k, shake.rattle);
+          else f.push.setXYZ(n, 0, 0, 0);
+          n++;
+        }
+        if (n || f.bark.count || f.bark.visible) this.send(f, n, n);
+      }
     }
-    // Those closest are drawn in full and nothing else
-    const inner = (edge * 0.62) ** 2;
+    // Those closest are drawn in full and nothing else (when skipFull is true, light crowns cover them cheaply)
+    const inner = skipFull ? 0 : (edge * 0.62) ** 2;
     counts.fill(0);
     for (let i = 0; i < this.near; i++) {
       if (i === this.crowns) crownCounts.set(counts);
       const id = around[i];
-      const dx = balls[id * 4] - fx, dz = balls[id * 4 + 2] - fz;
-      if (dx * dx + dz * dz <= inner || !this.sees(id)) continue;
+      if (inner > 0) {
+        const dx = balls[id * 4] - fx, dz = balls[id * 4 + 2] - fz;
+        if (dx * dx + dz * dz <= inner) continue;
+      }
+      if (!this.sees(id)) continue;
       const { shape } = trees[id];
       this.put(this.light[shape]!, counts[shape]++, id);
     }
     if (this.near === this.crowns) crownCounts.set(counts);
-    this.light.forEach((d, shape) => { if (d && (counts[shape] || d.bark.count)) this.send(d, counts[shape], crownCounts[shape]); });
+    for (let shape = 0; shape < this.light.length; shape++) {
+      const d = this.light[shape];
+      if (d && (counts[shape] || d.bark.count || d.bark.visible)) this.send(d, counts[shape], crownCounts[shape]);
+    }
 
-    this.shade.forEach((list, lamp) => {
+    if (lamps.length === 0) return;
+
+    for (let lamp = 0; lamp < this.shade.length; lamp++) {
+      const list = this.shade[lamp];
       const light = lamps[lamp];
-      const due = !!light?.castShadow && light.shadow.needsUpdate;
+      const due = !!light?.castShadow && light.shadow.needsUpdate && light.shadow.camera.layers.isEnabled(0);
       counts.fill(0);
       if (due) {
-        light.shadow.camera.userData.lamp = lamp;
+        const shadowCam = light.shadow.camera;
+        shadowCam.userData.lamp = lamp;
         light.shadow.updateMatrices(light);
         this.setPlanes(light.shadow.getFrustum());
+        const halfSpan = Math.max(Math.abs(shadowCam.right - shadowCam.left), Math.abs(shadowCam.top - shadowCam.bottom)) * 0.5;
+        const narrow = halfSpan > 0 && halfSpan <= 30;
+        const tx = light.target.position.x;
+        const tz = light.target.position.z;
+        const narrowR2 = narrow ? (halfSpan + 18) * (halfSpan + 18) : 0;
         for (let i = 0; i < this.near; i++) {
           const id = around[i];
           const { shape } = trees[id];
           const d = list[shape];
-          if (d && this.sees(id)) this.put(d, counts[shape]++, id);
+          if (!d) continue;
+          if (narrow) {
+            const dx = balls[id * 4] - tx;
+            const dz = balls[id * 4 + 2] - tz;
+            if (dx * dx + dz * dz > narrowR2) continue;
+          }
+          if (this.sees(id)) this.put(d, counts[shape]++, id);
         }
       }
       this.shadeCounts[lamp].set(counts.subarray(0, list.length));
-      list.forEach((d, shape) => {
-        if (!d) return;
-        this.send(d, counts[shape], counts[shape]);
+      for (let shape = 0; shape < list.length; shape++) {
+        const d = list[shape];
+        if (!d) continue;
+        const c = counts[shape];
+        if (c > 0 || d.bark.visible || d.leaves.visible) {
+          this.send(d, c, c);
+        }
         d.bark.count = d.leaves.count = 0;
-      });
-    });
+      }
+    }
   }
 
   private shake(t: Tree) {

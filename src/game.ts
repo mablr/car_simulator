@@ -189,7 +189,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
   const mirror = cost.reflections ? new StreetMirror(renderer, scene, cost.reflections) : undefined;
   let blur = readBlur();
   let bloomPref = readBloom();
-  const lens = cost.air ? new Lens(renderer, lighting.sun, handheld ? 4 : 3, handheld ? 8 : cost.air, handheld ? 5 : cost.blur, cost.bloom && bloomPref, cost.shade) : undefined;
+  const lens = cost.air ? new Lens(renderer, lighting.sun, 4, handheld ? 8 : cost.air, handheld ? 5 : cost.blur, cost.bloom && bloomPref, cost.shade) : undefined;
   if (lens) {
     lens.blur = blur;
     lens.scale = sharpness.ratio / maxDpr;
@@ -1274,9 +1274,14 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     clock.end();
     scheduleFrame();
   }
-  // Whoever looks, be it the driver, the mirror or a reflection, gets the trees in view
+  // Whoever looks, be it the driver, the mirror or a reflection, gets the trees in view;
+  // secondary reflection cameras skip heavy full-LOD trees and never clobber shadow casters.
   const lamps = [lighting.sun, scene.children.find((o): o is THREE.DirectionalLight => o instanceof THREE.DirectionalLight && o !== lighting.sun)];
-  scene.onBeforeRender = (_renderer, _scene, camera) => world.trees?.view(camera, lamps);
+  const noLamps: readonly THREE.DirectionalLight[] = [];
+  scene.onBeforeRender = (_renderer, _scene, camera) => {
+    const isMain = camera === rig.camera;
+    world.trees?.view(camera, isMain ? lamps : noLamps, !isMain);
+  };
   // How fast the screen is can only be seen while there is nothing to draw
   const beat = await new Promise<number>((done) => {
     const gaps: number[] = [];

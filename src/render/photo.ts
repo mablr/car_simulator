@@ -907,6 +907,8 @@ export async function loadPhotos(renderer: THREE.WebGLRenderer) {
       const [map, relief] = pair;
       await uploadBudgeted(pair);
       await averager.measure(map, relief, s.mean.value);
+      // Give the compositor one clean breath frame between GPU readback and the next texture upload
+      await nextFrame();
       s.map.value.dispose();
       s.relief.value.dispose();
       s.map.value = map;

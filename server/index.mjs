@@ -13,6 +13,8 @@ const TICK_INTERVAL_MS = 20; // 50 Hz relay tick for low-jitter car sync
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 30_000;
 const MAX_WS_PAYLOAD = 8192;
+const MAX_WHEEL_WS_PAYLOAD = 32768;
+const WHEEL_ROOM_RE = /^[a-z0-9]{4,16}$/i;
 /** Closed on purpose, by the game or because the page was left. Anything else is a line that broke. */
 const GOODBYE_CODES = new Set([1000, 1001, 1005]);
 /** What may wait to be sent to one player: beyond the first, positions are left out; beyond the second, the line counts as dead */
@@ -89,8 +91,59 @@ export function createAppServer({
     maxPayload: MAX_WS_PAYLOAD,
   });
 
+  const wheelWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_WHEEL_WS_PAYLOAD,
+    perMessageDeflate: false,
+  });
+
   let draining = false;
   const lastSeen = new WeakMap();
+  const wheelRooms = new Map();
+
+  wheelWss.on('connection', (ws, _req, room, role) => {
+    lastSeen.set(ws, Date.now());
+    let entry = wheelRooms.get(room);
+    if (!entry) {
+      entry = { host: null, phone: null };
+      wheelRooms.set(room, entry);
+    }
+    const prev = entry[role];
+    if (prev && prev !== ws) {
+      try {
+        prev.close(4000, 'replaced');
+      } catch {
+        /* ignore */
+      }
+    }
+    entry[role] = ws;
+
+    const peerRole = role === 'host' ? 'phone' : 'host';
+
+    ws.on('pong', () => {
+      lastSeen.set(ws, Date.now());
+    });
+
+    ws.on('message', (data) => {
+      lastSeen.set(ws, Date.now());
+      const peer = entry[peerRole];
+      if (peer && peer.readyState === WebSocket.OPEN) {
+        const text = typeof data === 'string' ? data : data.toString('utf8');
+        peer.send(text);
+      }
+    });
+
+    const cleanup = () => {
+      if (entry[role] === ws) {
+        entry[role] = null;
+        if (!entry.host && !entry.phone && wheelRooms.get(room) === entry) {
+          wheelRooms.delete(room);
+        }
+      }
+    };
+    ws.on('close', cleanup);
+    ws.on('error', cleanup);
+  });
 
   wss.on('connection', (ws) => {
     lastSeen.set(ws, Date.now());
@@ -279,31 +332,54 @@ export function createAppServer({
   });
 
   server.on('upgrade', (req, socket, head) => {
-    let pathname = '/';
+    let url;
     try {
-      pathname = new URL(req.url || '/', 'http://localhost').pathname;
+      url = new URL(req.url || '/', 'http://localhost');
     } catch {
       socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
     }
 
-    if (pathname !== '/ws') {
-      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
-      socket.destroy();
+    const { pathname } = url;
+    if (pathname === '/ws') {
+      if (draining) {
+        socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      socket.setNoDelay?.(true);
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
       return;
     }
 
-    if (draining) {
-      socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
-      socket.destroy();
+    if (pathname === '/wheel-ws') {
+      const room = url.searchParams.get('room') || '';
+      const role = url.searchParams.get('role') || '';
+      if (!WHEEL_ROOM_RE.test(room) || (role !== 'host' && role !== 'phone')) {
+        socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      if (draining) {
+        socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      socket.setNoDelay?.(true);
+      wheelWss.handleUpgrade(req, socket, head, (ws) => {
+        wheelWss.emit('connection', ws, req, room, role);
+      });
       return;
     }
 
-    socket.setNoDelay?.(true);
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit('connection', ws, req);
-    });
+    socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+    socket.destroy();
   });
 
   const tickTimer = setInterval(() => {
@@ -313,14 +389,16 @@ export function createAppServer({
 
   const heartbeatTimer = setInterval(() => {
     const now = Date.now();
-    for (const ws of wss.clients) {
-      const seenAt = lastSeen.get(ws) ?? 0;
-      if (now - seenAt > heartbeatTimeoutMs) {
-        ws.terminate();
-        continue;
-      }
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.ping();
+    for (const set of [wss.clients, wheelWss.clients]) {
+      for (const ws of set) {
+        const seenAt = lastSeen.get(ws) ?? 0;
+        if (now - seenAt > heartbeatTimeoutMs) {
+          ws.terminate();
+          continue;
+        }
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.ping();
+        }
       }
     }
   }, heartbeatIntervalMs);
@@ -352,6 +430,7 @@ export function createAppServer({
           host: listenHost,
           url: `http://${boundHost}:${boundPort}`,
           wsUrl: `ws://${boundHost}:${boundPort}/ws`,
+          wheelWsUrl: `ws://${boundHost}:${boundPort}/wheel-ws`,
         });
       };
       server.once('error', onError);
@@ -388,18 +467,29 @@ export function createAppServer({
           }
         }
 
-        if (wss.clients.size > 0) {
+        for (const ws of wheelWss.clients) {
+          try {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.close(GRACEFUL_CLOSE_CODE, 'server_restarting');
+            } else {
+              ws.terminate();
+            }
+          } catch {
+            ws.terminate();
+          }
+        }
+
+        if (wss.clients.size > 0 || wheelWss.clients.size > 0) {
           await new Promise((resolve) => {
             const deadline = setTimeout(resolve, GRACEFUL_FLUSH_WAIT_MS);
             const checkDone = () => {
-              if (wss.clients.size === 0) {
+              if (wss.clients.size === 0 && wheelWss.clients.size === 0) {
                 clearTimeout(deadline);
                 resolve();
               }
             };
-            for (const ws of wss.clients) {
-              ws.once('close', checkDone);
-            }
+            for (const ws of wss.clients) ws.once('close', checkDone);
+            for (const ws of wheelWss.clients) ws.once('close', checkDone);
           });
         }
       }
@@ -407,21 +497,27 @@ export function createAppServer({
       for (const ws of wss.clients) {
         ws.terminate();
       }
+      for (const ws of wheelWss.clients) {
+        ws.terminate();
+      }
+      wheelRooms.clear();
 
       await new Promise((resolve) => {
         wss.close(() => {
-          const finish = () => {
-            if (ownsStore) {
-              dataStore.close().finally(resolve);
-            } else {
-              resolve();
+          wheelWss.close(() => {
+            const finish = () => {
+              if (ownsStore) {
+                dataStore.close().finally(resolve);
+              } else {
+                resolve();
+              }
+            };
+            if (!server.listening) {
+              finish();
+              return;
             }
-          };
-          if (!server.listening) {
-            finish();
-            return;
-          }
-          server.close(finish);
+            server.close(finish);
+          });
         });
       });
     })();
@@ -431,6 +527,7 @@ export function createAppServer({
   return {
     server,
     wss,
+    wheelWss,
     manager,
     store: dataStore,
     start,

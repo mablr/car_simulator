@@ -140,35 +140,178 @@ type SignalMsg =
   | ControlMsg
   | TelemetryMsg;
 
+export const DIRECT_WS_BROKER_IDX = 99;
+
 const TOPIC_PREFIX = 'csim-wheel-v1';
 const DEADMAN_MS = 450;
 const TELEMETRY_INTERVAL_MS = 1000 / 15;
-const ICE_GATHER_WAIT_MS = 450;
-const ICE_BATCH_MS = 60;
-const RTC_RETRY_MS = 4000;
+const ICE_BATCH_MS = 12;
+const RTC_RETRY_MS = 3500;
 const RTC_MAX_ATTEMPTS = 3;
 const ICE_SERVERS: RTCIceServer[] = [
-  { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302', 'stun:stun2.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] },
+  { urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] },
 ];
 
-/** Wait briefly for host/mDNS/STUN ICE candidates to be embedded directly in the SDP. */
-function waitForIceGathering(pc: RTCPeerConnection, maxMs = ICE_GATHER_WAIT_MS): Promise<void> {
-  if (pc.iceGatheringState === 'complete') return Promise.resolve();
-  return new Promise((resolve) => {
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      pc.removeEventListener('icegatheringstatechange', onState);
-      resolve();
-    };
-    const onState = () => {
-      if (pc.iceGatheringState === 'complete') finish();
-    };
-    const timer = setTimeout(finish, maxMs);
-    pc.addEventListener('icegatheringstatechange', onState);
-  });
+/** Build the same-origin `/wheel-ws` URL when hosted on our Node/Railway server, or `null` on static hosts (GitHub Pages). */
+export function directWheelWsUrl(room: string, role: 'host' | 'phone', baseHref?: string): string | null {
+  const href = baseHref ?? (typeof location !== 'undefined' ? location.href : '');
+  if (!href) return null;
+  let url: URL;
+  try {
+    url = new URL(href);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+  if (url.hostname.toLowerCase().endsWith('.github.io')) return null;
+  const wsProto = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${wsProto}//${url.host}/wheel-ws?room=${encodeURIComponent(room)}&role=${role}`;
+}
+
+/** Zero-framing direct WebSocket client for the same-origin `/wheel-ws` relay. */
+export class DirectWsClient implements SignalingClient {
+  onMessage: (topic: string, payload: string) => void = () => {};
+  onClose: () => void = () => {};
+
+  private ws: WebSocket | null = null;
+  private closed = false;
+  private _connected = false;
+
+  get connected(): boolean {
+    return this._connected && !this.closed && this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  get bufferedAmount(): number {
+    return this.ws?.bufferedAmount ?? 0;
+  }
+
+  connect(url: string, timeoutMs = 1500): Promise<void> {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const done = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) {
+          this.close();
+          reject(err);
+        } else {
+          resolve();
+        }
+      };
+
+      const timer = setTimeout(() => done(new Error(`Wheel WS connect timeout (${url})`)), timeoutMs);
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(url);
+      } catch (e) {
+        done(e instanceof Error ? e : new Error(String(e)));
+        return;
+      }
+      this.ws = ws;
+
+      ws.onopen = () => {
+        this._connected = true;
+        done();
+      };
+
+      ws.onerror = () => {
+        if (!settled) done(new Error(`Wheel WS error (${url})`));
+      };
+
+      ws.onclose = () => {
+        const wasConnected = this._connected;
+        this._connected = false;
+        if (!settled) done(new Error(`Wheel WS closed before open (${url})`));
+        if (wasConnected && !this.closed) this.onClose();
+      };
+
+      ws.onmessage = (ev) => {
+        if (typeof ev.data === 'string') {
+          this.onMessage('', ev.data);
+        } else if (ev.data instanceof ArrayBuffer) {
+          this.onMessage('', new TextDecoder().decode(ev.data));
+        } else if (typeof Blob !== 'undefined' && ev.data instanceof Blob) {
+          void ev.data.text().then((txt) => {
+            if (!this.closed) this.onMessage('', txt);
+          });
+        }
+      };
+    });
+  }
+
+  subscribe(_topic: string): Promise<void> {
+    return Promise.resolve();
+  }
+
+  publish(_topic: string, payload: string): void {
+    if (!this.connected || !this.ws) return;
+    try {
+      this.ws.send(payload);
+    } catch {
+      /* ignore transient send error */
+    }
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this._connected = false;
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        /* ignore */
+      }
+      this.ws = null;
+    }
+  }
+}
+
+/**
+ * Connects using the ultra-low-latency same-origin `/wheel-ws` relay when available,
+ * falling back seamlessly to public WSS MQTT brokers on static hosts (GitHub Pages).
+ */
+export async function connectWheelTransport(
+  room: string,
+  role: 'host' | 'phone',
+  preferredIdx?: number,
+  baseHref?: string,
+): Promise<{ client: SignalingClient; brokerIdx: number }> {
+  if (preferredIdx === DIRECT_WS_BROKER_IDX) {
+    const wsUrl = directWheelWsUrl(room, role, baseHref);
+    if (!wsUrl) throw new Error('Same-origin wheel relay unavailable');
+    let lastErr: Error = new Error(`Unable to reach wheel relay (${wsUrl})`);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) await new Promise((r) => setTimeout(r, 350 * attempt));
+      const client = new DirectWsClient();
+      try {
+        await client.connect(wsUrl, 3500);
+        return { client, brokerIdx: DIRECT_WS_BROKER_IDX };
+      } catch (e) {
+        client.close();
+        lastErr = e instanceof Error ? e : new Error(String(e));
+      }
+    }
+    throw lastErr;
+  }
+
+  if (preferredIdx !== undefined) {
+    return connectAnyBroker(preferredIdx);
+  }
+
+  const wsUrl = directWheelWsUrl(room, role, baseHref);
+  if (wsUrl) {
+    const client = new DirectWsClient();
+    try {
+      await client.connect(wsUrl, 1500);
+      return { client, brokerIdx: DIRECT_WS_BROKER_IDX };
+    } catch {
+      client.close();
+    }
+  }
+
+  return connectAnyBroker();
 }
 
 export function randomRoomCode(length = 8): string {
@@ -276,7 +419,8 @@ export class WheelHost {
     this.emitStatus({ state: 'connecting' });
 
     try {
-      const connector: BrokerConnector = resolved.connect ?? ((idx) => connectAnyBroker(idx));
+      const connector: BrokerConnector =
+        resolved.connect ?? ((idx) => connectWheelTransport(this.room, 'host', idx, resolved.baseHref));
       const { client, brokerIdx } = await connector(resolved.brokerIdx);
       if (this.closed) {
         client.close();
@@ -415,7 +559,7 @@ export class WheelHost {
     }
     if (this.input.active && gap > 0) {
       const dt = Math.min(gap, 50) * 0.001;
-      const tau = clamp(this.pktIntervalMs * 0.001 * 0.9, 0.015, 0.045);
+      const tau = clamp(this.pktIntervalMs * 0.001 * 0.55, 0.009, 0.022);
       const alpha = 1 - Math.exp(-dt / tau);
       this.input.steer += (this.targetSteer - this.input.steer) * alpha;
       if (Math.abs(this.targetSteer - this.input.steer) < 1e-4) {
@@ -634,22 +778,26 @@ export class WheelHost {
         }
       };
 
+      const earlyIce: RTCIceCandidateInit[] = [];
       pc.onicecandidate = (ev) => {
-        if (ev.candidate && offerSent && !this.closed && this.sessionId === sid) {
-          this.queueOutIce(sid, ev.candidate.toJSON());
-        }
+        if (!ev.candidate || this.closed || this.sessionId !== sid) return;
+        const cand = ev.candidate.toJSON();
+        if (offerSent) this.queueOutIce(sid, cand);
+        else earlyIce.push(cand);
       };
 
       const offer = await pc.createOffer();
       if (this.closed || this.sessionId !== sid || this.pc !== pc) return;
       await pc.setLocalDescription(offer);
-      await waitForIceGathering(pc, ICE_GATHER_WAIT_MS);
       if (this.closed || this.sessionId !== sid || this.pc !== pc) return;
       offerSent = true;
       this.mqtt?.publish(
         phoneTopic(this.room),
         JSON.stringify({ t: 'offer', sid, sdp: pc.localDescription?.sdp ?? offer.sdp ?? '' }),
       );
+      if (earlyIce.length > 0) {
+        this.mqtt?.publish(phoneTopic(this.room), JSON.stringify({ t: 'ices', sid, cands: earlyIce.splice(0) }));
+      }
 
       if (this.rtcAttempts < RTC_MAX_ATTEMPTS) {
         this.rtcRetryTimer = setTimeout(() => {
@@ -729,6 +877,7 @@ const CONTROLLER_RECONNECT_MS = 1500;
 
 export interface WheelControllerOptions {
   connect?: BrokerConnector;
+  baseHref?: string;
 }
 
 /**
@@ -777,7 +926,7 @@ export class WheelController {
     private readonly cb: WheelControllerCallbacks = {},
     opts: WheelControllerOptions = {},
   ) {
-    this.connectBroker = opts.connect ?? ((idx) => connectAnyBroker(idx));
+    this.connectBroker = opts.connect ?? ((idx) => connectWheelTransport(this.room, 'phone', idx, opts.baseHref));
   }
 
   async start(): Promise<void> {
@@ -815,9 +964,9 @@ export class WheelController {
       }
 
       if (this.sendTimer === null) {
-        // Fast 12 ms scheduler: pushes changes immediately (and at 60-70 Hz Direct / 40 Hz Relay),
+        // Fast 10 ms scheduler: pushes changes immediately (100+ Hz Direct / ~70-80 Hz same-origin WS / 50 Hz MQTT),
         // while idling at 120 ms keepalive when unchanged to eliminate TCP bufferbloat.
-        this.sendTimer = setInterval(() => this.sendTick(), 12);
+        this.sendTimer = setInterval(() => this.sendTick(), 10);
       }
       this.beginHandshake(isReconnect ? 'Reconnecting…' : undefined);
     } catch (e) {
@@ -901,15 +1050,23 @@ export class WheelController {
     this.handbrake = h;
 
     if (this.closed || this.mode === 'waiting') return;
-    const significant =
-      Math.abs(s - this.lastSentSteer) >= 0.003 ||
-      Math.abs(g - this.lastSentGas) >= 0.03 ||
-      Math.abs(b - this.lastSentBrake) >= 0.03 ||
+    const edge =
+      (g > 0) !== (this.lastSentGas > 0) ||
+      (b > 0) !== (this.lastSentBrake > 0) ||
       h !== this.lastSentHb;
+    if (edge) {
+      this.sendPacket(performance.now(), false);
+      return;
+    }
+    const significant =
+      Math.abs(s - this.lastSentSteer) >= 0.002 ||
+      Math.abs(g - this.lastSentGas) >= 0.015 ||
+      Math.abs(b - this.lastSentBrake) >= 0.015;
     if (!significant) return;
     const now = performance.now();
     const useDirect = this.dc?.readyState === 'open';
-    const minImmediate = useDirect ? 10 : 18;
+    const fastRelay = this.brokerIdx === DIRECT_WS_BROKER_IDX;
+    const minImmediate = useDirect ? 8 : fastRelay ? 12 : 18;
     if (now - this.lastSentAt >= minImmediate) {
       this.sendPacket(now, false);
     }
@@ -976,12 +1133,13 @@ export class WheelController {
     if (this.mode === 'waiting') return;
     const now = performance.now();
     const useDirect = this.dc?.readyState === 'open';
+    const fastRelay = this.brokerIdx === DIRECT_WS_BROKER_IDX;
     const dirty =
       this.steer !== this.lastSentSteer ||
       this.gas !== this.lastSentGas ||
       this.brake !== this.lastSentBrake ||
       this.handbrake !== this.lastSentHb;
-    const minInterval = dirty ? (useDirect ? 12 : 20) : 120;
+    const minInterval = dirty ? (useDirect ? 10 : fastRelay ? 14 : 20) : 120;
     if (now - this.lastSentAt < minInterval) return;
     this.sendPacket(now, false);
   }
@@ -1017,7 +1175,7 @@ export class WheelController {
       r: this.r,
       q: this.seq,
     };
-    if (now - this.lastPingAt >= 800) {
+    if (now - this.lastPingAt >= 600) {
       msg.p = Math.round(now);
       this.lastPingAt = now;
     }
@@ -1182,10 +1340,12 @@ export class WheelController {
         };
       };
 
+      const earlyIce: RTCIceCandidateInit[] = [];
       pc.onicecandidate = (ev) => {
-        if (ev.candidate && answerSent && !this.closed) {
-          this.queueOutIce(ev.candidate.toJSON());
-        }
+        if (!ev.candidate || this.closed) return;
+        const cand = ev.candidate.toJSON();
+        if (answerSent) this.queueOutIce(cand);
+        else earlyIce.push(cand);
       };
 
       await pc.setRemoteDescription({ type: 'offer', sdp });
@@ -1198,13 +1358,15 @@ export class WheelController {
       const answer = await pc.createAnswer();
       if (this.closed || this.pc !== pc) return;
       await pc.setLocalDescription(answer);
-      await waitForIceGathering(pc, ICE_GATHER_WAIT_MS);
       if (this.closed || this.pc !== pc) return;
       answerSent = true;
       this.mqtt?.publish(
         hostTopic(this.room),
         JSON.stringify({ t: 'answer', sid: this.sid, sdp: pc.localDescription?.sdp ?? answer.sdp ?? '' }),
       );
+      if (earlyIce.length > 0) {
+        this.mqtt?.publish(hostTopic(this.room), JSON.stringify({ t: 'ices', sid: this.sid, cands: earlyIce.splice(0) }));
+      }
     } catch {
       /* Stay seamlessly on MQTT relay */
     }

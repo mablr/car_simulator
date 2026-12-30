@@ -293,7 +293,7 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
   let zeroDeg = 0;
   let lastRawDeg = 0;
   let smoothTiltSteer = 0;
-  const steerFilter = new OneEuroFilter(2.4, 4.0, 1.0);
+  const steerFilter = new OneEuroFilter(4.2, 12.0, 1.0);
   let lastGyroAt = 0;
   let sliderSteer = 0;
   let gyroSeen = false;
@@ -302,13 +302,13 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
   let hbHeld = false;
   let controller: WheelController | null = null;
   let wakeLock: { release(): Promise<void> } | null = null;
+  let visualRaf = 0;
 
   const currentSteer = () => (gyroSeen ? smoothTiltSteer : sliderSteer);
 
-  const syncVisualsAndSend = () => {
+  const flushVisuals = () => {
+    visualRaf = 0;
     const steer = currentSteer();
-    controller?.setControls(steer, gasVal, brakeVal, hbHeld);
-
     // Visual wheel rotation: left (+1) rotates counter-clockwise (-deg)
     elWheelSvg.style.transform = `rotate(${(-steer * 105).toFixed(1)}deg)`;
     elBarNeedle.style.transform = `translateX(${(-steer * 96).toFixed(1)}px)`;
@@ -322,6 +322,14 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
     elBrakePct.textContent = `${Math.round(brakeVal * 100)}%`;
 
     elHb.classList.toggle('on', hbHeld);
+  };
+
+  const syncVisualsAndSend = () => {
+    const steer = currentSteer();
+    controller?.setControls(steer, gasVal, brakeVal, hbHeld);
+    if (!visualRaf) {
+      visualRaf = requestAnimationFrame(flushVisuals);
+    }
   };
 
   // Window-tracked multi-touch pedals & controls (avoids iOS Safari setPointerCapture bugs)

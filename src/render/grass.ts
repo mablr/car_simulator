@@ -184,27 +184,42 @@ ${shader.fragmentShader}`
       this.ci = i;
       this.cj = j;
     }
-    while (this.ci !== i) {
+    let stepsX = 0;
+    while (this.ci !== i && stepsX < 3) {
       const way = Math.sign(i - this.ci);
       this.ci += way;
       const edge = way > 0 ? this.ci - h + n - 1 : this.ci - h;
       for (let b = 0; b < n; b++) this.sow(edge, this.cj - h + b);
+      stepsX++;
     }
-    while (this.cj !== j) {
+    let stepsZ = 0;
+    while (this.cj !== j && stepsZ < 3) {
       const way = Math.sign(j - this.cj);
       this.cj += way;
       const edge = way > 0 ? this.cj - h + n - 1 : this.cj - h;
       for (let a = 0; a < n; a++) this.sow(this.ci - h + a, edge);
+      stepsZ++;
     }
     this.mesh.visible = this.grown > 0;
-    if (this.grown > 0 && car.speed > 0.2) this.press(car);
+    if (this.grown > 0 && car.speed > 0.2) {
+      let onGrass = false;
+      for (let w = 0; w < 4; w++) {
+        if (car.wheels[w].onGround && car.wheels[w].surface === 'grass') {
+          onGrass = true;
+          break;
+        }
+      }
+      if (onGrass) this.press(car);
+    }
     if (this.lastAt >= 0) {
+      this.at.clearUpdateRanges();
       this.at.addUpdateRange(this.firstAt, this.lastAt - this.firstAt + 4);
       this.at.needsUpdate = true;
       this.firstAt = Infinity;
       this.lastAt = -1;
     }
     if (this.lastLook >= 0) {
+      this.look.clearUpdateRanges();
       this.look.addUpdateRange(this.firstLook, this.lastLook - this.firstLook + 4);
       this.look.needsUpdate = true;
       this.firstLook = Infinity;

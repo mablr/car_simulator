@@ -275,15 +275,18 @@ export function setupLighting(
   const prevShadowCarPos = new THREE.Vector3(NaN, NaN, NaN);
   const prevShadowCarRot = new THREE.Quaternion(NaN, NaN, NaN, NaN);
   // When NearShadow covers the car & immediate ±15 m at 60 FPS, the wide 220 m far shadow map
-  // only contains static buildings/terrain/trees and only needs to re-center after moving ~10-16%
-  // of shadowReach (cutting wide shadow-pass geometry/fillrate by ~20-30x while driving!).
-  const farMoveThresh = wide ? Math.max(sunTexel * 2, shadowReach * Math.max(0.08, qualityCost.farShadowStep)) : 0;
+  // only contains static buildings/terrain/trees and only needs to re-center after moving ~18%
+  // of shadowReach (still leaving >130 m of shadows ahead while eliminating periodic frame spikes).
+  const farMoveThresh = wide ? Math.max(sunTexel * 2, shadowReach * Math.max(0.18, qualityCost.farShadowStep)) : 0;
   const farMoveThreshSq = farMoveThresh * farMoveThresh;
+  const farHardThreshSq = wide ? (shadowReach * 0.34) ** 2 : 0;
+  const FAR_SHADOW_MIN_INTERVAL_MS = 180;
   const carMoveDeadzoneSq = handheld ? Math.max(4e-4, (sunTexel * 0.4) ** 2) : 4e-4;
   let dynamicFarTick = 0;
   let singleShadowTick = 0;
   let farWasActive = false;
   let shadowDirty = true;
+  let lastFarRebuildAt = -Infinity;
 
   const setHaze = (nextHaze: readonly [number, number]) => {
     clearHaze = nextHaze;
@@ -380,10 +383,13 @@ export function setupLighting(
         dynamicFarTick = 0;
       }
       farWasActive = farCastersActive;
+      const nowMs = performance.now();
+      const farMoved = !(farDistSq <= farMoveThreshSq);
+      const farDue = farMoved && (nowMs - lastFarRebuildAt >= FAR_SHADOW_MIN_INTERVAL_MS || !(farDistSq <= farHardThreshSq));
       farUpdated =
         shadowDirty ||
         sun.shadow.map === null ||
-        !(farDistSq <= farMoveThreshSq) ||
+        farDue ||
         farDynamicDue;
       farRecenter = farUpdated;
 
@@ -431,6 +437,7 @@ export function setupLighting(
     }
 
     if (farUpdated) {
+      lastFarRebuildAt = performance.now();
       if (farRecenter) {
         sun.target.position.copy(desiredFar);
         sun.position.copy(desiredFar).addScaledVector(sunDirection, sunDistance);

@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { asSheet, SHEET } from './grade';
-import { consumeGpuBusyForReflection, effectiveCost } from './quality';
+import { consumeGpuBusyForReflection, effectiveCost, isHeavyShadowFrame } from './quality';
 import { chainOnBeforeCompile } from './shaders';
 
 /**
@@ -43,7 +43,7 @@ export function mirrorStreet<T extends THREE.Material>(mat: T): T {
 }
 
 /** Minimum squared travel distance (m²) before starting a new 6-face environment sweep. */
-const RECAPTURE_DIST_SQ = 1.2 * 1.2;
+const RECAPTURE_DIST_SQ = 3.5 * 3.5;
 
 export class StreetMirror {
   private readonly target: THREE.WebGLCubeRenderTarget;
@@ -98,10 +98,17 @@ export class StreetMirror {
         return;
       }
       // A fast screen gains nothing from more sides a second
-      if (performance.now() - this.lastDrawn < this.interval * 15) return;
+      if (performance.now() - this.lastDrawn < this.interval * 24) return;
 
       // Avoid stacking a cubemap render on the same frame as a wide shadow rebuild or texture upload
       if (gpuBusy && !this.deferred) {
+        this.deferred = true;
+        return;
+      }
+      this.deferred = false;
+    } else if (this.side > 0) {
+      // During initial 6-face warmup, avoid stacking face 1..5 on top of a heavy shadow rebuild
+      if (isHeavyShadowFrame() && !this.deferred) {
         this.deferred = true;
         return;
       }
