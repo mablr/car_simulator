@@ -3,6 +3,7 @@ import { isF1Car } from '../physics/carSpec';
 import { createGroundSample, type Ground } from '../physics/ground';
 import type { Obstacle } from '../physics/obstacles';
 import type { Vehicle } from '../physics/vehicle';
+import { Head } from './head';
 import { EYE } from './interior';
 import { CAR_LAYER } from './nearShadow';
 
@@ -43,8 +44,10 @@ export class CameraRig {
   /** How hard a crash still shakes the picture, and the time in that shake */
   private jolt = 0;
   private joltTime = 0;
-  /** The driver's head gives way to the forces, and looks into bends */
-  private readonly head = { x: 0, z: 0, turn: 0 };
+  /** The driver's head gives way to the forces */
+  readonly head = new Head();
+  /** and looks into bends, rad */
+  private gaze = 0;
   /** Driver eye position in car axes with y = 0 on the road */
   private eye: readonly [number, number, number];
 
@@ -196,7 +199,8 @@ export class CameraRig {
   snap(car: Vehicle) {
     const f = this.fwd.set(0, 0, 1).applyQuaternion(car.orientation);
     this.heading = Math.atan2(f.x, f.z);
-    this.turnRate = this.lag = this.jolt = 0;
+    this.turnRate = this.lag = this.jolt = this.gaze = 0;
+    this.head.still();
     this.height = car.position.y;
     this.distance = isF1Car(car.spec) ? 5.15 : 5.5;
     this.look.yaw = this.look.pitch = 0;
@@ -295,19 +299,18 @@ export class CameraRig {
     if (this.view === 'cockpit') {
       const { clamp, smoothstep } = THREE.MathUtils;
       const { head } = this;
-      const settle = 1 - Math.exp(-7 * dt);
-      head.x += (clamp(-car.acceleration.x * 0.0035, -0.045, 0.045) - head.x) * settle;
-      head.z += (clamp(-car.acceleration.z * 0.003, -0.03, 0.04) - head.z) * settle;
-      head.turn += (((car.wheels[0].steerAngle + car.wheels[1].steerAngle) / 2) * 0.35 * smoothstep(car.forwardSpeed, 1, 10) - head.turn) * settle;
+      head.update(car, dt, isRb19);
+      this.gaze += (((car.wheels[0].steerAngle + car.wheels[1].steerAngle) / 2) * 0.35 * smoothstep(car.forwardSpeed, 1, 10) - this.gaze) * (1 - Math.exp(-7 * dt));
       const [ex, ey, ez] = this.eye;
       const x = ex + head.x;
-      const y = ey - car.spec.cgHeight;
+      const y = ey + head.y - car.spec.cgHeight;
       const z = ez + head.z;
-      const yaw = clamp(look.yaw + head.turn, -2.2, 2.2);
-      const pitch = clamp((isRb19 ? -0.09 : -0.1) - look.pitch, -0.9, 0.5);
+      const yaw = clamp(look.yaw + this.gaze, -2.2, 2.2);
+      const pitch = clamp((isRb19 ? -0.09 : -0.1) - look.pitch + head.nod, -0.9, 0.5);
       cam.position.copy(this.toWorld(car, x, y, z, this.tmpPos));
       cam.up.applyQuaternion(car.orientation);
       cam.lookAt(this.toWorld(car, x + Math.sin(yaw) * Math.cos(pitch), y + Math.sin(pitch), z + Math.cos(yaw) * Math.cos(pitch), this.tmpLook));
+      cam.rotateZ(head.lean);
       fov = isRb19 ? 66 : 62;
     } else if (this.view === 'hood') {
       const hy = isRb19 ? 1.12 - car.spec.cgHeight : 0.66;

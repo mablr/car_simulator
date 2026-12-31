@@ -93,6 +93,9 @@ export class Obstacle {
   _inAwakeList = false;
   _neighbours: Obstacle[] | null = null;
   _neighbourEpoch = 0;
+  /** @internal One of many that fall in a heap: with a crowd of them about it goes in steps twice as long, every other time. How much it still has to go, s */
+  readonly coarse: boolean = false;
+  _owed = 0;
 
   constructor(readonly shape: Shape, position: Vector3, options: { heading?: number; mass?: number; breakForce?: number; up?: Vector3; matter?: Matter } = {}) {
     this.position = position.clone();
@@ -653,6 +656,8 @@ export function loosened(at: Vector3, heading: number, half: Vector3, mass: numb
   return body;
 }
 
+/** More than this many on the move at once are a crowd */
+const CROWD = 8;
 const REMOVED_SENTINEL = new Vector3();
 const MAX_DENSE_CELLS = 262_144;
 const SPARSE_BIAS = 0x2000000;
@@ -1088,13 +1093,23 @@ export class ObstacleSet {
     const untracked = this.untrackedMovables;
     if (awake.length === 0 && untracked.length === 0) return;
 
-    const epoch = this.searchEpoch;
+    const epoch = this.searchEpoch, crowded = awake.length > CROWD;
     let write = 0;
     for (let i = 0; i < awake.length; i++) {
       const o = awake[i];
       if (!o.awake) {
         o._inAwakeList = false;
         continue;
+      }
+      let time = dt;
+      if (o.coarse) {
+        time += o._owed;
+        o._owed = 0;
+        if (crowded && time < 1.5 * dt) {
+          o._owed = time;
+          awake[write++] = o;
+          continue;
+        }
       }
       let others = o._neighbours;
       if (!others) {
@@ -1105,7 +1120,7 @@ export class ObstacleSet {
         o._neighbourEpoch = epoch;
         this.nearInto(o.position.x, o.position.z, o.reach + 1.5, others, o);
       }
-      o.step(ground, others, dt);
+      o.step(ground, others, time);
       if (o.awake) {
         awake[write++] = o;
       } else {

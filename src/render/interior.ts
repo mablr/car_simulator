@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { fitCabin, shiningScreen, worn } from './cabin';
 import { facing, move, path, sheet, type Spot } from './car/shapes';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
@@ -83,6 +84,19 @@ function plate(outline: Point[], x: number, depth: number, bevel = 0.004) {
   return g.rotateY(-Math.PI / 2).translate(x, 0, 0);
 }
 
+/** The same colour in every corner, for what shares its program with things of many colours */
+export function tinted(g: THREE.BufferGeometry, color: number) {
+  const tint = new THREE.Color(color).toArray();
+  return g.setAttribute('color', new THREE.BufferAttribute(Float32Array.from({ length: g.attributes.position.count * 3 }, (_, i) => tint[i % 3]), 3));
+}
+
+/** A white dot: the picture of whatever has none */
+export function blank() {
+  const t = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+  t.needsUpdate = true;
+  return t;
+}
+
 /** One mesh for each kind of surface; colours go into the corners */
 export class Kit {
   private readonly parts = new Map<THREE.Material, THREE.BufferGeometry[]>();
@@ -108,6 +122,8 @@ export class Kit {
       const mesh = new THREE.Mesh(mergeGeometries(list), material);
       if (list.some((g) => this.onDoors.has(g))) mesh.userData.owners = Int8Array.from(list.flatMap((g) => Array<number>(g.index!.count / 3).fill(this.onDoors.has(g) ? DOORS[+(g.attributes.position.getX(0) < 0)] : -1)));
       mesh.receiveShadow = !(material instanceof THREE.MeshBasicMaterial);
+      // Lies on the glass of the body, and takes its place for whoever sits inside: see mirrors.ts
+      if (material.userData.aimed) mesh.visible = false;
       into.add(mesh);
     }
   }
@@ -217,26 +233,29 @@ export class Interior {
     const carbonPbr = carbonTwillPbr(12, 12);
     const aluPbr = repeatPbr(brushedMetalPbr('aluminum'), 6, 6);
 
-    const matte = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.82, emissive: 0x060606, side: THREE.DoubleSide, envMapIntensity: 0.8 });
+    // Two programs for all of this but the carbon and the quilts, one with relief and one without: each more would have to be made while the map loads.
+    // So all have a picture, if only a white dot, and none leaves out what it turns away: every knob and plate is closed.
+    const map = blank();
+    const matte = new THREE.MeshStandardMaterial({ map, vertexColors: true, roughness: 0.82, side: THREE.DoubleSide, envMapIntensity: 0.8 });
     const leather = new THREE.MeshStandardMaterial({
       vertexColors: true,
+      map,
       normalMap: leatherPbr.normalMap,
       normalScale: new THREE.Vector2(0.85, 0.85),
       roughnessMap: leatherPbr.roughnessMap,
       roughness: 1.0,
       metalness: 0.04,
-      emissive: 0x050506,
       side: THREE.DoubleSide,
       envMapIntensity: 0.9,
     });
     const alcantara = new THREE.MeshStandardMaterial({
       vertexColors: true,
+      map,
       normalMap: alcPbr.normalMap,
       normalScale: new THREE.Vector2(0.95, 0.95),
       roughnessMap: alcPbr.roughnessMap,
       roughness: 1.0,
       metalness: 0.0,
-      emissive: 0x050506,
       side: THREE.DoubleSide,
       envMapIntensity: 0.65,
     });
@@ -251,8 +270,8 @@ export class Interior {
       side: THREE.DoubleSide,
       envMapIntensity: 1.2,
     });
-    const metal = new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.9, roughness: 0.32, side: THREE.DoubleSide, envMapIntensity: 0.85 });
-    const gloss = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.2, envMapIntensity: 0.65 });
+    const metal = new THREE.MeshStandardMaterial({ map, vertexColors: true, metalness: 0.9, roughness: 0.32, side: THREE.DoubleSide, envMapIntensity: 0.85 });
+    const gloss = new THREE.MeshStandardMaterial({ map, vertexColors: true, roughness: 0.2, side: THREE.DoubleSide, shadowSide: THREE.BackSide, envMapIntensity: 0.65 });
     const quiltMap = tiled(drawn(64, 64, quilting), 26);
     const quilt = new THREE.MeshStandardMaterial({ map: quiltMap, bumpMap: quiltMap, bumpScale: 1.5, roughness: 0.52, side: THREE.DoubleSide, envMapIntensity: 0.6 });
     const carbon = new THREE.MeshPhysicalMaterial({
@@ -267,7 +286,7 @@ export class Interior {
       side: THREE.DoubleSide,
       envMapIntensity: 1.15,
     });
-    const print = new THREE.MeshStandardMaterial({ map: drawn(512, 512, signs), roughness: 0.4, envMapIntensity: 0.4 });
+    const print = new THREE.MeshStandardMaterial({ map: drawn(512, 512, signs), vertexColors: true, roughness: 0.4, side: THREE.DoubleSide, shadowSide: THREE.BackSide, envMapIntensity: 0.4 });
     const screen = (w: number, h: number) => {
       const t = drawn(w, h, () => {});
       t.generateMipmaps = false;
@@ -276,41 +295,57 @@ export class Interior {
     };
     this.dials = screen(1024, 400);
     this.display = screen(512, 300);
-    const lit = (map: THREE.Texture) => new THREE.MeshBasicMaterial({ map, toneMapped: false, fog: false });
+    const glass = new THREE.MeshPhysicalMaterial({ name: 'mirrorGlass', color: 0xaab2b8, metalness: 1, roughness: 0.04 }), doorGlass = glass.clone();
+    doorGlass.userData.aimed = true;
+    worn(matte, { grain: 0.55, dust: 0.9, hands: -0.1 });
+    worn(leather, { dust: 0.45, hands: -0.12 });
+    worn(alcantara, { dust: 0.5 });
+    worn(brushedAlu, { dust: 0.25, hands: 0.16 });
+    worn(metal, { dust: 0.25, hands: 0.14 });
+    worn(gloss, { dust: 0.8, hands: 0.24 });
+    worn(quilt, { grain: 0.4, dust: 0.3, hands: -0.1 });
+    worn(carbon, { dust: 0.6, hands: 0.1 });
+    worn(print, { dust: 0.4, hands: 0.15 });
 
     const kit = new Kit();
     this.dashboard(kit, matte, leather, metal, brushedAlu, gloss, carbon, print);
-    kit.add(lit(this.dials), facing(new THREE.PlaneGeometry(0.262, 0.1023), 0.36, 0.87, 0.638, 0.25));
-    kit.add(lit(this.display), facing(new THREE.PlaneGeometry(0.152, 0.089), 0, 0.881, 0.6225, 0.2));
+    kit.add(shiningScreen(this.dials), facing(new THREE.PlaneGeometry(0.262, 0.1023), 0.36, 0.87, 0.638, 0.25));
+    kit.add(shiningScreen(this.display), facing(new THREE.PlaneGeometry(0.152, 0.089), 0, 0.881, 0.6225, 0.2));
     this.console(kit, matte, leather, metal, brushedAlu, gloss, carbon, print);
     kit.door = true;
     this.doors(kit, matte, leather, metal, brushedAlu, gloss, quilt, shell.paint);
+    // What the driver sees in the mirrors on the doors, just above their glass
+    for (const s of [1, -1]) kit.add(doorGlass, new THREE.CircleGeometry(0.93, 28).rotateY(Math.PI).translate(0, 0, -0.41).scale(0.088, 0.058, 0.075).rotateY(-s * 0.2).translate(s * 0.905, 0.94, 0.6));
     kit.door = false;
     this.seats(kit, matte, alcantara, quilt);
     this.floor(kit, matte, brushedAlu);
-    this.top(kit, matte, leather, metal);
+    this.top(kit, matte, leather, glass);
     kit.build(this.group);
     this.steering(matte, leather, alcantara, metal, brushedAlu, gloss, carbon, print);
 
     // --- Roof lining and pillars: the body's own shape, open where the windows are
     // A little inside the paint
     const whole = inset(shell.glasshouse, 0.012);
-    contain(this.group.children, whole);
-    this.frame = new THREE.Mesh(cutOpenings(whole, shell), new THREE.MeshStandardMaterial({ color: 0x3a3a3c, emissive: 0x070707, roughness: 0.95, side: THREE.BackSide, envMapIntensity: 0.9 }));
+    contain(this.group.children.filter((c) => !((c as THREE.Mesh).material as THREE.Material | undefined)?.userData.aimed), whole);
+    this.frame = new THREE.Mesh(cutOpenings(whole, shell), new THREE.MeshStandardMaterial({ color: 0x3a3a3c, roughness: 0.95, side: THREE.BackSide, envMapIntensity: 0.9 }));
     this.frame.castShadow = true;
     this.group.add(this.frame);
 
     // Black seals round the windows
     const top = new Projector([whole], 'top');
-    const seal = new THREE.MeshStandardMaterial({ color: 0x08090a, roughness: 0.6, side: THREE.DoubleSide, envMapIntensity: 0.4 });
+    const seal = new THREE.MeshStandardMaterial({ map, vertexColors: true, roughness: 0.6, side: THREE.DoubleSide, envMapIntensity: 0.4 });
     const closed = (ring: Point[]) => [...ring, ring[0], ring[1]];
     const seals = [
       ...[shell.screen, shell.rear].map((ring) => top.ribbon(closed(ring), 0.05, -0.004, true)),
       ...(['left', 'right'] as const).map((view) => new Projector([whole], view).ribbon(closed(shell.side), 0.04, -0.004, true)),
     ];
-    const rubber = new THREE.Mesh(mergeGeometries(seals), seal);
+    const rubber = new THREE.Mesh(tinted(mergeGeometries(seals), 0x08090a), seal);
     rubber.userData.shell = true;
     this.group.add(rubber);
+    this.group.userData.cabin = fitCabin(this.group, {
+      windows: shell, sill: 0.8, borrowed: [shell.paint],
+      glow: [[[0.36, 0.87, 0.63], 0x6fa0ff, 0.0021], [[0, 0.881, 0.615], 0x2f6fe0, 0.0008]],
+    });
   }
 
   private dashboard(
@@ -584,13 +619,20 @@ export class Interior {
     addDrilledPlate(0.30, 0.13, 0.006, -0.33, 0.33, 0.86, 0.7, 5, 3);
   }
 
-  private top(kit: Kit, matte: THREE.Material, leather: THREE.Material, metal: THREE.Material) {
-    for (const s of [-1, 1]) kit.add(leather, scaleUv(move(block(0.34, 0.012, 0.13, 0.006).rotateX(0.3), s * 0.29, 1.216, 0.29), 0.34, 0.13), SOFT);
+  private top(kit: Kit, matte: THREE.Material, leather: THREE.Material, mirror: THREE.Material) {
+    // Sun visors, folded up against the lining and bent as it is
+    for (const s of [-1, 1]) {
+      const visor = scaleUv(move(new RoundedBoxGeometry(0.33, 0.013, 0.135, 4, 0.006), s * 0.27, 0, 0.262), 0.34, 0.13), { position } = visor.attributes;
+      for (let i = 0; i < position.count; i++) position.setY(i, position.getY(i) + 1.2215 - 0.25 * Math.abs(position.getX(i)) ** 3 - 0.51 * (position.getZ(i) - 0.1) ** 2);
+      visor.computeVertexNormals();
+      kit.add(leather, visor, SOFT);
+      for (const z of [0.215, 0.31]) kit.add(leather, tube([[s * 0.115, 1.2085 - 0.51 * (z - 0.1) ** 2, z], [s * 0.27, 1.2035 - 0.51 * (z - 0.1) ** 2, z], [s * 0.425, 1.19 - 0.51 * (z - 0.1) ** 2, z]], 0.0011, 10, 4), STITCH);
+    }
     // Mirror
     kit.add(matte, tube([[0, 1.2, 0.42], [0, 1.165, 0.445], [0, 1.15, 0.43]], 0.007, 8), BLACK);
     kit.add(matte, facing(block(0.215, 0.062, 0.022, 0.011), 0, 1.143, 0.42, -0.05, -0.35), 0x0d0d0f);
     const glass = new THREE.ShapeGeometry(new THREE.Shape(smooth([[-0.1, 0], [-0.092, 0.024], [0, 0.027], [0.092, 0.024], [0.1, 0], [0.092, -0.024], [0, -0.027], [-0.092, -0.024]]).map(([x, y]) => new THREE.Vector2(x, y))));
-    kit.add(metal, facing(glass.translate(0, 0, 0.0125), 0, 1.143, 0.42, -0.05, -0.35), 0x6c757c);
+    kit.add(mirror, facing(glass.translate(0, 0, 0.0125), 0, 1.143, 0.42, -0.05, -0.35));
   }
 
   /** Everything that moves. `now` in seconds. @param close whether the driver is looking: nobody reads the instruments from outside */

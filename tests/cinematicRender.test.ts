@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CAR_SPECS, type CarId } from '../src/physics/carSpec';
 import { airThickness, Lens } from '../src/render/lens';
+import { takeLate } from '../src/render/late';
 import { PLANAR_UNIFORMS, PlanarReflection } from '../src/render/planarReflection';
 import {
   beginGpuFrame,
@@ -92,7 +93,10 @@ describe('PlanarReflection & PLANAR_UNIFORMS lifecycle', () => {
     const waterMesh = new THREE.Mesh(new THREE.PlaneGeometry(10, 10), new THREE.MeshBasicMaterial());
     waterMesh.position.y = 0;
 
+    takeLate();
     const planar = new PlanarReflection(renderer, 0, 512);
+    // What tilts its near plane has its shader made while the map loads: it was built in the middle of a crash
+    expect(takeLate().children.map((o) => ((o as THREE.Mesh).material as THREE.Material).colorWrite)).toEqual([false]);
     expect(planar.target.width).toBe(512);
     expect(planar.target.height).toBe(512);
 

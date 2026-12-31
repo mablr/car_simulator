@@ -19,19 +19,22 @@ import { ForceArrows } from './render/forceArrows';
 import { Climate } from './render/climate';
 import type { Clouds } from './render/clouds';
 import { paintClouds, setupLighting } from './render/lighting';
-import { shadowKinds, takeLate } from './render/late';
+import { rouse, shadowKinds, takeLate } from './render/late';
 import { airThickness, Lens } from './render/lens';
 import { GpuClock } from './render/gpuQueries';
 import { Early, seenFrom } from './render/early';
 import { exposeWorld, Living } from './render/living';
 import { sortDraws } from './render/order';
+import { drawFresh } from './render/pass';
 import { CAR_SHADE, expectPhotos, loadPhotos, reglaze, shatter, texturesSettled } from './render/photo';
 import { chosenQuality, effectiveCost, isHandheld, type Quality, saveQuality, Sharpness, Thrift } from './render/quality';
+import { Cockpit } from './render/cockpit';
 import { StreetMirror } from './render/reflections';
 import { meetPrograms, sendLess } from './render/send';
 import { SkidMarks } from './render/skidMarks';
 import { slimShadow } from './render/textureStream';
 import { CHAFF, DUST, Smoke } from './render/smoke';
+import { StillScene } from './render/stillScene';
 import { Straw } from './render/straw';
 import { VolumetricBeams } from './render/volumetricBeams';
 import { Hud, NAMES, type Option } from './ui/hud';
@@ -67,6 +70,16 @@ function readBloom() {
     if (saved) return saved === 'on';
   } catch { /* private window */ }
   return true;
+}
+
+const HEAD = 'car-simulator-head';
+/** Whether the head sways with the car, for the view from the driver's seat */
+function readHead() {
+  try {
+    const saved = localStorage.getItem(HEAD);
+    if (saved) return saved === 'on';
+  } catch { /* private window */ }
+  return !matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
 export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
@@ -120,6 +133,8 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
   });
   canvas.addEventListener('webglcontextrestored', () => {
     contextLost = false;
+    // three.js starts over with a new list of programs, also while the map is still loading
+    sendLess(renderer);
     onContextRestoredHook?.();
   });
 
@@ -277,9 +292,11 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     if (world.lamps) lens.lamps = { ...world.lamps, heightAt, shine: world.breakage?.shine, clear: sightline(world.obstacles) };
   }
   const living = new Living(renderer, scene, world, car, model, lighting.climate, smoke, heightAt, cost, shape);
+  const cockpit = new Cockpit(renderer, car, model, lighting.sun, cost, lens?.sheet);
   early.look();
 
   const rig = new CameraRig(canvas, model.eye);
+  debris.watch(rig.camera);
   const audio = new CarAudio();
   smoke.shape = shape;
   const { churn } = debris;
@@ -305,6 +322,16 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     { group: 'extras', label: 'Tyre force arrows', key: 'KeyF', get: () => arrows.group.visible, set: (on) => { arrows.group.visible = on; } },
   ];
 
+  rig.head.moves = readHead();
+  options.push({
+    group: 'extras',
+    label: 'Head movement',
+    get: () => rig.head.moves,
+    set: (on) => {
+      rig.head.moves = on;
+      try { localStorage.setItem(HEAD, on ? 'on' : 'off'); } catch { /* private window */ }
+    },
+  });
   if (lens) {
     options.push({
       group: 'extras',
@@ -478,6 +505,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     model.root.remove(beams.group);
     beams.dispose();
     living.dispose();
+    cockpit.dispose();
     bounce.dispose();
   }
   addEventListener('beforeunload', teardownRender);
@@ -1148,13 +1176,15 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     if (renderer.extensions.has('KHR_parallel_shader_compile')) await Promise.race([renderer.compileAsync(scene, rig.camera), new Promise((r) => setTimeout(r, 20000))]);
     else renderer.compile(scene, rig.camera);
     if (lens) renderer.setRenderTarget(lens.prepare());
-    living.planarReflection?.warm(scene);
     // Shadows have programs of their own, made at the first drawing. Not before this, or some would be made for looking at them as well
     backstage.add(shadowKinds());
+    const rest = rouse(scene, renderer);
     renderer.shadowMap.needsUpdate = true;
     renderer.render(scene, rig.camera);
+    rest();
     renderer.setRenderTarget(null);
     lens?.compile(rig.camera);
+    drawFresh(renderer);
     meetPrograms(renderer);
   }
   scene.remove(backstage);
@@ -1210,7 +1240,6 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
   };
   onContextRestoredHook = () => {
     resetClock = true;
-    sendLess(renderer);
     clock.reset();
     last = performance.now();
     resize();
@@ -1336,6 +1365,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     }
     living.update(dt, brakeVisual, rig.camera.position, (innerHeight * sharpness.ratio) / (2 * Math.tan((rig.camera.fov * Math.PI) / 360)));
     updateLighting(dt);
+    cockpit.update(dt, Math.max(lighting.climate.rain, smoke.drench, living.shower.glass), model.seated, lighting.climate.light, rig.camera);
     const headlightsOn = model.lampsOn && (model.beams[0] + model.beams[1]) > 0;
     beams.update(
       CLIMATE.uNight.value,
@@ -1363,6 +1393,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     model.glazing.send(renderer);
     clock.begin();
     living.updateReflections(rig.camera, thrift.level);
+    cockpit.reflect(scene, rig.camera, living.unmirrored, thrift.level, living.water);
     if (lens) lens.render(scene, rig.camera, car, lighting.climate.light, rig.take, dt);
     else renderer.render(scene, rig.camera);
     if (thrift.level < 2) mirror?.update(car.position, unseen, lighting.sky);
@@ -1370,8 +1401,9 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     scheduleFrame();
   }
   // Whoever looks, be it the driver, the mirror or a reflection, gets the trees in view
-  const { lamps } = lighting.shadows;
-  scene.onBeforeRender = (_renderer, _scene, camera) => world.trees?.view(camera, lamps);
+  const { lamps } = lighting.shadows, pieces = lighting.shadows.still = new StillScene(world.group, world.trees ? [world.trees.group] : []);
+  scene.onBeforeRender = (_renderer, _scene, camera) => { world.trees?.view(camera, lamps); pieces.look(camera); };
+  scene.onAfterRender = () => pieces.back();
   // While the shaders were made, all that is usually hidden was in the picture and the trees were not: draw the shadows again
   lighting.markShadowDirty();
   // How fast the screen is can only be seen while there is nothing to draw

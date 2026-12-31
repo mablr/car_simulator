@@ -798,6 +798,11 @@ vec2 inMirror( vec3 at ) {
     this.uniforms.uWakeAt.value.set(this.at.x, this.at.y, Math.min(1, this.stir / 2));
   }
 
+  /** Before a car plunges into it */
+  warm() {
+    this.wakePass.warm(this.renderer, this.wake[1]);
+  }
+
   dispose() {
     for (const t of [...this.field, ...this.wake]) t.dispose();
     this.fieldPass.dispose();

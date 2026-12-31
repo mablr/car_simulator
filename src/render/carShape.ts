@@ -216,6 +216,10 @@ export class CarShape {
   private readonly rest: Float64Array;
   /** For each block: middle in x, which side only, then its box: half width, y and z from and to */
   private readonly blocks: Float64Array;
+  /** Another number whenever the car has got another shape: what has hit it before is no guide any more */
+  shaped = 0;
+  /** How far each wheel was pushed out of its place then, m */
+  private readonly shoved = new Float64Array(4);
   private readonly alive: Uint8Array;
   /** Faces of each block that no other one covers, a bit each */
   private readonly exits: Uint8Array;
@@ -443,6 +447,7 @@ export class CarShape {
       this.lost = loose;
       this.press();
       this.fresh = true;
+      this.shaped++;
     }
     this.stand(dt);
     box[0] = box[2] = box[4] = Infinity;
@@ -484,7 +489,14 @@ export class CarShape {
       car.hubPosition(w, _p);
       const lean = -w.side * w.camber, c = Math.cos(lean);
       wheels[o] = _p.x; wheels[o + 1] = _p.y; wheels[o + 2] = _p.z;
-      wheels[o + 3] = harm.lost ? 0 : harm.punctured && harm.carcass === 0 ? w.axle.tire.rimRadius : w.tire.radius;
+      const wide = harm.lost ? 0 : harm.punctured && harm.carcass === 0 ? w.axle.tire.rimRadius : w.tire.radius, away = harm.offset.x + harm.offset.z;
+      if (Math.abs(wide - wheels[o + 3]) > 0.01 || Math.abs(away - this.shoved[i]) > 0.01) {
+        // Torn off, down on its rim, pushed back, or whole again
+        this.shoved[i] = away;
+        this.fresh = true;
+        this.shaped++;
+      }
+      wheels[o + 3] = wide;
       // As CarModel turns the hub
       wheels[o + 4] = c * Math.cos(w.steerAngle);
       wheels[o + 5] = Math.sin(lean);
@@ -1170,7 +1182,7 @@ export class CarShape {
    */
   tread(wheel: number, round: number, across: number, point: Vector3, velocity: Vector3, t = 0) {
     const { wheels } = this;
-    const p = this.at(this.since + t, this.pose), o = wheel * 12, ux = wheels[o + 4], uy = wheels[o + 5], uz = wheels[o + 6];
+    const p = t ? this.at(this.since + t, this.pose) : this.here, o = wheel * 12, ux = wheels[o + 4], uy = wheels[o + 5], uz = wheels[o + 6];
     // Down in the plane of the wheel, and back
     const l = 1 / Math.sqrt(1 - uy * uy), dx = ux * uy * l, dy = (uy * uy - 1) * l, dz = uz * uy * l;
     const bx = uy * dz - uz * dy, by = uz * dx - ux * dz, bz = ux * dy - uy * dx;
@@ -1186,18 +1198,18 @@ export class CarShape {
 
   /** How fast the car goes at a point in the world, or one of its wheels does. @param t s from now */
   velocityAt(at: Vector3, out: Vector3, wheel = -1, t = 0) {
-    const p = this.at(this.since + t, this.pose), x = at.x - p[9], y = at.y - p[10], z = at.z - p[11];
+    const p = t ? this.at(this.since + t, this.pose) : this.here, x = at.x - p[9], y = at.y - p[10], z = at.z - p[11];
     return this.goes(p, x * p[0] + y * p[1] + z * p[2], x * p[3] + y * p[4] + z * p[5], x * p[6] + y * p[7] + z * p[8], wheel, out);
   }
 
   /** From the world to the car, and back: for whatever sticks to it or runs down it. @param t s from now */
   aboard(at: Vector3, out: Vector3, t = 0) {
-    const p = this.at(this.since + t, this.pose), x = at.x - p[9], y = at.y - p[10], z = at.z - p[11];
+    const p = t ? this.at(this.since + t, this.pose) : this.here, x = at.x - p[9], y = at.y - p[10], z = at.z - p[11];
     return out.set(x * p[0] + y * p[1] + z * p[2], x * p[3] + y * p[4] + z * p[5], x * p[6] + y * p[7] + z * p[8]);
   }
 
   outside({ x, y, z }: Vector3, out: Vector3, t = 0) {
-    const p = this.at(this.since + t, this.pose);
+    const p = t ? this.at(this.since + t, this.pose) : this.here;
     return out.set(p[9] + p[0] * x + p[3] * y + p[6] * z, p[10] + p[1] * x + p[4] * y + p[7] * z, p[11] + p[2] * x + p[5] * y + p[8] * z);
   }
 

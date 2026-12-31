@@ -395,6 +395,104 @@ export async function sendRest(renderer: THREE.WebGLRenderer, roots: readonly TH
   await Promise.all(list.slice(large).map(send));
 }
 
+/** Most of what may be sent ahead, bytes: shapes nobody may ever come near are not worth more of the graphics card */
+const SHAPES = 48 * 1048576;
+
+/**
+ * The shapes of things that have never been in view, sent while the game runs: in a crash the camera turns round, and a
+ * thousand buffers of ground, houses and trees would go in those very pictures. The nearest first.
+ * three.js sends a shape when it is first drawn, so each is drawn by a stand-in that covers nothing.
+ */
+export async function sendShapes(renderer: THREE.WebGLRenderer, root: THREE.Object3D, eye: THREE.Vector3, doorman: Doorman, most = SHAPES) {
+  const scene = new THREE.Scene(), camera = new THREE.Camera(), target = new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false });
+  const plain = new THREE.RawShaderMaterial({
+    vertexShader: 'void main() { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }',
+    fragmentShader: 'precision lowp float; void main() { gl_FragColor = vec4(0.0); }',
+    depthTest: false,
+    depthWrite: false,
+  });
+  // Where things stand goes with the thing, not with the shape, and three.js sends that even for a material nobody sees
+  const nothing = new THREE.MeshBasicMaterial({ visible: false }), probe = new THREE.BufferGeometry();
+  probe.setAttribute('position', new THREE.BufferAttribute(new Float32Array(9), 3));
+  const draw = (shape: THREE.BufferGeometry, crowd?: THREE.InstancedMesh) => {
+    const stand = new THREE.Mesh(shape, plain), { start, count } = shape.drawRange;
+    stand.frustumCulled = false;
+    scene.add(stand);
+    if (crowd) {
+      const places = new THREE.InstancedMesh(probe, nothing, 0);
+      places.instanceMatrix = crowd.instanceMatrix;
+      places.instanceColor = crowd.instanceColor;
+      places.frustumCulled = false;
+      scene.add(places);
+    }
+    const was = renderer.getRenderTarget();
+    shape.setDrawRange(0, 0);
+    try {
+      renderer.setRenderTarget(target);
+      renderer.render(scene, camera);
+    } finally {
+      shape.setDrawRange(start, count);
+      renderer.setRenderTarget(was);
+      scene.clear();
+    }
+  };
+  // Whoever has been sent is listened to by the renderer, with one and the same function for all
+  let listener: ((e: never) => void) | undefined;
+  const { addEventListener } = probe;
+  probe.addEventListener = function (this: THREE.BufferGeometry, type: string, f: (e: never) => void) {
+    if (type === 'dispose') listener ??= f;
+    addEventListener.call(this, type as 'dispose', f as never);
+  } as typeof addEventListener;
+  try {
+    await doorman.admit(0, () => draw(probe));
+    const sent = (g: THREE.BufferGeometry) => !!listener && g.hasEventListener('dispose', listener as never);
+    const list: { o: THREE.Mesh; far: number; bytes: number }[] = [], seen = new Set<THREE.BufferGeometry>(), at = new THREE.Vector3();
+    root.traverse((x) => {
+      const o = x as THREE.Mesh, g = o.geometry;
+      if (!g?.attributes?.position || seen.has(g) || sent(g)) return;
+      seen.add(g);
+      let bytes = g.index?.array.byteLength ?? 0;
+      const arrays = new Set<ArrayLike<number>>();
+      for (const a of Object.values(g.attributes)) arrays.add((a as THREE.BufferAttribute).array);
+      const crowd = o as THREE.InstancedMesh;
+      if (crowd.isInstancedMesh) for (const a of [crowd.instanceMatrix, crowd.instanceColor]) if (a) arrays.add(a.array);
+      for (const a of arrays) bytes += (a as Float32Array).byteLength;
+      if (!g.boundingSphere) g.computeBoundingSphere();
+      if (crowd.isInstancedMesh && !crowd.boundingSphere && crowd.count) crowd.computeBoundingSphere();
+      const ball = crowd.isInstancedMesh && crowd.count ? crowd.boundingSphere! : g.boundingSphere!;
+      const far = at.copy(ball.center).applyMatrix4(o.matrixWorld).distanceTo(eye) - ball.radius;
+      list.push({ o, bytes, far: Number.isFinite(far) ? far : 0 });
+    });
+    list.sort((a, b) => a.far - b.far);
+    const send = ({ o, bytes }: { o: THREE.Mesh; bytes: number }) => doorman.admit(bytes, () => {
+      // Taken away or come into view in the meantime
+      let top: THREE.Object3D = o;
+      while (top.parent) top = top.parent;
+      if (top !== root || sent(o.geometry)) return;
+      draw(o.geometry, (o as THREE.InstancedMesh).isInstancedMesh ? (o as THREE.InstancedMesh) : undefined);
+    }).catch(() => {});
+    // As with the textures: no more than so much in one picture, however quickly the driver takes it, and a large one alone
+    let going: Promise<void>[] = [], load = 0;
+    for (const one of list) {
+      if (one.bytes > most) continue;
+      most -= one.bytes;
+      if (load && load + one.bytes > 2 * 1048576) {
+        await Promise.all(going);
+        going = [];
+        load = 0;
+      }
+      load += one.bytes;
+      going.push(send(one));
+    }
+    await Promise.all(going);
+  } finally {
+    plain.dispose();
+    nothing.dispose();
+    probe.dispose();
+    target.dispose();
+  }
+}
+
 /**
  * How much of the view each material takes up around a point, roughly: its area over the squared distance.
  * Looked up from a dozen or so triangles of each object.

@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import { ANCHORS, levelsOf, PAIRS, weightOf } from '../src/render/blockEncoder';
-import { blocksFor, candidates, condense, Doorman, nearFirst, prominence, sendAhead, sendRest, slimShadow, swap, TextureStream } from '../src/render/textureStream';
+import { blocksFor, candidates, condense, Doorman, nearFirst, prominence, sendAhead, sendRest, sendShapes, slimShadow, swap, TextureStream } from '../src/render/textureStream';
 
 const data = (size: number, height = size) => {
   const t = new THREE.DataTexture(new Uint8Array(size * height * 4), size, height);
@@ -209,6 +209,36 @@ it('sends what nothing in view has shown yet, and only that', async () => {
   await sendRest(renderer as unknown as THREE.WebGLRenderer, [new THREE.Group().add(mesh({ map: seen }), facade, hidden, mesh({ map: front }))], new Doorman(2, async () => {}));
   expect(new Set(sent)).toEqual(new Set([front, own, changed]));
   expect(sent).toHaveLength(3);
+});
+
+it('sends the shapes nothing in view has shown yet, the nearest first, and leaves them as they were', async () => {
+  const dispose = () => {}, sent: THREE.BufferGeometry[] = [], crowds: unknown[] = [];
+  const renderer = {
+    getRenderTarget: () => null,
+    setRenderTarget() {},
+    render: (s: THREE.Scene) => s.traverse((o) => {
+      const m = o as THREE.InstancedMesh;
+      if (!m.isMesh) return;
+      if (m.isInstancedMesh) crowds.push(m.instanceMatrix);
+      else {
+        expect(m.geometry.drawRange.count).toBe(0);
+        sent.push(m.geometry);
+      }
+      if (!m.geometry.hasEventListener('dispose', dispose)) m.geometry.addEventListener('dispose', dispose);
+    }),
+  } as unknown as THREE.WebGLRenderer;
+  const root = new THREE.Scene(), at = (x: number, size = 1, m: THREE.Mesh = new THREE.Mesh(new THREE.BoxGeometry(size, size, size, size, size, size))) => { m.position.x = x; root.add(m); m.updateMatrixWorld(); return m; };
+  const far = at(300), near = at(20), seen = at(5), gone = at(200), huge = at(400, 60);
+  const crowd = at(40, 1, new THREE.InstancedMesh(new THREE.BoxGeometry(), undefined, 3)) as THREE.InstancedMesh;
+  seen.geometry.addEventListener('dispose', dispose);
+  far.geometry.setDrawRange(3, 6);
+  let pictures = 0;
+  // One that has left the world before its turn must not be sent again
+  await sendShapes(renderer, root, new THREE.Vector3(), new Doorman(0, async () => { if (++pictures === 2) root.remove(gone); }), 300000);
+  expect(sent.slice(1)).toEqual([near.geometry, crowd.geometry, far.geometry]);
+  expect(crowds).toEqual([crowd.instanceMatrix]);
+  expect(far.geometry.drawRange).toEqual({ start: 3, count: 6 });
+  expect(sent).not.toContain(huge.geometry);
 });
 
 it('ranks surfaces by how much of the view they fill', () => {

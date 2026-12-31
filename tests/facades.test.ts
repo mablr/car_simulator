@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AWAKE, wake } from '../src/render/awake';
-import { wallDepth } from '../src/render/facade';
+import { FRONT_DEEP, wallDepth } from '../src/render/facade';
 import { SHOP_BAYS, SHOP_ENDS, SHOPS, shopRow } from '../src/world/shopfront';
 import { awningUv, kindsOf, railingUv, shapeOf, trimming, trimmings } from '../src/world/trimmings';
 
@@ -27,6 +27,15 @@ describe('who is awake', () => {
 });
 
 describe('relief of a front', () => {
+  it('has drawings looked up with slopes told by hand only next to an edge: that is several times slower', () => {
+    const [before, after] = FRONT_DEEP.split('if ( wallJump > 0.0 ) {');
+    for (const picture of ['roughnessMap', 'map', 'normalMap']) {
+      expect(before).toContain(`texture2D( ${picture}, wallUv )`);
+      expect(after.slice(0, after.indexOf('}'))).toContain(`textureGrad( ${picture}, wallUv, wallDx, wallDy )`);
+    }
+    expect(FRONT_DEEP.match(/textureGrad\(/g)).toHaveLength(3);
+  });
+
   it('leaves the wall where its triangles are, with panes well behind and sills a little before it', () => {
     expect(wallDepth(0.7)).toBe(0);
     expect(wallDepth(0.2)).toBeCloseTo(0.2);

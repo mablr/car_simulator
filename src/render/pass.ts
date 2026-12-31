@@ -100,6 +100,18 @@ export function inARow(renderer: THREE.WebGLRenderer, passes: () => void) {
   renderer.setRenderTarget(before);
 }
 
+/** Passes whose shader is there, but has not drawn anything yet, and what each is to draw on */
+const fresh = new Map<Pass, Set<THREE.WebGLRenderTarget | null>>();
+
+/**
+ * Has each of them draw a single dot. Asking for a shader is only half of it: the driver does the rest when it is first drawn with, and the
+ * first rain waited for five of them at once. After all have been asked for, so that a driver which can builds them side by side.
+ */
+export function drawFresh(renderer: THREE.WebGLRenderer) {
+  for (const [pass, targets] of fresh) for (const target of targets) pass.dot(renderer, target);
+  fresh.clear();
+}
+
 /** One pass over a texture */
 export class Pass {
   private readonly scene = new THREE.Scene();
@@ -159,9 +171,30 @@ export class Pass {
     renderer.setRenderTarget(target);
     renderer.compile(this.scene, this.camera);
     renderer.setRenderTarget(before);
+    fresh.set(this, (fresh.get(this) ?? new Set()).add(target));
+  }
+
+  /** Only the dot in the corner */
+  dot(renderer: THREE.WebGLRenderer, target: THREE.WebGLRenderTarget | null) {
+    if (target) {
+      const { scissor, scissorTest } = target, was = scissor.clone();
+      scissor.set(0, 0, 1, 1);
+      target.scissorTest = true;
+      this.run(renderer, target);
+      scissor.copy(was);
+      target.scissorTest = scissorTest;
+    } else {
+      const was = renderer.getScissor(new THREE.Vector4()), on = renderer.getScissorTest();
+      renderer.setScissor(0, 0, 1, 1);
+      renderer.setScissorTest(true);
+      this.run(renderer, null);
+      renderer.setScissor(was);
+      renderer.setScissorTest(on);
+    }
   }
 
   dispose() {
+    fresh.delete(this);
     this.quad.geometry.dispose();
     this.material.dispose();
   }

@@ -89,7 +89,10 @@ export class Seen {
   update() {
     if (!this.waiting) return this.value;
     const gl = this.renderer.getContext() as WebGL2RenderingContext;
-    if (gl.getQueryParameter(this.query!, gl.QUERY_RESULT_AVAILABLE)) {
+    const ready = gl.getQueryParameter(this.query!, gl.QUERY_RESULT_AVAILABLE) as boolean | null;
+    // Lost, or lost and back again since it was asked: this one will never be answered
+    if (ready === null) this.reset();
+    else if (ready) {
       this.value = !!gl.getQueryParameter(this.query!, gl.QUERY_RESULT);
       this.waiting = false;
     }

@@ -54,6 +54,7 @@ uniform sampler2D uCloudMap, uLampMap;
 	${TRAIL_GLSL}
 	varying vec3 vDisc;
 	uniform vec4 uTail;
+	uniform vec3 uSkySide, uSkyAway;
 #elif defined( PLUME_HAZE )
 	// Where and when it rose; size, s it lasts, how dense, chance; colour; the wind so far, the ground there, and how it slopes along the wind
 	attribute vec4 hazeFrom, hazeLook, hazeTint, hazeFoot;
@@ -228,10 +229,16 @@ void main() {
 	float lowSun = smoothstep( 0.55, 0.03, uSkySun.y );
 	vec3 sunCol = uSunLight * ( 0.58 + 0.32 * lowSun ) + uSkyGlow * ( 0.22 + 0.24 * lowSun );
 	vec3 dustGlow = sunCol * mix( vec3( 1.04, 0.96, 0.84 ), vec3( 1.24, 0.88, 0.44 ), warm * 0.7 + lowSun * 0.45 );
-	vec3 mistGlow = uSkyHorizon * 0.72 + sunCol * 0.45 + vec3( 0.18, 0.21, 0.24 ) * ( 1.0 - uNight );
+	#ifdef PLUME_CLOUD
+		// The sky all round it, not only the side where the sun goes down
+		vec3 ring = 0.25 * ( uSkyHorizon + uSkyAway ) + 0.5 * uSkySide;
+	#else
+		vec3 ring = uSkyHorizon;
+	#endif
+	vec3 mistGlow = ring * 0.72 + sunCol * 0.45 + vec3( 0.18, 0.21, 0.24 ) * ( 1.0 - uNight );
 	glow += mix( dustGlow, mistGlow, mist * 0.78 ) * phase * sunUp * ( 0.45 + 0.55 * tint.rgb );
 	// Wet spray stays bright under a closed sky
-	glow += ( uSkyHorizon * 0.42 + uFlash * 0.85 ) * mist * 0.72 * ( 1.0 - 0.6 * uNight ) * tint.rgb;
+	glow += ( ring * 0.42 + uFlash * 0.85 ) * mist * 0.72 * ( 1.0 - 0.6 * uNight ) * tint.rgb;
 	if ( uBeam.y + uBeam.x > 0.02 ) {
 		vec3 own = ( p - uBeamAt ) * uBeamTurn;
 		vec3 tail = own - vec3( 0.0, 0.06, - uBeam.z );
@@ -254,7 +261,7 @@ void main() {
 		// Most of it stands in the shade of the rest, the lower over the road the more: a measure of its own for each veil would show as rings
 		float deep = mix( 0.48, 0.85, smoothstep( 0.0, 4.5, p.y - foot ) );
 		// What stands upright is lit by the ring of sky around it as much as from above
-		sky = mix( sky, uSkyHorizon * min( PI, 1.4 * dot( sky, vec3( 0.2126, 0.7152, 0.0722 ) ) / max( dot( uSkyHorizon, vec3( 0.2126, 0.7152, 0.0722 ) ), 1e-6 ) ), 0.6 );
+		sky = mix( sky, ring * min( PI, 1.4 * dot( sky, vec3( 0.2126, 0.7152, 0.0722 ) ) / max( dot( ring, vec3( 0.2126, 0.7152, 0.0722 ) ), 1e-6 ) ), 0.6 );
 		ground = mix( ground, sky, 0.6 );
 		direct *= deep;
 		glow *= 0.72 * deep;
@@ -284,10 +291,12 @@ void main() {
 	float foot = clamp( vPuff.w, 0.0, 1.0 );
 	float alpha = cover * vPuff.z * foot * foot * ( 3.0 - 2.0 * foot );
 	#ifdef PLUME_CLOUD
-		cover = max( exp( - 0.5 * dot( vDisc.xy, vDisc.xy ) ) - 0.044, 0.0 ) * 1.046;
+		// Eddies push its outline in and out, further out the more: many smooth ones one behind the other would show as shells
+		vec2 bell = vDisc.xy + ( puff.rg - 0.5 ) * 1.5;
+		cover = max( exp( - 0.5 * dot( bell, bell ) ) - 0.044, 0.0 ) * 1.046 * smoothstep( 6.2, 3.0, dot( vDisc.xy, vDisc.xy ) );
 		alpha = 1.0 - exp( - vDisc.z * ( 1.0 - exp( - vPuff.z * cover * ( 0.72 + 0.56 * puff.b ) / vDisc.z ) ) );
 		// However thick, it thins out towards the rim, in tatters: or it would be a white disc with an edge
-		alpha *= smoothstep( 0.0, 0.3, cover * ( 0.45 + 1.1 * puff.b ) );
+		alpha *= smoothstep( 0.0, 0.8, cover * ( 0.4 + 1.2 * puff.b ) );
 		alpha *= foot * foot * ( 3.0 - 2.0 * foot );
 	#endif
 	if ( alpha < 0.004 ) discard;
@@ -318,7 +327,7 @@ export function plumeMaterial(puffs: { value: THREE.Texture }, shade: boolean, o
     uniforms: {
       uAerial: AERIAL_UNIFORM,
       ...THREE.UniformsUtils.clone(THREE.UniformsLib.lights), ...THREE.UniformsUtils.clone(THREE.UniformsLib.fog),
-      ...CAR_SHAPE, uPuffs: puffs, uCarShade: CAR_SHADE, uSkySun: u.uSkySun, uSkyGlow: u.uSkyGlow, uSunLight: u.uSunLight, uSkyHorizon: u.uSkyHorizon, uNight: u.uNight, uWet: u.uWet, uFlash: u.uFlash,
+      ...CAR_SHAPE, uPuffs: puffs, uCarShade: CAR_SHADE, uSkySun: u.uSkySun, uSkyGlow: u.uSkyGlow, uSunLight: u.uSunLight, uSkyHorizon: u.uSkyHorizon, uSkySide: u.uSkySide, uSkyAway: u.uSkyAway, uNight: u.uNight, uWet: u.uWet, uFlash: u.uFlash,
       uCloudMap: u.uCloudMap, uCloudAt: u.uCloudAt, uCloudCover: u.uCloudCover, uLampMap: u.uLampMap, uLampBox: u.uLampBox, uBeamAt: u.uBeamAt, uBeamTurn: u.uBeamTurn, uBeam: u.uBeam, ...HEADLIGHT, uSunPlan: { value: PLAN }, ...own,
     },
     vertexShader: VERTEX, fragmentShader: FRAGMENT,

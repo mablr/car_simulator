@@ -175,6 +175,11 @@ export function markPhotoUpload(): void {
   photoUploadPending = true;
 }
 
+/** The view behind the car was drawn in this frame, see mirrors.ts: a side of the mirrored street can wait for the next one */
+export function markMirrorFrame(): void {
+  photoUploadPending = true;
+}
+
 export function consumeGpuBusyForReflection(): boolean {
   const busy = heavyShadowThisFrame || photoUploadPending;
   photoUploadPending = false;

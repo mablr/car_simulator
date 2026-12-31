@@ -15,7 +15,7 @@ import { Debris, Sparks } from '../src/render/debris';
 import { takeLate } from '../src/render/late';
 import { rehearse } from '../src/render/rehearsal';
 import { Runs } from '../src/render/runs';
-import { Breakage } from '../src/world/breakage';
+import { Breakage, Lump } from '../src/world/breakage';
 
 /** Something for the car to paint its textures on, which nobody looks at here */
 beforeAll(() => {
@@ -256,6 +256,27 @@ describe('the pictures of a crash', () => {
     expect(backs).toBeGreaterThan(5);
   });
 
+  it.each(['a110', 'quattro'] as const)('have an interior whose materials share their programs: the %s', { timeout: 60000 }, async (id) => {
+    await loadCarKit(id);
+    const model = new CarModel(new Vehicle(CAR_SPECS[id], FLAT)), kinds = new Map<string, Set<THREE.Material>>(), shining = new Set<string>();
+    model.interior.group.traverse((o) => {
+      const { material, geometry } = o as THREE.Mesh;
+      for (const m of [material ?? []].flat() as THREE.MeshStandardMaterial[]) {
+        if (m.type !== 'MeshStandardMaterial' || m.transparent) continue;
+        if (m.vertexColors) expect(geometry.attributes.color, m.name).toBeDefined();
+        // What three.js goes by
+        const kind = [m.customProgramCacheKey(), !!m.map, !!m.normalMap, !!m.bumpMap, !!m.roughnessMap, !!m.metalnessMap, !!m.emissiveMap, m.vertexColors, m.side, m.flatShading, m.alphaTest > 0].join();
+        if (m.emissiveMap) shining.add(kind); else kinds.set(kind, (kinds.get(kind) ?? new Set()).add(m));
+      }
+    });
+    const counts = [...kinds.values()].map((k) => k.size).sort((x, y) => y - x);
+    // With relief, without, and two of one material each: what every further one costs is felt while the map loads
+    expect(counts.length, [...kinds.keys()].join(' | ')).toBeLessThanOrEqual(4);
+    // Displays, and dials with bulbs behind them
+    expect(shining.size).toBeLessThanOrEqual(2);
+    expect(counts[0] + counts[1]).toBeGreaterThanOrEqual(8);
+  });
+
   it('draw a broken wall as it was drawn while the map loaded', { timeout: 60000 }, () => {
     takeLate();
     const breakage = new Breakage(new ObstacleSet()), looks = [0, 1].map(() => ({ skin: new THREE.MeshStandardMaterial(), cap: new THREE.MeshStandardMaterial() }));
@@ -367,4 +388,40 @@ describe('the pictures of a crash', () => {
     for (let k = 0; k < 100; k++) { runs.begin(); runs.add(k * 90); runs.send(buffer); }
     expect(buffer.updateRanges.length).toBeLessThan(80);
   });
+});
+
+/** So many lumps of a wall let go over flat ground, a second and a half long. What they did, and how often they were asked to */
+function heap(n: number, fine = false) {
+  const corners = new Float32Array(24).map((_, i) => ((i % 3 === 0 ? (i / 3) & 1 : i % 3 === 1 ? (i / 3) & 2 : (i / 3) & 4) ? 0.45 : -0.45));
+  const steps = vi.spyOn(Lump.prototype, 'step'), lumps = Array.from({ length: n }, (_, i) => {
+    const lump = new Lump(corners, new THREE.Vector3(0.12, 0.12, 0.13), new THREE.Vector3((i % 4) * 0.9, 0.6 + 0.35 * Math.floor(i / 4), 0), i, 20);
+    lump.velocity.set(0, 0, 6);
+    lump.awake = true;
+    if (fine) (lump as { coarse: boolean }).coarse = false;
+    return lump;
+  });
+  const set = new ObstacleSet(lumps);
+  let low = Infinity, fastest = 0;
+  for (let i = 0; i < 360; i++) {
+    set.step(FLAT, 1 / 240);
+    for (const { position: p, velocity: v } of lumps) {
+      low = Math.min(low, p.y);
+      fastest = Math.max(fastest, v.length());
+    }
+  }
+  const told = { calls: steps.mock.calls.filter(([, , dt]) => dt > 0).length, time: steps.mock.calls.reduce((sum, [, , dt]) => sum + dt, 0) / n, far: lumps.reduce((sum, l) => sum + l.position.z, 0) / n, top: Math.max(...lumps.map((l) => l.position.y)), low, fastest };
+  steps.mockRestore();
+  return told;
+}
+
+it('a crowd of lumps goes in half as many steps, and does much the same', () => {
+  const few = heap(6), many = heap(24), fine = heap(24, true);
+  // A few are not worth it
+  expect(few.calls / 6).toBeGreaterThan((fine.calls / 24) * 0.7);
+  expect(many.calls).toBeLessThan(fine.calls * 0.65);
+  expect(many.time).toBeGreaterThan(fine.time * 0.8);
+  expect(Math.abs(many.far - fine.far)).toBeLessThan(fine.far * 0.15);
+  // Through nothing, and nothing thrown about by it
+  expect(many.low).toBeGreaterThan(0.05);
+  expect(many.fastest).toBeLessThan(fine.fastest * 1.2);
 });

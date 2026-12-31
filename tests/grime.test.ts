@@ -118,7 +118,7 @@ describe('dirt on the car', () => {
     const g = new Grime(model().parts, 48);
     const { map } = g as unknown as { map: THREE.DataTexture };
     run(g, 4, weather(), DIRT);
-    expect(map.version).toBeGreaterThan(20);
+    expect(map.version).toBeGreaterThan(10);
     run(g, 20, weather(), FLAT);
     const before = map.version;
     run(g, 10, weather(), FLAT);

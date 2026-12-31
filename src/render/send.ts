@@ -26,7 +26,7 @@ const USUAL = [
   'map', 'uRipple', 'normalMap', 'roughnessMap', 'uPhoto', 'uPhotoNr', 'uGrimeGrain', 'uGrimeMap',
 ];
 
-interface Packs { isVector2?: boolean; isVector3?: boolean; isColor?: boolean; x: number; y: number; z: number; w: number; r: number; g: number; b: number; toArray(into: Float32Array, at: number): unknown; elements?: ArrayLike<number> }
+interface Packs { isVector2?: boolean; isVector3?: boolean; isVector4?: boolean; isColor?: boolean; x: number; y: number; z: number; w: number; r: number; g: number; b: number; toArray(into: Float32Array, at: number): unknown; elements?: ArrayLike<number> }
 const scratch = new Float32Array(1024);
 
 /** @returns whether this is news, and notes it */
@@ -62,11 +62,14 @@ const setList: Setter = function (gl, value) {
       for (let i = 0, at = 0; i < many; i++, at += each) {
         const v = list[i];
         // By hand: the way they all have to do this has seen too many kinds of lists to be quick
-        if (v.isVector3) { scratch[at] = v.x; scratch[at + 1] = v.y; scratch[at + 2] = v.z; }
+        if (v.isVector4) { scratch[at] = v.x; scratch[at + 1] = v.y; scratch[at + 2] = v.z; scratch[at + 3] = v.w; }
+        else if (v.isVector3) { scratch[at] = v.x; scratch[at + 1] = v.y; scratch[at + 2] = v.z; }
         else v.toArray(scratch, at);
       }
     }
   }
+  // A short list: the rest is nothing, as in a new program
+  if (n < length && there[n] !== there[n]) there.fill(0, n);
   if (!news(there, now, n)) return;
   const send = KINDS[this.type]![1];
   if (send === 'uniformMatrix3fv' || send === 'uniformMatrix4fv') gl[send](this.addr!, false, there);

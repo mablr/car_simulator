@@ -104,6 +104,25 @@ export interface Blow {
 }
 
 /**
+ * Set a bit for each point that is in a box, see `Obstacle.seenFrom`. By itself, as this is what a crash asks most often: the browser
+ * throws away what it has compiled once it meets a kind of thing it has not seen before, and here there are none but numbers.
+ */
+function mark(boxes: Float64Array, at: number, bit: number, spots: Float64Array, inside: Int32Array) {
+  const ax = boxes[at], ay = boxes[at + 1], az = boxes[at + 2], ao = boxes[at + 3], ah = boxes[at + 4];
+  const bx = boxes[at + 5], by = boxes[at + 6], bz = boxes[at + 7], bo = boxes[at + 8], bh = boxes[at + 9];
+  const cx = boxes[at + 10], cy = boxes[at + 11], cz = boxes[at + 12], co = boxes[at + 13], ch = boxes[at + 14];
+  for (let i = 0, n = 0; i < inside.length; i++, n += 3) {
+    const x = spots[n], y = spots[n + 1], z = spots[n + 2];
+    const a = ax * x + ay * y + az * z + ao;
+    if (a >= ah || -a >= ah) continue;
+    const b = bx * x + by * y + bz * z + bo;
+    if (b >= bh || -b >= bh) continue;
+    const c = cx * x + cy * y + cz * z + co;
+    if (c < ch && -c < ch) inside[i] |= bit;
+  }
+}
+
+/**
  * 14 degree-of-freedom car: 6 for the body, plus vertical travel and spin for each wheel.
  * Wheels are FL, FR, RL, RR.
  */
@@ -1312,10 +1331,12 @@ export class Vehicle {
     const cabHX = isRb19 ? 0.34 : isQuattro ? 0.62 : 0.58;
     const cabHY = isRb19 ? 0.22 : isQuattro ? 0.24 : 0.2;
     const cabHZ = isRb19 ? 1.05 : 0.85;
+    const { x: qx, y: qy, z: qz, w: qw } = o.rotation, { position: q } = o;
+    const x0 = q.x - p.x, y0 = q.y - p.y, z0 = q.z - p.z;
     for (let c = 0; c < 9; c++) {
-      if (c === 8) point.copy(o.position);
-      else point.set(c & 1 ? hx : -hx, c & 2 ? hy : -hy, c & 4 ? hz : -hz).applyQuaternion(o.rotation).add(o.position);
-      const [dx, dy, dz] = [point.x - p.x, point.y - p.y, point.z - p.z];
+      const lx = c === 8 ? 0 : c & 1 ? hx : -hx, ly = c === 8 ? 0 : c & 2 ? hy : -hy, lz = c === 8 ? 0 : c & 4 ? hz : -hz;
+      const tx = 2 * (qy * lz - qz * ly), ty = 2 * (qz * lx - qx * lz), tz = 2 * (qx * ly - qy * lx);
+      const dx = x0 + lx + qw * tx + qy * tz - qz * ty, dy = y0 + ly + qw * ty + qz * tx - qx * tz, dz = z0 + lz + qw * tz + qx * ty - qy * tx;
       at.set(this._ux * dx + this._uy * dy + this._uz * dz, this._vx * dx + this._vy * dy + this._vz * dz, this._wx * dx + this._wy * dy + this._wz * dz);
       let depth = this.sunk(at, n, 0, low + bodyHalfY, (b.minZ + b.maxZ) / 2, bodyHalfX, bodyHalfY, (b.maxZ - b.minZ) / 2 - 0.1);
       if (!depth) depth = this.sunk(at, n, 0, cabY, cabZ, cabHX, cabHY, cabHZ);
@@ -1327,6 +1348,7 @@ export class Vehicle {
         if ((at.y - hub.y) ** 2 + (at.z - hub.z) ** 2 < w.tire.radius ** 2) depth = this.sunk(at, n, hub.x, hub.y, hub.z, w.axle.tire.width / 2 + 0.02, w.tire.radius, w.tire.radius);
       }
       if (!depth) continue;
+      point.set(p.x + dx, p.y + dy, p.z + dz);
       normal.set(this._ux * n.x + this._vx * n.y + this._wx * n.z, this._uy * n.x + this._vy * n.y + this._wy * n.z, this._uz * n.x + this._vz * n.y + this._wz * n.z);
       const v = o.velocityAt(point, this._colObsVel);
       const { angularVelocity: w } = this;
@@ -1343,9 +1365,12 @@ export class Vehicle {
 
   /** How deep a point in car axes is in a box, and the way out of it */
   private sunk(at: Vector3, out: Vector3, x: number, y: number, z: number, hx: number, hy: number, hz: number) {
-    const [dx, dy, dz] = [at.x - x, at.y - y, at.z - z];
-    const [ox, oy, oz] = [hx - Math.abs(dx), hy - Math.abs(dy), hz - Math.abs(dz)];
-    if (ox <= 0 || oy <= 0 || oz <= 0) return 0;
+    const dx = at.x - x, ox = hx - Math.abs(dx);
+    if (ox <= 0) return 0;
+    const dy = at.y - y, oy = hy - Math.abs(dy);
+    if (oy <= 0) return 0;
+    const dz = at.z - z, oz = hz - Math.abs(dz);
+    if (oz <= 0) return 0;
     if (oy < ox && oy < oz) { out.set(0, Math.sign(dy) || 1, 0); return oy; }
     if (ox < oz) { out.set(Math.sign(dx) || 1, 0, 0); return ox; }
     out.set(0, 0, Math.sign(dz) || 1);
@@ -1514,20 +1539,7 @@ export class Vehicle {
       // One bit for each close thing whose box a node is in, so the loop below only looks at a handful of pairs
       const inside = this._inside.fill(0);
       for (let k = 0; k < closeCount; k++) {
-        const r = close[k] * 15;
-        const ax = boxes[r], ay = boxes[r + 1], az = boxes[r + 2], ao = boxes[r + 3], ah = boxes[r + 4];
-        const bx = boxes[r + 5], by = boxes[r + 6], bz = boxes[r + 7], bo = boxes[r + 8], bh = boxes[r + 9];
-        const cx = boxes[r + 10], cy = boxes[r + 11], cz = boxes[r + 12], co = boxes[r + 13], ch = boxes[r + 14];
-        const bit = 1 << (k & 31); // past 32 things they share bits, and `probeCar` sorts it out
-        for (let ni = 0, n = 0; ni < inside.length; ni++, n += 3) {
-          const x = spots[n], y = spots[n + 1], z = spots[n + 2];
-          const a = ax * x + ay * y + az * z + ao;
-          if (a >= ah || -a >= ah) continue;
-          const b = bx * x + by * y + bz * z + bo;
-          if (b >= bh || -b >= bh) continue;
-          const c = cx * x + cy * y + cz * z + co;
-          if (c < ch && -c < ch) inside[ni] |= bit;
-        }
+        mark(boxes, close[k] * 15, 1 << (k & 31), spots, inside); // past 32 things they share bits, and `probeCar` sorts it out
       }
       // The underside has to look at the ground in any case
       for (const n of bodywork.undersideNodes) inside[n.index] |= 1;

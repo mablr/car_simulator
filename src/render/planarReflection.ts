@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { asSheet } from './grade';
+import { late } from './late';
 import { CAR_LAYER } from './nearShadow';
 
 /**
@@ -113,20 +114,14 @@ export class PlanarReflection {
     // The tilted near plane spoils the far one, and three.js would leave out nothing however far away. So it sorts with
     // the plain frustum, and the first thing drawn, which nobody sees, tilts it.
     this.tilt = new THREE.Mesh(new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(9, 3)), new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false, depthTest: false }));
+    // Water may first come into sight in the middle of a drive
+    late(this.tilt.material as THREE.Material, false);
     this.tilt.frustumCulled = false;
     this.tilt.renderOrder = -1e6;
     this.tilt.onBeforeRender = (_r, _s, camera) => { camera.projectionMatrix.copy(this.tilted); };
     if (renderer.coordinateSystem !== undefined) {
       this.mirrorCam.coordinateSystem = renderer.coordinateSystem;
     }
-  }
-
-  /** Have the shader made that `tilt` is drawn with, long before any water comes into view */
-  warm(scene: THREE.Scene) {
-    const { renderer } = this, was = renderer.getRenderTarget();
-    renderer.setRenderTarget(this.target);
-    renderer.compile(this.tilt, this.mirrorCam, scene);
-    renderer.setRenderTarget(was);
   }
 
   /**

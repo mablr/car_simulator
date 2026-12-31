@@ -29,6 +29,9 @@ export function still<T extends THREE.Object3D>(o: T) {
   return o;
 }
 
+/** Whoever makes the ball around something still larger, as one of its pieces got away, counts up here: others have made a note of it */
+export const grown = { times: 0 };
+
 /** Show each mesh, in world coordinates, until the camera is further than `upTo` from all that is in it, then the next one, then nothing */
 export function byDistance(looks: { mesh: THREE.Mesh; upTo: number }[]) {
   const first = looks[0].mesh;

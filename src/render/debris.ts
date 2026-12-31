@@ -50,7 +50,7 @@ function strip(): Shape {
     const groove = y > 0 && Math.abs(Math.abs(z) - 0.085) < 0.01 ? 0.03 : 0;
     p.setXYZ(i, x, 0.3 * Math.cos(x * 2.3) + y - groove + 0.03 * noise(Math.round(x * 12)), z * torn);
   }
-  g.setAttribute('color', new THREE.Float32BufferAttribute(new Float32Array(p.count * 3).fill(1), 3));
+  white(g);
   g.computeVertexNormals();
   g.center();
   return { geometry: g, hull: sheet(g) };
@@ -593,9 +593,9 @@ export class Debris {
     this.fastHeight = heightHelper
       ? (x: number, z: number) => heightHelper.call(ground, x, z)
       : (x: number, z: number) => ground.sample(x, z, this.groundScratch).height;
-    const plastic = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.4 });
-    const tread = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, side: THREE.DoubleSide });
-    const fresh = freshConcrete();
+    const plastic = scrap(0.4), tread = scrap(0.95), wood = scrap(0.9), stone = scrap(0.95), fresh = scrap(0.96, true);
+    // The thinnest of them
+    tread.shadowSide = THREE.DoubleSide;
     this.churn = new Churn(most >= 30 ? 4096 : 64 * most, ground, this.fastHeight, shadows, obstacles);
     const rigid = this.rigid = new Rigid(ground, obstacles);
     const each = Math.max(4, Math.ceil(most * 0.75));
@@ -607,12 +607,12 @@ export class Debris {
     this.strips = of(strip(), tread, 48, RUBBER);
     this.chips = of(chunk(7, 0.34), fresh, most * 2, CONCRETE);
     this.lumps = of(chunk(4), fresh, most, CONCRETE);
-    this.splinters = of(sliver(3), new THREE.MeshStandardMaterial({ roughness: 0.9 }), most * 2, WOOD);
+    this.splinters = of(sliver(3), wood, most * 2, WOOD);
     const die = new THREE.BoxGeometry(1, 0.55, 0.9), c = die.attributes.position;
     for (let i = 0; i < c.count; i++) c.setX(i, c.getX(i) + 0.35 * c.getZ(i));
     die.computeVertexNormals();
     this.dice = new Crumbs(dice * 4, this.fastHeight, { geometry: die, material: crumbGlass(), bounce: 0.28, air: 2e-4 }, obstacles);
-    this.grit = new Crumbs(most * 20, this.fastHeight, { geometry: new THREE.TetrahedronGeometry(0.75).scale(1, 0.6, 0.8), material: new THREE.MeshStandardMaterial({ roughness: 0.95, flatShading: true }), bounce: 0.25, air: 2.4e-4 }, obstacles);
+    this.grit = new Crumbs(most * 20, this.fastHeight, { geometry: white(new THREE.TetrahedronGeometry(0.75).scale(1, 0.6, 0.8)), material: stone, bounce: 0.25, air: 2.4e-4 }, obstacles);
     this.crumbs = dice;
     this.group.add(...this.shards.map((s) => s.mesh), this.strips.mesh, this.chips.mesh, this.splinters.mesh, this.dice.mesh, this.churn.earth.group, this.lumps.mesh, this.grit.mesh, shade.mesh, this.churn.curtain.mesh);
   }
@@ -642,6 +642,9 @@ export class Debris {
     const [main, trim] = paint.map((c) => new THREE.Color(c));
     this.breaks = { nose: [main, BLACK, BLACK, trim, main], tail: [main, BLACK, BLACK], flank: [main, BLACK, main, BLACK] };
   }
+
+  /** What this camera does not see of the loose earth is not worked out as closely */
+  watch(camera: THREE.PerspectiveCamera) { this.churn.earth.watch(camera); }
 
   /** Tell how each piece moves */
   tell(movers: Pick<Movers, 'own' | 'flock'>) {
@@ -918,12 +921,22 @@ diffuseColor.a = clamp( body + 0.8 * dot( totalSpecular, vec3( 0.25, 0.65, 0.1 )
   });
 }
 
-/** Freshly broken concrete: grey-white cement with pebbles in it, no two alike, and no picture needed */
-function freshConcrete() {
-  return chainOnBeforeCompile(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.96 }), 'fresh-concrete', (shader) => {
+/** Everything three.js draws in the colours of its corners has to have some */
+function white(g: THREE.BufferGeometry) {
+  return g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(g.attributes.position.count * 3).fill(1), 3));
+}
+
+/**
+ * All that flies about, from bodywork to grit: one program for the lot, as each has to be made while the map loads.
+ * @param concrete freshly broken: grey-white cement with pebbles in it, no two alike, and no picture needed
+ */
+export function scrap(roughness: number, concrete = false) {
+  return chainOnBeforeCompile(new THREE.MeshStandardMaterial({ vertexColors: true, roughness }), 'scrap', (shader) => {
+    shader.uniforms.uConcrete = { value: concrete ? 1 : 0 };
     shader.vertexShader = `varying vec3 vGrain;\n${shader.vertexShader}`.replace('#include <begin_vertex>', /* glsl */ `#include <begin_vertex>
 	vGrain = position * vec3( length( instanceMatrix[ 0 ].xyz ), length( instanceMatrix[ 1 ].xyz ), length( instanceMatrix[ 2 ].xyz ) ) + float( gl_InstanceID ) * 0.37;`);
     shader.fragmentShader = `${HASH_GLSL}varying vec3 vGrain;
+uniform float uConcrete;
 float grainOf( vec3 p ) {
 	ivec3 i = ivec3( floor( p ) );
 	vec3 f = fract( p );
@@ -936,11 +949,13 @@ float grainOf( vec3 p ) {
 	return mix( a.x, a.y, f.y );
 }
 ${shader.fragmentShader}`.replace('#include <color_fragment>', /* glsl */ `#include <color_fragment>
+	if ( uConcrete > 0.5 ) {
 	// Pebbles of a centimetre, and sand between them; from further off they run together
 	float grainFine = 1.0 - smoothstep( 0.002, 0.01, length( fwidth( vGrain ) ) );
 	float grainPebble = grainOf( vGrain * 105.0 + 40.0 ), grainSand = grainOf( vGrain * 420.0 );
 	vec3 grainStone = mix( vec3( 0.62, 0.55, 0.47 ), vec3( 0.86, 0.87, 0.9 ), smoothstep( 0.6, 0.85, grainPebble ) );
-	diffuseColor.rgb *= mix( vec3( 1.0 ), mix( vec3( 0.86 + 0.28 * grainSand ), grainStone, smoothstep( 0.56, 0.62, grainPebble ) ), grainFine );`);
+	diffuseColor.rgb *= mix( vec3( 1.0 ), mix( vec3( 0.86 + 0.28 * grainSand ), grainStone, smoothstep( 0.56, 0.62, grainPebble ) ), grainFine );
+	}`);
   });
 }
 

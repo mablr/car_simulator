@@ -2,7 +2,6 @@ import * as THREE from 'three';
 import type { CarAudio } from '../audio/carAudio';
 import type { Ambience } from '../audio/ambience';
 import { Afloat } from '../physics/afloat';
-import { isF1Car } from '../physics/carSpec';
 import type { Vehicle } from '../physics/vehicle';
 import { createGroundSample } from '../physics/ground';
 import { ploughs } from '../physics/standing';
@@ -24,7 +23,6 @@ import { soilAt } from './soil';
 import type { CarShape } from './carShape';
 import { Shower } from './shower';
 import { STREET_UNIFORMS } from './reflections';
-import { WetScreen } from './wipers';
 import { Water } from './water';
 import { HEADLIGHT } from './headlight';
 import { type Exposed, exposeAll, LampGlow, LampMap, SHINING } from './weathered';
@@ -81,7 +79,6 @@ export class Living {
   private readonly rain: Rain;
   /** All water in the air but the rain itself */
   readonly shower: Shower;
-  private readonly screen: WetScreen;
   private readonly around: Parameters<Ambience['update']>[1] = { wind: 0, rain: 0, surf: 0, night: 0, green: 0, speed: 0 };
   private trimmed = 0;
   private planarInitialized = false;
@@ -149,7 +146,6 @@ export class Living {
     smoke.shape = shape;
     scene.add(this.rain.mesh, this.shower.spray.mesh, this.shower.sheets.mesh);
     this.unmirrored.push(this.rain.mesh, this.shower.spray.mesh, this.shower.sheets.mesh);
-    this.screen = new WetScreen(model.glazing.panes[0], !isF1Car(car.spec));
     const yields = exposeWorld(world.group, cost, handheld);
     // A phone has less memory: it remembers half as far
     if (yields) this.mud = new Mud(renderer, handheld ? Math.min(cost.mud, 1024) : cost.mud);
@@ -180,6 +176,8 @@ export class Living {
   /** Whatever else is in the scene takes the light of the hour, but does not get wet */
   settle() {
     this.mud?.warm();
+    this.puddles.warm();
+    this.water?.warm();
     exposeAll(this.scene, (mat) => ({ retro: mat.userData.retro as number | undefined }));
   }
 
@@ -332,7 +330,6 @@ export class Living {
     if (Math.abs(kind.w - high) < 0.01) kind.w = high;
     if (car.spec.id === 'quattro') kind.set(1, 0.86, 0.66, kind.w);
     else kind.set(0.97, 0.97, 1, kind.w);
-    this.screen.update(dt, Math.max(this.climate.rain, this.smoke.drench, this.shower.glass), this.car.speed);
     this.rain.update(dt, this.climate.rain, this.climate.wind, camera);
     this.shower.spray.watch(camera, tall, dt);
     if (!this.trimmed) this.grass?.update(car, camera, this.climate.wind);

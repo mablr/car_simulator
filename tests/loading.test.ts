@@ -4,7 +4,8 @@ import { installAerialPerspective, resetAerialPerspective } from '../src/render/
 import { installBounce, resetBounce } from '../src/render/bounce';
 import { CLIMATE, Climate } from '../src/render/climate';
 import { Early, seenFrom } from '../src/render/early';
-import { barkMaterial } from '../src/render/foliage';
+import { barkMaterial, leafMaterial } from '../src/render/foliage';
+import { scrap } from '../src/render/debris';
 import { photo } from '../src/render/photo';
 import { pick } from '../src/render/pick';
 import { mirrorStreet } from '../src/render/reflections';
@@ -14,7 +15,7 @@ import { stream } from '../src/random';
 import { ObstacleSet } from '../src/physics/obstacles';
 import { Post } from '../src/physics/post';
 import { Wall } from '../src/physics/wall';
-import { shadowKinds, takeLate } from '../src/render/late';
+import { rouse, shadowKinds, takeLate } from '../src/render/late';
 import { CAR_LAYER, SPARE_LAYER } from '../src/render/nearShadow';
 import { Breakage } from '../src/world/breakage';
 import { insideRing, ringBounds } from '../src/world/shapes';
@@ -88,6 +89,29 @@ describe('materials that differ by a number', () => {
     expect(made[1].vertex).toBe(made[0].vertex);
     expect(made[2].vertex).toBe(made[0].vertex);
     expect(made.map((m) => m.uniforms.uTreePart.value)).toEqual([0, 1, 2]);
+  });
+
+  it('share one for all leaves close by, and one for those that stand in great numbers', () => {
+    const made = (['full', 'mid', 'felled', 'light', 'far', 'loose'] as const).map((part) => leafMaterial(part));
+    const keys = made.map(keyOf), shaders = made.map(shaderOf);
+    expect(new Set(keys.slice(0, 3)).size).toBe(1);
+    expect(new Set(keys.slice(3)).size).toBe(1);
+    expect(keys[3]).not.toBe(keys[0]);
+    for (const group of [shaders.slice(0, 3), shaders.slice(3)]) {
+      expect(new Set(group.map((m) => m.vertex)).size).toBe(1);
+      expect(new Set(group.map((m) => m.fragment)).size).toBe(1);
+      expect(new Set(group.map((m) => m.uniforms.uTreePart.value)).size).toBe(3);
+    }
+  });
+
+  it('share it whatever they are pieces of', () => {
+    const plastic = scrap(0.5), concrete = scrap(0.95, true);
+    expect(keyOf(concrete)).toBe(keyOf(plastic));
+    const [a, b] = [plastic, concrete].map(shaderOf);
+    expect(b.fragment).toBe(a.fragment);
+    expect([a.uniforms.uConcrete.value, b.uniforms.uConcrete.value]).toEqual([0, 1]);
+    // What three.js goes by besides
+    for (const k of ['side', 'vertexColors', 'flatShading', 'transparent', 'alphaTest'] as const) expect(concrete[k]).toBe(plastic[k]);
   });
 
   it('share the state of the card as well: all are moved towards the eye, most by nothing to speak of', () => {
@@ -190,6 +214,40 @@ describe('what breaks', () => {
     for (const { geometry } of ruins) expect(geometry.groups.map(({ count, materialIndex }) => [count, materialIndex])).toEqual([[3, 0], [3, 1], [3, 2], [3, 3]]);
     // And nothing with another layout, which would be a program of its own
     expect(waiting.length).toBe(poles.length + ruins.length);
+  });
+});
+
+describe('rouse', () => {
+  const shape = (count: number) => { const g = new THREE.BufferGeometry(); for (const k of ['position', 'normal']) g.setAttribute(k, new THREE.BufferAttribute(new Float32Array(count * 3), 3)); return g; };
+
+  it('has something of every kind drawn once, though nothing has been thrown so far', () => {
+    const root = new THREE.Group(), mat = new THREE.MeshStandardMaterial(), other = new THREE.MeshStandardMaterial();
+    const thrown = new THREE.InstancedMesh(shape(9), mat, 50);
+    thrown.count = 0;
+    const cloud = new THREE.Mesh(new THREE.InstancedBufferGeometry().copy(shape(6) as THREE.InstancedBufferGeometry), other);
+    cloud.geometry.instanceCount = 0;
+    const loose = new THREE.Mesh(shape(30), [mat, other]);
+    loose.geometry.setDrawRange(0, 0);
+    loose.geometry.addGroup(0, 0, 0);
+    loose.geometry.addGroup(0, 6, 1);
+    loose.castShadow = true;
+    root.add(thrown, cloud, loose);
+    const state = () => [thrown.count, cloud.geometry.instanceCount, loose.geometry.drawRange.count, ...loose.geometry.groups.map((g) => g.count), ...root.children.map((o) => o.frustumCulled)];
+    const before = state(), rest = rouse(root);
+    expect(state()).toEqual([1, 1, 3, 3, 6, false, false, false]);
+    rest();
+    expect(state()).toEqual(before);
+  });
+
+  it('takes the smallest of each kind, and leaves the others out of sight where they are', () => {
+    const root = new THREE.Group(), mat = new THREE.MeshStandardMaterial();
+    const [big, small] = [300, 3].map((n) => new THREE.Mesh(shape(n), mat)), shadowed = new THREE.Mesh(shape(300), mat);
+    shadowed.castShadow = true;
+    root.add(big, small, shadowed);
+    const rest = rouse(root);
+    expect([big, small, shadowed].map((o) => o.frustumCulled)).toEqual([true, false, false]);
+    rest();
+    expect(small.frustumCulled).toBe(true);
   });
 });
 

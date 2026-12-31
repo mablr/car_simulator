@@ -67,7 +67,7 @@ const FRENCH = {
   'Main menu': 'Menu principal', 'Back to start': 'Retour au départ',
   '{what} on': '{what} : oui', '{what} off': '{what} : non',
   'Automatic gearbox': 'Boîte automatique', 'Traction and stability': 'Motricité et stabilité', ABS: 'ABS', Sound: 'Son', 'Tyre force arrows': 'Flèches des forces des pneus',
-  'Motion blur': 'Flou de mouvement', Bloom: 'Halo lumineux', 'Full screen': 'Plein écran',
+  'Head movement': 'Mouvements de tête', 'Motion blur': 'Flou de mouvement', Bloom: 'Halo lumineux', 'Full screen': 'Plein écran',
   'Wheel link copied': 'Lien du volant copié', 'Could not copy link': "Le lien n'a pas pu être copié",
   'Drive with the arrow keys. Drag to look around. {key} for the menu.': 'Conduisez avec les flèches. Glissez pour regarder autour. {key} pour le menu.',
   'Remove from this browser': 'Retirer de ce navigateur', 'Remove {name} from this browser': 'Retirer {name} de ce navigateur',

@@ -6,6 +6,7 @@ import { FLAT } from '../src/physics/ground';
 import { Vehicle } from '../src/physics/vehicle';
 import { CLIMATE } from '../src/render/climate';
 import { deepOf, dips, Puddles } from '../src/render/puddles';
+import { Water } from '../src/render/water';
 import { Thin } from '../src/world/thin';
 
 describe('puddles', () => {
@@ -65,6 +66,20 @@ describe('a wheel in a puddle', () => {
     CLIMATE.uWet.value = wet;
     puddles.dispose();
   });
+});
+
+it('water that a wheel or a car stirs has its programs before anything touches it', () => {
+  const made: string[] = [];
+  const renderer = {
+    getRenderTarget: () => null,
+    setRenderTarget() {},
+    compile: (s: THREE.Scene) => s.traverse((o) => { const m = (o as THREE.Mesh).material as THREE.ShaderMaterial | undefined; if (m) made.push(m.fragmentShader); }),
+  } as unknown as THREE.WebGLRenderer;
+  new Puddles(renderer, FLAT, 64).warm();
+  new Water(renderer, { kind: 'river', level: 0 }, 64, false).warm();
+  expect(made).toHaveLength(2);
+  expect(made[0]).toContain('uPress');
+  expect(made[1]).toContain('uPush');
 });
 
 describe('far hills', () => {

@@ -214,8 +214,12 @@ void main() {
 	vAt.zw = position.xy * window + vec2( aLook.w * 7.13, aLook.w * 13.7 );
 	float foot = p.y + viewMatrix[ 1 ][ 0 ] * off.x + viewMatrix[ 1 ][ 1 ] * off.y - aKind.x;
 	// Nor does it see single drops of what rushes past, least of all where they fly along the line of sight
-	float blurs = smoothstep( 4.0, 24.0, rush ) * mix( 0.85, 0.35, min( fast / rush, 1.0 ) );
-	vHow = vec4( cover, coarse * ( 1.0 - 0.42 * lump ) * ( 1.0 - blurs ), foot / ( 0.03 + 0.35 * wide ), 0.0 );
+	float races = smoothstep( 4.0, 24.0, rush ), blurs = races * mix( 1.0, 0.8, min( fast / rush, 1.0 ) );
+	// The torn water in it is drawn out the same way: fine strands side by side, not a cloud and no petals
+	// Small ones have as many of them: with none they would be white eggs on the road
+	vAt.zw += position.xy * ( max( window, 0.3 ) * vec2( 4.2, 0.45 ) - window ) * races;
+	cover *= 1.0 - 0.3 * races;
+	vHow = vec4( cover, coarse * ( 1.0 - 0.42 * lump ) * ( 1.0 - blurs ), foot / ( 0.03 + 0.35 * wide ), 0.45 * races );
 	vLight = waterLight( p, aKind.z );
 }`,
       fragmentShader: /* glsl */ `
@@ -233,10 +237,12 @@ void main() {
 	} else {
 		vec3 torn = texture2D( uWater, vAt.zw ).rgb;
 		// Thickest in the middle, ragged outside, on average as thick as it should be; single drops with a haze of finer ones between them
-		float soft = clamp( 1.0 - r * ( 0.6 + 1.2 * torn.b ), 0.0, 1.0 ) * smoothstep( 1.0, 0.75, r ), much = min( vHow.x * soft * soft * 2.6, 0.6 );
+		float fringe = vHow.w * 2.2;
+		// What races past ends in fringes, long where there is much of it
+		float soft = clamp( 1.0 - r * mix( 0.6 + 1.2 * torn.b, 3.4 - 2.9 * torn.b, fringe ), 0.0, 1.0 ) * smoothstep( 1.0, 0.75, r ), much = min( vHow.x * soft * soft * 2.6, 0.6 );
 		float seen = smoothstep( 1.0 - much, 1.16 - much * 0.7, torn.r + 0.06 );
 		// Thinner and thinner towards the rim, never a disc with an edge
-		float mist = 1.0 - exp( - vHow.x * soft * soft * ( 0.75 + 3.3 * torn.b ) * ( 1.0 - 0.6 * torn.g * r ) );
+		float mist = 1.0 - exp( - vHow.x * soft * soft * mix( 0.75 + 3.3 * torn.b, 0.3 + 4.2 * torn.b * torn.b, fringe ) * ( 1.0 - 0.6 * torn.g * r ) );
 		// Water is clear: even where it lies thick something shows through
 		a = mix( mist, 1.0 - ( 1.0 - 0.8 * seen ) * ( 1.0 - 0.7 * mist ), vHow.y ) * smoothstep( 0.0, 1.0, vHow.z ) * 0.85;
 		// Each drop is a lens that shows the sky or the road, whichever lies the other way

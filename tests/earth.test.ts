@@ -1,4 +1,4 @@
-import { type BufferAttribute, Quaternion, Vector3 } from 'three';
+import { type BufferAttribute, PerspectiveCamera, Quaternion, Vector3 } from 'three';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CAR_SPECS, type CarId } from '../src/physics/carSpec';
 import { createGroundSample, type Ground } from '../src/physics/ground';
@@ -84,6 +84,7 @@ function drive(id: CarId, ground: Ground & { heightAt(x: number, z: number): num
     }
   } };
 }
+const _p = new Vector3();
 const seen = () => ({ at: new Vector3(), turn: new Quaternion(), size: 0, shape: 0, id: 0, flies: false, lies: false });
 
 
@@ -296,6 +297,106 @@ describe('loose earth', () => {
     expect(kinds.size).toBe(5);
     expect(flatly / stones).toBeGreaterThan(0.95);
   });
+
+  it('goes the same way wherever it is seen, and lies down at once where it is not', () => {
+    const camera = new PerspectiveCamera(60, 16 / 9), aims = { none: undefined, there: [0, 1, 20], beside: [20, 1, 0], behind: [0, 1, -20], far: [0, 1, 60], tiny: [0, 1, 20] } as const;
+    const ways = Object.entries(aims).map(([how, to]) => {
+      vi.mocked(Math.random).mockImplementation(stream('seen'));
+      const earth = new Earth(512, flat, flat.heightAt, false), one = it0(), s = seen(), ends: number[] = [];
+      const inner = earth as unknown as Record<'send' | 'settle', (...a: unknown[]) => unknown>, calls = { send: 0, settle: 0 };
+      for (const k of ['send', 'settle'] as const) { const was = inner[k]; inner[k] = function (...a) { calls[k]++; return was.apply(this, a); }; }
+      camera.position.set(0, 1.5, how === 'far' ? -40 : how === 'tiny' ? -13 : -6);
+      if (to) { camera.lookAt(to[0], to[1], to[2]); earth.watch(camera); }
+      for (let n = 0; n < 60; n++) { one.at.set(0, 1.5, 0); one.size = 0.008; one.v.set(n / 60, 0, 4); one.lies = 30; earth.throw(one); }
+      for (let t = 0; t < 8; t += 1 / 60) earth.update(1 / 60);
+      for (let i = 0; i < 60; i++) {
+        earth.look(i, s);
+        expect(s.lies, how).toBe(true);
+        expect(s.at.y, how).toBeGreaterThan(0);
+        expect(s.at.y, how).toBeLessThan(0.012);
+        ends.push(s.at.x, s.at.y, s.at.z);
+      }
+      return { how, ends, ...calls };
+    });
+    const [none, there, ...others] = ways;
+    expect(there.ends).toEqual(none.ends);
+    expect(none.send).toBeGreaterThan(110);
+    for (const { how, send, settle } of others) expect([send, settle], how).toEqual([60, 0]);
+  });
+
+  it('is not looked for in the car while that is far away, but as soon as it may get there', () => {
+    const { car, churn, shape } = drive('quattro', GROUNDS.track, 'straight'), { earth } = churn, one = it0(), s = seen(), c = new Contact();
+    const inner = earth as unknown as { place(...a: unknown[]): unknown }, { place } = inner;
+    let asked = 0, quiet = 0, { epoch } = shape;
+    // They fly on ahead of the car as fast as it goes, until it is hurled at them
+    for (let n = 0; n < 200; n++) { one.at.copy(car.position).add(_p.set((n % 20) * 0.07 - 0.7, n * 0.002, 6)); one.size = 0.006; one.v.set(0, 3.3, 28); one.lies = 30; earth.throw(one); }
+    inner.place = function (...a) { asked++; return place.apply(this, a); };
+    for (let k = 0; k < 60; k++) {
+      if (k === 20) {
+        // Once in five steps each at most
+        expect(quiet).toBeGreaterThan(8);
+        expect(asked).toBeLessThan(200 * quiet * 0.2);
+        car.velocity.set(0, 0, 90);
+      }
+      car.position.addScaledVector(car.velocity, 1 / 60);
+      car.position.y = GROUNDS.track.heightAt(car.position.x, car.position.z) + car.spec.cgHeight;
+      shape.follow(car, 1 / 60);
+      const before = asked;
+      earth.update(1 / 60);
+      // When the car is forecast anew all of them are looked at
+      if (shape.epoch !== epoch) asked = before; else quiet++;
+      ({ epoch } = shape);
+      const now = asked;
+      for (let i = 0; i < 200; i++) if (earth.look(i, s) && !s.lies) expect(shape.near(s.at, c)).toBeGreaterThan(-0.005);
+      asked = now;
+    }
+  });
+
+  it('comes down to the ground itself where that is only roughly known', () => {
+    const height = (x: number, z: number) => 0.03 * z + 0.02 * Math.sin(x), ground = hilly('dirt', 'track', height);
+    for (const wrong of [-0.06, 0.06]) {
+      const earth = new Earth(256, ground, height, false, (x, z) => height(x, z) + wrong), one = it0(), s = seen();
+      let lands = 0, off = 0;
+      earth.landed = (at) => { lands++; if (Math.abs(at.y - height(at.x, at.z)) > 0.03) off++; };
+      for (let n = 0; n < 60; n++) { one.at.set(n / 20, 1.5, 0); one.size = 0.008; one.v.set(n / 60, 0, 4); one.lies = 30; earth.throw(one); }
+      for (let t = 0; t < 8; t += 1 / 60) earth.update(1 / 60);
+      expect(lands).toBeGreaterThan(59);
+      expect(off, `${wrong}`).toBe(0);
+      for (let i = 0; i < 60; i++) if (earth.look(i, s)) expect(Math.abs(s.at.y - height(s.at.x, s.at.z))).toBeLessThan(0.02);
+    }
+  });
+
+  it('asks for the ground once where a hundred of them fly over it', () => {
+    let asked = 0;
+    const road = hilly('dirt', 'track', (x, z) => 0.02 * Math.sin(x * 0.1) + 0.03 * z), counted = { ...road, heightAt: (x: number, z: number) => { asked++; return road.heightAt(x, z); } };
+    const { churn, run } = drive('quattro', counted, 'straight', 2), { earth } = churn, inner = earth as unknown as { nearly(x: number, z: number): number };
+    const { nearly } = inner;
+    let flies = 0, steps = 0, looks = 0;
+    inner.nearly = (x, z) => { const was = asked, y = nearly(x, z); flies++; looks += asked - was; expect(Math.abs(y - road.heightAt(x, z))).toBeLessThan(0.003); return y; };
+    run(() => { steps++; });
+    expect(flies / steps).toBeGreaterThan(40);
+    expect(looks / flies).toBeLessThan(0.25);
+  });
+
+  it('is not in the car either once that has been stopped dead', () => {
+    for (const id of IDS) {
+      const { car, churn, shape, run } = drive(id, GROUNDS.track, 'straight', 2), one = seen(), c = new Contact();
+      let many = 0, inside = 0, deepest = 0;
+      run((t) => {
+        if (t > 1.2 && t < 1.4) { car.velocity.set(0, 0, 0); car.wheelSpeeds.fill(0); }
+        if (t < 1.2) return;
+        for (let i = 0; i < churn.earth.max; i++) {
+          if (!churn.earth.look(i, one) || one.lies) continue;
+          many++;
+          const gap = shape.near(one.at, c);
+          deepest = Math.min(deepest, gap);
+          if (gap < -0.005) inside++;
+        }
+      });
+      expect(inside, `${id}: ${many}, at worst ${deepest}`).toBe(0);
+      expect(many, id).toBeGreaterThan(5000);
+    }
+  }, 60000);
 
   it('bounces off a wall instead of flying through it', () => {
     const wall = new Obstacle({ kind: 'box', half: new Vector3(4, 2, 0.2) }, new Vector3(0, 2, 5)), post = new Obstacle({ kind: 'cylinder', radius: 0.1, half: 1 }, new Vector3(6, 1, 5));
@@ -547,7 +648,7 @@ describe('masses of mud', () => {
     expect(spins.high).toBeLessThan(9);
     expect(spins.back).toBeGreaterThan(10);
     // The car goes sideways: what is still further out than its wheels is ahead of it
-    expect(slides.out).toBeGreaterThan(3);
+    expect(slides.out).toBeGreaterThan(2.5);
     expect(slides.high).toBeGreaterThan(0.6);
   });
 

@@ -19,6 +19,12 @@ const SHADE_SQ = 205 * 205;
 
 /** Only what has been written: the buffer has room for all of a square at every level */
 function send(a: THREE.InstancedBufferAttribute, from: number, count: number) {
+  // Out of sight nothing is taken away: once it is seen again, all of it
+  if (a.updateRanges.length > 15) {
+    a.clearUpdateRanges();
+    from = 0;
+    count = a.array.length;
+  }
   a.addUpdateRange(from, count);
   a.needsUpdate = true;
 }

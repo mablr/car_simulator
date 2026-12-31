@@ -330,7 +330,8 @@ export class Cloud {
     this.mesh = new THREE.Mesh(this.dress(disc()), plumeMaterial(puffs, shade, { uTrailNow: this.now, uTrailWind: this.wind, uTail: this.tail }, 'cloud'));
     this.mesh.frustumCulled = false;
     this.mesh.matrixAutoUpdate = false;
-    this.mesh.renderOrder = 4;
+    // Over the handfuls of water, as the lens lays it: they fly inside it, and drawn on top they would be dark spots on it
+    this.mesh.renderOrder = 7;
     this.mesh.visible = false;
   }
 

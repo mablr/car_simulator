@@ -18,8 +18,19 @@ const THICK = 0.85;
 const BLURRED = 80;
 /** Rolls and slides this far at a time, m: the ground is looked at again after that */
 const STRIDE = 0.9;
+/** and as far as it gets in this time when it is fast, s */
+const STRIDES = 0.1;
 /** After this many bounces it stays where it is */
 const TIRED = 9;
+/** Further from the camera than this, m, or this far out of the picture, rad, nobody sees how a thing comes to rest */
+const SEEN = 25;
+/** What is smaller than this at a distance of 1 m is less than a dot, and not drawn once it lies: as in the shader */
+const DOT = 0.0007;
+const BESIDE = 0.15;
+/** Nor a hop lower than 3 cm that is over within a stride: it leaves the ground at less than this, m/s */
+const LOW = 0.77;
+/** For so long at most it is known to be clear of the car, s: that may be put down elsewhere */
+const CLEAR = 0.25;
 /** Seconds after which all clocks are set back, before a float grows too coarse for them */
 const BACK = 512;
 /** A wall, a post or a kerb stone that stands about */
@@ -133,7 +144,7 @@ const LOOSE = /* glsl */ `
 		float looseFar = distance( cameraPosition, transformed );
 		// In the air never smaller than a dot; lying about, what is smaller than one is left out
 		if ( looseOn < 0.5 ) looseSize = max( looseSize, looseFar * 0.0006 );
-		else if ( looseSize < looseFar * 0.0007 ) looseSize = 0.0;
+		else if ( looseSize < looseFar * ${DOT} ) looseSize = 0.0;
 		// None may hide the picture as it flies past the lens. In the end the ground takes it back
 		looseSize *= smoothstep( 0.3, 1.6, looseFar ) * smoothstep( 0.0, 1.5, aLook.z - uNow );
 		vec3 looseP = looseCorner( looseId, looseShape, looseN, looseSharp );
@@ -345,6 +356,15 @@ export class Earth {
   private flying = 0;
   /** How many of the busy ones are known to be clear of the car */
   private parted = 0;
+  /** Until when there is nothing to be done about each: it gets nowhere, and not near the car */
+  private readonly wake: Float64Array;
+  /** How the car went in the last step, and the forecast there was of it */
+  private readonly went = new THREE.Vector3();
+  private epoch = -1;
+  private camera?: THREE.PerspectiveCamera;
+  /** Where that looks: a cone round the picture, by the cosine of half its angle */
+  private readonly ahead = new THREE.Vector3();
+  private cone = -1;
   /** Where each lies, for the wheels that roll over it: NaN if it does not */
   private readonly lieX: Float32Array;
   private readonly lieZ: Float32Array;
@@ -363,13 +383,15 @@ export class Earth {
   private readonly crumb = new Thrown();
   private readonly shapes = looseTexture();
 
-  constructor(max: number, private readonly ground: Ground, private readonly heightAt: (x: number, z: number) => number, fine: boolean) {
+  /** @param nearly how high the ground is give or take some mm, for what flies: where something lies is asked of `heightAt` */
+  constructor(max: number, private readonly ground: Ground, private readonly heightAt: (x: number, z: number) => number, fine: boolean, private readonly nearly = heightAt) {
     const run = Math.min(RUN, max);
     this.max = Math.ceil(max / run) * run;
     this.data = new Float64Array(this.max * At.slots);
     // With room for the places left behind
     this.busy = new Int32Array(this.max * 2);
     this.listed = new Int32Array(this.max);
+    this.wake = new Float64Array(this.max);
     this.near = new Int32Array(this.max);
     this.lieX = new Float32Array(this.max).fill(NaN);
     this.lieZ = new Float32Array(this.max).fill(NaN);
@@ -405,6 +427,25 @@ export class Earth {
   tell(movers: Pick<Movers, 'own'>) {
     const way = looseWay(this.uniforms);
     for (const { mesh } of this.runs) movers.own(mesh, way);
+  }
+
+  /** Through which one they are seen. Without it all of them are worked out as if they were */
+  watch(camera: THREE.PerspectiveCamera) { this.camera = camera; }
+
+  /** Once in each step */
+  private aim() {
+    const { camera, ahead } = this;
+    if (!camera) return;
+    ahead.set(0, 0, -1).applyQuaternion(camera.quaternion);
+    this.cone = Math.cos(Math.min(Math.atan(Math.tan((camera.fov * Math.PI) / 360) * Math.sqrt(1 + camera.aspect ** 2)) + BESIDE, Math.PI));
+  }
+
+  /** Whether nobody sees what becomes of it here */
+  private unseen(at: THREE.Vector3, size: number) {
+    const { camera, ahead } = this;
+    if (!camera) return false;
+    const x = at.x - camera.position.x, y = at.y - camera.position.y, z = at.z - camera.position.z, far = Math.sqrt(x * x + y * y + z * z);
+    return far > SEEN || size < far * DOT || (far > 1 && x * ahead.x + y * ahead.y + z * ahead.z < far * this.cone);
   }
 
   /** How many are in the air */
@@ -488,8 +529,8 @@ export class Earth {
   }
 
   /** Off it goes from here: find out what it meets. @param under the ground there, if somebody has looked already */
-  private send(i: number, at: THREE.Vector3, v: THREE.Vector3, after: number, under = this.heightAt(at.x, at.z)) {
-    const { data: d, meets, shape, heightAt, walls } = this, o = i * At.slots, now = this.uNow.value;
+  private send(i: number, at: THREE.Vector3, v: THREE.Vector3, after: number, under = this.heightAt(at.x, at.z), heightAt = this.nearly) {
+    const { data: d, meets, shape, walls } = this, o = i * At.slots, now = this.uNow.value;
     const size = d[o + At.size] * THICK, speed = v.length(), air = airOf(kindOf(d[o + At.shape]), d[o + At.size], speed, v.y / (speed + 1e-6));
     let slopeX = 0, slopeZ = 0, ground = under;
     // Getting it out of the car may have pushed it into a slope
@@ -529,6 +570,7 @@ export class Earth {
     d[o + At.vx] = v.x; d[o + At.vy] = v.y; d[o + At.vz] = v.z;
     d[o + At.start] = start;
     d[o + At.end] = end;
+    this.wake[o / At.slots] = 0;
   }
 
   /** Whether something that stands about is in its way before `meets` */
@@ -674,7 +716,7 @@ export class Earth {
       if (left * Math.hypot(d[o + At.vx], d[o + At.vz]) < 0.05) { this.rest(i, at); return; }
       putTurn(_q, d, o + At.qx);
       _go.set(d[o + At.vx], d[o + At.vy], d[o + At.vz]).multiplyScalar(left);
-      this.roll(i, at, _go, after);
+      this.roll(i, at, _go, after, this.unseen(at, size));
       return;
     }
     flownAt(_k.set(d[o + At.vx], d[o + At.vy], d[o + At.vz]), d[o + At.air], t, _go);
@@ -695,8 +737,8 @@ export class Earth {
       const hard = -_go.dot(_n);
       const under = this.heightAt(at.x, at.z), high = at.y - under - size * THICK;
       if (high > 0.02 && hits < TIRED) {
-        // Not there yet: the ground falls away
-        this.send(i, _p.copy(at), _go, after, under);
+        // Not there yet: the ground falls away, or is not known well enough here
+        this.send(i, _p.copy(at), _go, after, under, this.heightAt);
         return;
       }
       at.y -= Math.min(high, 0);
@@ -713,8 +755,9 @@ export class Earth {
       let up = _go.dot(_n);
       if (up < 0) { _go.addScaledVector(_n, -up); up = 0; }
       put(_w, d, o + At.wx);
-      if (up < 0.55 || hits >= TIRED) {
-        this.roll(i, at, _go.addScaledVector(_n, -up), after);
+      const gone = this.unseen(at, size);
+      if (gone || up < 0.55 || hits >= TIRED || (up < LOW && up * Math.hypot(_go.x, _go.z) * 0.204 < STRIDE)) {
+        this.roll(i, at, _go.addScaledVector(_n, -up), after, gone);
         return;
       }
       this.send(i, _p.copy(at), _go, after, under);
@@ -769,8 +812,18 @@ export class Earth {
     d[o + At.size] = size * 0.62;
   }
 
-  /** It no longer hops: on it rolls, slower and slower, until it lies on one of its sides */
-  private roll(i: number, at: THREE.Vector3, v: THREE.Vector3, after: number) {
+  /** Whether the ground goes on for `way` m as `roll` has it, bulging no more than in the middle: give or take 5 mm */
+  private even({ x, z }: THREE.Vector3, here: number, dx: number, dz: number, way: number) {
+    const { heightAt } = this, high = (s: number) => heightAt(x + dx * way * s, z + dz * way * s) - here;
+    const there = high(1), bulge = high(0.5) - there / 2;
+    return Math.abs(high(0.25) - there * 0.25 - bulge * 0.75) < 0.005 && Math.abs(high(0.75) - there * 0.75 - bulge * 0.75) < 0.005;
+  }
+
+  /**
+   * It no longer hops: on it rolls, slower and slower, until it lies on one of its sides
+   * @param gone nobody sees it: it gets there in one go, and lies as it happens to
+   */
+  private roll(i: number, at: THREE.Vector3, v: THREE.Vector3, after: number, gone: boolean) {
     const { data: d, heightAt } = this, o = i * At.slots, size = d[o + At.size], shape = d[o + At.shape], kind = kindOf(shape);
     const g = this.ground.sample(at.x, at.z, this.ground1), soft = softness(g.kind, g.soil), n = _n.copy(g.normal);
     if (d[o + At.phase] === FLIES) this.flying--;
@@ -782,8 +835,9 @@ export class Earth {
     const holds = Math.max(9.81 * ((kind === STONE ? soft.holds : 1.4) - down), 1.2);
     let way = (pace * pace) / (2 * holds);
     const tired = d[o + At.hits] > TIRED + 6;
-    let stops = way <= STRIDE || tired;
-    way = Math.min(way, STRIDE);
+    const stride = gone ? 4 : pace * STRIDES > STRIDE && this.even(at, here, dx, dz, Math.min(way, pace * STRIDES)) ? pace * STRIDES : STRIDE;
+    let stops = way <= stride || tired || gone;
+    way = Math.min(way, stride);
     // Not on through a wall either
     for (let w = 0; w < this.walls.length && way > 0.01; w++) {
       const s = through(this.walls[w], _a.set(at.x, at.y, at.z), _b.set(at.x + dx * way, at.y, at.z + dz * way), size * THICK, _g);
@@ -799,7 +853,11 @@ export class Earth {
     // Rolling over, axis across its way
     _w.set(n.y * dz, 0, -n.y * dx).multiplyScalar(kind === STONE || kind === CLOD ? way / (size * THICK) : Math.min(way / size, 1.2));
     _q.set(d[o + At.qx], d[o + At.qy], d[o + At.qz], d[o + At.qw]);
-    if (stops) {
+    if (gone) {
+      high = size * 0.55;
+      d[o + At.slopeX] = -n.x / n.y;
+      d[o + At.slopeZ] = -n.z / n.y;
+    } else if (stops) {
       const flat = this.ground.sample(x, z, this.ground1);
       high = this.settle(d[o + At.id], shape, _q, _w, flat.normal, size) - (kind === LUMP || kind === BLADE ? -0.001 : size * soft.nestles);
       d[o + At.slopeX] = -flat.normal.x / flat.normal.y;
@@ -879,10 +937,10 @@ export class Earth {
     const moved = this.shape!.free(_at, size);
     if (!moved) {
       const { meets } = this;
-      const part = this.shape!.fly(_at, _go, d[o + At.air], size, meets, 0, 0, undefined, d[o + At.part] === GROUND ? d[o + At.end] - now : landingOver(_at, _go, d[o + At.air], size, this.heightAt));
+      const part = this.shape!.fly(_at, _go, d[o + At.air], size, meets, 0, 0, undefined, d[o + At.part] === GROUND ? d[o + At.end] - now : landingOver(_at, _go, d[o + At.air], size, this.nearly));
       if ((part || GROUND) === d[o + At.part] && Math.abs(now + meets.t - d[o + At.end]) < 0.004) {
-        // As before, give or take a few milliseconds
-        d[o + At.epoch] = this.shape!.epoch;
+        // As before, give or take a few milliseconds. What the car has left behind is not looked at again
+        d[o + At.epoch] = meets.close ? this.shape!.epoch : -1;
         return;
       }
     }
@@ -897,11 +955,19 @@ export class Earth {
   private part(i: number) {
     const { data: d, shape, meets } = this, o = i * At.slots, now = this.uNow.value, phase = d[o + At.phase];
     if ((phase !== FLIES && phase !== ROLLS) || d[o + At.start] > now) return;
-    // Most have never been near the car: no way takes them further than this from where they set out
-    const { position: car } = this.shape!.car, age = now - d[o + At.start];
-    const pace = phase === FLIES ? Math.sqrt(d[o + At.vx] ** 2 + d[o + At.vy] ** 2 + d[o + At.vz] ** 2) * age + 4.91 * age * age : STRIDE * 1.5;
-    if ((d[o] - car.x) ** 2 + (d[o + At.y] - car.y) ** 2 + (d[o + At.z] - car.z) ** 2 > (pace + shape!.reach + 0.2) ** 2) return;
+    // Most are nowhere near the car: it takes them that long at least to get there
     this.place(i, now, _at);
+    const { position: car, velocity: goes } = this.shape!.car, x = _at.x - car.x, y = _at.y - car.y, z = _at.z - car.z, away = Math.sqrt(x * x + y * y + z * z), gap = away - shape!.reach - 0.2;
+    if (gap > 0) {
+      const t = now - d[o + At.start], air = phase === FLIES ? d[o + At.air] : 0;
+      _go.set(d[o + At.vx], d[o + At.vy], d[o + At.vz]);
+      if (phase === FLIES) flownAt(_go, air, t, _go); else _go.multiplyScalar(Math.max(d[o + At.fast] - 2 * d[o + At.ease] * t, 0));
+      // Neither of them changes its speed by more than that meanwhile, whatever they do: weight, air and tyres
+      const change = (30 + air * _go.length()) * CLEAR;
+      const nears = Math.max(((goes.x - _go.x) * x + (goes.y - _go.y) * y + (goes.z - _go.z) * z) / away, 0) + change;
+      this.wake[i] = Math.min(d[o + At.end], now + Math.min(gap / nears, CLEAR));
+      return;
+    }
     const size = d[o + At.size] * THICK, deep = shape!.free(_at, size);
     if (deep < 0.003) return;
     shape!.near(_at, meets);
@@ -997,12 +1063,20 @@ export class Earth {
     this.uNow.value += dt;
     this.uSoaked.value = this.wet;
     if (this.uNow.value > BACK * 2) this.setBack();
-    const now = this.uNow.value, { data: d, busy, shape, runs } = this;
+    this.aim();
+    const now = this.uNow.value, { data: d, busy, shape, runs, wake } = this;
+    // In a crash it no longer holds how long they are clear of the car, and what may meet it is looked at again whenever that is going to go another way
+    if (shape) {
+      if (this.epoch !== shape.epoch || this.went.distanceTo(shape.car.velocity) > 0.5 + 30 * dt) wake.fill(0);
+      this.epoch = shape.epoch;
+      this.went.copy(shape.car.velocity);
+    }
     // Those thrown meanwhile are at the end of the list
     let left = 1200;
     const many = this.moving;
     for (let k = 0; k < many; k++) {
       const i = busy[k], o = i * At.slots;
+      if (now < wake[i]) continue;
       if (shape && d[o + At.phase] === FLIES && d[o + At.epoch] >= 0 && d[o + At.epoch] !== shape.epoch && d[o + At.end] > now) this.again(i);
       while (left > 0 && d[o + At.phase] !== FREE && d[o + At.phase] !== LIES && d[o + At.end] <= now) { this.event(i); left--; }
       if (shape) this.part(i);
@@ -1059,6 +1133,7 @@ export class Earth {
     this.uNow.value -= BACK;
     this.until -= BACK;
     for (let i = 0; i < this.max; i++) for (const s of [At.start, At.end, At.gone]) d[i * At.slots + s] -= BACK;
+    this.wake.fill(0);
     for (const r of runs) {
       const a = r.buffer.array as Float32Array;
       for (let f = 0; f < a.length; f += FLOATS) { a[f + 3] -= BACK; a[f + 14] -= BACK; }

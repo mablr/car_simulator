@@ -88,9 +88,14 @@ uniform float uTreeClose;
 	varying float vRootAo;
 #endif
 attribute vec4 aSway;
-#ifdef TREE_NEAR
-	// 0 all of it, 1 without its twigs, 2 light. One program for the three: they differ in the vertices only, and by next to nothing.
+#if defined( TREE_NEAR ) || defined( TREE_MANY )
+	// Which part it is, see PARTS. Those that differ in the vertices only, and by next to nothing, share a program.
 	uniform float uTreePart;
+#endif
+#ifdef TREE_NEAR
+	#define treeDown ( uTreePart > 2.5 )
+#else
+	#define treeDown true
 #endif
 #if defined( TREE_PUSHED ) || defined( TREE_NEAR )
 	attribute vec3 aPush;
@@ -117,9 +122,12 @@ const MOVE = /* glsl */ `
 	vec2 stands = instanceMatrix[ 3 ].xz;
 	float up = max( position.y, 0.0 ) * sqrt( size.y );
 	#ifdef TREE_PARTS
-		transformed = bent( transformed, aHome, aSway );
-	#elif ! defined( TREE_LOOSE )
-		transformed = bent( transformed, stands, aSway );
+		transformed = bent( transformed, treeDown ? aHome : stands, aSway );
+	#else
+	#ifdef TREE_MANY
+		if ( uTreePart < 4.5 )
+	#endif
+			transformed = bent( transformed, stands, aSway );
 	#endif
 	#ifdef TREE_LEAVES
 		vec3 crownUp = grown * objectNormal;
@@ -134,33 +142,40 @@ const MOVE = /* glsl */ `
 	vec2 lean = wind * gust * ( 0.6 + 0.4 * sin( uWind * 1.25 + own ) ) * 0.0011;
 	vec3 shake = vec3( 0.0 );
 	#ifdef TREE_PARTS
-		lean = vec2( 0.0 ); // what lies on the ground only rustles
-		gust *= 0.4;
+		if ( treeDown ) {
+			lean = vec2( 0.0 ); // what lies on the ground only rustles
+			gust *= 0.4;
+		}
 	#endif
 	#if defined( TREE_PUSHED ) || defined( TREE_NEAR )
 	#ifdef TREE_NEAR
 		// The others have no such attribute: what is read then is whatever was left there
-		if ( uTreePart < 0.5 )
+		if ( uTreePart < 0.5 || treeDown )
 	#endif
 		{
 			lean += aPush.xy;
 			shake = aPush.z * aSway.y * vec3( sin( uWind * 31.0 + aSway.x * 40.0 ), 0.7 * sin( uWind * 37.0 + aSway.x * 60.0 ), sin( uWind * 27.0 + aSway.x * 50.0 ) );
 		}
 	#endif
-	#ifndef TREE_STILL
+	#ifdef TREE_MANY
+		if ( uTreePart < 3.5 )
+	#endif
+	{
 		float limb = sin( uWind * 1.7 + aSway.x * 6.28 + own );
 		shake += aSway.y * gust * ( vec3( wind.x, 0.45, wind.y ) * limb * 0.075 );
 		#ifdef TREE_LEAVES
 			float leaf = dot( position, vec3( 3.1, 4.7, 3.7 ) ) + own;
 			shake += aSway.y * ( 0.35 + 0.65 * gust ) * 0.022 * vec3( sin( uWind * 5.3 + leaf ), sin( uWind * 6.7 + leaf * 1.3 ), sin( uWind * 4.9 + leaf * 0.8 ) );
 		#endif
-	#endif
+	}
 	vec3 moved = vec3( lean.x * up * up, 0.0, lean.y * up * up );
 	moved.y = - dot( moved.xz, moved.xz ) / max( 2.0 * up, 0.5 );
 	transformed += ( moved + shake ) * grown / size;
 	#ifdef TREE_PARTS
-		if ( ( ( int( aParts ) >> int( aSway.w + 0.5 ) ) & 1 ) == 0 ) transformed = vec3( 0.0 );
-	#elif ! defined( TREE_STILL )
+		if ( treeDown ? ( ( int( aParts ) >> int( aSway.w + 0.5 ) ) & 1 ) == 0 : limbGone( stands, aSway ) ) transformed = vec3( 0.0 );
+	#elif defined( TREE_MANY )
+		if ( uTreePart < 3.5 && limbGone( stands, aSway ) ) transformed = vec3( 0.0 );
+	#else
 		if ( limbGone( stands, aSway ) ) transformed = vec3( 0.0 );
 	#endif
 	#ifdef TREE_FADES
@@ -174,15 +189,9 @@ const MOVE = /* glsl */ `
 		#else
 			float remote = smoothstep( uTreeFocus.w + 40.0, uTreeFocus.w + 90.0, away );
 		#endif
-		#if defined( TREE_NEAR )
-			vec2 shown = uTreePart > 1.5 ? vec2( close, 1.0 - remote ) : uTreePart > 0.5 ? vec2( whole, close ) : vec2( 0.0, whole );
-		#elif defined( TREE_LIGHT )
-			vec2 shown = vec2( close, 1.0 - remote );
-		#elif defined( TREE_STILL )
-			vec2 shown = vec2( 1.0 - remote, 1.0 );
-		#else
-			vec2 shown = vec2( 0.0, whole );
-		#endif
+		vec2 shown = uTreePart > 3.5 ? vec2( 1.0 - remote, 1.0 ) : uTreePart > 1.5 ? vec2( close, 1.0 - remote ) : uTreePart > 0.5 ? vec2( whole, close ) : vec2( 0.0, whole );
+		// What has come off is there wherever it lies
+		if ( uTreePart > 2.5 && ( uTreePart < 3.5 || uTreePart > 4.5 ) ) shown = vec2( - 1.0, 2.0 );
 		float luck = fract( sin( ( aSway.x + own ) * 127.1 ) * 43758.5453 );
 		if ( luck < shown.x || luck >= shown.y ) transformed = vec3( 0.0 );
 	#endif
@@ -190,31 +199,34 @@ const MOVE = /* glsl */ `
 `;
 
 /** No two boughs of a tree are of quite the same green, nor two sprays on them: some in new leaf, some old and dark. On the whole it stays the green of the tree. */
-const GREENS = /* glsl */ `	#ifndef TREE_LOOSE
+const GREENS = /* glsl */ `	#ifdef TREE_MANY
+		if ( uTreePart < 4.5 )
+	#endif
 	{
 		#ifdef TREE_PARTS
-			vec2 grew = aHome; // it keeps its colours when it falls
+			vec2 grew = treeDown ? aHome : instanceMatrix[ 3 ].xz; // it keeps its colours when it falls
 		#else
 			vec2 grew = instanceMatrix[ 3 ].xz;
 		#endif
 		float spray = fract( aSway.x * 57.0 ), bough = fract( aSway.w * 0.618 + dot( grew, vec2( 0.37, 0.53 ) ) );
 		vColor.rgb *= mix( vec3( 0.8, 0.9, 1.16 ), vec3( 1.22, 1.1, 0.78 ), 0.55 * spray + 0.45 * bough ) * ( 0.87 + 0.26 * fract( spray * 7.3 ) );
 	}
-	#endif
 `;
 
-type Part = 'full' | 'mid' | 'light' | 'far' | 'felled' | 'loose';
+/** All of a tree, without its twigs, light, felled, far off, and leaves that fly about: the shader knows them by their number */
+const PARTS = { full: 0, mid: 1, light: 2, felled: 3, far: 4, loose: 5 };
+type Part = keyof typeof PARTS;
 
 function sway<T extends THREE.MeshStandardMaterial>(mat: T, part: Part, leaves: boolean): T {
-  // Light leaves are lit more simply
-  const near = part === 'full' || part === 'mid' || (part === 'light' && !leaves);
-  const flags = [leaves && 'TREE_LEAVES', near && 'TREE_NEAR', part === 'felled' && 'TREE_PUSHED', part === 'light' && !near && 'TREE_LIGHT', part === 'loose' && 'TREE_LOOSE', (part === 'far' || part === 'loose') && 'TREE_STILL', part !== 'felled' && part !== 'loose' && 'TREE_FADES', part === 'felled' && 'TREE_PARTS', part === 'felled' && !leaves && 'TREE_CUT'].filter(Boolean) as string[];
+  // Light leaves are lit more simply, as are all that are further off or fly about. The bark of a felled tree shows where it broke.
+  const many = leaves && (part === 'light' || part === 'far' || part === 'loose'), near = !many && (leaves || part !== 'felled');
+  const flags = [leaves && 'TREE_LEAVES', near && 'TREE_NEAR', many && 'TREE_MANY', (near || many) && 'TREE_FADES', !near && !many && 'TREE_PUSHED', !many && (leaves || !near) && 'TREE_PARTS', !near && !many && 'TREE_CUT'].filter(Boolean) as string[];
   const defines = flags.map((f) => `#define ${f}\n`).join('');
   return chainOnBeforeCompile<T>(mat, `tree-${flags.join('-')}`, (shader) => {
     shader.uniforms.uWind = WIND_TIME;
     shader.uniforms.uTreeFocus = TREE_FOCUS;
     shader.uniforms.uTreeClose = TREE_CLOSE;
-    if (near) shader.uniforms.uTreePart = { value: part === 'full' ? 0 : part === 'mid' ? 1 : 2 };
+    shader.uniforms.uTreePart = { value: PARTS[part] };
     shader.vertexShader = defines + shader.vertexShader
       .replace('#include <common>', `#include <common>\n${SWAY}${leaves ? 'attribute float aKind;\n' : ''}`)
       .replace('#include <begin_vertex>', MOVE)

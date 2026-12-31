@@ -36,6 +36,51 @@ export function takeLate() {
   return group;
 }
 
+type Drawn = THREE.Mesh & Partial<Pick<THREE.InstancedMesh, 'isInstancedMesh' | 'count' | 'instanceColor' | 'instanceMatrix'>>;
+
+/**
+ * Sees to it that one picture shows at least one thing of every kind there is: what lies out of sight, and what has none to show so far.
+ *
+ * Asking for a program is only half of it. The card, or its driver, does the rest when something is first drawn with it, and with nothing to draw
+ * it does not: the first crash, the first rain, the first mud and the first tree run down each waited for that, up to a third of a second in software.
+ * Where nothing has been thrown yet the first of them has no size, or stands at the origin, so that nothing of it can be seen.
+ * @returns what puts everything back
+ */
+export function rouse(root: THREE.Object3D, renderer?: THREE.WebGLRenderer): () => void {
+  const kinds = new Map<string, { o: Drawn; size: number }>();
+  root.traverse((o) => {
+    const mesh = o as Drawn, { geometry: g, material } = mesh;
+    if (!g?.attributes.position || !material || (mesh.isInstancedMesh && !mesh.instanceMatrix!.count)) return;
+    const layout = Object.entries(g.attributes).map(([name, { itemSize, normalized, array }]) => `${name}${itemSize}${array.constructor.name}${normalized}`).sort().join();
+    const size = (g.index ?? g.attributes.position).count * (mesh.isInstancedMesh ? mesh.count || 1 : 1);
+    for (const mat of [material].flat()) {
+      const programs = (renderer?.properties.get(mat) as { programs?: Map<string, { id: number }> } | undefined)?.programs;
+      const kind = `${programs ? [...programs.values()].map((p) => p.id) : mat.uuid} ${mat.side} ${!!mesh.isInstancedMesh} ${!!mesh.instanceColor} ${mesh.castShadow} ${mesh.layers.mask} ${layout}`;
+      const known = kinds.get(kind);
+      if (!known || size < known.size) kinds.set(kind, { o: mesh, size });
+    }
+  });
+  const back: (() => void)[] = [];
+  for (const o of new Set([...kinds.values()].map((k) => k.o))) {
+    const g = o.geometry as THREE.InstancedBufferGeometry, { frustumCulled, count } = o, { instanceCount } = g, { drawRange } = g, range = drawRange.count;
+    o.frustumCulled = false;
+    if (o.isInstancedMesh && !count) o.count = 1;
+    if (g.isInstancedBufferGeometry && !instanceCount) g.instanceCount = 1;
+    if (!range) drawRange.count = 3;
+    const empty = g.groups.filter((group) => !group.count);
+    for (const group of empty) group.count = 3;
+    back.push(() => {
+      o.frustumCulled = frustumCulled;
+      if (o.isInstancedMesh) o.count = count;
+      if (g.isInstancedBufferGeometry) g.instanceCount = instanceCount;
+      drawRange.count = range;
+      for (const group of empty) group.count = 0;
+    });
+  }
+  // Some share a shape
+  return () => { for (const one of back.reverse()) one(); };
+}
+
 /**
  * One of every kind of solid thing that throws a shadow, for the shadow maps only. three.js draws them all with one material,
  * and looks for its shader again when copies or tints come in, but not when another side or a texture is: which ones the loading

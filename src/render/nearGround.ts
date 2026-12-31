@@ -6,6 +6,9 @@ const FINE = 2;
 /** Where the ground bends or climbs by more than this from one point to the next it is asked itself: kerbs, walls, the edges of bridges, m */
 const BENT = 0.012;
 const STEEP = 0.055;
+const NONE = 0x7fffffff;
+/** So much higher or lower than it was, it is another ground: under a bridge the road over it does not count, m */
+const OTHER = 0.3;
 
 /**
  * How high the ground is around the car, for hundreds of drops that ask in every picture within a few metres of each other.
@@ -14,7 +17,7 @@ const STEEP = 0.055;
  */
 export class NearGround {
   private readonly heights = new Float64Array(SIDE * SIDE);
-  private readonly xs = new Int32Array(SIDE * SIDE).fill(0x7fffffff);
+  private readonly xs = new Int32Array(SIDE * SIDE).fill(NONE);
   private readonly zs = new Int32Array(SIDE * SIDE);
 
   constructor(private readonly heightAt: HeightAt) {}
@@ -27,6 +30,11 @@ export class NearGround {
       this.zs[k] = j;
     }
     return this.heights[k];
+  }
+
+  /** Once in each step, where the car is: when it has driven under a bridge or out from there, nothing holds that was looked up before */
+  follow(x: number, z: number) {
+    if (!(Math.abs(this.at(x, z) - this.heightAt(x, z)) < OTHER)) this.xs.fill(NONE);
   }
 
   at(x: number, z: number) {

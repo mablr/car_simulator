@@ -727,7 +727,8 @@ export class CarModel {
   private shed?: Shed;
   private readonly skins: THREE.Mesh[] = [];
   readonly interior: CockpitView;
-  private seated = false;
+  /** Whether the driver looks out of it */
+  seated = false;
   private readonly reverseLights: THREE.MeshStandardMaterial;
   private readonly brakeBroken = [false, false];
   /** Whether the lamps are on, and which of them still work: right, left */
@@ -1171,7 +1172,9 @@ export class CarModel {
     // Bonnet: shut line and the two creases beside the spine
     flat(on('top').ribbon([[0.72, 1.12], [0.66, 1.4], [0.52, 1.72], [0.3, 1.9], [0, 1.95], [-0.3, 1.9], [-0.52, 1.72], [-0.66, 1.4], [-0.72, 1.12]], SEAM, 0.002, true), seam);
 
-    // Sleek twin resting windscreen wiper arms & flat aero rubber blades tucked along the lower cowl base (outside `encloses`)
+    // Sleek twin resting windscreen wiper arms & flat aero rubber blades tucked along the lower cowl base (outside `encloses`).
+    // Whoever sits inside sees those that move instead, see wipers.ts
+    const beforeWipers = shell.children.length;
     for (const wiper of [
       { pivot: [0.03, 1.116] as Point, arm: [[0.03, 1.116], [0.15, 1.104], [0.30, 1.076]] as Point[], blade: [[0.10, 1.108], [0.34, 1.066], [0.57, 0.985]] as Point[] },
       { pivot: [-0.54, 0.996] as Point, arm: [[-0.54, 0.996], [-0.40, 1.046], [-0.26, 1.084]] as Point[], blade: [[-0.50, 1.012], [-0.28, 1.082], [-0.03, 1.112]] as Point[] },
@@ -1185,6 +1188,7 @@ export class CarModel {
       projectedTube(on('top'), wiper.arm, 0.013, 0.0045, gloss, -1, 12, 6);
       projectedTube(on('top'), wiper.blade, 0.0085, 0.0055, black, -1, 16, 6);
     }
+    for (const m of shell.children.slice(beforeWipers)) m.userData.cabin = true;
 
     // --- Nose: recessed 3D hexagonal motorsport radiator grille behind slats + sculpted chin splitter & outer corner spats
     const frontMouth: Point[] = [[0, 0.335], [0.35, 0.345], [0.585, 0.375], [0.66, 0.315], [0.7, 0.255], [0.62, 0.215], [0.35, 0.185], [0, 0.18], [-0.35, 0.185], [-0.62, 0.215], [-0.7, 0.255], [-0.66, 0.315], [-0.585, 0.375], [-0.35, 0.345]];

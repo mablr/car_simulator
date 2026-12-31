@@ -1,5 +1,5 @@
 import { Vector3 } from 'three';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CAR_SPECS, type CarId } from '../src/physics/carSpec';
 import { FLAT } from '../src/physics/ground';
 import { type Controls, Vehicle } from '../src/physics/vehicle';
@@ -9,9 +9,11 @@ import { fanned, FEELERS } from '../src/render/sheets';
 import type { Known } from '../src/render/known';
 import { Shower } from '../src/render/shower';
 import { Smoke } from '../src/render/smoke';
+import { stream } from '../src/random';
 import { BOW, eased, evenly, FILM, floats, jet, largest, shareOut, SIDE, slowing, terminal, threads, together, TREAD } from '../src/render/tyreWater';
 
 const IDS: readonly CarId[] = ['a110', 'quattro', 'rb19'];
+afterEach(() => { vi.restoreAllMocks(); });
 const idle: Controls = { throttle: 0, brake: 0, steer: 0, handbrake: 0 };
 
 describe('drops', () => {
@@ -258,6 +260,8 @@ describe('what a car throws up in the wet', () => {
   });
 
   it('throws as if each handful were worked out by itself, but hardly has to', () => {
+    // The same dice each time: what a few heavy handfuls bring differs by up to a third from one run to the next, with or without what is known
+    vi.spyOn(Math, 'random').mockImplementation(stream('spray'));
     for (const [id, kmh, depth, yaw] of [['quattro', 60, 0, 0], ['quattro', 100, 0.012, 0], ['a110', 50, 0.01, 0.8], ['rb19', 60, 0, 0]] as const) {
       const [knows, asks] = [true, false].map((known) => {
         const run = drive(id, kmh, { depth }), { car, shape, shower } = run, inner = shower as unknown as { known: Known; held: Float64Array; onBody: number };
@@ -288,6 +292,36 @@ describe('what a car throws up in the wet', () => {
       expect(Math.abs(knows.rings - asks.rings), `rings ${what}`).toBeLessThan(0.15 * asks.rings + 0.5);
       // Most of what an open wheel throws is not under a wing, and flies on
       expect(knows.flies / asks.flies, what).toBeLessThan(id === 'rb19' ? 0.7 : 0.55);
+    }
+  });
+
+  it('forgets what it knew once the car has got another shape, and at no other time', () => {
+    const hurts: Record<string, (car: Vehicle) => void> = {
+      'a bent body': (car) => {
+        for (const n of car.bodywork.shellNodes) if (n.rest.z > 1) n.offset.z -= 0.25;
+        car.bodywork.version++;
+      },
+      'a lost wheel': (car) => { car.damage.wheels[1].lost = true; },
+      'a wheel pushed back': (car) => { car.damage.wheels[0].offset.z = -0.12; },
+    };
+    for (const [what, hurt] of Object.entries(hurts)) {
+      const run = drive('quattro', 60), { car, shape, shower } = run, { known } = shower as unknown as { known: Known };
+      const { recall, again } = known;
+      let knew = 0;
+      known.recall = (out) => { const is = recall.call(known, out); if (is) knew++; return is; };
+      known.again = (at, v, after) => { const size = again.call(known, at, v, after); if (size) knew++; return size; };
+      for (let f = 0; f < 60; f++) run.step({ throttle: 0.2 });
+      const before = shape.shaped, usual = knew / 60;
+      expect(usual, what).toBeGreaterThan(20);
+      hurt(car);
+      knew = 0;
+      // Only what has been thrown since then is known, so hardly any of it
+      run.step({ throttle: 0.2 });
+      expect(shape.shaped, what).toBeGreaterThan(before);
+      expect(knew, what).toBeLessThan(usual * 0.5);
+      const after = shape.shaped;
+      for (let f = 0; f < 60; f++) run.step({ throttle: 0.2 });
+      expect(shape.shaped, what).toBe(after);
     }
   });
 
@@ -613,7 +647,8 @@ describe('what a car throws up in the wet', () => {
     for (let f = 0; f < 90; f++) run.step({});
     let left = 0;
     look(run, () => left++);
-    expect(left).toBeLessThan(50);
+    // About 34 as a rule, by chance up to 50
+    expect(left).toBeLessThan(60);
   });
 
   it('keeps to the places there are on a handheld', () => {

@@ -178,7 +178,8 @@ class Spares {
 }
 
 /** A lump of masonry lies on the corners it is drawn with, not on those of the box around it */
-class Lump extends Obstacle {
+export class Lump extends Obstacle {
+  override readonly coarse = true;
   /** @param points its outermost ones, for a box 1 across */
   constructor(readonly points: Float32Array, half: THREE.Vector3, at: THREE.Vector3, heading: number, mass: number) {
     super({ kind: 'box', half }, at, { heading, mass, matter: 'stone' });

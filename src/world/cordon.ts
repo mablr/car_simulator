@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { loosened, Obstacle, type ObstacleSet } from '../physics/obstacles';
 import type { Break } from './breakage';
-import { byDistance, type Place, scatter, squareOf } from './scatter';
+import { byDistance, grown, type Place, scatter, squareOf } from './scatter';
 
 /** The car, for whatever it runs into: where, how it is turned, and how fast */
 export interface Ram { at: THREE.Vector3; turn: THREE.Quaternion; v: THREE.Vector3 }
@@ -230,6 +230,7 @@ export class Cordon {
       if (!this.touched.has(s.place.mesh)) {
         this.touched.add(s.place.mesh);
         s.place.mesh.boundingSphere!.radius += 60;
+        grown.times++;
       }
     }
     if (!this.live.length) return;

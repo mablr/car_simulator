@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
-import { inARow, Pass } from '../src/render/pass';
+import { drawFresh, inARow, Pass } from '../src/render/pass';
 
 describe('a pass over a texture', () => {
   it('has nothing worked out anew that never moves', () => {
@@ -62,5 +62,28 @@ describe('a pass over a texture', () => {
     expect(() => inARow(gl, () => { calls++; throw new Error('no'); })).toThrow('no');
     inARow(gl, () => { calls++; });
     expect([calls, renderer.autoClear, renderer.shadowMap.autoUpdate]).toEqual([2, true, true]);
+  });
+
+  it('is drawn once before anything asks for it, a single dot of it, and leaves no trace of that', () => {
+    let target: THREE.WebGLRenderTarget | null = null, asked = 0, test = false;
+    const area = new THREE.Vector4(0, 0, 640, 360), drawn: [THREE.WebGLRenderTarget | null, number[]][] = [];
+    const renderer = {
+      autoClear: true, shadowMap: { autoUpdate: false, needsUpdate: false }, getRenderTarget: () => target, setRenderTarget: (t: typeof target) => { target = t; }, compile: () => { asked++; },
+      getScissor: (v: THREE.Vector4) => v.copy(area), getScissorTest: () => test, setScissorTest: (on: boolean) => { test = on; },
+      setScissor: (x: number | THREE.Vector4, y = 0, w = 0, h = 0) => { if (typeof x === 'number') area.set(x, y, w, h); else area.copy(x); },
+      render: () => drawn.push([target, (target ? target.scissorTest && target.scissor : test && area as THREE.Vector4 | false) ? (target?.scissor ?? area).toArray() : []]),
+    } as unknown as THREE.WebGLRenderer;
+    const rain = new THREE.WebGLRenderTarget(320, 180), pass = new Pass(new THREE.ShaderMaterial()), gone = new Pass(new THREE.ShaderMaterial());
+    pass.warm(renderer, rain);
+    pass.warm(renderer, null);
+    gone.warm(renderer, rain);
+    gone.dispose();
+    expect([asked, drawn.length]).toEqual([3, 0]);
+    drawFresh(renderer);
+    expect(drawn).toEqual([[rain, [0, 0, 1, 1]], [null, [0, 0, 1, 1]]]);
+    expect([rain.scissor.toArray(), rain.scissorTest, area.toArray(), test, target]).toEqual([[0, 0, 320, 180], false, [0, 0, 640, 360], false, null]);
+    drawFresh(renderer);
+    expect(drawn).toHaveLength(2);
+    pass.dispose();
   });
 });

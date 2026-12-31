@@ -35,6 +35,7 @@ export class Known {
   /** Which one is being thrown, and the next of its dice */
   private one = -1;
   private die = 0;
+  private shaped = 0;
   private readonly turn = new Quaternion();
   private readonly back = new Quaternion();
 
@@ -49,8 +50,13 @@ export class Known {
     this.version = new Int32Array(groups).fill(1);
   }
 
-  /** Once in each step */
-  follow() {
+  /** Once in each step. @param shaped `CarShape.shaped`: when that has changed nothing holds that is known, nor of those in the air how they come back off the car */
+  follow(shaped = 0) {
+    if (shaped !== this.shaped) {
+      this.shaped = shaped;
+      for (let g = 0; g < this.version.length; g++) this.version[g]++;
+      for (let k = 0; k < this.all; k++) this.rolled[k]++;
+    }
     this.turn.copy(this.car.orientation);
     this.back.copy(this.turn).conjugate();
   }

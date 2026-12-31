@@ -45,6 +45,12 @@ describe('what a program is told', () => {
     expect(give(all)).toEqual(['uniform3f tint 0.25 0.75 1', 'uniform1fv row 1,2,4']);
   });
 
+  it('fills up with nothing what a short list leaves open', () => {
+    const { give } = program([slot('few', FLOAT, 4)]);
+    expect(give({ few: new Float32Array([1, 2]) })).toEqual(['uniform1fv few 1,2,0,0']);
+    expect(give({ few: [1, 3] })).toEqual(['uniform1fv few 1,3,0,0']);
+  });
+
   it('reaches into the parts of a lamp', () => {
     const colour = slot('color', VEC3), seen: string[] = [];
     const { give, gl, seq } = program([{ id: 'lights', type: 0, seq: [colour], setValue() {} }]);

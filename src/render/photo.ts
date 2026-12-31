@@ -7,7 +7,7 @@ import { NOISE_PARS, RELIEF, SURFACE, useNoise } from './noise';
 import { STREET, STREET_RADIANCE, STREET_UNIFORMS } from './reflections';
 import { HASH_GLSL } from '../random';
 import { type Front, FRONT_DEEP, FRONT_NORMAL, FRONT_PANE, FRONT_PARS, FRONT_RAIL, FRONT_ROOM, FRONT_ROOM_PARS, FRONT_SHADE, FRONT_WEAR, frontUniforms } from './facade';
-import { candidates, condense, Doorman, heft, nearFirst, nextFrame, prominence, sendAhead, sendRest, TextureStream } from './textureStream';
+import { candidates, condense, Doorman, heft, nearFirst, nextFrame, prominence, sendAhead, sendRest, sendShapes, TextureStream } from './textureStream';
 
 /**
  * Photographed surfaces (CC0, from ambientCG) laid over the materials drawn in code.
@@ -322,7 +322,7 @@ const COLOUR = /* glsl */ `
 #ifdef PHOTO_FRONT
 	${SURFACE}
 	${FRONT_DEEP}
-	vec4 photoDrawnRough = wallDrawn( roughnessMap );
+	vec4 photoDrawnRough = wallRough;
 #elif defined( USE_ROUGHNESSMAP )
 	vec4 photoDrawnRough = texture2D( roughnessMap, vRoughnessMapUv );
 #endif
@@ -336,7 +336,7 @@ const COLOUR = /* glsl */ `
 		diffuseColor.rgb *= drawnColour;
 	}
 #elif defined( PHOTO_FRONT )
-	diffuseColor *= wallDrawn( map );
+	diffuseColor *= wallColour;
 #else
 	#include <map_fragment>
 #endif
@@ -890,7 +890,10 @@ async function stream(renderer: THREE.WebGLRenderer, scene?: THREE.Object3D, eye
     }
     if (worker) await condense(renderer, drawn(), worker, doorman);
     // A phone has no room for what may never come into sight
-    if (scene && !handheld) await sendRest(renderer, [scene], doorman);
+    if (scene && !handheld) {
+      await sendRest(renderer, [scene], doorman);
+      await sendShapes(renderer, scene, eye ?? new THREE.Vector3(), doorman);
+    }
   } finally {
     averager.dispose();
     worker?.close();

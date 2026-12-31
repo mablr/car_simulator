@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { fitCabin, glowing, shiningScreen, worn } from './cabin';
 import { move, path, sheet, type Spot } from './car/shapes';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
@@ -840,8 +841,10 @@ export class Rb19Interior {
 
   private readonly theme: CockpitTheme;
   private readonly wheel = new THREE.Group();
-  private readonly shiftLedMats: THREE.MeshBasicMaterial[] = [];
-  private readonly sideLedMats: THREE.MeshBasicMaterial[] = [];
+  private readonly shiftLedMats: { color: THREE.Color }[] = [];
+  private readonly sideLedMats: { color: THREE.Color }[] = [];
+  /** All of them in one draw */
+  private readonly leds = new THREE.InstancedMesh(new THREE.BoxGeometry(0.0058, 0.0070, 0.0034), glowing({}), LED_COUNT + 6);
   private readonly oledTex: THREE.Texture;
   private readonly oledCtx: CanvasRenderingContext2D | null;
 
@@ -939,7 +942,6 @@ export class Rb19Interior {
       roughnessMap: alcRough,
       roughness: 1.0,
       metalness: 0.02,
-      emissive: 0x050507,
       side: THREE.DoubleSide,
       envMapIntensity: 0.36,
     });
@@ -961,12 +963,8 @@ export class Rb19Interior {
       side: THREE.DoubleSide,
       envMapIntensity: 0.6,
     });
-    const mirrorGlassMat = new THREE.MeshStandardMaterial({
-      vertexColors: true,
-      metalness: 0.96,
-      roughness: 0.06,
-      envMapIntensity: 1.25,
-    });
+    const mirrorGlassMat = new THREE.MeshPhysicalMaterial({ name: 'mirrorGlass', color: 0xaab2b8, metalness: 1, roughness: 0.04 });
+    mirrorGlassMat.userData.aimed = true;
     const noseDeckMat = new THREE.MeshPhysicalMaterial({
       map: noseLiveryTex,
       roughness: theme.paintRoughness,
@@ -979,12 +977,7 @@ export class Rb19Interior {
       polygonOffsetUnits: -1,
       envMapIntensity: 0.78,
     });
-    const oledMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(1.24, 1.26, 1.30),
-      map: this.oledTex,
-      toneMapped: false,
-      fog: false,
-    });
+    const oledMat = shiningScreen(this.oledTex);
     const frameMat = new THREE.MeshPhysicalMaterial({
       color: theme.primary,
       roughness: theme.paintRoughness,
@@ -1008,6 +1001,14 @@ export class Rb19Interior {
       frameMat,
     );
 
+    worn(navyPaint, { dust: 0.15, hands: 0.05 });
+    worn(carbonMat, { dust: 0.25, hands: 0.1 });
+    worn(tubCarbonMat, { dust: 0.35 });
+    worn(matteMat, { dust: 0.2 });
+    worn(metalMat, { dust: 0.2, hands: 0.12 });
+    worn(dialMat, { dust: 0.15, hands: 0.14 });
+    worn(noseDeckMat, { dust: 0.2 });
+
     // --- 1. Deformable indexed cockpit coaming frame (`this.frame` for Deformer.bind)
     const frameGeo = this.buildCoamingFrameGeometry();
     this.ownedGeos.push(frameGeo);
@@ -1026,6 +1027,8 @@ export class Rb19Interior {
 
     // --- 3. Live animated 2023 Red Bull F1 Carbon Butterfly Steering Wheel + 15 RGB Shift LEDs + PCU-8D OLED
     this.buildSteeringWheel(carbonMat, matteMat, metalMat, dialMat, oledMat);
+    // No roof: every way that nothing stands in is open
+    this.group.userData.cabin = fitCabin(this.group, { sill: -1, glow: [[this.wheel.getWorldPosition(new THREE.Vector3()).toArray(), 0x9fc4ff, 0.0007]] });
   }
 
   /**
@@ -1694,36 +1697,25 @@ export class Rb19Interior {
     this.wheel.add(oledMesh);
 
     // --- 8. 15 Live RGB Shift-Light LEDs across the upper brow (5 green -> 5 red -> 5 blue/magenta)
-    const ledGeo = new THREE.BoxGeometry(0.0058, 0.0070, 0.0034);
-    this.ownedGeos.push(ledGeo);
+    const { leds } = this;
+    this.ownedGeos.push(leds.geometry);
+    this.ownedMats.push(leds.material as THREE.Material);
+    const at = new THREE.Matrix4();
     for (let i = 0; i < LED_COUNT; i++) {
-      const offHex = i < 5 ? LED_GREEN_OFF : i < 10 ? LED_RED_OFF : LED_MAG_OFF;
-      const mat = new THREE.MeshBasicMaterial({ color: offHex, toneMapped: false, fog: false });
-      this.ownedMats.push(mat);
-      this.shiftLedMats.push(mat);
-      const led = new THREE.Mesh(ledGeo, mat);
+      this.shiftLedMats.push({ color: new THREE.Color(i < 5 ? LED_GREEN_OFF : i < 10 ? LED_RED_OFF : LED_MAG_OFF) });
       const x = -0.056 + (i / (LED_COUNT - 1)) * 0.112;
       // Subtle sporty brow arch across the 15 LEDs
-      const arch = (1 - Math.abs(x / 0.056) ** 2) * 0.0022;
-      led.position.set(x, 0.0625 + arch, 0.0170);
-      this.wheel.add(led);
+      leds.setMatrixAt(i, at.makeTranslation(x, 0.0625 + (1 - Math.abs(x / 0.056) ** 2) * 0.0022, 0.0170));
     }
 
     // --- 9. 6 Side Marshal / Telemetry Status LEDs flanking the OLED screen (3 left, 3 right)
-    const sideLedGeo = new THREE.BoxGeometry(0.0044, 0.0064, 0.0026);
-    this.ownedGeos.push(sideLedGeo);
-    const sideYs = [0.036, 0.018, 0.0];
-    for (let sIdx = 0; sIdx < 2; sIdx++) {
-      const sx = sIdx === 0 ? -0.0575 : 0.0575;
-      for (let r = 0; r < 3; r++) {
-        const mat = new THREE.MeshBasicMaterial({ color: SIDE_LED_OFF, toneMapped: false, fog: false });
-        this.ownedMats.push(mat);
-        this.sideLedMats.push(mat);
-        const led = new THREE.Mesh(sideLedGeo, mat);
-        led.position.set(sx, sideYs[r], 0.0145);
-        this.wheel.add(led);
-      }
+    for (let i = 0; i < 6; i++) {
+      this.sideLedMats.push({ color: new THREE.Color(SIDE_LED_OFF) });
+      leds.setMatrixAt(LED_COUNT + i, at.makeScale(0.76, 0.91, 0.76).setPosition(i < 3 ? -0.0575 : 0.0575, 0.036 - 0.018 * (i % 3), 0.0145));
     }
+    leds.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array((LED_COUNT + 6) * 3), 3);
+    leds.frustumCulled = false;
+    this.wheel.add(leds);
 
     column.add(this.wheel);
     this.group.add(column);
@@ -1803,6 +1795,16 @@ export class Rb19Interior {
       this.sideLedMats[5].color.multiplyScalar(SIDE_LED_BLOOM_BOOST);
     }
 
+    const { array } = this.leds.instanceColor!;
+    let changed = false;
+    for (let i = 0; i < LED_COUNT + 6; i++) {
+      const { color } = i < LED_COUNT ? this.shiftLedMats[i] : this.sideLedMats[i - LED_COUNT];
+      if (array[i * 3] === Math.fround(color.r) && array[i * 3 + 1] === Math.fround(color.g) && array[i * 3 + 2] === Math.fround(color.b)) continue;
+      color.toArray(array, i * 3);
+      changed = true;
+    }
+    if (changed) this.leds.instanceColor!.needsUpdate = true;
+
     // 4. Live PCU-8D OLED Telemetry Display (throttled ~20 Hz, Node-safe, zero allocations)
     if (!this.oledCtx) return;
     if (this.oledAt >= 0 && time - this.oledAt < 0.05 && time >= this.oledAt) return;
@@ -1854,6 +1856,7 @@ export class Rb19Interior {
 
   /** Cleanly dispose all owned GPU geometries, materials, and procedural textures. */
   dispose(): void {
+    this.leds.dispose();
     for (let i = 0; i < this.ownedGeos.length; i++) this.ownedGeos[i].dispose();
     for (let i = 0; i < this.ownedMats.length; i++) this.ownedMats[i].dispose();
     for (let i = 0; i < this.ownedTexs.length; i++) this.ownedTexs[i].dispose();

@@ -267,6 +267,9 @@ void main() {
     shown.set(at.x, at.y, Math.min(1, this.stir));
   }
 
+  /** Have the shader made while the map loads, not in the first rain */
+  warm() { this.pass.warm(this.renderer, this.sheets[0]); }
+
   dispose() {
     for (const s of this.sheets) s.dispose();
     this.pass.dispose();

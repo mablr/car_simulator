@@ -32,6 +32,9 @@ const DEPTH = 0.8;
 export const wallDepth = (relief: number) => (WALL_HIGH - relief) * Math.abs(WALL_HIGH - relief) * DEPTH;
 const PROUD = -wallDepth(1), BACK = wallDepth(0.2);
 
+/** How far neighbours may slide apart, as the square of a share of a dot, before a plain look at a picture would be blurred by it */
+const SLID_APART = 0.06;
+
 export function frontUniforms({ hole, rail, rings, drips, flakes, shops }: Front) {
   return {
     uFront: { value: new THREE.Vector4(...hole, drips ? 1 : 0) },
@@ -141,10 +144,25 @@ if ( surfAway < 120.0 ) {
 		wallSun = mix( wallSun, 1.0, lost );
 	}
 }
-	// Next to an edge the place looked up jumps: how fine a copy to take is known from the wall, not from there
-	#define wallDrawn( picture ) textureGrad( picture, wallUv, wallDx, wallDy )
+	// Next to an edge the place looked up jumps: how fine a copy to take is known from the wall there, and not from the
+	// neighbours. textureGrad, which can be told, is several times slower, so only fours of pixels that differ pay for it.
+	vec2 wallSlidX = dFdx( wallUv - vMapUv ), wallSlidY = dFdy( wallUv - vMapUv );
+	float wallJump = step( ${SLID_APART.toFixed(2)} * ( dot( wallDx, wallDx ) + dot( wallDy, wallDy ) ), dot( wallSlidX, wallSlidX ) + dot( wallSlidY, wallSlidY ) - 1e-20 );
+	// All four, or none of them
+	wallJump += abs( dFdx( wallJump ) ) + abs( dFdy( wallJump ) );
+	vec4 wallLookRough = texture2D( roughnessMap, wallUv ), wallLookColour = texture2D( map, wallUv ), wallLookTilt = texture2D( normalMap, wallUv );
+	if ( wallJump > 0.0 ) {
+		wallLookRough = textureGrad( roughnessMap, wallUv, wallDx, wallDy );
+		wallLookColour = textureGrad( map, wallUv, wallDx, wallDy );
+		wallLookTilt = textureGrad( normalMap, wallUv, wallDx, wallDy );
+	}
+	#define wallRough wallLookRough
+	#define wallColour wallLookColour
+	#define wallTilt wallLookTilt
 #else
-	#define wallDrawn( picture ) texture2D( picture, vMapUv )
+	#define wallRough texture2D( roughnessMap, vMapUv )
+	#define wallColour texture2D( map, vMapUv )
+	#define wallTilt texture2D( normalMap, vMapUv )
 #endif
 `;
 
@@ -229,7 +247,7 @@ export const FRONT_WEAR = /* glsl */ `
 /** The drawn tilts, whose third number is the height: it follows from the other two */
 export const FRONT_NORMAL = /* glsl */ `
 {
-	vec3 mapN = vec3( wallDrawn( normalMap ).xy * 2.0 - 1.0, 0.0 );
+	vec3 mapN = vec3( wallTilt.xy * 2.0 - 1.0, 0.0 );
 	mapN.z = sqrt( max( 1.0 - dot( mapN.xy, mapN.xy ), 0.04 ) );
 	mapN.xy *= normalScale;
 	normal = normalize( tbn * mapN );

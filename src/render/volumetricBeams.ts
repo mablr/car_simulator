@@ -147,40 +147,25 @@ void main() {
 	float camDist = length( toCam );
 	vec3 viewDir = toCam / max( camDist, 1e-4 );
 
-	// Soft Fresnel view-angle edge attenuation so cone silhouettes NEVER look like hard geometry
-	float ndv = abs( dot( normalize( vWorldNormal ), viewDir ) );
-	float edgeSoft = pow( ndv, 1.65 );
-	float innerCore = pow( ndv, 4.2 );
-
-	// Smooth longitudinal falloff: luminous core near headlamp glass fading cleanly out to tip
-	float nearFade = smoothstep( 0.0, 0.022, vAxial );
-	float farFade = pow( max( 1.0 - vAxial, 0.0 ), 1.85 );
-	float invDist = 1.0 / ( 1.0 + vAxial * vAxial * 5.2 );
-	float emitterHot = exp( - vAxial * 16.0 ) * smoothstep( 0.0, 0.012, vAxial ) * 0.95;
-
+	vec3 own = ( vWorldPos - uBeamAt ) * uBeamTurn;
+	// Of what there is of it in the line of sight each side of the cone shows half: most through the middle, and nothing at its rim
+	float ndv = abs( dot( normalize( vWorldNormal ), viewDir ) ), through = ndv * ndv * ndv;
+	// The same light goes through every cross-section, and a wider one takes longer to look through: that leaves one over the width
+	float falls = ( 1.0 - vAxial ) * ( 1.0 - vAxial ) / ( 1.0 + 0.9 * max( own.z, 0.0 ) );
 	// Fade cleanly near camera (< 1.2 m) so bonnet/bumper/cockpit views are never blinded
 	float camFade = smoothstep( 0.85, 2.35, camDist );
-
-	// Gentle head-on forward-scatter boost when camera looks back into oncoming beams
-	float headOn = pow( max( dot( viewDir, normalize( vBeamAxis ) ), 0.0 ), 2.6 );
-	float scatterBoost = 1.0 + 0.48 * headOn;
-
+	// Drops send nearly all of it on ahead: from the side it is faint, and only who looks into the lamps is dazzled
+	float headOn = max( dot( viewDir, vBeamAxis ), 0.0 ), aside = 0.28 + 1.3 * headOn * headOn * headOn;
 	// Subtle drifting atmospheric dust / mist wisps inside the beam
 	float shimmer = mix( 0.92, 0.72 + 0.56 * mistShimmer( vWorldPos, uClock ), 0.35 + 0.65 * uMist );
 
-	// Combine wide atmospheric scatter cone + hotter central shaft
-	// Dipped: the air above the edge of the light stays dark, as on the road, see headlight.ts
-	vec3 own = ( vWorldPos - uBeamAt ) * uBeamTurn;
+	// Dipped: the air above the edge of the light stays dark, as on the road, see headlight.ts. The further the less sharply
 	float line = - 0.011 + clamp( - own.x / max( own.z, 0.5 ) * 0.268, 0.0, 0.05 );
-	nearFade *= smoothstep( 0.07, - 0.24, own.y - line * own.z );
+	float shape = smoothstep( 0.16, - 0.08 - 0.014 * max( own.z, 0.0 ), own.y - line * own.z ) * smoothstep( 0.0, 0.022, vAxial );
 	// Its skin dips into the road and would be cut off there along a straight edge, so it thins out above it. The lamps hang some 0.6 m high
-	nearFade *= smoothstep( - 0.56, - 0.1, own.y );
-	float shape = nearFade * farFade * ( edgeSoft * 0.56 * invDist + innerCore * ( 0.48 * invDist + emitterHot ) );
-	float alpha = shape * camFade * scatterBoost * shimmer * uIntensity;
-
-	// Crisp bright lens core transitioning to warm/cool atmospheric cone scatter
-	vec3 col = mix( uColor, uCoreColor, clamp( innerCore * 0.65 + emitterHot * 0.5, 0.0, 1.0 ) );
-	gl_FragColor = vec4( col * alpha, 1.0 );
+	shape *= smoothstep( - 0.56, - 0.1, own.y );
+	float alpha = 1.6 * shape * through * falls * camFade * aside * shimmer * uIntensity;
+	gl_FragColor = vec4( mix( uColor, uCoreColor, through ) * alpha, 1.0 );
 	#include <tonemapping_fragment>
 	#include <colorspace_fragment>
 }

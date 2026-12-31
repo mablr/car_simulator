@@ -8,6 +8,7 @@ import { CarShape, TYRE } from './carShape';
 import { Curtain, Ribbon } from './curtain';
 import { Earth, Thrown } from './earth';
 import { BLADE, CLOD, LUMP, SOD, STONE } from './looseShapes';
+import { NearGround } from './nearGround';
 import { createSoil, fineAt, GRAINS, type Makeup, makeupOf, stoneAt } from './soil';
 
 const about = (spread: number) => (Math.random() - 0.5) * spread;
@@ -232,6 +233,7 @@ const away = ({ position: p, reach }: Obstacle, x: number, z: number) => Math.hy
 export class Churn {
   readonly earth: Earth;
   readonly curtain: Curtain;
+  private readonly around: NearGround;
   /** Told where dry ground goes up in dust as something strikes it. @param much 0..1 */
   dust?: (at: THREE.Vector3, v: THREE.Vector3, much: number, colour: THREE.Color) => void;
   /** Told where wet earth stays on the car, in its own axes. @param wide m @param much 0..1 */
@@ -267,8 +269,9 @@ export class Churn {
 
   /** @param max how many may be about at once */
   constructor(max: number, private readonly ground: Ground, heightAt: (x: number, z: number) => number, fine: boolean, private readonly obstacles?: ObstacleSet) {
-    this.earth = new Earth(max, ground, heightAt, fine);
-    this.curtain = new Curtain(max >= 2048 ? 640 : 192, heightAt, fine);
+    const near = this.around = new NearGround(heightAt), nearly = (x: number, z: number) => near.at(x, z);
+    this.earth = new Earth(max, ground, heightAt, fine, nearly);
+    this.curtain = new Curtain(max >= 2048 ? 640 : 192, nearly, fine);
     this.curtain.walls = this.earth.walls;
     this.plenty = max / 4096;
     this.strands = [0, 1, 2, 3].map((i) => WAYS.slice(0, max >= 2048 ? 6 : 4).map((way, k) => new Strand(way, i * 8 + k)));
@@ -331,6 +334,7 @@ export class Churn {
     this.puffs = this.splats = 0;
     this.quiet -= dt;
     earth.wet = car.wet;
+    this.around.follow(car.position.x, car.position.z);
     this.since += dt;
     if (this.obstacles && this.since > 0.1 && earth.airborne) {
       this.since = 0;

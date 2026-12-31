@@ -7,6 +7,9 @@ import { halfSize, KINDS, parkedCar, parkedCarFar } from '../src/world/parkedCar
 import { railing, railingFar } from '../src/world/railing';
 import { still } from '../src/world/scatter';
 
+/** Where one has been put */
+const crowdAt = (crowd: Crowd, index: number) => (crowd as unknown as { ones: { at: THREE.Matrix4 }[] }).ones[index].at;
+
 describe('things drawn in the detail that shows', () => {
   const material = new THREE.MeshBasicMaterial();
   const at = (x: number, z: number) => new THREE.Matrix4().setPosition(x, 0, z);
@@ -128,6 +131,56 @@ describe('things drawn in the detail that shows', () => {
     crowd.look(0, 1);
     crowd.look(0, 8);
     expect(drawn(crowd)).toContain('-30 as 2 red 0 mark 0');
+    // Back to a form it had before it was pushed on, or marked, in another one
+    crowd.move(0, at(-31, 5));
+    crowd.look(-30, 5);
+    expect(drawn(crowd)).toContain('-31 as 1 red 0 mark 0');
+    crowd.look(0, 8);
+    crowd.mark(0, 0.5);
+    crowd.look(-30, 5);
+    expect(drawn(crowd)).toContain('-31 as 1 red 0 mark 0.5');
+  });
+
+  it('has everything that is drawn on the graphics chip, and sends little of the rest', () => {
+    let seed = 5;
+    const chance = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    const many = Array.from({ length: 60 }, (_, i) => ({ at: at(chance() * 300, chance() * 300), color: new THREE.Color(i / 60, 0, 0) }));
+    const crowd = new Crowd([60, 150, 500].map((upTo) => ({ upTo, pieces: [{ geometry: new THREE.BoxGeometry(), material, tinted: true, marked: 'aMark' }] })), many);
+    const chip = new Map<THREE.InstancedBufferAttribute, THREE.TypedArray>(), all = [0, 1, 2].map(() => new Set<string>());
+    let sent = 0, x = 0;
+    for (let n = 0; n < 900; n++) {
+      crowd.look((x += 0.5) % 420, 150);
+      const i = Math.floor(chance() * 60);
+      if (n % 9 === 0) crowd.show(i, chance() > 0.4);
+      if (n % 31 === 0) crowd.mark(i, chance());
+      if (n % 50 < 4) crowd.move(n % 7, at(chance() * 300, chance() * 300));
+      // Now and then nobody looks that way
+      if (n % 100 < 30) continue;
+      let shown = 0;
+      (crowd.group.children as THREE.InstancedMesh[]).forEach((mesh, level) => {
+        if (!mesh.visible) return;
+        for (const a of [mesh.instanceMatrix, mesh.instanceColor!, mesh.geometry.attributes.aMark as THREE.InstancedBufferAttribute]) {
+          if (!chip.has(a)) chip.set(a, a.array.slice());
+          const there = chip.get(a)!;
+          for (const { start, count } of a.updateRanges) { there.set(a.array.subarray(start, start + count), start); sent += count; }
+          a.clearUpdateRanges();
+          const drawn = mesh.count * a.itemSize;
+          expect(there.subarray(0, drawn)).toEqual(a.array.subarray(0, drawn));
+        }
+        shown += mesh.count;
+        for (let k = 0; k < mesh.count; k++) all[level].add(`${mesh.instanceColor!.getX(k)}`);
+      });
+      const there = new Set((crowd.group.children as THREE.InstancedMesh[]).flatMap((m) => (m.visible ? Array.from({ length: m.count }, (_, k) => m.instanceColor!.getX(k)) : [])));
+      expect(there.size).toBe(shown);
+      // Each with its own colour, where it was put and with its own mark
+      for (const m of crowd.group.children as THREE.InstancedMesh[]) for (let k = 0; m.visible && k < m.count; k++) {
+        const own = Math.round(m.instanceColor!.getX(k) * 60);
+        expect(m.instanceMatrix.array[k * 16 + 12]).toBe(Math.fround(crowdAt(crowd, own).elements[12]));
+        expect((m.geometry.attributes.aMark as THREE.InstancedBufferAttribute).getX(k)).toBe(Math.fround(crowd.marked(own)));
+      }
+    }
+    expect(all.every((l) => l.size > 9)).toBe(true);
+    expect(sent / 630).toBeLessThan(60 * 20 * 0.25);
   });
 
   it('leaves alone what stands still, and follows what moves among it', () => {

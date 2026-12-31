@@ -12,6 +12,7 @@ import { Straw } from '../src/render/straw';
 import { LampGlow, LampMap } from '../src/render/weathered';
 import { type Break, Breakage } from '../src/world/breakage';
 import type { FafeSceneryData } from '../src/world/fafeSceneryData';
+import { grown } from '../src/world/scatter';
 import { RallyScenery } from '../src/world/rallyScenery';
 
 const EMPTY: FafeSceneryData = { turbines: [], boulders: [], gantries: [], signs: [], tapeRuns: [], barriers: [], structures: [], poleLines: [], scrub: [] };
@@ -44,7 +45,9 @@ describe('stakes and tape beside the track', () => {
   it.each([40, 90, 160])('are knocked over wherever the car meets them, at %i km/h', (kmh) => {
     // The stakes of this run stand at -4.5, -1.5, 1.5 and 4.5
     for (const x of [1.5, 1.37, 1.1, 0.95, 0.82, 0.75, 2.1, 2.25]) {
-      const r = drive({ tapeRuns: [across] }, kmh, x, 1.5);
+      const told = grown.times, r = drive({ tapeRuns: [across] }, kmh, x, 1.5);
+      // It may end up outside of the ball it stood in, and whoever has made a note of that has to know
+      expect(grown.times).toBeGreaterThan(told);
       const stake = r.items.find((o) => Math.abs(o.position.x - 1.5) < 0.01)!;
       expect(stake.broken, `${x} m`).toBeTruthy();
       expect(r.kinds).toContain('wood');

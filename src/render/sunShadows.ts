@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { CAR_LAYER, ShadowSquare, SPARE_LAYER } from './nearShadow';
 import { CAR, COARSE, FAR, FINE, PLAN, WIDE } from './softShadows';
+import type { StillScene } from './stillScene';
 
 /** Around the middle of the car, m: all of it is in there, whichever way it stands */
 const CAR_REACH = 3.4;
@@ -248,6 +249,9 @@ void main() {
     this.hook();
   }
 
+  /** Knows what of the map the sun can see */
+  still?: Pick<StillScene, 'look' | 'back'>;
+
   /** Drawn where three.js would draw its own: every program and list it needs is in place then */
   private hook() {
     const { renderer: { shadowMap }, solid } = this;
@@ -385,7 +389,9 @@ void main() {
     const state = this.renderer.state as unknown as State;
     this.renderer.shadowMap.needsUpdate = slice.light.shadow.needsUpdate = true;
     state.setMaterial = this.solid.pushed;
+    this.still?.look(slice.camera, true);
     this.stock(slice.only, scene, camera);
+    this.still?.back();
     state.setMaterial = this.solid.setMaterial;
   }
 

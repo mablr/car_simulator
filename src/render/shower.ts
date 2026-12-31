@@ -42,7 +42,7 @@ const lasts = (mm: number) => 0.24 + 2.1 * smoothstep(0.2, 3, mm);
 /** Share of the drops that go on in a wheel arch */
 const UNSEEN = 0.25;
 
-const luck = Math.random;
+const luck = () => Math.random();
 /** About 0, seldom more than 1 */
 const about = () => luck() + luck() - 1;
 
@@ -124,6 +124,7 @@ export class Shower {
   private readonly q = new Vector3();
   private readonly u = new Vector3();
   private readonly gust = new Vector3();
+  private readonly near: NearGround;
   private readonly air = new Vector3();
   private readonly way = new Vector3();
   private readonly side = new Vector3();
@@ -132,6 +133,8 @@ export class Shower {
   /** For each place along the rim of each wing: steps in which it need not be looked where it goes, as it met nothing the last time, and whether that was near the car */
   private readonly passed = new Int8Array(10 * FEELERS);
   private readonly nearly = new Uint8Array(10 * FEELERS);
+  /** The shape of the car that all this holds for */
+  private shaped = 0;
   private readonly flying = new Vector3();
 
   /** @param max handfuls of drops in the air at once */
@@ -139,7 +142,7 @@ export class Shower {
     this.open = isF1Car(car.spec);
     this.spray = new Spray(max);
     // Near enough for drops, which ask it hundreds of times in every picture
-    const near = new NearGround(ground);
+    const near = this.near = new NearGround(ground);
     this.heightAt = (x, z) => Math.max(near.at(x, z), this.level);
     this.tyreWings = max > 600 ? 8 : 4;
     this.sheets = new Sheets(this.tyreWings + 2, max > 1500 ? 96 : max > 600 ? 56 : 34);
@@ -195,7 +198,9 @@ export class Shower {
     this.glass *= Math.exp(-dt / 0.8);
     const { spray, sheets, flights, feelers, car } = this;
     // Their clocks start again when nothing is left in the air
-    this.known.follow();
+    if (this.shaped !== this.shape.shaped) this.passed.fill(0);
+    this.known.follow(this.shaped = this.shape.shaped);
+    this.near.follow(this.car.position.x, this.car.position.z);
     if (spray.update(dt)) { flights.clear(); this.forgo(); }
     if (sheets.update(dt)) feelers.clear();
     flights.update(dt, this.again);

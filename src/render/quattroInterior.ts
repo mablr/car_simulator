@@ -1,9 +1,10 @@
 import * as THREE from 'three';
+import { fitCabin, glowing, shiningScreen, worn } from './cabin';
 import { facing, move, path, sheet, type Spot } from './car/shapes';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Vehicle } from '../physics/vehicle';
-import { Kit, mirrored, type Shell, stepWheelSpring, type WheelSpring } from './interior';
+import { blank, Kit, mirrored, type Shell, stepWheelSpring, tinted, type WheelSpring } from './interior';
 import { contain, cutOpenings, inset } from './openings';
 import {
   alcantaraPbr,
@@ -557,6 +558,9 @@ function createNeedleGeometry(length: number, tail: number, baseHalfW: number) {
  * - Tall vertical aluminum hydraulic handbrake lever, 5-speed dog-leg gear shifter, co-driver Halda Tripmaster,
  *   Kevlar/Nomex rally bucket seats, stripped door cards with red fabric pull straps, and deformed headliner/window seals.
  */
+/** Dials with a printed face behind glass: seen by daylight, and by little bulbs at night */
+const litDial = (map: THREE.Texture) => worn(new THREE.MeshStandardMaterial({ map, roughness: 0.16, emissive: 0xffa45c, emissiveMap: map, emissiveIntensity: 0.62 }), { dust: 0.4, hands: 0.12, bulbs: true });
+
 export class QuattroInterior {
   readonly group = new THREE.Group();
   /** Roof lining and pillars built from `shell.glasshouse` so `Deformer` bends them in crashes. */
@@ -607,7 +611,6 @@ export class QuattroInterior {
       roughnessMap: dashAlcantara.roughnessMap,
       roughness: 1.0,
       metalness: 0.02,
-      emissive: 0x050506,
       side: THREE.DoubleSide,
       envMapIntensity: 0.32,
     });
@@ -621,23 +624,24 @@ export class QuattroInterior {
       roughnessMap: wheelAlcantara.roughnessMap,
       roughness: 1.0,
       metalness: 0.02,
-      emissive: 0x040405,
       side: THREE.DoubleSide,
       envMapIntensity: 0.28,
     });
 
+    // With a picture, a white dot, colours in its corners and both its sides, as all others: they share two programs, one with relief and one without
+    const map = blank();
     const matte = new THREE.MeshStandardMaterial({
       vertexColors: true,
+      map,
       roughness: 0.84,
-      emissive: 0x060606,
       side: THREE.DoubleSide,
       envMapIntensity: 0.65,
     });
     const cageMat = new THREE.MeshStandardMaterial({
       vertexColors: true,
+      map,
       roughness: 0.42,
       metalness: 0.25,
-      emissive: 0x0a0a09,
       side: THREE.DoubleSide,
       envMapIntensity: 0.75,
     });
@@ -699,17 +703,19 @@ export class QuattroInterior {
 
     const switchFaceMat = new THREE.MeshStandardMaterial({
       map: drawn(512, 512, switchPanelFace),
+      vertexColors: true,
+      side: THREE.DoubleSide,
+      shadowSide: THREE.BackSide,
       roughness: 0.45,
       metalness: 0.45,
       envMapIntensity: 0.5,
     });
-    const auxPodMat = new THREE.MeshBasicMaterial({
-      map: drawn(512, 176, auxPodFace),
-      toneMapped: false,
-      fog: false,
-    });
+    const auxPodMat = litDial(drawn(512, 176, auxPodFace));
     const hornMat = new THREE.MeshStandardMaterial({
       map: drawn(256, 256, audiHornEmblem),
+      vertexColors: true,
+      side: THREE.DoubleSide,
+      shadowSide: THREE.BackSide,
       roughness: 0.42,
       metalness: 0.2,
       envMapIntensity: 0.6,
@@ -724,11 +730,24 @@ export class QuattroInterior {
     this.gearTex = dynamicTex(128, 128, (ctx) => drawGearLed(ctx, '1'));
     this.haldaTex = dynamicTex(256, 160, (ctx) => drawHaldaScreen(ctx, 0, 0, 0));
 
-    this.shiftLampMat = new THREE.MeshBasicMaterial({ color: 0x3b1a07, toneMapped: false, fog: false });
-    this.diffLampMat = new THREE.MeshBasicMaterial({ color: 0x24d44c, toneMapped: false, fog: false });
-    this.boostLampMat = new THREE.MeshBasicMaterial({ color: 0x2d1b06, toneMapped: false, fog: false });
-    this.oilLampMat = new THREE.MeshBasicMaterial({ color: 0x2d0a08, toneMapped: false, fog: false });
-    this.brakeLampMat = new THREE.MeshBasicMaterial({ color: 0x2d0a08, toneMapped: false, fog: false });
+    this.shiftLampMat = glowing({ color: 0x3b1a07 });
+    this.diffLampMat = glowing({ color: 0x24d44c });
+    this.boostLampMat = glowing({ color: 0x2d1b06 });
+    this.oilLampMat = glowing({ color: 0x2d0a08 });
+    this.brakeLampMat = glowing({ color: 0x2d0a08 });
+
+    const glass = new THREE.MeshPhysicalMaterial({ name: 'mirrorGlass', color: 0xaab2b8, metalness: 1, roughness: 0.04 }), doorGlass = glass.clone();
+    doorGlass.userData.aimed = true;
+    worn(flock, { dust: 0.9 });
+    worn(suedeRim, { dust: 0.2 });
+    worn(matte, { grain: 0.6, dust: 1, hands: -0.1 });
+    worn(cageMat, { grain: 0.25, dust: 0.5, hands: 0.12 });
+    worn(metal, { dust: 0.45, hands: 0.16 });
+    worn(kevlarPanel, { dust: 0.9 });
+    worn(kevlarSeat, { dust: 0.6 });
+    worn(carbonMat, { dust: 0.7, hands: 0.12 });
+    worn(switchFaceMat, { dust: 0.7, hands: 0.14 });
+    worn(hornMat, { dust: 0.4, hands: 0.14 });
 
     // --- Merged static cockpit assemblies (low draw calls via Kit)
     const kit = new Kit();
@@ -738,10 +757,12 @@ export class QuattroInterior {
     this.buildRollCage(kit, cageMat, matte, metal);
     kit.door = true;
     this.buildDoors(kit, matte, metal, kevlarPanel, shell.paint);
+    // What the driver sees in the mirrors on the doors, just above their glass
+    for (const s of [1, -1]) kit.add(doorGlass, new THREE.PlaneGeometry(0.128, 0.066).rotateY(Math.PI).translate(0, 0, -0.0465).rotateY(-s * 0.14).translate(s * 0.875, 0.99, 0.44));
     kit.door = false;
     this.buildSeats(kit, matte, kevlarSeat);
     this.buildFloorAndPedals(kit, matte, metal, kevlarPanel);
-    this.buildRoofDetails(kit, matte, metal);
+    this.buildRoofDetails(kit, matte, glass);
     kit.build(this.group);
 
     // --- Live animated sub-assemblies
@@ -753,12 +774,11 @@ export class QuattroInterior {
     // --- Interior headliner & pillars from shell.glasshouse (carved open at windows)
     // A little inside the paint
     const whole = inset(shell.glasshouse, 0.012);
-    contain(this.group.children, whole);
+    contain(this.group.children.filter((c) => !((c as THREE.Mesh).material as THREE.Material | undefined)?.userData.aimed), whole);
     this.frame = new THREE.Mesh(
       cutOpenings(whole, shell),
       new THREE.MeshStandardMaterial({
         color: 0x2d2f33,
-        emissive: 0x060607,
         roughness: 0.92,
         side: THREE.BackSide,
         envMapIntensity: 0.75,
@@ -770,7 +790,8 @@ export class QuattroInterior {
     // --- Rubber window seals projected onto the uncut glasshouse
     const top = new Projector([whole], 'top');
     const sealMat = new THREE.MeshStandardMaterial({
-      color: 0x090a0c,
+      map,
+      vertexColors: true,
       roughness: 0.65,
       side: THREE.DoubleSide,
       envMapIntensity: 0.35,
@@ -787,9 +808,13 @@ export class QuattroInterior {
         ];
       }),
     ].filter((g) => g.attributes.position.count > 0);
-    const rubber = new THREE.Mesh(mergeGeometries(seals), sealMat);
+    const rubber = new THREE.Mesh(tinted(mergeGeometries(seals), 0x090a0c), sealMat);
     rubber.userData.shell = true;
     this.group.add(rubber);
+    this.group.userData.cabin = fitCabin(this.group, {
+      windows: shell, sill: 0.86, borrowed: [shell.paint],
+      glow: [[[0.35, 0.924, 0.52], 0xffa050, 0.0011], [[-0.32, 0.962, 0.49], 0xff3010, 0.0004]],
+    });
   }
 
   /** Boxy 1980s matte-black flocked Audi Ur-Quattro / Sport Quattro S1 dashboard & angular binnacle. */
@@ -976,7 +1001,7 @@ export class QuattroInterior {
     kit.add(matte, facing(block(0.172, 0.008, 0.032, 0.002).translate(0, 0.051, 0.044), hx, hy, hz, hUp, hTurn), DEEP_BLACK);
 
     // Live red LED display face
-    const haldaMat = new THREE.MeshBasicMaterial({ map: this.haldaTex, toneMapped: false, fog: false });
+    const haldaMat = shiningScreen(this.haldaTex);
     kit.add(haldaMat, facing(new THREE.PlaneGeometry(0.15, 0.094).translate(0, 0, 0.037), hx, hy, hz, hUp, hTurn));
 
     // Mechanical reset knobs & calibration toggle switches on the side/bottom of the Tripmaster
@@ -1004,7 +1029,7 @@ export class QuattroInterior {
     cluster.rotation.set(-0.17, Math.PI, 0, 'YXZ');
 
     const dialTex = drawn(CLUSTER_W, CLUSTER_H, drawQuattroCluster);
-    const dialMat = new THREE.MeshBasicMaterial({ map: dialTex, toneMapped: false, fog: false });
+    const dialMat = litDial(dialTex);
     const faceMesh = new THREE.Mesh(new THREE.PlaneGeometry(CLUSTER_PHYS_W, CLUSTER_PHYS_H), dialMat);
     cluster.add(faceMesh);
 
@@ -1025,7 +1050,7 @@ export class QuattroInterior {
       [DIAL_TEMP, this.tempNeedle],
     ];
 
-    const needleMat = new THREE.MeshBasicMaterial({ color: 0xff461a, toneMapped: false, fog: false });
+    const needleMat = glowing({ color: 0xc8330f });
 
     for (const [spec, pivot] of allDials) {
       const [lx, ly] = toLocal(spec.cx, spec.cy);
@@ -1087,7 +1112,7 @@ export class QuattroInterior {
     const [gx, gy] = toLocal(948, 289);
     const gearMesh = new THREE.Mesh(
       new THREE.PlaneGeometry(0.032, 0.032),
-      new THREE.MeshBasicMaterial({ map: this.gearTex, toneMapped: false, fog: false }),
+      shiningScreen(this.gearTex),
     );
     gearMesh.position.set(gx, gy, 0.0018);
     cluster.add(gearMesh);
@@ -1371,20 +1396,9 @@ export class QuattroInterior {
       // Rear strut-tower backstay sloping back behind the main hoop
       kit.add(cageMat, strut([s * 0.52, 1.252, -0.42], [s * 0.535, 0.60, -1.16], BAR_R), CAGE_WHITE);
 
-      // Welded brushed-aluminum floor mounting footplates & A-pillar perforated dimple-die reinforcement gusset
+      // Welded brushed-aluminum floor mounting footplates
       kit.add(metal, move(block(0.085, 0.012, 0.11, 0.002), s * 0.685, 0.275, 0.55), ALU);
       kit.add(metal, move(block(0.085, 0.012, 0.11, 0.002), s * 0.685, 0.275, -0.42), ALU);
-      kit.add(metal, move(block(0.014, 0.092, 0.052, 0.002).rotateX(-0.7), s * 0.582, 1.115, 0.45), ALU);
-      // 3 dimple-die lightening holes along each brushed-aluminum A-pillar roll-cage gusset
-      for (const gy of [-0.025, 0, 0.025]) {
-        kit.add(
-          matte,
-          new THREE.CylinderGeometry(0.0062, 0.0062, 0.016, 10)
-            .rotateZ(Math.PI / 2)
-            .translate(s * 0.582, 1.115 + gy * 0.76, 0.45 + gy * 0.64),
-          DEEP_BLACK,
-        );
-      }
     }
 
     // Rear turret cross-brace linking left & right backstays
@@ -1630,11 +1644,11 @@ export class QuattroInterior {
   }
 
   /** Interior rally rear-view mirror and matte-black anti-glare sunstrip visor. */
-  private buildRoofDetails(kit: Kit, matte: THREE.Material, metal: THREE.Material) {
+  private buildRoofDetails(kit: Kit, matte: THREE.Material, glass: THREE.Material) {
     // Compact rally rear-view mirror mounted below the windshield header roll bar
     kit.add(matte, tube([[0, 1.30, 0.27], [0, 1.262, 0.30], [0, 1.245, 0.295]], 0.0065, 8, 6), DEEP_BLACK);
     kit.add(matte, facing(block(0.195, 0.056, 0.02, 0.008), 0, 1.238, 0.29, -0.06, -0.32), SATIN_BLACK);
-    kit.add(metal, facing(new THREE.PlaneGeometry(0.182, 0.044).translate(0, 0, 0.011), 0, 1.238, 0.29, -0.06, -0.32), 0x707980);
+    kit.add(glass, facing(new THREE.PlaneGeometry(0.182, 0.044).translate(0, 0, 0.011), 0, 1.238, 0.29, -0.06, -0.32));
 
     // Driver & co-driver compact flip-up anti-glare rally visors tucked behind header bar
     for (const s of [-1, 1]) {

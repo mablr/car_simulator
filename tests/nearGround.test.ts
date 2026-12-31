@@ -30,3 +30,14 @@ it('knows the ground around a car without asking for it again for every drop', a
   expect(off / looks).toBeLessThan(0.02);
   expect(worst).toBeLessThan(0.07);
 });
+
+it('does not take the road over a bridge for the one under it', () => {
+  // The bridge counts until the car is close to it
+  let under = false;
+  const near = new NearGround((_x, z) => (!under && z > 10 && z < 20 ? 6 : 0));
+  for (let z = 0; z < 30; z += 0.3) near.at(0.2, z);
+  expect(near.at(0.2, 15)).toBe(6);
+  under = true;
+  near.follow(0, 11);
+  for (let z = 0; z < 30; z += 0.3) expect(near.at(0.2, z)).toBe(0);
+});

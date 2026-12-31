@@ -1,6 +1,6 @@
 // @ts-expect-error node types are not installed; tests run in node
 import { readFileSync } from 'node:fs';
-import { InstancedBufferAttribute, PerspectiveCamera } from 'three';
+import { InstancedBufferAttribute, Object3D, PerspectiveCamera, type WebGLRenderer } from 'three';
 import { describe, expect, it } from 'vitest';
 import { Afloat } from '../src/physics/afloat';
 import { CAR_SPECS } from '../src/physics/carSpec';
@@ -8,6 +8,7 @@ import { FLAT } from '../src/physics/ground';
 import { ObstacleSet } from '../src/physics/obstacles';
 import { Vehicle } from '../src/physics/vehicle';
 import { Climate, CLIMATE } from '../src/render/climate';
+import { Seen } from '../src/render/gpuQueries';
 import { Grass } from '../src/render/grass';
 import { Thrift } from '../src/render/quality';
 import { riverFlow } from '../src/render/riverFlow';
@@ -300,6 +301,23 @@ it('sends the graphics chip every tuft that is sown again, and little else', () 
     if (n) sent += now;
   }
   expect(sent / 200).toBeLessThan(2 * aTuft.array.length * 0.35);
+});
+
+it('asks again whether the river is to be seen once the graphics chip has forgotten the question', () => {
+  // What WebGL does with a query from before the loss: it has no answer, not even that there is none yet
+  let answer: boolean | null = true, made = 0;
+  const gl = { createQuery: () => ({ made: ++made }), beginQuery() {}, endQuery() {}, isContextLost: () => false, QUERY_RESULT_AVAILABLE: 1, QUERY_RESULT: 2, getQueryParameter: (_: unknown, what: number) => (what === 1 ? answer : answer === null ? null : 0) };
+  const mesh = new Object3D(), seen = new Seen({ getContext: () => gl } as unknown as WebGLRenderer, mesh);
+  const draw = () => { (mesh.onBeforeRender as () => void)(); (mesh.onAfterRender as () => void)(); };
+  draw();
+  expect(seen.update()).toBe(false);
+  draw();
+  answer = null;
+  expect(seen.update()).toBe(true);
+  answer = true;
+  draw();
+  expect(made).toBe(2);
+  expect(seen.update()).toBe(false);
 });
 
 it('carries grass on beyond the fine turf, and draws only what has grown', () => {

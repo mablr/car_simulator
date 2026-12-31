@@ -17,11 +17,15 @@ it('asks anew after the graphics chip has lost everything, and takes the water f
   // Lost while a question was open: nobody will ever answer it
   draw();
   answer = null;
-  expect(seen.update()).toBe(false);
-  seen.reset();
   expect(seen.update()).toBe(true);
   draw();
   answer = false;
   expect(asked[2]).not.toBe(asked[1]);
+  expect(seen.update()).toBe(false);
+  // Lost while none was: what one asks with is gone all the same
+  seen.reset();
+  expect(seen.update()).toBe(true);
+  draw();
+  expect(asked[3]).not.toBe(asked[2]);
   expect(seen.update()).toBe(false);
 });

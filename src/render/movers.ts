@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { rouse } from './late';
 import { Runs } from './runs';
 import { solid, Suit } from './suit';
 
@@ -409,7 +410,9 @@ export class Movers {
     const none = new THREE.BufferAttribute(new Float32Array(9), 3), dot = new THREE.BufferGeometry().setAttribute('position', none).setAttribute('normal', none);
     const alone = this.sides.map((material) => new THREE.Mesh(dot, material));
     for (const mesh of alone) { mesh.frustumCulled = false; this.scene.add(mesh); }
+    const rest = rouse(this.scene);
     this.paint(renderer, camera);
+    rest();
     this.scene.remove(...alone);
     dot.dispose();
     for (const { twin } of this.small) twin.frustumCulled = true;

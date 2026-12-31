@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { bakeNormalFromCanvas } from '../render/pbrTextures';
+import { pick as oneOf } from '../render/pick';
 import { isHandheld } from '../render/quality';
 import { stream } from '../random';
 
@@ -22,15 +23,17 @@ export const repaint = (byte: number, luck: number) => byte - (byte % PAINTS.len
 /** Paint on shutters and doors. A corner's fourth colour byte picks one. */
 export const PAINTS = ['#f1efe6', '#93a7b3', '#3f6f4c', '#7c2f33', '#7a5236', '#a9aaa4', '#9fb39a', '#4b3b30', '#d9cfb4', '#5b7386'];
 
-const colorByPart = (paints: readonly string[]) => (shader: { fragmentShader: string }) => {
-  const list = paints.map((c) => `vec3(${new THREE.Color(c).toArray().map((v) => v.toFixed(3)).join()})`).join();
-  shader.fragmentShader = `const vec3 PAINTS[${paints.length}] = vec3[](${list});\n${shader.fragmentShader}`.replace('#include <color_fragment>', `
+const colorByPart = (paints: readonly string[]) => (shader: { fragmentShader: string; uniforms: Record<string, THREE.IUniform> }) => {
+  // A list the card is told, not one in its text: fronts and shopfronts then share a program
+  shader.uniforms.uPaints = { value: paints.map((c) => new THREE.Color(c)) };
+  shader.fragmentShader = `uniform vec3 uPaints[ ${paints.length} ];\n${shader.fragmentShader}`.replace('#include <color_fragment>', `
     #ifdef PHOTO
       vec4 part = photoDrawnRough;
     #else
       vec4 part = texture2D(roughnessMap, vRoughnessMapUv);
     #endif
-    diffuseColor.rgb *= mix(vec3(1.0), vColor.rgb, part.r) * mix(vec3(1.0), PAINTS[int(vColor.a * 255.0 + 0.5) % ${paints.length}], part.b);`);
+    int paint = int(vColor.a * 255.0 + 0.5) % ${paints.length};
+    diffuseColor.rgb *= mix(vec3(1.0), vColor.rgb, part.r) * mix(vec3(1.0), ${oneOf('uPaints', 'paint', paints.length)}, part.b);`);
 };
 
 /** A tilt has a length of one, so its third number says nothing new: the height goes there instead */
@@ -164,9 +167,8 @@ export class Painter {
     const material = new THREE.MeshStandardMaterial({ ...params, ...options });
     if (this.part !== null) {
       material.onBeforeCompile = colorByPart(this.paints);
-      const { paints } = this;
-      // The same text for all lists of paint, which would then share one program
-      if (paints !== PAINTS) material.customProgramCacheKey = () => paints.join();
+      // The same for all lists of paint
+      material.customProgramCacheKey = () => 'paints';
     }
     return material;
   }

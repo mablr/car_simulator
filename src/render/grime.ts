@@ -10,7 +10,7 @@ import { pick } from './pick';
 /** Middle and half size of the box around the car that directions are taken in, from its centre of gravity, m */
 const HALF = new THREE.Vector3(0.95, 0.66, 2.15);
 /** A step of the whole coat is spread over this many ticks */
-const SLICES = 8;
+const SLICES = 16;
 const PARTS = 4;
 /** Spots on each side of a tile */
 const TILE = 8;
