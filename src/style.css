@@ -17,7 +17,8 @@ html, body { margin: 0; height: 100%; height: 100dvh; overflow: hidden; overscro
 body { font: 13px/1.35 "Helvetica Neue", Helvetica, Arial, sans-serif; color: var(--ink); font-variant-numeric: tabular-nums; }
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
 h2 { font-size: 12px; font-weight: 600; margin: 0 0 8px; }
-#view { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+/* Edges softened by alpha to coverage leave less than full alpha on the canvas: black behind it adds nothing to them */
+#view { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; background: #000; }
 #view:active { cursor: grabbing; }
 #hud { position: fixed; inset: 0; pointer-events: none; }
 #hud button, #hud a, .pane { pointer-events: auto; }

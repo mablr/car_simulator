@@ -12,6 +12,8 @@ export type TurfAt = (x: number, z: number, out: Turf) => boolean;
 const BLADES = 5;
 /** Tufts of the ring further out: how many along a side and how far apart, m */
 const RING = { n: 72, cell: 1.5 };
+/** Neighbours lie next to each other in memory in squares of this many: a row that is sown again, across or along, is then in a few pieces */
+const TILE = 12;
 
 /** Always the same number for the same place */
 const luck = (i: number, j: number, k: number) => {
@@ -55,10 +57,11 @@ export class Grass {
   private cj = NaN;
   private readonly turf: Turf = { y: 0, r: 0, g: 0, b: 0, tall: 0 };
   private readonly radius: number;
-  private firstAt = Infinity;
-  private lastAt = -1;
-  private firstLook = Infinity;
-  private lastLook = -1;
+  /** Where the tuft of a cell is, where each tile begins, and which tiles the graphics chip has not seen yet */
+  private readonly slots: Uint32Array;
+  private readonly begins: Uint32Array;
+  private readonly newAt: Uint8Array;
+  private readonly newLook: Uint8Array;
   private grown = 0;
   /** Larger tufts, further apart, so that the meadow does not end where the fine ones do */
   private readonly outer?: Grass;
@@ -67,6 +70,16 @@ export class Grass {
   constructor(count: number, private readonly turfAt: TurfAt, shadows: boolean, private readonly cell = 0.46, hole = 0) {
     this.n = Math.max(0, Math.floor(Math.sqrt(count)));
     this.radius = (this.n * cell) / 2;
+    const { n } = this, along = Math.ceil(n / TILE);
+    this.slots = new Uint32Array(n * n);
+    this.begins = new Uint32Array(along * along + 1);
+    this.newAt = new Uint8Array(along * along);
+    this.newLook = new Uint8Array(along * along);
+    for (let t = 0, k = 0; t < along * along; t++) {
+      const a0 = (t % along) * TILE, b0 = Math.floor(t / along) * TILE;
+      for (let b = b0; b < Math.min(n, b0 + TILE); b++) for (let a = a0; a < Math.min(n, a0 + TILE); a++, k += 4) this.slots[b * n + a] = k;
+      this.begins[t + 1] = k;
+    }
     const blades = count <= 900 ? 3 : BLADES;
     const geometry = new THREE.InstancedBufferGeometry();
     const corners = new Float32Array(blades * 9), edges = new Float32Array(blades * 6);
@@ -116,7 +129,7 @@ vec3 transformed = vec3( 0.0 );
 	float tall = aTuft.w * kind.y * smoothstep( ${radius}, ${(this.radius * 0.62).toFixed(2)}, length( off ) )${hole ? ` * smoothstep( ${(hole * 0.6).toFixed(2)}, ${hole.toFixed(2)}, length( off ) )` : ''};
 	float turn = fract( aTuft.x * 7.13 + aTuft.z * 3.71 ) * 6.283;
 	vec2 cs = vec2( cos( turn ), sin( turn ) );
-	vec3 p = vec3( mat2( cs.x, cs.y, - cs.y, cs.x ) * position.xz * vec2( mix( 1.0, kind.z, position.y ) ) + aEdge * kind.x, position.y ).xzy;
+	vec3 p = vec3( mat2( cs.x, cs.y, - cs.y, cs.x ) * ( position.xz * mix( 1.0, kind.z, position.y ) + aEdge * kind.x ), position.y ).xzy;
 	float up = p.y;
 	// Gusts run over the field as waves; single blades shiver
 	float gust = sin( aTuft.x * 0.23 + aTuft.z * 0.17 - uGrassClock * 1.9 ) + 0.6 * sin( aTuft.x * 0.61 - aTuft.z * 0.42 - uGrassClock * 3.1 );
@@ -181,8 +194,8 @@ ${shader.fragmentShader}`
   private readonly gust = { value: 1 };
 
   private sow(i: number, j: number) {
-    const { n, cell, turf } = this;
-    const k = ((((j % n) + n) % n) * n + (((i % n) + n) % n)) * 4;
+    const { n, cell, turf } = this, a = ((i % n) + n) % n, b = ((j % n) + n) % n;
+    const k = this.slots[b * n + a], tile = this.tile(a, b);
     const x = (i + 0.1 + 0.8 * luck(i, j, 1)) * cell, z = (j + 0.1 + 0.8 * luck(i, j, 2)) * cell;
     const at = this.at.array as Float32Array, look = this.look.array as Float32Array;
     if (at[k + 3] > 0) this.grown--;
@@ -198,18 +211,26 @@ ${shader.fragmentShader}`
       this.grown++;
     } else at[k + 3] = 0;
     look[k + 3] = 0;
-    this.touchAt(k);
-    this.touchLook(k);
+    this.newAt[tile] = this.newLook[tile] = 1;
   }
 
-  private touchAt(k: number) {
-    if (k < this.firstAt) this.firstAt = k;
-    if (k > this.lastAt) this.lastAt = k;
-  }
+  private tile(a: number, b: number) { return Math.floor(b / TILE) * Math.ceil(this.n / TILE) + Math.floor(a / TILE); }
 
-  private touchLook(k: number) {
-    if (k < this.firstLook) this.firstLook = k;
-    if (k > this.lastLook) this.lastLook = k;
+  /** Tiles that have changed, those in a row as one */
+  private send(to: THREE.InstancedBufferAttribute, fresh: Uint8Array) {
+    const { begins } = this;
+    for (let t = 0; t < fresh.length; t++) {
+      if (!fresh[t]) continue;
+      const from = t;
+      while (t < fresh.length && fresh[t]) fresh[t++] = 0;
+      to.addUpdateRange(begins[from], begins[t] - begins[from]);
+      to.needsUpdate = true;
+    }
+    // Nobody is drawing: once somebody does, all of it
+    if (to.updateRanges.length > 99) {
+      to.clearUpdateRanges();
+      to.addUpdateRange(0, to.array.length);
+    }
   }
 
   /** @param wind 1 is a breeze */
@@ -246,20 +267,10 @@ ${shader.fragmentShader}`
     this.mesh.visible = this.grown > 0 || !!this.outer?.mesh.visible;
     this.mesh.geometry.instanceCount = this.grown > 0 ? this.n * this.n : 0;
     if (this.grown > 0 && car.speed > 0.2 && car.wheels.some((w) => w.onGround && w.surface === 'grass')) this.press(car);
-    if (this.lastAt >= 0) {
-      this.at.clearUpdateRanges();
-      this.at.addUpdateRange(this.firstAt, this.lastAt - this.firstAt + 4);
-      this.at.needsUpdate = true;
-      this.firstAt = Infinity;
-      this.lastAt = -1;
-    }
-    if (this.lastLook >= 0) {
-      this.look.clearUpdateRanges();
-      this.look.addUpdateRange(this.firstLook, this.lastLook - this.firstLook + 4);
-      this.look.needsUpdate = true;
-      this.firstLook = Infinity;
-      this.lastLook = -1;
-    }
+    // What does not grow need not be sent; it is noted for later
+    if (!this.grown) return;
+    this.send(this.at, this.newAt);
+    this.send(this.look, this.newLook);
   }
 
   private press(car: Vehicle) {
@@ -274,10 +285,10 @@ ${shader.fragmentShader}`
       const b = Math.floor(z / cell);
       for (let j = b - 1; j <= b + 1; j++) for (let i = a - 1; i <= a + 1; i++) {
         if (i < ci - h || j < cj - h || i >= ci - h + n || j >= cj - h + n) continue;
-        const k = ((((j % n) + n) % n) * n + (((i % n) + n) % n)) * 4;
+        const u = ((i % n) + n) % n, v = ((j % n) + n) % n, k = this.slots[v * n + u];
         if (at[k + 3] <= 0 || look[k + 3] > 0.8 || (at[k] - x) ** 2 + (at[k + 2] - z) ** 2 > 0.075) continue;
         look[k + 3] = 0.82 + 0.15 * luck(i, j, 6);
-        this.touchLook(k);
+        this.newLook[this.tile(u, v)] = 1;
       }
     }
   }

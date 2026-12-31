@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { HASH_GLSL } from '../random';
+import { chainOnBeforeCompile } from '../render/shaders';
 import { curve, loft, type Point, Projector, range } from '../render/surface';
 import { colorGeo, openBox, welded } from './shapes';
 
@@ -198,7 +200,55 @@ function build(kind: Kind, detail: 0 | 1 | 2) {
     line([[axles[0] + arch + 0.02, sill + 0.05], [axles[1] - arch - 0.02, sill + 0.05]], 0.07);
     line([[back + 0.25, deckAt(back + 0.25) - 0.035], [foot - 0.3, deckAt(foot - 0.3) - 0.035]], 0.016);
   }
+  if (detail > 1) {
+    // The gap round the bonnet, and the wipers at rest
+    const top = new Projector([shell, cabin], 'top'), x = half - 0.2, [from, to] = [foot + 0.06, end - 0.2];
+    add(SEAM, top.ribbon([[-x, from], [-x + 0.03, to - 0.08], [-x + 0.14, to], [x - 0.14, to], [x - 0.03, to - 0.08], [x, from]], 0.009, 0.003));
+    for (const [a, b] of [[0.62, 0.02], [-0.06, -0.6]]) add(SEAM, top.ribbon([[a, foot - 0.03 - 0.1 * a * a], [b, foot - 0.12 - 0.1 * b * b]], 0.016, 0.014));
+  }
   return { paint, glass: panes, trim };
+}
+
+/**
+ * What one sees through the windows, worked out dot by dot, so that the panes stay solid and cost no pass of their own: two rows of
+ * seats against the light of the windows across, and the dark below them. For instances that are only turned and moved.
+ */
+export function cabin<T extends THREE.MeshStandardMaterial>(mat: T): T {
+  return chainOnBeforeCompile<T>(mat, 'cabin', (shader) => {
+    shader.vertexShader = `varying vec3 vPane, vPeer;\n${shader.vertexShader}`.replace('#include <begin_vertex>', /* glsl */ `
+#include <begin_vertex>
+vPane = position;
+#ifdef USE_INSTANCING
+	vPeer = position - ( cameraPosition - instanceMatrix[ 3 ].xyz ) * mat3( instanceMatrix );
+#else
+	vPeer = vec3( 0.0, - 1.0, 0.0 );
+#endif`);
+    shader.fragmentShader = `varying vec3 vPane, vPeer;\n${shader.fragmentShader}`.replace('#include <color_fragment>', /* glsl */ `
+#include <color_fragment>
+{
+	vec3 way = normalize( vPeer );
+	way = mix( vec3( 1e-3 ), way, step( vec3( 1e-3 ), abs( way ) ) );
+	float soft = 0.004 + 0.0022 * length( vPeer );
+	// Where the look leaves the cabin again: by the windows across, those in front or behind, or not at all
+	float across = ( sign( way.x ) * 0.72 - vPane.x ) / way.x, along = ( ( way.z > 0.0 ? 0.8 : - 1.5 ) - vPane.z ) / way.z, far = max( min( across, along ), 0.0 );
+	vec3 out1 = vPane + way * far;
+	float open = smoothstep( 0.99 - soft, 0.99 + soft, out1.y ) * smoothstep( 1.42 + soft, 1.42 - soft, out1.y );
+	open *= across < along ? smoothstep( 0.05 - soft, 0.05 + soft, abs( out1.z + 0.37 ) ) : smoothstep( 0.64 + soft, 0.64 - soft, abs( out1.x ) );
+	vec3 seen = mix( vec3( 0.012, 0.0125, 0.0135 ), vec3( 0.15, 0.165, 0.165 ), open );
+	for ( int i = 0; i < 2; i ++ ) {
+		float t = ( ( way.z > 0.0 ? - 0.95 + 0.8 * float( i ) : - 0.15 - 0.8 * float( i ) ) - vPane.z ) / way.z;
+		if ( t < 0.0 || t > far ) continue;
+		vec3 q = vPane + way * t;
+		// A back with round shoulders, and a head rest over it
+		vec2 back = abs( vec2( abs( q.x ) - 0.36, q.y - 0.86 ) ) - vec2( 0.15, 0.2 ), rest = abs( vec2( abs( q.x ) - 0.36, q.y - 1.2 ) ) - vec2( 0.08, 0.04 );
+		float edge = min( length( max( back, 0.0 ) ) - 0.08, length( max( rest, 0.0 ) ) - 0.045 );
+		float is = smoothstep( soft, - soft, edge );
+		seen = mix( seen, vec3( 0.03, 0.031, 0.034 ) * ( 0.6 + 0.9 * smoothstep( 0.8, 1.25, q.y ) ), is );
+		if ( is > 0.99 ) break;
+	}
+	diffuseColor.rgb = seen;
+}`);
+  });
 }
 
 /** Paint, windows and the rest, each on its own, for close by */
@@ -263,4 +313,66 @@ export function parkedCarOutline(kind: Kind) {
   g.setAttribute('color', new THREE.Float32BufferAttribute(color, 3));
   g.computeVertexNormals();
   return welded(g);
+}
+
+/**
+ * No two parked cars have had the same life. From the shade of its paint follows what a car is like: washed yesterday or
+ * left in the street for months, faded, with a black roof or sills of bare plastic, and what the birds think of it.
+ */
+export function lived(mat: THREE.MeshPhysicalMaterial) {
+  chainOnBeforeCompile(mat, 'lived-car', (shader) => {
+    shader.vertexShader = `varying vec4 vCar;\nvarying vec2 vCarTop;\nflat varying uint vCarFate;\n${HASH_GLSL}\n${shader.vertexShader}`.replace('#include <begin_vertex>', `#include <begin_vertex>
+	vCar = vec4( position, 0.0 );
+	vCarFate = 0u;
+	vCarTop = vec2( normal.y, 1.0 );
+	#ifdef USE_COLOR
+		// All in one piece: only what is white has the paint on it
+		vCarTop.y = step( 2.9, color.r + color.g + color.b );
+	#endif
+	#ifdef USE_INSTANCING_COLOR
+		vCarFate = hash3( ivec3( instanceColor * 8191.0 ) );
+		vCar.w = pow2( float( vCarFate >> 8u ) / 16777216.0 );
+	#endif`);
+    shader.fragmentShader = `varying vec4 vCar;\nvarying vec2 vCarTop;\nflat varying uint vCarFate;\n${HASH_GLSL}\n${shader.fragmentShader}`
+      .replace('#include <color_fragment>', `#include <color_fragment>
+	float carMonths = vCar.w, carDull = 0.0;
+	{
+		uint kind = vCarFate & 15u;
+		vec3 plastic = vec3( 0.021, 0.022, 0.024 );
+		if ( kind < 3u ) diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.007 ), vCarTop.y * smoothstep( 1.2, 1.3, vCar.y ) * smoothstep( 0.62, 0.78, vCarTop.x ) );
+		else if ( kind < 7u ) {
+			// Sills and the lower halves of the bumpers
+			carDull = vCarTop.y * ( 1.0 - smoothstep( 0.395, 0.405, vCar.y ) );
+			diffuseColor.rgb = mix( diffuseColor.rgb, plastic, carDull );
+		}
+		// Years of sun turn paint chalky, most of all where it lies flat
+		float faded = kind > 12u ? vCarTop.y * ( 0.3 + 0.5 * smoothstep( 0.2, 0.9, vCarTop.x ) ) : 0.0;
+		float grey = dot( diffuseColor.rgb, vec3( 0.3, 0.6, 0.1 ) );
+		diffuseColor.rgb = mix( diffuseColor.rgb, mix( vec3( grey ), diffuseColor.rgb, 0.7 ) + 0.035, faded );
+		carDull = max( carDull, 0.75 * faded );
+	}
+	// Dust from the sills up, streaked by the rain, and on all that lies flat
+	vec3 dustAt = vCar.xyz * vec3( 5.0, 9.0, 5.0 );
+	float cloudy = 0.5 + 0.25 * ( sin( dustAt.x + 1.7 * sin( dustAt.z * 0.7 + carMonths * 40.0 ) ) + sin( dustAt.z * 1.3 + dustAt.y + carMonths * 90.0 ) );
+	float runs = 0.5 + 0.5 * sin( vCar.z * 41.0 + 3.0 * sin( vCar.z * 13.0 + carMonths * 70.0 ) );
+	float dusty = carMonths * clamp( 0.24 * cloudy + 0.85 - 0.85 * smoothstep( 0.2, 0.55 + 0.16 * cloudy + 0.12 * runs, vCar.y ), 0.0, 0.85 );
+	diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.25, 0.205, 0.15 ), dusty );
+	float birdDot = 0.02 + fwidth( vCar.x ) * 3.1;
+	if ( vCarTop.x > 0.55 && carMonths > 0.12 && vCar.y > 0.6 ) {
+		// Birds
+		vec2 spot = vCar.xz * 3.1;
+		uint fell = hash3( ivec3( ivec2( floor( spot ) ), int( vCarFate & 1023u ) ) );
+		if ( float( fell & 255u ) < 34.0 * carMonths ) {
+			vec2 off = fract( spot ) - 0.3 - 0.4 * vec2( ( fell >> 8u ) & 255u, ( fell >> 16u ) & 255u ) / 255.0;
+			float around = atan( off.y, off.x );
+			float blot = length( off ) - ( 0.055 + 0.05 * float( fell >> 28u ) / 15.0 ) * ( 1.0 + 0.35 * sin( around * 5.0 + float( fell & 7u ) ) );
+			float mess = 1.0 - smoothstep( 0.0, birdDot, blot );
+			diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.62, 0.61, 0.54 ), mess * 0.9 );
+			dusty = max( dusty, mess * 0.8 );
+		}
+	}
+	dusty = max( dusty, carDull );`)
+      .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n\troughnessFactor = mix( roughnessFactor, 0.92, dusty );')
+      .replace('#include <lights_physical_fragment>', '#include <lights_physical_fragment>\n\t#ifdef USE_CLEARCOAT\n\t\tmaterial.clearcoat *= 1.0 - dusty;\n\t#endif');
+  });
 }

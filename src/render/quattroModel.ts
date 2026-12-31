@@ -2024,8 +2024,8 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
       );
       blade.userData.panel = -1;
     }
-    // Protective honeycomb mesh grille disc (`meshGrillePbr()`) over fan opening
-    add(new THREE.CylinderGeometry(0.070, 0.070, 0.004, 24).rotateX(Math.PI / 2), meshMat, fx, fy, fz - 0.011).userData.panel = -1;
+    // Protective honeycomb mesh grille disc (`meshGrillePbr()`) over fan opening, clear of the bodywork: in one plane with it the two flickered
+    add(new THREE.CylinderGeometry(0.070, 0.070, 0.004, 24).rotateX(Math.PI / 2), meshMat, fx, fy, fz - 0.0125).userData.panel = -1;
     // Brushed-aluminum circular mounting shroud bezel + 4 chrome socket bolts
     add(new THREE.TorusGeometry(0.074, 0.0065, 8, 28), brushedAluMat, fx, fy, fz - 0.013).userData.panel = -1;
     for (let k = 0; k < 4; k++) {
@@ -2044,10 +2044,10 @@ export function buildQuattroExterior(ctx: QuattroBuildContext): QuattroBuildResu
   const rearBumper = projectAtlasUVs(baked(new THREE.BoxGeometry(1.80, 0.185, 0.12, 8, 2, 2), 0, 0.38, -2.00), QUATTRO_ATLAS);
   add(rearBumper, paint).userData.panel = PANEL['rear bumper'];
   add(new THREE.BoxGeometry(1.82, 0.048, 0.13, 6, 1, 2), kevlarMat, 0, 0.295, -2.005).userData.panel = PANEL['rear bumper'];
-  // Rear bumper Kevlar rubbing strip & mesh corner extractor vents
+  // Rear bumper Kevlar rubbing strip & mesh corner extractor vents, these a little proud of the valance below: in one plane the two flickered
   add(new THREE.BoxGeometry(1.78, 0.032, 0.022), kevlarMat, 0, 0.435, -2.062).userData.panel = PANEL['rear bumper'];
   for (const s of [-1, 1]) {
-    add(new THREE.BoxGeometry(0.22, 0.085, 0.024), meshMat, s * 0.72, 0.355, -2.058).userData.panel = PANEL['rear bumper'];
+    add(new THREE.BoxGeometry(0.22, 0.085, 0.024), meshMat, s * 0.72, 0.355, -2.0595).userData.panel = PANEL['rear bumper'];
   }
 
   // Twin side-by-side heat-cycled stainless rally exhaust tailpipes with TIG weld-collar ring & heat-blued inner lip!

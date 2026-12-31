@@ -3,6 +3,7 @@ import { BOUNCE_MIRROR } from './bounce';
 import { asSheet, SHEET } from './grade';
 import { consumeGpuBusyForReflection, effectiveCost, isHeavyShadowFrame } from './quality';
 import { chainOnBeforeCompile } from './shaders';
+import { pick } from './pick';
 
 /**
  * The street as seen from the car, in the paint and the panes around it.
@@ -41,7 +42,7 @@ vec3 streetLook( vec3 spot, vec3 way, float rough, vec3 sky ) {
 	vec3 to = streetDrum( spot - uStreetAt, way ), far = abs( to );
 	// Each side was drawn some metres before the next. Once it is known which one is met, again from where that one was seen.
 	int side = far.x >= far.y && far.x >= far.z ? ( to.x > 0.0 ? 0 : 1 ) : far.y >= far.z ? ( to.y > 0.0 ? 2 : 3 ) : ( to.z > 0.0 ? 4 : 5 );
-	to = streetDrum( spot - uStreetFrom[ side ], way );
+	to = streetDrum( spot - ${pick('uStreetFrom', 'side', 6)}, way );
 	return mix( sky, min( fromSheet( textureLod( uStreet, to, rough * uStreetMips ).rgb ), vec3( 40.0 ) ) * 1.3, near );
 }`;
 
@@ -60,6 +61,8 @@ export function mirrorStreet<T extends THREE.Material>(mat: T): T {
 
 /** Minimum squared travel distance (m²) before starting a new 6-face environment sweep. */
 const RECAPTURE_DIST_SQ = 3.5 * 3.5;
+/** Nobody drives that far during one sweep (m2): the car was set down somewhere else */
+const JUMP_SQ = 40 * 40;
 /** In which order the sides are drawn: what stands around first. The road below comes last, and only now and then */
 const ORDER = [4, 0, 5, 1, 2, 3];
 const BELOW = 3;
@@ -80,6 +83,7 @@ export class StreetMirror {
   private deferred = false;
   private lastDrawn = 0;
   private sweeps = 0;
+  private resting = 0;
 
   // STREET_RADIANCE fades out completely by 70 m, and Sky renders at z = w regardless of `far`.
   // Culling beyond 110 m skips far terrain chunks & distant `trees:far` (> 168 m) from every reflection pass!
@@ -99,9 +103,16 @@ export class StreetMirror {
     STREET_UNIFORMS.uStreetMips.value = Math.log2(size);
   }
 
+  /** The next few pictures have enough to do, and nobody looks at what a wet road reflects while the car breaks. Scraping along a wall must not keep it still for ever. */
+  rest(pictures = 5) {
+    if (performance.now() - this.lastDrawn < 300) this.resting = pictures;
+  }
+
   /** `hide` is what must not see itself: the car */
   update(at: THREE.Vector3, hide: THREE.Object3D[], sky: THREE.Object3D & { material: THREE.ShaderMaterial }) {
     const u = STREET_UNIFORMS;
+    // Put somewhere else, half of the sides would show the old place and half the new one, with an edge across the wet road
+    if (this.initialized && at.distanceToSquared(this.lastSweepAt) > JUMP_SQ) this.forget();
     if (this.initialized) {
       u.uStreetAt.value.copy(at);
       if (this.fadeFrames < 20) {
@@ -116,6 +127,11 @@ export class StreetMirror {
         this.sweeping = true;
         this.side = 0;
         this.cadence = 0;
+      }
+
+      if (this.resting > 0) {
+        this.resting--;
+        return;
       }
 
       // Pace face updates to 1 face every `interval` frames while driving
@@ -206,6 +222,13 @@ export class StreetMirror {
 
   /** The light around has changed: look again, even if the car stands still */
   renew() { this.lastSweepAt.setScalar(NaN); }
+
+  /** What has been drawn is of no use any more, or lost with the graphics chip: without it until all sides are there again */
+  forget() {
+    this.initialized = false;
+    this.sweeping = true;
+    this.side = this.cadence = this.fadeFrames = STREET_UNIFORMS.uStreetOn.value = 0;
+  }
 
   dispose() {
     this.target.dispose();

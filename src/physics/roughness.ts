@@ -11,6 +11,8 @@ import { stream } from '../random';
  */
 const SIZE = 256;
 const MASK = SIZE - 1;
+/** Numbers in a row of a sheet: three for each point */
+const ROW = SIZE * 3;
 /** Gd(n0) n0² of class A, m */
 const CLASS_A = 16e-6 * 0.01;
 /** Length of a footprint, m */
@@ -84,27 +86,41 @@ const FINE_CELL = 0.08, COARSE_CELL = 0.64;
 let sheets: { fine: Float32Array; coarse: Float32Array } | undefined;
 const TURN = 0.6180339887, COS = Math.cos(TURN), SIN = Math.sin(TURN);
 
-function add(from: Float32Array, u: number, v: number, turned: boolean, out: Float64Array) {
-  const c = Math.floor(u), r = Math.floor(v), f = u - c, g = v - r;
-  const r0 = (r & MASK) * SIZE, r1 = ((r + 1) & MASK) * SIZE, c0 = c & MASK, c1 = (c + 1) & MASK;
-  const a = (r0 + c0) * 3, b = (r0 + c1) * 3, d = (r1 + c0) * 3, e = (r1 + c1) * 3;
-  const wa = (1 - f) * (1 - g), wb = f * (1 - g), wd = (1 - f) * g, we = f * g;
-  out[0] += from[a] * wa + from[b] * wb + from[d] * wd + from[e] * we;
-  const x = from[a + 1] * wa + from[b + 1] * wb + from[d + 1] * wd + from[e + 1] * we;
-  const z = from[a + 2] * wa + from[b + 2] * wb + from[d + 2] * wd + from[e + 2] * we;
-  if (turned) {
-    out[1] += x * COS - z * SIN;
-    out[2] += x * SIN + z * COS;
-  } else {
-    out[1] += x;
-    out[2] += z;
-  }
-}
-
 /** What a tyre feels of a class A road at a point: [0] = height, m, [1], [2] = slope along x and z. Multiply by the class. */
 export function roughnessAt(x: number, z: number, out: Float64Array) {
   sheets ??= { fine: sheet('fine unevenness', SIZE * FINE_CELL, 1.6, 0.3), coarse: sheet('coarse unevenness', SIZE * COARSE_CELL, 25, 1.6) };
-  out[0] = out[1] = out[2] = 0;
-  add(sheets.coarse, x / COARSE_CELL, z / COARSE_CELL, false, out);
-  add(sheets.fine, (x * COS + z * SIN) / FINE_CELL, (z * COS - x * SIN) / FINE_CELL, true, out);
+  // Asked seventy times per picture, so both sheets are read here and not by a function of their own: that saves a quarter
+  const { coarse, fine } = sheets;
+  let u = x * (1 / COARSE_CELL), v = z * (1 / COARSE_CELL);
+  let c = Math.floor(u), r = Math.floor(v), f = u - c, g = v - r;
+  let c0 = (c & MASK) * 3, c1 = ((c + 1) & MASK) * 3, r0 = (r & MASK) * ROW, r1 = ((r + 1) & MASK) * ROW;
+  let a = r0 + c0, b = r0 + c1, d = r1 + c0, e = r1 + c1;
+  let we = f * g, wb = f - we, wd = g - we, wa = 1 - f - wd;
+  const height = coarse[a] * wa + coarse[b] * wb + coarse[d] * wd + coarse[e] * we;
+  const slopeX = coarse[a + 1] * wa + coarse[b + 1] * wb + coarse[d + 1] * wd + coarse[e + 1] * we;
+  const slopeZ = coarse[a + 2] * wa + coarse[b + 2] * wb + coarse[d + 2] * wd + coarse[e + 2] * we;
+  // The fine one is turned
+  u = (x * COS + z * SIN) * (1 / FINE_CELL);
+  v = (z * COS - x * SIN) * (1 / FINE_CELL);
+  c = Math.floor(u);
+  r = Math.floor(v);
+  f = u - c;
+  g = v - r;
+  c0 = (c & MASK) * 3;
+  c1 = ((c + 1) & MASK) * 3;
+  r0 = (r & MASK) * ROW;
+  r1 = ((r + 1) & MASK) * ROW;
+  a = r0 + c0;
+  b = r0 + c1;
+  d = r1 + c0;
+  e = r1 + c1;
+  we = f * g;
+  wb = f - we;
+  wd = g - we;
+  wa = 1 - f - wd;
+  const along = fine[a + 1] * wa + fine[b + 1] * wb + fine[d + 1] * wd + fine[e + 1] * we;
+  const across = fine[a + 2] * wa + fine[b + 2] * wb + fine[d + 2] * wd + fine[e + 2] * we;
+  out[0] = height + fine[a] * wa + fine[b] * wb + fine[d] * wd + fine[e] * we;
+  out[1] = slopeX + along * COS - across * SIN;
+  out[2] = slopeZ + along * SIN + across * COS;
 }

@@ -329,7 +329,7 @@ void main() {
 
   update(dt: number, car: Vehicle) {
     if (dt <= 0) return;
-    const { press, before, along, axle, mesh, renderer } = this;
+    const { press, before, along, axle } = this;
     this.follow(car.position.x, car.position.z);
     const wet = smoothstep(0.15, 0.7, CLIMATE.uWet.value);
     const boxes = press.uniforms.uBox.value as THREE.Vector4[], paths = press.uniforms.uPath.value as THREE.Vector4[];
@@ -373,10 +373,20 @@ void main() {
     }
     this.sink += (Math.min(sunk / 4, 0.075) - this.sink) * Math.min(1, dt * 7);
     if (!any) return;
-    const target = renderer.getRenderTarget();
+    this.draw();
+  }
+
+  /** Have the shaders made while the map loads, not when a wheel first sinks in */
+  warm() {
+    for (const b of this.press.uniforms.uBox.value as THREE.Vector4[]) b.set(0, 0, 0, 0);
+    this.draw();
+  }
+
+  private draw() {
+    const { renderer, mesh } = this, target = renderer.getRenderTarget();
     const { autoClear, shadowMap: { autoUpdate, needsUpdate } } = renderer;
     renderer.shadowMap.autoUpdate = renderer.shadowMap.needsUpdate = renderer.autoClear = false;
-    mesh.material = press;
+    mesh.material = this.press;
     renderer.setRenderTarget(this.scratch);
     renderer.render(this.scene, this.camera);
     mesh.material = this.keep;

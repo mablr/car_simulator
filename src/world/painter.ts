@@ -16,19 +16,30 @@ const SEEDS = 25;
  * the number that sets the building apart from its neighbours.
  */
 export const paintByte = (paint: number, luck: number) => (paint % 10) + 10 * Math.min(SEEDS - 1, Math.floor(luck * SEEDS));
+/** The same house with other paint: every shop picks its own */
+export const repaint = (byte: number, luck: number) => byte - (byte % PAINTS.length) + Math.floor(luck * PAINTS.length);
 
 /** Paint on shutters and doors. A corner's fourth colour byte picks one. */
 export const PAINTS = ['#f1efe6', '#93a7b3', '#3f6f4c', '#7c2f33', '#7a5236', '#a9aaa4', '#9fb39a', '#4b3b30', '#d9cfb4', '#5b7386'];
 
-function colorByPart(shader: { fragmentShader: string }) {
-  const list = PAINTS.map((c) => `vec3(${new THREE.Color(c).toArray().map((v) => v.toFixed(3)).join()})`).join();
-  shader.fragmentShader = `const vec3 PAINTS[${PAINTS.length}] = vec3[](${list});\n${shader.fragmentShader}`.replace('#include <color_fragment>', `
+const colorByPart = (paints: readonly string[]) => (shader: { fragmentShader: string }) => {
+  const list = paints.map((c) => `vec3(${new THREE.Color(c).toArray().map((v) => v.toFixed(3)).join()})`).join();
+  shader.fragmentShader = `const vec3 PAINTS[${paints.length}] = vec3[](${list});\n${shader.fragmentShader}`.replace('#include <color_fragment>', `
     #ifdef PHOTO
       vec4 part = photoDrawnRough;
     #else
       vec4 part = texture2D(roughnessMap, vRoughnessMapUv);
     #endif
-    diffuseColor.rgb *= mix(vec3(1.0), vColor.rgb, part.r) * mix(vec3(1.0), PAINTS[int(vColor.a * 255.0 + 0.5) % ${PAINTS.length}], part.b);`);
+    diffuseColor.rgb *= mix(vec3(1.0), vColor.rgb, part.r) * mix(vec3(1.0), PAINTS[int(vColor.a * 255.0 + 0.5) % ${paints.length}], part.b);`);
+};
+
+/** A tilt has a length of one, so its third number says nothing new: the height goes there instead */
+function keepHeight(tilts: THREE.Texture, ctx: CanvasRenderingContext2D) {
+  const { data, width, height } = tilts.image as { data?: Uint8Array; width: number; height: number };
+  if (!data || width !== ctx.canvas.width || height !== ctx.canvas.height) return;
+  const relief = ctx.getImageData(0, 0, width, height).data;
+  for (let y = 0; y < height; y++) for (let x = 0, from = (height - 1 - y) * width * 4, to = y * width * 4; x < width; x++) data[to + x * 4 + 2] = relief[from + x * 4];
+  tilts.userData.height = true;
 }
 
 export const pick = <T>(list: readonly T[]) => list[Math.floor(roll() * list.length)];
@@ -38,6 +49,8 @@ export class Painter {
   private readonly layers: CanvasRenderingContext2D[];
   /** What a building's own colours apply to: its walls (1), its shutters and doors (2), or everything */
   part: 0 | 1 | 2 | null = null;
+  /** What shutters and doors may be painted with: as many as there are digits */
+  paints: readonly string[] = PAINTS;
   constructor(readonly width: number, readonly height: number, readonly scale = 100) {
     this.layers = [0, 1, 2].map(() => {
       const c = document.createElement('canvas');
@@ -119,7 +132,8 @@ export class Painter {
     ctx.putImageData(image, 0, 0);
   }
 
-  material(options: THREE.MeshStandardMaterialParameters = {}, bump = 3) {
+  /** @param tall the height comes along in the third number of the tilts, for fronts whose openings have depth (render/facade.ts) */
+  material(options: THREE.MeshStandardMaterialParameters = {}, bump = 3, tall = false) {
     const aniso = isHandheld() ? 2 : 8;
     const map = new THREE.CanvasTexture(this.layers[0].canvas);
     map.colorSpace = THREE.SRGBColorSpace;
@@ -139,6 +153,7 @@ export class Painter {
     if (bump > 0) {
       const strength = Math.min(3.5, 1.1 + bump * 0.35);
       const normalMap = bakeNormalFromCanvas(this.layers[2].canvas, strength, true);
+      if (tall) keepHeight(normalMap, this.layers[2]);
       // Share map.repeat so scaling helpers touching [map, roughnessMap, bumpMap] keep normalMap synced
       normalMap.repeat = map.repeat;
       const scale = THREE.MathUtils.clamp(0.42 + bump * 0.08, 0.5, 0.78);
@@ -147,7 +162,12 @@ export class Painter {
     }
 
     const material = new THREE.MeshStandardMaterial({ ...params, ...options });
-    if (this.part !== null) material.onBeforeCompile = colorByPart;
+    if (this.part !== null) {
+      material.onBeforeCompile = colorByPart(this.paints);
+      const { paints } = this;
+      // The same text for all lists of paint, which would then share one program
+      if (paints !== PAINTS) material.customProgramCacheKey = () => paints.join();
+    }
     return material;
   }
 }

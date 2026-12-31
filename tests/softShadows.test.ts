@@ -119,7 +119,9 @@ describe('installSoftShadows', () => {
       const looks = (part: string) => part.match(/textureLod\( directionalShadowMap/g)?.length ?? 0;
       expect(looks(glsl.slice(0, glsl.indexOf('return 1.0;')))).toBe(1);
       expect(looks(glsl.slice(0, glsl.indexOf('return 0.0;')))).toBe(2);
-      expect(looks(glsl.slice(0, loop))).toBe(PROBES[level]);
+      // How far off it is, is asked at one spot that is passed several times
+      const far = Number(glsl.match(/for \( int i = 0; i < (\d+); i \+\+ \) \{\s*far -=/)?.[1] ?? 0);
+      expect(looks(glsl.slice(0, loop)) + Math.max(far - 1, 0)).toBe(PROBES[level]);
       expect(looks(glsl.slice(loop))).toBe(1);
       expect(Math.max(...TAPS[level]) + PROBES[level]).toBeLessThanOrEqual(level === 'light' ? 6 : 22);
     }

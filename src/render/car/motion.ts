@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { smoothstep } from '../../physics/util';
 import type { Vehicle } from '../../physics/vehicle';
 import { chainOnBeforeCompile, copyMaterial } from '../shaders';
+import { pick } from '../pick';
 
 /** The shade a car leaves on the road right beneath it */
 export class ContactShade {
@@ -19,9 +20,9 @@ export class ContactShade {
       shader.vertexShader = `varying vec2 vShadeAt;\n${shader.vertexShader}`.replace('#include <begin_vertex>', '#include <begin_vertex>\n	vShadeAt = position.xz;');
       shader.fragmentShader = `uniform vec4 uGoneWheels, uWheelSpots[ 2 ];\nvarying vec2 vShadeAt;\n${shader.fragmentShader}`.replace('#include <map_fragment>', /* glsl */ `#include <map_fragment>
 	for ( int i = 0; i < 4; i ++ ) {
-		vec4 spot = uWheelSpots[ i >> 1 ];
+		vec4 spot = i < 2 ? uWheelSpots[ 0 ] : uWheelSpots[ 1 ];
 		vec2 off = ( vShadeAt - vec2( ( i & 1 ) == 0 ? spot.x : - spot.x, spot.y ) ) / spot.zw;
-		diffuseColor.a *= 1.0 - uGoneWheels[ i ] * 0.9 * ( 1.0 - smoothstep( 0.35, 1.1, length( off ) ) );
+		diffuseColor.a *= 1.0 - ${pick('uGoneWheels', 'i', 4)} * 0.9 * ( 1.0 - smoothstep( 0.35, 1.1, length( off ) ) );
 	}`);
     });
   }

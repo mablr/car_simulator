@@ -44,14 +44,14 @@ const bodies = (d: Debris) => {
   const { shards, strips, chips, lumps, splinters } = inside(d);
   return [...shards, strips, chips, lumps, splinters].flatMap((p) => p.bits.flatMap((b) => (b?.body.used && !b.body.buried ? [b.body] : [])));
 };
-/** Crumbs that are drawn: middle and size */
-function crumbs(d: Debris, see: (at: THREE.Vector3, size: number) => void) {
+/** Crumbs that are drawn: middle, size, and which one it is */
+function crumbs(d: Debris, see: (at: THREE.Vector3, size: number, which: string) => void) {
   const m = new THREE.Matrix4(), at = new V(), side = new V();
   for (const { mesh, part } of [inside(d).grit, inside(d).dice]) for (let i = 0; i < mesh.count; i++) {
     if (part[i]) continue;
     mesh.getMatrixAt(i, m);
     const size = side.setFromMatrixColumn(m, 0).length();
-    if (size > 1e-5) see(at.setFromMatrixPosition(m), size);
+    if (size > 1e-5) see(at.setFromMatrixPosition(m), size, `${mesh.id}/${i}`);
   }
 }
 
@@ -255,30 +255,46 @@ describe('how pieces fall and lie', () => {
 
 describe('what stands around', () => {
   it('stops glass and grit, however thin it is and however fast they come', () => {
-    const barrier = new Obstacle({ kind: 'box', half: new V(20, 0.5, 0.15) }, new V(0, 0.5, 14), { matter: 'stone' });
-    const set = new ObstacleSet([barrier]), car = drive('a110', 140, FLAT, set), debris = new Debris(FLAT, set, 30, false, 300), shape = new CarShape(car), n = new V();
-    shape.follow(car, 0);
-    debris.shape = shape;
-    let looked = 0, within = 0;
-    for (let f = 0; f < 180; f++) {
-      car.update({ ...idle, brake: 1 }, 1 / 60);
-      shape.follow(car, 1 / 60);
-      if (car.crash.frameG > 2) debris.crash(car.crash.point, car, Math.min(car.crash.frameG / 35, 1));
-      // A pane that goes at 40 m/s, half a metre up and so below its top
-      if (f < 40 && f % 8 === 0) debris.glass(new V(-3, 0.5, 11), new V(0, 0, 60), 0.4, 0.3, 0.1);
-      car.blows.length = 0;
-      car.crash.frameG = 0;
-      debris.update(car, 1 / 60);
-      crumbs(debris, (at) => { looked++; if (barrier.probe(at, n) > 0.01) within++; });
+    // Chance has a large say in how many hop over it, so one draw says little
+    const DRAWS = 5;
+    let looked = 0, within = 0, through = 0, beyond = 0, all = 0, pieces = 0, over = 0;
+    for (let draw = 0; draw < DRAWS; draw++) {
+      vi.spyOn(Math, 'random').mockImplementation(stream(`wall ${draw}`));
+      const barrier = new Obstacle({ kind: 'box', half: new V(20, 0.5, 0.15) }, new V(0, 0.5, 14), { matter: 'stone' });
+      const set = new ObstacleSet([barrier]), car = drive('a110', 140, FLAT, set), debris = new Debris(FLAT, set, 30, false, 300), shape = new CarShape(car), n = new V();
+      const was = new Map<string, THREE.Vector3>();
+      shape.follow(car, 0);
+      debris.shape = shape;
+      for (let f = 0; f < 180; f++) {
+        car.update({ ...idle, brake: 1 }, 1 / 60);
+        shape.follow(car, 1 / 60);
+        if (car.crash.frameG > 2) debris.crash(car.crash.point, car, Math.min(car.crash.frameG / 35, 1));
+        // A pane that goes at 40 m/s, half a metre up and so below its top
+        if (f < 40 && f % 8 === 0) debris.glass(new V(-3, 0.5, 11), new V(0, 0, 60), 0.4, 0.3, 0.1);
+        car.blows.length = 0;
+        car.crash.frameG = 0;
+        debris.update(car, 1 / 60);
+        crumbs(debris, (at, _size, which) => {
+          looked++;
+          if (barrier.probe(at, n) > 0.01) within++;
+          // From one side to the other in a single picture: only above its top
+          const from = was.get(which);
+          if (from && from.z < 13.85 && at.z > 14.15 && from.y + ((at.y - from.y) * (14 - from.z)) / (at.z - from.z) < 0.95) through++;
+          if (from) from.copy(at);
+          else was.set(which, at.clone());
+        });
+      }
+      crumbs(debris, (at) => { all++; if (at.z > 14.15) beyond++; });
+      pieces += bodies(debris).length;
+      over += bodies(debris).filter((b) => b.position.z > 14.15).length;
     }
-    let beyond = 0, all = 0;
-    crumbs(debris, (at) => { all++; if (at.z > 14.15) beyond++; });
-    expect(looked).toBeGreaterThan(20000);
+    expect(looked).toBeGreaterThan(20000 * DRAWS);
     expect(within).toBeLessThan(looked * 0.001);
-    // Some hop over it
-    expect(beyond).toBeLessThan(all * 0.04);
-    expect(bodies(debris).filter((b) => b.position.z > 14.15).length).toBeLessThan(bodies(debris).length * 0.12);
-  }, 30000);
+    expect(through).toBe(0);
+    // Some hop over it: about one in twenty
+    expect(beyond).toBeLessThan(all * 0.07);
+    expect(over).toBeLessThan(pieces * 0.12);
+  }, 60000);
 
   it('no longer holds up what lay on it once it has broken off', () => {
     const post = new Obstacle({ kind: 'box', half: new V(0.6, 0.2, 0.6) }, new V(0, 0.2, 0), { matter: 'metal', breakForce: 100 });

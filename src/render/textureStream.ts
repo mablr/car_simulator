@@ -286,6 +286,41 @@ export async function condense(renderer: THREE.WebGLRenderer, roots: readonly TH
   }
 }
 
+/** Textures that materials wait to show and the graphics card has not got yet: those of things that have never been in view */
+export function unsent(renderer: THREE.WebGLRenderer, roots: readonly THREE.Object3D[]) {
+  const found = new Set<THREE.Texture>(), seen = new Set<THREE.Material>();
+  const properties = renderer.properties as { has(o: object): boolean; get(o: object): { __version?: number; uniforms?: Record<string, { value: unknown }> } };
+  const take = (v: unknown) => {
+    const t = v as THREE.Texture | null | undefined;
+    if (!t?.isTexture || t.isRenderTargetTexture || (t as THREE.VideoTexture).isVideoTexture || !t.version || !t.image) return;
+    if (!properties.has(t) || properties.get(t).__version !== t.version) found.add(t);
+  };
+  const look = (m: THREE.Material) => {
+    if (seen.has(m)) return;
+    seen.add(m);
+    for (const slot of SLOTS) take((m as unknown as Record<string, unknown>)[slot]);
+    if (properties.has(m)) for (const u of Object.values(properties.get(m).uniforms ?? {})) take(u?.value);
+  };
+  for (const root of roots) root.traverse((o) => { const m = (o as THREE.Mesh).material; if (Array.isArray(m)) m.forEach(look); else if (m) look(m); });
+  return [...found];
+}
+
+/**
+ * Send them while the game runs, before a crash turns the camera round to them, or all of a cathedral goes in the picture in
+ * which it comes round the corner. The large ones first and never two in one picture: a driver may take them quickly and work later.
+ */
+export async function sendRest(renderer: THREE.WebGLRenderer, roots: readonly THREE.Object3D[], doorman: Doorman) {
+  const list = unsent(renderer, roots).map((t) => {
+    const { width = 0, height = 0 } = t.image as { width?: number; height?: number };
+    return { t, bytes: width * height * 4 };
+  }).sort((a, b) => b.bytes - a.bytes);
+  // One that fails goes when it is seen
+  const send = ({ t, bytes }: { t: THREE.Texture; bytes: number }) => doorman.admit(bytes, () => renderer.initTexture(t)).catch(() => {});
+  const small = list.findIndex(({ bytes }) => bytes < 1048576), large = small < 0 ? list.length : small;
+  for (let i = 0; i < large; i++) await send(list[i]);
+  await Promise.all(list.slice(large).map(send));
+}
+
 /**
  * How much of the view each material takes up around a point, roughly: its area over the squared distance.
  * Looked up from a dozen or so triangles of each object.

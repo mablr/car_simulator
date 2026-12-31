@@ -45,6 +45,8 @@ const SLICK = 0.3;
 const SIZE = 18;
 const _c = new Float64Array(TOUCHES * SIZE);
 const _r = new Float64Array(9);
+/** Nearer than this to the car it touches it, m */
+const TOUCHING = 0.001;
 const _p = new Vector3(), _n = new Vector3(), _v = new Vector3(), _was = new Vector3(), _on = new Vector3(), _before = new Vector3(), _q = new Quaternion();
 /** Of a car that stands; not 0, which is the ground */
 const STILL = new Vector3(0, 1e-9, 0);
@@ -249,7 +251,7 @@ export class Rigid {
       if (!b.broken && b.position.distanceToSquared(p) < (b.reach + reach) ** 2) others++;
     }
     const stands = shape !== undefined && shape.stands, from = stands ? 0 : at, to = stands ? 0 : at + h;
-    let car = false;
+    let car = false, clear = 0;
     _before.copy(p);
     if (shape && p.distanceToSquared(shape.car.position) < (shape.reach + reach + 0.3) ** 2) {
       // What the car runs into at speed is hit at its front and not found somewhere inside later
@@ -260,7 +262,8 @@ export class Rigid {
         p.copy(_contact.point);
         this.touch(o, _contact.normal, -_contact.normal.x * o.thin * 0.5, -_contact.normal.y * o.thin * 0.5, -_contact.normal.z * o.thin * 0.5, 0, _contact.velocity, 0.6, 1);
       }
-      car = shape.near(p, _contact, to) < reach;
+      clear = shape.near(p, _contact, to) - TOUCHING;
+      car = clear < reach;
     }
     const wide = scale, points = hull.points;
     let ceiling = false, floor = false, steep = false;
@@ -295,9 +298,10 @@ export class Rigid {
         this.touch(o, _n, rx, ry, rz, Math.min(deep, 0.2), b2.movable && b2.awake ? b2.velocityAt(_p, _v) : undefined, 1, 1);
       }
       _p.y = y0;
-      if (car) {
+      // No corner is nearer to the car than the middle is, less how far out it lies
+      if (car && (clear <= 0 || rx * rx + ry * ry + rz * rz >= clear * clear)) {
         const gap = shape!.near(_p, _contact, to);
-        if (gap < 0.001) {
+        if (gap < TOUCHING) {
           if (_contact.normal.y < -0.4) ceiling = true;
           this.touch(o, _contact.normal, rx, ry, rz, -gap, stands ? STILL : _contact.velocity, 0.6, SLICK);
           if (_contact.normal.y < 0.95) steep = true;

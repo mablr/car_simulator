@@ -7,11 +7,12 @@ import { Vehicle, type Controls } from '../src/physics/vehicle';
 import { stream } from '../src/random';
 import { CarShape, Contact } from '../src/render/carShape';
 import { Churn, leaves, nearest } from '../src/render/churn';
-import { Curtain } from '../src/render/curtain';
+import { Curtain, Ribbon } from '../src/render/curtain';
 import { airOf, Earth, kindOf, Thrown, through } from '../src/render/earth';
 import { BLADE, CLOD, cornersOf, LUMP, SIDES, SOD, STONE, stretch } from '../src/render/looseShapes';
 import { CLIMATE } from '../src/render/climate';
 import { makeupOf } from '../src/render/soil';
+import { slurryTexture } from '../src/render/slurry';
 import { Smoke } from '../src/render/smoke';
 import { uniform } from './runs';
 
@@ -105,7 +106,7 @@ describe('what the tyres throw', () => {
           deepest = Math.min(deepest, gap);
           if (gap < -0.005) inside++;
         }
-        for (let i = 0; i < churn.curtain.max; i++) if (churn.curtain.look(i, p)) { sheets++; if (shape.near(p, c) < -0.03) sheetsIn++; }
+        for (let i = 0; i < churn.curtain.max; i++) for (const k of [0, 1, 2]) if (churn.curtain.look(i, p, k)) { sheets++; if (shape.near(p, c) < -0.03) sheetsIn++; }
       });
       expect(inside, `${name} on ${kind}: ${many}, at worst ${deepest}`).toBe(0);
       expect(under, `${name} on ${kind}`).toBe(0);
@@ -487,5 +488,134 @@ describe('what is thrown where', () => {
     expect(track.found.get(STONE)! / (track.found.get(CLOD) ?? 1)).toBeGreaterThan(1);
     expect(track.found.has(BLADE) || track.found.has(SOD)).toBe(false);
     expect(sand.found.has(STONE)).toBe(false);
+  });
+});
+
+describe('masses of mud', () => {
+  /** Held at one speed for a second: kg/s in pieces and in ribbons, how high they get, how far out and how far behind */
+  const held = (ground: (typeof GROUNDS)['track'], wet: number, { v = 0, side = 0, spin = v }: { v?: number; side?: number; spin?: number }) => {
+    const car = rolling('quattro', ground, v), churn = new Churn(4096, ground, ground.heightAt, false), shape = new CarShape(car), p = new Vector3(), s = seen();
+    churn.meet(shape);
+    const outs: number[] = [];
+    let kg = 0, high = 0, back = 0, most = 0, before = 0;
+    const original = churn.earth.throw.bind(churn.earth);
+    vi.spyOn(churn.earth, 'throw').mockImplementation((it, after) => { const i = original(it, after); if (i >= 0 && it.kind !== BLADE) kg += 4.19 * it.size ** 3 * (it.kind === STONE ? 2650 : 1800); return i; });
+    for (let k = 0; k < 90; k++) {
+      car.wet = wet;
+      for (let n = 0; n < 16; n++) {
+        car.step(idle, 1 / 960);
+        car.velocity.x = side; car.velocity.z = v; car.angularVelocity.set(0, 0, 0);
+        car.wheels.forEach((w, i) => { car.wheelSpeeds[i] = spin / w.tire.radius; });
+      }
+      shape.follow(car, 1 / 60); churn.update(car, 1 / 60); churn.throw(car, 1 / 60); churn.flush();
+      if (k === 29) { kg = 0; before = churn.weight; }
+      if (k < 30) continue;
+      for (let i = 0; i < churn.curtain.max; i++) for (const k of [0, 1, 2]) if (churn.curtain.look(i, p, k)) { high = Math.max(high, p.y - ground.heightAt(p.x, p.z)); outs.push(Math.abs(p.x - car.position.x)); back = Math.max(back, car.position.z - p.z); }
+      for (let i = 0; i < churn.earth.max; i++) if (churn.earth.look(i, s) && s.flies) back = Math.max(back, car.position.z - s.at.z);
+      most = Math.max(most, churn.earth.airborne);
+    }
+    // As far as one in twenty of them gets
+    outs.sort((a, b) => a - b);
+    return { pieces: kg, ribbons: churn.weight - before, high, out: outs[Math.floor(outs.length * 0.95)] ?? 0, back, most };
+  };
+  const flat = hilly('dirt', 'track', () => 0), meadow = hilly('grass', 'turf', () => 0), trap = hilly('dirt', 'sand', () => 0);
+
+  it('flies off wheels that only roll, the more the faster, and far more where it is wet', () => {
+    for (const ground of [flat, meadow]) {
+      const dry = held(ground, 0, { v: 17 }), slow = held(ground, 1, { v: 7 }), wet = held(ground, 1, { v: 17 }), fast = held(ground, 1, { v: 30 });
+      const all = (h: typeof dry) => h.pieces + h.ribbons;
+      expect(all(wet)).toBeGreaterThan(20);
+      expect(all(wet)).toBeGreaterThan(4 * all(dry));
+      expect(all(wet)).toBeGreaterThan(2 * all(slow));
+      expect(all(fast)).toBeGreaterThan(1.25 * all(wet));
+      // Up to the sills and over them, and out beside the car
+      expect(wet.high).toBeGreaterThan(0.9);
+      expect(wet.out).toBeGreaterThan(1.8);
+      expect(fast.out).toBeGreaterThan(wet.out);
+      expect(fast.most).toBeLessThan(1600);
+    }
+    // Stones off dry gravel as well
+    expect(held(flat, 0, { v: 25 }).pieces).toBeGreaterThan(2);
+    expect(held(trap, 0, { v: 17 }).pieces).toBeGreaterThan(1.2);
+  });
+
+  it('goes several metres up and ten behind spinning wheels, and out ahead of those that slide', () => {
+    const spins = held(flat, 1, { v: 7, spin: 24 }), slides = held(flat, 1, { side: 13 });
+    expect(spins.pieces + spins.ribbons).toBeGreaterThan(40);
+    expect(spins.high).toBeGreaterThan(2);
+    expect(spins.high).toBeLessThan(9);
+    expect(spins.back).toBeGreaterThan(10);
+    // The car goes sideways: what is still further out than its wheels is ahead of it
+    expect(slides.out).toBeGreaterThan(3);
+    expect(slides.high).toBeGreaterThan(0.6);
+  });
+
+  it('hangs on the wheel as ribbons whose stretches follow each other', () => {
+    const car = rolling('quattro', flat, 20), churn = new Churn(4096, flat, flat.heightAt, false), shape = new CarShape(car);
+    churn.meet(shape);
+    const own = new Vector3(), ends = new Map<number, number>(), original = churn.curtain.throw.bind(churn.curtain);
+    let joined = 0, all = 0, wide = 0;
+    vi.spyOn(churn.curtain, 'throw').mockImplementation((at: Vector3, speed: Vector3, size: number, dense: number, r: number, g: number, b: number, after = 0, ribbon: Ribbon = new Ribbon()): boolean => {
+      // What bursts against the car goes on by itself
+      if (ribbon.lone) return original(at, speed, size, dense, r, g, b, after, ribbon);
+      all++;
+      if (ends.has(Math.round(ribbon.from * 1e4))) joined++;
+      ends.set(Math.round((ribbon.to % 64) * 1e4), all);
+      wide = Math.max(wide, size);
+      // It starts on the tread
+      shape.aboard(at, own, after);
+      expect(Math.min(...car.wheels.map((w) => car.hubPosition(w, new Vector3()).distanceTo(own) - w.tire.radius))).toBeLessThan(0.1);
+      return original(at, speed, size, dense, r, g, b, after, ribbon);
+    });
+    for (let k = 0; k < 60; k++) {
+      car.wet = 1;
+      for (let n = 0; n < 16; n++) car.step({ ...idle, throttle: 0.3 }, 1 / 960);
+      shape.follow(car, 1 / 60); churn.update(car, 1 / 60); churn.throw(car, 1 / 60); churn.flush();
+    }
+    expect(all).toBeGreaterThan(100);
+    expect(joined / all).toBeGreaterThan(0.8);
+    expect(wide).toBeLessThan(0.2);
+  });
+
+  it('opens into broad fans, the broader the faster, and each edge ends by itself', () => {
+    const broad = (v: number) => {
+      const car = rolling('quattro', flat, v), churn = new Churn(4096, flat, flat.heightAt, false), shape = new CarShape(car), low = new Vector3(), high = new Vector3(), spans: number[] = [];
+      churn.meet(shape);
+      let alone = 0;
+      for (let k = 0; k < 60; k++) {
+        car.wet = 1;
+        for (let n = 0; n < 16; n++) car.step(idle, 1 / 960);
+        shape.follow(car, 1 / 60); churn.update(car, 1 / 60); churn.throw(car, 1 / 60); churn.flush();
+        for (let i = 0; k > 30 && i < churn.curtain.max; i++) {
+          const a = churn.curtain.look(i, low, 0), b = churn.curtain.look(i, high, 2);
+          if (a && b) spans.push(low.distanceTo(high)); else if (a || b) alone++;
+        }
+      }
+      expect(alone).toBeGreaterThan(200);
+      return spans.sort((a, b) => a - b)[Math.floor(spans.length * 0.9)];
+    };
+    const slow = broad(9), fast = broad(25);
+    expect(slow).toBeGreaterThan(0.15);
+    expect(fast).toBeGreaterThan(0.9);
+    expect(fast).toBeGreaterThan(2 * slow);
+  });
+
+  it('never leaves faster than what throws it', () => {
+    // Slid sideways at 14 m/s, a wheel does not throw stones 15 m up
+    const car = rolling('quattro', flat, 0), shape = new CarShape(car), it1 = new Thrown();
+    car.velocity.set(14, 0, 0);
+    let most = 0, high = 0;
+    for (let n = 0; n < 3000; n++) { leaves(car, shape, 0, 0, 0, 0.006, 0, it1); most = Math.max(most, it1.v.length()); high = Math.max(high, it1.v.y); }
+    expect(most).toBeLessThan(14 * 1.75);
+    expect(high * high / 19.6).toBeLessThan(9);
+  });
+
+  it('shows as much of its pattern as it is cut for', () => {
+    const { data } = slurryTexture().image as { data: Uint8Array };
+    for (const layer of [0, 1, 2]) for (const cut of [0.1, 0.5, 0.9]) {
+      let above = 0;
+      for (let k = layer; k < data.length; k += 4) if (data[k] > cut * 255) above++;
+      expect(above / (data.length / 4)).toBeCloseTo(1 - cut, 1);
+    }
   });
 });

@@ -1,9 +1,7 @@
 import * as THREE from 'three';
-import { CAR_LAYER, ShadowSquare } from './nearShadow';
+import { CAR_LAYER, ShadowSquare, SPARE_LAYER } from './nearShadow';
 import { CAR, COARSE, FAR, FINE, PLAN, WIDE } from './softShadows';
 
-/** Nothing is on this one: three.js only heeds the layers of a lamp that has more than the first */
-const SPARE_LAYER = 2;
 /** Around the middle of the car, m: all of it is in there, whichever way it stands */
 const CAR_REACH = 3.4;
 /** Other cars this near throw a shadow as well, m, and that is how much wider half the map of the car may get for them */

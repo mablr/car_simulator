@@ -261,7 +261,8 @@ export class VolumetricBeams {
       transparent: true,
       depthWrite: false,
       depthTest: true,
-      blending: THREE.AdditiveBlending,
+      // Up to four layers lie over each other, on a picture that is finished already: just added they run into plain white
+      blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcColorFactor,
       side: THREE.DoubleSide,
       forceSinglePass: true,
       uniforms: {
@@ -282,7 +283,8 @@ export class VolumetricBeams {
       transparent: true,
       depthWrite: false,
       depthTest: true,
-      blending: THREE.AdditiveBlending,
+      // Up to four layers lie over each other, on a picture that is finished already: just added they run into plain white
+      blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcColorFactor,
       side: THREE.DoubleSide,
       forceSinglePass: true,
       uniforms: {
@@ -335,8 +337,12 @@ export class VolumetricBeams {
     // Warm crimson taillight volumetric halo intensifies strongly under braking and in wet/misty/night air
     const rearAtmo = THREE.MathUtils.clamp(n * 0.4 + r * 0.75 + mist * 0.82, 0, 1.35);
     const tailActive = lampsOn ? 0.26 + 0.74 * b : b > 0.08 ? 0.55 * b : 0;
-    const tailIntensity = rearAtmo > 0.04 ? rearAtmo * tailActive * 0.22 * this.rearGain : 0;
+    let tailIntensity = rearAtmo > 0.04 ? rearAtmo * tailActive * 0.22 * this.rearGain : 0;
 
+    // By day the lamps hardly outshine the air they stand in
+    const dark = 0.2 + 0.8 * n;
+    headIntensity *= dark;
+    tailIntensity *= dark;
     const visible = headIntensity > 0.003 || tailIntensity > 0.003;
     this.group.visible = visible;
     if (!visible) return;

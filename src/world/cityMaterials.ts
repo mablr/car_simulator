@@ -1,10 +1,13 @@
 import * as THREE from 'three';
+import type { Front } from '../render/facade';
 import { photo, type PhotoOptions } from '../render/photo';
-import { enhanceWaterMaterial } from '../render/shaders';
+import { chainOnBeforeCompile, enhanceWaterMaterial } from '../render/shaders';
 import { drawn } from '../render/texture';
 import type { Finish } from './cityGround';
 import { noiseTexture } from './kit';
 import { ashlar, GLASS, IRON, Painter, pick, roll, sash, seedPaint } from './painter';
+import { drawShops, SHOP_BAYS, SHOP_ENDS, SHOP_PAINTS } from './shopfront';
+import { type Tongue, trimmings } from './trimmings';
 import { villageMaterials } from './villageMaterials';
 
 /** Everything here is drawn at start-up. Photographed grain and relief are laid over it later, see render/photo. */
@@ -15,15 +18,9 @@ export const GROUND_FLOOR = 4.2;
 export const VARIANTS = 4;
 export const LANCET = { width: 4, height: 9 };
 
-function railing(p: Painter, x: number, y: number, w: number, h: number) {
-  p.rect(x, y + h - 0.05, w, 0.05, IRON, 0.5, 1);
-  p.rect(x, y + 0.03, w, 0.04, IRON, 0.5, 1);
-  for (let u = 0.03; u < w; u += 0.11) p.rect(x + u, y, 0.03, h, IRON, 0.5, 1);
-  for (let u = 0.03; u < w - 0.1; u += 0.22) p.shape(IRON, 0.5, 1, (c) => c.arc(x + u + 0.11, y + h * 0.5, 0.075, 0, 7));
-}
-
 function upper(style: 'haussmann' | 'old' | 'civic') {
   const p = new Painter(BAY * VARIANTS, FLOOR * VARIANTS);
+  if (style === 'old') p.part = 1;
   if (style === 'old') p.rect(0, 0, p.width, p.height, '#ece6d8', 0.95, 0.7);
   else ashlar(p, FLOOR / 9, 0.9);
   for (let j = 0; j < VARIANTS; j++) {
@@ -35,15 +32,17 @@ function upper(style: 'haussmann' | 'old' | 'civic') {
         p.rect(cx - 0.9, y + 2.72, 1.8, 0.14, '#f8f2e4', 0.9, 1);
         p.rect(cx - 0.9, y + 2.66, 1.8, 0.06, '#b8ae99', 0.9, 0.5);
         sash(p, cx - 0.6, y + 0.32, 1.2, 2.25, 4);
-        railing(p, cx - 0.68, y + 0.32, 1.36, 0.85);
         p.rect(0 + i * BAY, y, BAY, 0.1, '#faf4e6', 0.9, 0.95);
       } else if (style === 'old') {
         const w = 1.05;
         const shut = roll() < 0.14;
+        p.part = 1;
         p.rect(cx - w / 2 - 0.1, y + 0.7, w + 0.2, 1.95, '#f4efe3', 0.92, 0.85);
+        p.rect(cx - w / 2 - 0.16, y + 0.62, w + 0.32, 0.09, '#f8f3e8', 0.9, 1);
+        p.part = 0;
         sash(p, cx - w / 2, y + 0.75, w, 1.8, 3);
-        railing(p, cx - w / 2, y + 0.75, w, 0.45);
-        const paint = pick(['#e6e5df', '#d9dad6', '#cfd2cf', '#e6e5df']);
+        p.part = 2;
+        const paint = pick(['#f6f6f4', '#ececea', '#e2e3e1', '#f6f6f4']);
         for (const side of [-1, 1]) {
           const sx = shut ? cx + (side < 0 ? -w / 2 : 0) : cx + side * (w / 2 + 0.27) - 0.26;
           p.rect(sx, y + 0.73, 0.52, 1.84, paint, 0.75, 0.95);
@@ -59,27 +58,34 @@ function upper(style: 'haussmann' | 'old' | 'civic') {
     }
   }
   p.grain(14);
-  return p.material();
+  if (style === 'old') p.paints = SHUTTERS;
+  return p.material({}, 3, true);
 }
 
-function street(style: 'shops' | 'old' | 'civic') {
+/** Paint on the shutters of Paris: white once, or nearly */
+const SHUTTERS = ['#e6e5df', '#d9dad6', '#cfd2cf', '#e6e5df', '#8f9a98', '#b9b4a6', '#e6e5df', '#7b8a90', '#dcd8cc', '#a5aaa5'];
+
+/** Shops, whose fronts are dyed by the paint of the house */
+function shopStreet() {
+  const p = new Painter(BAY * SHOP_BAYS, GROUND_FLOOR);
+  p.part = 1;
+  ashlar(p, GROUND_FLOOR / 10, 1.1, '#bfb49d');
+  drawShops(p, BAY, GROUND_FLOOR);
+  p.part = 1;
+  p.rect(0, GROUND_FLOOR - 0.22, p.width, 0.22, '#fbf5e8', 0.9, 1);
+  p.rect(0, GROUND_FLOOR - 0.27, p.width, 0.05, '#aaa18d', 0.9, 0.5);
+  p.paints = SHOP_PAINTS;
+  p.grain(12);
+  return p.material({}, 3, true);
+}
+
+function street(style: 'old' | 'civic') {
   const p = new Painter(BAY * VARIANTS, GROUND_FLOOR);
   ashlar(p, GROUND_FLOOR / 10, 1.1, '#bfb49d');
-  const paints = ['#1f2c3a', '#5b1e22', '#22372c', '#1b1c1e', '#6b4a2a', '#2f5560', '#e4dfd2'];
   for (let i = 0; i < VARIANTS; i++) {
     const x = i * BAY;
     const cx = x + BAY / 2;
-    if (style === 'shops') {
-      const paint = paints[(i * 3 + 1) % paints.length];
-      p.rect(x + 0.12, 0, BAY - 0.24, 3.55, paint, 0.45, 0.95);
-      p.rect(x + 0.12, 2.95, BAY - 0.24, 0.6, paint, 0.45, 1);
-      p.rect(x + 0.4, 3.18, BAY - 1.0 - roll() * 0.5, 0.14, paint === '#e4dfd2' ? '#6b1f1f' : '#d9c896', 0.5, 1);
-      const door = i === 2;
-      p.rect(x + 0.32, door ? 0.05 : 0.65, BAY - 0.64, door ? 2.75 : 2.15, pick(GLASS), 0.06, 0.3);
-      for (const u of door ? [0.9, 1.7] : [0.95, 1.6]) p.rect(x + u, 0.3, 0.05, 2.5, paint, 0.45, 0.8);
-      if (!door) for (let k = 0; k < 6; k++) p.rect(x + 0.4 + k * 0.3, 0.68, 0.16, 0.3 + roll() * 0.7, pick(['#8a7a5c', '#a05a42', '#c9c2ae', '#59685a']), 0.3, 0.3);
-      p.rect(x + 0.12, 3.55, BAY - 0.24, 0.1, '#f4eddc', 0.9, 1);
-    } else if (style === 'old') {
+    if (style === 'old') {
       if (i === 1) {
         p.arch(cx - 0.85, 0, 1.7, 3.3, 0.45, '#f5eedd', 0.9, 0.9);
         p.arch(cx - 0.68, 0, 1.36, 3.1, 0.4, pick(['#24392f', '#2b2420', '#5a2023']), 0.4, 0.35);
@@ -88,7 +94,7 @@ function street(style: 'shops' | 'old' | 'civic') {
       } else {
         p.rect(cx - 0.72, 0.95, 1.44, 2.1, '#f5eedd', 0.9, 0.9);
         sash(p, cx - 0.58, 1.05, 1.16, 1.9, 3);
-        for (let u = -0.5; u < 0.55; u += 0.14) p.rect(cx + u, 1.05, 0.03, 1.9, IRON, 0.5, 1);
+        for (let u = -0.5; u < 0.55; u += 0.14) p.rect(cx + u, 1.05, 0.03, 1.9, IRON, 0.5, 0.36);
       }
     } else {
       p.arch(cx - 1.0, 0.5, 2.0, 3.3, 1.0, '#f8f1e1', 0.9, 1);
@@ -98,11 +104,11 @@ function street(style: 'shops' | 'old' | 'civic') {
       p.rect(cx - 0.03, 2.65, 0.06, 0.75, '#e7e6df', 0.6, 0.35);
     }
   }
-  p.rect(0, 0, p.width, style === 'shops' ? 0.12 : 0.45, '#b9b2a2', 0.95, 0.95);
+  p.rect(0, 0, p.width, 0.45, '#b9b2a2', 0.95, 0.95);
   p.rect(0, GROUND_FLOOR - 0.22, p.width, 0.22, '#fbf5e8', 0.9, 1);
   p.rect(0, GROUND_FLOOR - 0.27, p.width, 0.05, '#aaa18d', 0.9, 0.5);
   p.grain(14);
-  return p.material();
+  return p.material({}, 3, true);
 }
 
 function gothic() {
@@ -398,6 +404,13 @@ function dirtVerge() {
       ctx.lineWidth = 0.8 + rand() * 1.45;
       wrapped(x, (at) => { ctx.beginPath(); ctx.moveTo(at, y); ctx.lineTo(at + lean, y - tall); ctx.stroke(); });
     }
+    // Towards the open country it runs out, instead of ending along a line
+    const fade = ctx.createLinearGradient(0, 128, 0, 100);
+    fade.addColorStop(0, 'rgb(0 0 0 / 1)');
+    fade.addColorStop(1, 'rgb(0 0 0 / 0)');
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.fillStyle = fade;
+    ctx.fillRect(0, 100, 1024, 28);
   }, 8);
   map.wrapS = THREE.RepeatWrapping;
   map.userData.tile = [4, 0.67];
@@ -704,23 +717,16 @@ function rallyTimberBase() {
   return new THREE.MeshStandardMaterial({ map, roughness: 0.9 });
 }
 
-/** Balcony railing with see-through gaps; u and v in metres */
-function rail(spikes: boolean) {
+/** Iron railings with see-through gaps; u and v in metres */
+function fence() {
   const map = drawn(256, 256, (ctx) => {
-    ctx.fillStyle = ctx.strokeStyle = IRON;
+    ctx.fillStyle = IRON;
     ctx.fillRect(0, 10, 256, 14);
     ctx.fillRect(0, 226, 256, 12);
-    for (let i = 0; i < 8; i++) ctx.fillRect(i * 32 + 12, spikes ? 0 : 10, 8, 246);
-    if (spikes) return;
-    ctx.lineWidth = 6;
-    for (let i = 0; i < 4; i++) {
-      ctx.beginPath();
-      ctx.arc(i * 64 + 32, 120, 24, 0, 7);
-      ctx.stroke();
-    }
+    for (let i = 0; i < 8; i++) ctx.fillRect(i * 32 + 12, 0, 8, 246);
   }, 1);
   map.wrapS = THREE.RepeatWrapping;
-  return new THREE.MeshStandardMaterial({ map, transparent: true, alphaTest: 0.03, depthWrite: false, roughness: 0.5, metalness: 0.3, side: THREE.DoubleSide });
+  return new THREE.MeshStandardMaterial({ map, transparent: true, alphaTest: 0.03, depthWrite: false, roughness: 0.5, metalness: 0.3, side: THREE.DoubleSide, forceSinglePass: true });
 }
 
 function ripples() {
@@ -770,7 +776,83 @@ const WAVES = [[3, 1, 1], [-2, 5, 0.8], [7, -3, 0.5], [5, 8, 0.4], [-11, 4, 0.25
 /** Road markings, drawn just in front of the road */
 export const PAINT = { color: 0xdcdbd4, roughness: 0.75, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -8 };
 
-export function cityMaterials() {
+/** Road paint that has been driven over: thin along its edges, chipped, scuffed lengthwise. u runs along it, v across: 0.52 m, of which 0.15 are painted. */
+function edgeLine() {
+  const map = drawn(1024, 64, (ctx) => {
+    const [top, wide] = [22.8, 18.4];
+    // The same white all over: what lies beside a line must not darken it from afar
+    ctx.fillStyle = 'rgb(226 225 217 / 0.004)';
+    ctx.fillRect(0, 0, 1024, 64);
+    const fade = ctx.createLinearGradient(0, top, 0, top + wide);
+    for (const [at, a] of [[0, 0], [0.12, 0.92], [0.88, 0.92], [1, 0]]) fade.addColorStop(at, `rgb(226 225 217 / ${a})`);
+    ctx.fillStyle = fade;
+    ctx.fillRect(0, top, 1024, wide);
+    ctx.globalCompositeOperation = 'destination-out';
+    for (let i = 0; i < 1100; i++) {
+      const [x, y, r] = [roll() * 1024, top + roll() * wide, 0.4 + roll() ** 4 * 2];
+      ctx.fillStyle = `rgb(0 0 0 / ${0.25 + 0.6 * roll()})`;
+      ctx.fillRect(x, y, r * (1 + 5 * roll()), r);
+    }
+    ctx.globalCompositeOperation = 'source-atop';
+    for (let i = 0; i < 90; i++) {
+      ctx.fillStyle = `rgb(60 58 56 / ${0.05 + 0.13 * roll()})`;
+      ctx.fillRect(roll() * 1024, top + roll() * wide, 60 + roll() * 300, 1 + roll() * 3);
+    }
+  }, 16);
+  map.wrapS = THREE.RepeatWrapping;
+  return new THREE.MeshStandardMaterial({ ...PAINT, color: 0xffffff, map, vertexColors: true, transparent: true, depthWrite: false, userData: { retro: 1 } });
+}
+
+/** Rubber darkens whatever lies below it, wet or dry, so it needs no light of its own. u runs along the track, v across: 7.2 m. */
+function rubber() {
+  const map = drawn(1024, 256, (ctx) => {
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, 1024, 256);
+    const wrapped = (x: number, l: number, draw: (x: number) => void) => { draw(x); if (x + l > 1024) draw(x - 1024); };
+    const [middle, metre] = [128, 256 / 7.2];
+    // Two tracks of tyres, drawn out by hundreds of cars that never quite follow each other
+    const band = ctx.createLinearGradient(0, 0, 0, 256);
+    for (let k = 0; k <= 64; k++) {
+      const v = ((k / 64) * 256 - middle) / metre;
+      const deep = 0.27 * Math.exp(-(((Math.abs(v) - 0.72) / 0.62) ** 2)) + 0.1 * Math.exp(-((v / 1.5) ** 4));
+      band.addColorStop(k / 64, `rgb(14 13 15 / ${deep.toFixed(3)})`);
+    }
+    ctx.fillStyle = band;
+    ctx.fillRect(0, 0, 1024, 256);
+    for (let i = 0; i < 420; i++) {
+      const v = (roll() < 0.5 ? -0.75 : 0.75) + (roll() + roll() - 1) * 1.1, l = 120 + roll() * 500, x = roll() * 1024, w = 0.6 + roll() * 3.4;
+      const dark = roll() < 0.72, a = (dark ? 0.09 : 0.05) * roll();
+      wrapped(x, l, (at) => {
+        const g = ctx.createLinearGradient(at, 0, at + l, 0);
+        const c = dark ? '12 12 14' : '255 255 255';
+        g.addColorStop(0, `rgb(${c} / 0)`); g.addColorStop(0.3, `rgb(${c} / ${a})`); g.addColorStop(0.7, `rgb(${c} / ${a})`); g.addColorStop(1, `rgb(${c} / 0)`);
+        ctx.fillStyle = g;
+        ctx.fillRect(at, middle + v * metre, l, w);
+      });
+    }
+    // Marbles: crumbs of rubber swept to both sides, thickest just beside the line
+    for (let i = 0; i < 5200; i++) {
+      const v = (roll() < 0.5 ? -1 : 1) * (2 + 1.4 * roll() ** 1.6), x = roll() * 1024, r = 0.3 + 0.3 * roll() ** 3;
+      ctx.fillStyle = `rgb(16 15 16 / ${0.12 + 0.3 * roll()})`;
+      wrapped(x, 4, (at) => { ctx.beginPath(); ctx.ellipse(at, middle + v * metre, r * (1 + roll()), r, roll() * 3, 0, 7); ctx.fill(); });
+    }
+  }, 16);
+  map.wrapS = THREE.RepeatWrapping;
+  const mat = new THREE.MeshBasicMaterial({ map, vertexColors: true, fog: false, toneMapped: false, transparent: true, premultipliedAlpha: true, depthWrite: false, blending: THREE.MultiplyBlending, polygonOffset: true, polygonOffsetFactor: -1.5, polygonOffsetUnits: -5 });
+  chainOnBeforeCompile(mat, 'rubber', (shader) => {
+    shader.vertexShader = shader.vertexShader.replace('#include <common>', '#include <common>\nvarying float vRubberAway;').replace('#include <project_vertex>', '#include <project_vertex>\n\tvRubberAway = - mvPosition.z;');
+    // It multiplies: white leaves things as they are. Far off there is haze in front of it, which it must not darken.
+    shader.fragmentShader = shader.fragmentShader.replace('#include <common>', '#include <common>\nvarying float vRubberAway;')
+      .replace('#include <color_fragment>', 'diffuseColor = vec4( mix( vec3( 1.0 ), diffuseColor.rgb, vColor.a * ( 1.0 - smoothstep( 120.0, 420.0, vRubberAway ) ) ), 1.0 );');
+  });
+  return mat as unknown as THREE.MeshStandardMaterial;
+}
+
+/**
+ * @param track whether the tarmac is that of a race track: resurfaced as a whole, never mended or left to crack
+ * @param tongue what the names over the shops are written in
+ */
+export function cityMaterials(track = false, tongue: Tongue = 'fr') {
   const ground = (base: [number, number, number], spread: number, blotch: number, size: number) =>
     new THREE.MeshStandardMaterial({ map: noiseTexture(base, spread, blotch, 1 / size), roughness: 0.95 });
   const scaled = (m: THREE.MeshStandardMaterial, w: number, h = w) => {
@@ -784,24 +866,24 @@ export function cityMaterials() {
   };
   const cobbles = () => photo(tinted(scaled(setts(), 2.4), 0xb8b4ae), 'setts', { replace: true, ground: true });
   const floor: PhotoOptions = { replace: true, loose: true, ground: true };
-  const front = (h: number): PhotoOptions => ({ bay: [BAY, h], colour: 0.7, relief: 0.7 });
+  const front = (h: number, front: Front): PhotoOptions => ({ bay: [BAY, h], front, colour: 0.7, relief: 0.7 });
   const { dressed, ...village } = villageMaterials();
   const make = {
-    'haussmann-upper': () => photo(upper('haussmann'), 'stone', front(FLOOR)),
-    'old-upper': () => photo(upper('old'), 'plaster', front(FLOOR)),
-    'civic-upper': () => photo(upper('civic'), 'stone', front(FLOOR)),
-    shops: () => photo(street('shops'), 'stone', front(GROUND_FLOOR)),
-    'old-ground': () => photo(street('old'), 'stone', front(GROUND_FLOOR)),
-    'civic-ground': () => photo(street('civic'), 'stone', front(GROUND_FLOOR)),
+    'haussmann-upper': () => photo(upper('haussmann'), 'stone', front(FLOOR, { hole: [0.6, 0.32, 2.57], rail: [0.68, 0.32, 1.17], rings: true, drips: true })),
+    'old-upper': () => photo(upper('old'), 'plaster', front(FLOOR, { hole: [0.525, 0.75, 2.55], rail: [0.525, 0.75, 1.2], drips: true, flakes: 0.5 })),
+    'civic-upper': () => photo(upper('civic'), 'stone', front(FLOOR, { hole: [0.65, 0.45, 2.55], drips: true })),
+    shops: () => photo(shopStreet(), 'stone', front(GROUND_FLOOR, { hole: [1.3, 0.05, 2.9], shops: SHOP_ENDS })),
+    'old-ground': () => photo(street('old'), 'stone', front(GROUND_FLOOR, { hole: [0.85, 0, 3.3] })),
+    'civic-ground': () => photo(street('civic'), 'stone', front(GROUND_FLOOR, { hole: [1, 0.55, 3.55] })),
     gothic: () => photo(gothic(), 'stone'),
     'west-front': () => photo(westFront(), 'stone'),
     stone: () => photo(scaled(stone(), 4), 'stone', { ground: true }),
     slate: () => photo(scaled(slate(), 2), 'slate', { replace: true }),
     zinc: () => scaled(zinc(), 4),
     tiles: () => photo(scaled(tiles(), 2), 'slate', { replace: true }),
-    rail: () => rail(false),
-    fence: () => rail(true),
-    asphalt: () => photo(ground([74, 73, 73], 20, 0.8, 5), 'asphalt', { ...floor, road: true }),
+    trimmings: () => trimmings(tongue),
+    fence: () => fence(),
+    asphalt: () => photo(ground([74, 73, 73], 20, 0.8, 5), 'asphalt', { ...floor, road: !track }),
     sett: cobbles,
     kerb: () => photo(ground([150, 146, 138], 26, 1, 3), 'concrete', floor),
     concrete: () => photo(ground([164, 161, 153], 22, 2.5, 4), 'concrete', { replace: true, loose: true }),
@@ -829,6 +911,8 @@ export function cityMaterials() {
     water: () => enhanceWaterMaterial(new THREE.MeshStandardMaterial({ color: 0x3f4a37, roughness: 0.12, metalness: 0, normalMap: ripples(), normalScale: new THREE.Vector2(0.35, 0.35), envMapIntensity: 1.6 })),
     pole: () => photo(ground([128, 112, 92], 26, 1.5, 1), 'planks', { replace: true }),
     paint: () => Object.assign(new THREE.MeshStandardMaterial(PAINT), { userData: { retro: 1 } }),
+    edgeLine,
+    rubber,
     hedge: () => photo(ground([70, 92, 48], 60, 2, 3), 'grass', { replace: true, loose: true, relief: 1.6 }),
     ...village,
   };

@@ -13,11 +13,12 @@ export class WetScreen {
   readonly mesh?: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
   private going = 0;
 
-  constructor(private readonly pane: Glazing['panes'][number]) {
+  /** @param wipers without them, as on a racing car with open wheels, the drops stay where they are */
+  constructor(private readonly pane: Glazing['panes'][number], wipers = true) {
     if (!pane.mesh) return;
     const u = CLIMATE;
     this.mesh = new THREE.Mesh(pane.mesh.geometry, new THREE.ShaderMaterial({
-      name: 'WetScreen', transparent: true, depthWrite: false, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4,
+      name: 'WetScreen', defines: wipers ? { WIPERS: '' } : {}, transparent: true, depthWrite: false, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4,
       uniforms: { uBox: pane.uniforms.uBox, uSwing: { value: 0 }, uDrops: { value: 0 }, uFast: { value: 0 }, uTime: { value: 0 }, uSkyHorizon: u.uSkyHorizon, uSkyZenith: u.uSkyZenith, uNight: u.uNight },
       vertexShader: /* glsl */ `
 attribute vec2 aPane;
@@ -47,8 +48,12 @@ vec2 wiped( vec2 p, vec2 pivot, float len ) {
 }
 void main() {
 	vec2 p = vec2( vPane.x - uBox.x - uBox.z * 0.5, uBox.y + uBox.w - vPane.y );
+	vec2 one = vec2( 9.0 ), two = one;
+#ifdef WIPERS
 	float len = uBox.w * 0.8;
-	vec2 one = wiped( p, vec2( 0.62, 0.0 ) * vec2( 0.55, 1.0 ) * uBox.z * 0.8, len ), two = wiped( p, vec2( - 0.34, 0.0 ) * uBox.z * 0.75, len );
+	one = wiped( p, vec2( 0.62, 0.0 ) * vec2( 0.55, 1.0 ) * uBox.z * 0.8, len );
+	two = wiped( p, vec2( - 0.34, 0.0 ) * uBox.z * 0.75, len );
+#endif
 	float since = min( one.x, two.x );
 	float much = uDrops * smoothstep( 0.0, 1.3, since );
 	vec4 c = vec4( 0.0 );

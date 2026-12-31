@@ -487,8 +487,10 @@ if ( uDusk > 0.02 ) {
 	vec2 nIn = abs( fract( nAt ) - 0.5 );
 	float nPane = step( nIn.x, 0.26 ) * step( nIn.y, 0.27 ) * step( 0.62, nLuck.x );
 	float nBlur = smoothstep( 0.25, 0.9, max( fwidth( nAt.x ), fwidth( nAt.y ) ) );
-	float nGleam = mix( nPane, 0.11, nBlur ) * ( 1.0 - smoothstep( 0.5, 0.8, abs( nN.y ) ) );
-	totalEmissiveRadiance += mix( vec3( 1.0, 0.6, 0.27 ), vec3( 0.85, 0.85, 0.75 ), step( 0.7, nLuck.y ) ) * nGleam * uDusk * ( 0.5 + 1.3 * nLuck.y );
+	// Too small to tell apart, all of them are as bright as the mean of them: chance for each dot would be static
+	nLuck.y = mix( nLuck.y, 0.5, nBlur );
+	float nGleam = mix( nPane, 0.03, nBlur ) * ( 1.0 - smoothstep( 0.5, 0.8, abs( nN.y ) ) );
+	totalEmissiveRadiance += mix( vec3( 1.0, 0.6, 0.27 ), vec3( 0.85, 0.85, 0.75 ), mix( step( 0.7, nLuck.y ), 0.3, nBlur ) ) * nGleam * uDusk * ( 0.5 + 1.3 * nLuck.y );
 }
 `,
       );

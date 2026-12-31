@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import { installAerialPerspective, resetAerialPerspective } from '../src/render/aerial';
 import { airAhead, airView, skyLight, sunThrough, VIEW_H, VIEW_W } from '../src/render/atmosphere';
-import { Climate, CLIMATE, CLOUD_HIGH, CLOUD_TILE, type Moment, MOMENTS, SKY_PARS, type Weather, WEATHERS } from '../src/render/climate';
+import { Climate, CLIMATE, CLOUD_EDGE, CLOUD_HIGH, CLOUD_TILE, type Moment, MOMENTS, SKY_PARS, type Weather, WEATHERS } from '../src/render/climate';
 import { SkyDome } from '../src/render/sky';
 import { expose } from '../src/render/weathered';
 
@@ -113,6 +113,22 @@ describe('sky', () => {
     expect(haze[3]).toBeCloseTo((1 - g2) ** 3, 9);
   });
 
+  it('has streets of clouds along the wind, and all of them repeat after the field', () => {
+    const glsl = readFileSync(new URL('../src/render/clouds.ts', import.meta.url), 'utf8');
+    // Drawn out where the second of the two stays the same
+    const [, turn] = glsl.match(/vec2\( p\.x, ([\d.]+) \* p\.y - p\.x \)/)!.map(Number);
+    expect(turn).toBe(Math.round(turn));
+    const climate = new Climate('morning', 'clear'), at = CLIMATE.uCloudAt.value;
+    at.set(0, 0, at.z);
+    climate.update(1);
+    expect(Math.abs(Math.atan2(at.y, at.x) - Math.atan2(1, turn))).toBeLessThan(0.1);
+    at.set(0, 0, at.z);
+    // Their shadows are thrown from between foot and top
+    const [, foot, tall] = glsl.match(/uKind\.value\.set\(.*?, (\d+) - \d+ \* closed, (\d+) \+/)!.map(Number);
+    expect(CLOUD_HIGH).toBeGreaterThan(foot);
+    expect(CLOUD_HIGH).toBeLessThan(foot + tall / 2);
+  });
+
   it('goes grey under a closed sky, and lets no sun through', () => {
     new Climate('morning', 'clear');
     const [blue, disc] = [CLIMATE.uSkyZenith.value.clone(), CLIMATE.uSunDisc.value.r];
@@ -131,6 +147,11 @@ describe('sky', () => {
     const [, high, scale] = shader.fragmentShader.match(/max\( uCloudSun\.y, 0\.12 \) \* ([\d.]+) \) \* ([\d.e+-]+) \+ uCloudDrift\.xy/)!;
     expect(Number(high)).toBe(CLOUD_HIGH);
     expect(Number(scale)).toBeCloseTo(1 / CLOUD_TILE, 9);
+    // It begins where the cloud itself does, and wisps, which are never broad, throw hardly any
+    const glsl = readFileSync(new URL('../src/render/clouds.ts', import.meta.url), 'utf8');
+    const from = glsl.match(/smoothstep\( (vec2\( [\d., ]+ \)) - uFrom\.z/)![1];
+    expect(shader.fragmentShader).toContain(`smoothstep( ${from} - uCloudShare, vec2( ${(1 + CLOUD_EDGE).toFixed(2)}, `);
+    expect(shader.fragmentShader).toContain('over.x * over.y * uCloudDrift.z');
     // The sea carries both this and the sky: no name may be given twice
     const names = (glsl: string) => [...glsl.matchAll(/^\s*uniform \w+ ([^;[]+)/gm)].flatMap((m) => m[1].split(',').map((n) => n.trim()));
     const mine = names(SKY_PARS);

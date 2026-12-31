@@ -1,8 +1,11 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
+import { Birds } from '../src/render/birds';
+import { place } from '../src/render/place';
 import { Crowd } from '../src/world/crowd';
 import { halfSize, KINDS, parkedCar, parkedCarFar } from '../src/world/parkedCar';
 import { railing, railingFar } from '../src/world/railing';
+import { still } from '../src/world/scatter';
 
 describe('things drawn in the detail that shows', () => {
   const material = new THREE.MeshBasicMaterial();
@@ -35,6 +38,72 @@ describe('things drawn in the detail that shows', () => {
     expect(drawn(crowd)).toEqual(['200 as 3 red 0.5 mark 0', '40 as 1 red 0.25 mark 0.5', '5 as 2 red 0 mark 0']);
   });
 
+  it('sends no more places to the graphics card than are drawn', () => {
+    const crowd = make();
+    crowd.look(0, 0);
+    let some = 0;
+    for (const mesh of crowd.group.children as THREE.InstancedMesh[]) {
+      if (!mesh.count) continue;
+      some++;
+      expect(mesh.instanceMatrix.updateRanges).toEqual([{ start: 0, count: mesh.count * 16 }]);
+      expect(mesh.instanceColor!.updateRanges).toEqual([{ start: 0, count: mesh.count * 3 }]);
+    }
+    expect(some).toBe(3);
+  });
+
+  it('writes down and sends only those that are no longer where they were', () => {
+    const crowd = make(), meshes = crowd.group.children as THREE.InstancedMesh[];
+    crowd.look(0, 0);
+    const sent = () => meshes.map((m) => m.instanceMatrix.updateRanges.map((r) => [r.start / 16, r.count / 16]));
+    const asDrawn = () => { for (const m of meshes) for (const a of [m.instanceMatrix, m.instanceColor!, m.geometry.attributes.aMark as THREE.InstancedBufferAttribute]) a.clearUpdateRanges(); };
+    asDrawn();
+    const before = meshes.map((m) => m.instanceMatrix.version);
+    // From 5 m to 11 m: the first goes over to the second level, where it takes the first place
+    crowd.look(-5, 0);
+    expect(sent().filter((r) => r.length)).toEqual([[[0, 2]]]);
+    expect(meshes.filter((m, i) => m.instanceMatrix.version !== before[i])).toHaveLength(1);
+    asDrawn();
+    // Nobody has gone anywhere
+    crowd.look(-6, 0);
+    expect(sent().flat()).toEqual([]);
+    // What has not been sent yet is not forgotten when more comes along behind it
+    crowd.mark(0, 0.25);
+    crowd.mark(1, 0.5);
+    expect(sent().filter((r) => r.length)).toEqual([[[0, 2]]]);
+    // However it got there, it is the same picture
+    const other = make();
+    other.mark(0, 0.25);
+    other.mark(1, 0.5);
+    other.look(-6, 0);
+    expect(drawn(crowd)).toEqual(drawn(other));
+    for (const x of [30, 90, 250, 60, -3, 900, 12]) {
+      crowd.look(x, 0);
+      other.show(2, x !== 250);
+      crowd.show(2, x !== 250);
+      other.look(x + 3000, 0);
+      other.look(x, 0);
+      expect(drawn(crowd), String(x)).toEqual(drawn(other));
+    }
+  });
+
+  it('writes places down itself: the way three.js has for it is slow once it has seen many kinds of lists', () => {
+    const m = new THREE.Matrix4().set(...Array.from({ length: 16 }, (_, i) => i * 1.1 - 7) as Parameters<THREE.Matrix4['set']>), a = new THREE.InstancedBufferAttribute(new Float32Array(48), 16);
+    place(a, 1, m);
+    expect([...a.array]).toEqual([...new Float32Array([...Array(16).fill(0), ...m.elements, ...Array(16).fill(0)])]);
+    const { toArray } = THREE.Matrix4.prototype, crowd = make();
+    const birds = new Birds(12, { heightAt: () => 0, square: () => true, sea: false, country: true });
+    let slow = 0;
+    THREE.Matrix4.prototype.toArray = function (this: THREE.Matrix4, ...to: []) { slow++; return toArray.apply(this, to); } as typeof toArray;
+    try {
+      crowd.look(0, 0);
+      crowd.look(38, 0);
+      crowd.move(0, at(6, 5));
+      for (let i = 0; i < 5; i++) birds.update(1 / 60, new THREE.Vector3(), new THREE.Vector3(0, 0, 20));
+    } finally { THREE.Matrix4.prototype.toArray = toArray; }
+    expect(slow).toBe(0);
+    expect(birds.mesh.instanceMatrix.array.some((v) => v !== 0)).toBe(true);
+  });
+
   it('takes one away and puts it back, near or far', () => {
     const crowd = make();
     crowd.look(0, 0);
@@ -59,6 +128,21 @@ describe('things drawn in the detail that shows', () => {
     crowd.look(0, 1);
     crowd.look(0, 8);
     expect(drawn(crowd)).toContain('-30 as 2 red 0 mark 0');
+  });
+
+  it('leaves alone what stands still, and follows what moves among it', () => {
+    const scene = still(new THREE.Scene()), crowd = make(), one = new THREE.Mesh(), { multiplyMatrices } = THREE.Matrix4.prototype;
+    crowd.group.add(one);
+    scene.add(crowd.group);
+    scene.updateMatrixWorld();
+    let many = 0;
+    THREE.Matrix4.prototype.multiplyMatrices = function (a, b) { many++; return multiplyMatrices.call(this, a, b); };
+    try {
+      one.position.x = 7;
+      scene.updateMatrixWorld();
+    } finally { THREE.Matrix4.prototype.multiplyMatrices = multiplyMatrices; }
+    expect(many).toBe(1);
+    expect(one.matrixWorld.elements[12]).toBe(7);
   });
 
   it('keeps the outline of the simpler forms', () => {

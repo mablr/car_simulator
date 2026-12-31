@@ -76,6 +76,78 @@ describe('trees', () => {
     }
   });
 
+  it('cover no more of the picture than they have to, and keep each spray one piece', () => {
+    const area = (g: THREE.BufferGeometry) => {
+      const [a, b, c] = [0, 1, 2].map(() => new THREE.Vector3()), p = g.attributes.position;
+      let sum = 0;
+      for (let i = 0; i < g.index!.count; i += 3) {
+        [a, b, c].forEach((v, k) => v.fromBufferAttribute(p, g.index!.getX(i + k)));
+        sum += b.sub(a).cross(c.sub(a)).length() / 2;
+      }
+      return sum;
+    };
+    for (const s of treeShapes()) {
+      // Every card is looked at wherever it lies, leaf or gap: the size of all of them together, beside that of the crown, is what they cost. Low scrub is the thickest
+      const crown = s.spread * s.height;
+      expect(area(s.leaves) / crown).toBeLessThan(27);
+      expect(area(s.leavesMid) / crown).toBeLessThan(21);
+      expect(area(s.leavesLight) / crown).toBeLessThan(13);
+      for (const g of [s.leaves, s.leavesMid, s.leavesLight, s.leavesFar]) {
+        // All corners of a triangle sway in one rhythm and are of one green
+        const sway = g.attributes.aSway, index = g.index!;
+        for (let i = 0; i < index.count; i += 3) {
+          expect(sway.getX(index.getX(i + 1))).toBe(sway.getX(index.getX(i)));
+          expect(sway.getX(index.getX(i + 2))).toBe(sway.getX(index.getX(i)));
+        }
+        // What tells a stiff kind from a pliant one is still the whole part of it
+        const kinds = new Set(Array.from({ length: sway.count }, (_, i) => Math.floor(sway.getX(i))));
+        expect(kinds.size).toBe(1);
+      }
+    }
+  });
+
+  it('wear leaves of their own kind', () => {
+    const trees = new Trees((['broadleaf', 'pine', 'eucalyptus', 'gorse', 'palm'] as const).flatMap((species, k) => Array.from({ length: 30 }, (_, i) => ({ x: i * 11, z: k * 90, y: 0, height: species === 'gorse' ? 1.5 : 9, soil: true, species }))), new ObstacleSet([]), () => 0, 5.2);
+    const kinds = (shape: number) => new Set((trees as any).trees.filter((t: any) => t.shape === shape).map((t: any) => t.kind));
+    // Three sorts of broad leaves, needles, and palm fronds with gum leaves below them in the picture
+    for (const k of kinds(SMALL)) expect([0, 1, 2]).toContain(k);
+    expect([...kinds(PINE)]).toEqual([3]);
+    expect([...kinds(GORSE)]).toEqual([3]);
+    expect([...kinds(EUCALYPTUS)]).toEqual([4]);
+    expect([...kinds(PALM)]).toEqual([4]);
+    trees.dispose();
+  });
+
+  it('turn from one way of drawing into the next spray by spray, near and far, and never through a screen of dots', async () => {
+    const { barkMaterial, leafMaterial } = await import('../src/render/foliage');
+    for (const part of ['full', 'mid', 'light', 'far'] as const) for (const m of [leafMaterial(part), barkMaterial(part, new THREE.Texture())]) {
+      const { uniforms, vertexShader, fragmentShader } = THREE.ShaderLib.standard, shader = { uniforms: { ...uniforms }, vertexShader, fragmentShader };
+      m.onBeforeCompile(shader as unknown as THREE.WebGLProgramParametersWithUniforms, {} as THREE.WebGLRenderer);
+      expect(shader.vertexShader).toContain('luck < shown.x || luck >= shown.y');
+      expect(shader.fragmentShader).not.toMatch(/gl_FragCoord[^;]*;[^;]*discard/);
+    }
+  });
+
+  it('throw the shadow of the leaves one sees, and wear hard edges where nothing smooths them', async () => {
+    const { leafMaterial, piecesDepth, standingDepth } = await import('../src/render/foliage');
+    vi.stubGlobal('localStorage', { getItem: () => 'high', setItem() {} });
+    const leaf = leafMaterial('full');
+    vi.unstubAllGlobals();
+    expect(leaf.alphaToCoverage).toBe(true);
+    const compiled = (m: THREE.Material, lib: { uniforms: object; vertexShader: string; fragmentShader: string }) => {
+      const shader = { uniforms: { ...lib.uniforms } as Record<string, THREE.IUniform>, vertexShader: lib.vertexShader, fragmentShader: lib.fragmentShader };
+      m.onBeforeCompile(shader as THREE.WebGLProgramParametersWithUniforms, {} as THREE.WebGLRenderer);
+      return shader;
+    };
+    // three.js would hold the shadow against 0.5
+    for (const m of [standingDepth(4), piecesDepth(true)]) expect(compiled(m, THREE.ShaderLib.depth).fragmentShader).toContain(`diffuseColor.a < ${leaf.alphaTest} `);
+    const looks = compiled(leaf, THREE.ShaderLib.standard).uniforms.uManyLooks;
+    for (const samples of [4, 0]) {
+      (leaf.onBeforeRender as (r: unknown) => void)({ getRenderTarget: () => ({ samples }) });
+      expect(looks.value).toBe(samples ? 1 : 0);
+    }
+  });
+
   it('shudder and stay when hit at town speed, then come to rest', () => {
     const r = hit(12, 35);
     expect(r.obstacle.broken).toBeNull();
@@ -425,6 +497,26 @@ describe('trees', () => {
     expect(heights(light[PINE].leaves)).toEqual([120]);
     expect(light[GORSE].bark.count).toBe(0);
     expect((trees as any).shade[0][PINE].bark.visible).toBe(false);
+    trees.dispose();
+  });
+
+  it('are not handed to the graphics chip where there are none of them', () => {
+    // Pines right here, palms beyond sight, and nothing has been felled
+    const planted: Planted[] = Array.from({ length: 12 }, (_, i) => ({ x: i * 3 - 18, z: -20, y: 0, height: 14, soil: true, species: i % 2 ? 'pine' : 'palm' }));
+    for (const p of planted) if (p.species === 'palm') p.z = -40000;
+    const obstacles = planted.map((p) => ({ x: p.x, z: p.z, radius: 0.2, height: 5, kind: 'tree', breakForce: 1e4, jolt: 0 }));
+    const trees = new Trees(planted.map((p, i) => ({ ...p, obstacle: obstacles[i] })) as unknown as Planted[], new ObstacleSet([]), () => 0, 5.2, 'portugal');
+    trees.look(0, 0);
+    const eye = new THREE.PerspectiveCamera(60, 1, 0.1, 5000);
+    eye.position.y = 2;
+    eye.updateMatrixWorld();
+    trees.view(eye, []);
+    const pools: THREE.InstancedMesh[] = [];
+    trees.group.traverse((o) => { if ((o as THREE.InstancedMesh).isInstancedMesh) pools.push(o as THREE.InstancedMesh); });
+    // three.js sets up program, textures and buffers first, and only then looks how many there are
+    expect(pools.filter((m) => m.count === 0).length).toBeGreaterThan(4);
+    expect(pools.filter((m) => m.visible && m.count === 0)).toEqual([]);
+    expect(pools.some((m) => m.visible && m.count > 0)).toBe(true);
     trees.dispose();
   });
 

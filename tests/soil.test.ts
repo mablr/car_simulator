@@ -1,8 +1,7 @@
-import { Vector3 } from 'three';
 import { describe, expect, it } from 'vitest';
 import { ALPINE_A110, AUDI_QUATTRO, RED_BULL_RB19 } from '../src/physics/carSpec';
 import { createGroundSample, type SoilKind } from '../src/physics/ground';
-import { At, ejection, Ruts, SoilWheel } from '../src/physics/soil';
+import { At, Ruts, SoilWheel } from '../src/physics/soil';
 import { Vehicle } from '../src/physics/vehicle';
 import { drive, rolling, straight, uniform } from './runs';
 
@@ -63,16 +62,11 @@ describe('soft ground', () => {
     expect(hard.most).toBeLessThan(4000);
   });
 
-  it('pushes back sideways, and flies backwards and up off a spinning wheel', () => {
+  it('pushes back sideways, and flies off a spinning wheel', () => {
     expect(roll('sand', { across: 2 }).w.across).toBeLessThan(-100);
     expect(roll('sand', { across: -2 }).w.across).toBeGreaterThan(100);
     const spinning = roll('turf', { spin: 60, wet: 1 }).w;
     expect(spinning.thrown).toBeGreaterThan(5 * roll('turf', { wet: 1 }).w.thrown);
-    const v = ejection(new Vector3(), new Vector3(0, 0, 1), new Vector3(0, 1, 0), 10, 60 * R, spinning.sink, R);
-    expect(v.z).toBeLessThan(0);
-    expect(v.y).toBeGreaterThan(3);
-    // Seen from the hub it leaves with the speed of the tread
-    expect(Math.hypot(v.y, v.z - 10)).toBeCloseTo(60 * R, 5);
   });
 
   it('lets a car climb out of sand onto a road without a kick', () => {
@@ -89,6 +83,19 @@ describe('soft ground', () => {
       });
       expect(after).toBeLessThan(2.5 * before);
       for (const w of car.wheels) expect(w.soil.sink).toBeLessThan(0.001);
+    }
+  });
+
+  it('works out anew what it knows of a ground as soon as that, the wetness or the tyre is another', () => {
+    const kinds: SoilKind[] = ['track', 'turf', 'sand', 'track'], one = new SoilWheel(), p = new Float64Array(At.slots);
+    for (const kind of kinds) for (const wet of [0, 0.5]) for (const wide of [0.2, 0.3]) for (const pressure of [150e3, 215e3]) {
+      p.set([4000, 10, 0.5, 40, wet, wide, R, pressure, 0.001]);
+      p[At.aheadZ] = 1;
+      const fresh = new SoilWheel();
+      fresh.sink = one.sink;
+      fresh.tread(kind, new Ruts(), p);
+      one.tread(kind, new Ruts(), p);
+      expect([one.sink, one.along, one.across, one.hold, one.most, one.thrown]).toEqual([fresh.sink, fresh.along, fresh.across, fresh.hold, fresh.most, fresh.thrown]);
     }
   });
 

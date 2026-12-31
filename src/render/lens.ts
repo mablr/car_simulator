@@ -65,7 +65,22 @@ vec3 finished( vec3 light, float deep ) {
 		// What was mirrored before is taken away, but never more than there was
 		light = max( light * 0.3, light + m );
 	}
-	if ( uGlow ) light += around( uAir, deep, 110.0, 0.12 ).rgb;
+	if ( uGlow ) {
+		vec4 air = around( uAir, deep, 110.0, 0.12 );
+		float here = min( deep, 110.0 ), there = min( air.a, 110.0 ), slack = 0.12 * here + 0.3;
+		if ( abs( there - here ) > slack ) {
+			// The small picture missed this thing: a leaf or a post in front of far more air. A little further on it mostly caught one as near
+			ivec2 rim = textureSize( uAir, 0 ) - 1, at = ivec2( vAt * vec2( rim + 1 ) );
+			for ( int k = 0; k < 25; k ++ ) {
+				vec4 n = texelFetch( uAir, clamp( at + ivec2( k % 5, k / 5 ) - 2, ivec2( 0 ), rim ), 0 );
+				float is = min( n.a, 110.0 );
+				if ( abs( is - here ) < abs( there - here ) ) { air = n; there = is; }
+			}
+			// and if not, only the part of the light up to it counts
+			air.rgb *= min( 1.0, ( here + slack ) / max( there, 0.1 ) );
+		}
+		light += air.rgb;
+	}
 	return light;
 }
 `;
@@ -661,7 +676,7 @@ void main() {
   }
 
   /** Makes the shaders that are first needed in the middle of a drive */
-  compile(camera: THREE.Camera) { this.movers.compile(this.renderer, camera); }
+  compile(camera: THREE.Camera) { this.movers.warm(this.renderer, camera); }
 
   /** @param view name or number of the take: a cut from one to another is no movement */
   render(scene: THREE.Scene, camera: THREE.PerspectiveCamera, car: Vehicle, light: Daylight, view: string | number, dt: number) {

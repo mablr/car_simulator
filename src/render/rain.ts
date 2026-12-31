@@ -122,7 +122,7 @@ void main() {
 	// Subtle red taillight scatter on rain streaks & mist directly behind the rear bumper
 	vec3 tail = own - vec3( 0.0, 0.06, - uBeam.z );
 	float tailNear2 = dot( tail, tail );
-	vTail = tail.z < 0.2 && tail.z > - 7.5 ? uBeam.y * smoothstep( 0.2, - 0.5, tail.z ) * 1.1 / ( 0.75 + tailNear2 * 0.9 ) : 0.0;
+	vTail = tail.z < 0.2 && tail.z > - 7.5 ? uBeam.y * smoothstep( 0.2, - 0.5, tail.z ) * smoothstep( 1.3, 0.3, tail.y ) * smoothstep( 2.4, 0.9, abs( tail.x ) ) * 1.1 / ( 0.75 + tailNear2 * 1.6 ) : 0.0;
 	gl_Position = vShare > 0.0 ? projectionMatrix * viewMatrix * vec4( p, 1.0 ) : vec4( 2.0, 2.0, 2.0, 1.0 );
 }`,
       fragmentShader: /* glsl */ `

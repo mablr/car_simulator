@@ -1,11 +1,12 @@
 import * as THREE from 'three';
-import { CLIMATE, CLOUD_EDGE, CLOUD_HIGH, CLOUD_TILE } from './climate';
+import { CLIMATE, CLOUD_HIGH, CLOUD_TILE, cloudOver } from './climate';
 import { HEADLIGHT, HEADLIGHT_GLSL } from './headlight';
 import { MUD, MUD_LOOK, MUD_PARS } from './mud';
 import { NOISE_PARS, RELIEF, SMOOTH_SHINE, SURFACE, useNoise } from './noise';
 import { PUDDLE_PARS, PUDDLES } from './puddles';
 import { STREET, STREET_RADIANCE, STREET_UNIFORMS } from './reflections';
 import { isPatched, chainOnBeforeCompile } from './shaders';
+import { pick } from './pick';
 
 /** Rings where drops fall: slopes along x and z. Each cell of the grid gets a drop at its own moment. */
 export const RINGS = /* glsl */ `
@@ -39,7 +40,8 @@ export const SHINING = { uNearLamps: { value: Array.from({ length: NEAR_LAMPS },
 
 const PARS = /* glsl */ `
 uniform vec4 uArc;
-uniform float uNight, uWet, uRain, uWeatherClock, uShore;
+// Which way it throws light back is no reason for a program of its own: it would be the same but for one number
+uniform float uNight, uWet, uRain, uWeatherClock, uShore, uRetro;
 uniform vec3 uCloudDrift;
 uniform vec3 uCloudSun;
 uniform float uCloudShare;
@@ -80,7 +82,10 @@ if ( weatherAt.y < uShore + 0.5 ) {
 	vec3 upward = viewMatrix[ 1 ].xyz;
 	float upDot = dot( nonPerturbedNormal, upward );
 	// Leaves and blades hold no film that could mirror the sky
-	float growth = smoothstep( 0.06, 0.2, ( 2.0 * diffuseColor.g - diffuseColor.r - diffuseColor.b ) / ( diffuseColor.r + diffuseColor.g + diffuseColor.b + 1e-4 ) );
+	float greens = ( 2.0 * diffuseColor.g - diffuseColor.r - diffuseColor.b ) / ( diffuseColor.r + diffuseColor.g + diffuseColor.b + 1e-4 );
+	// Where it changes from dot to dot neither is right: in between, or puddles on sand with a little grass in it turn into static
+	float unsure = min( 1.5 * fwidth( greens ), 0.3 );
+	float growth = smoothstep( 0.06 - unsure, 0.2 + unsure, greens );
 	float dampVar = 0.5;
 	#ifndef WEATHER_LEAF
 	{
@@ -174,8 +179,8 @@ const LIGHTS = /* glsl */ `
 	if ( uCloudDrift.z > 0.0 ) {
 		// Up along the sun's rays to where the clouds hang
 		vec2 up = ( lampSpot.xz + uCloudSun.xz / max( uCloudSun.y, 0.12 ) * ${CLOUD_HIGH.toFixed(1)} ) * ${(1 / CLOUD_TILE).toExponential(5)} + uCloudDrift.xy;
-		float over = smoothstep( 1.0 - uCloudShare, ${(1 + CLOUD_EDGE).toFixed(2)} - uCloudShare, texture2D( uCloudField, up ).r );
-		float shine = 1.0 - over * uCloudDrift.z;
+		vec2 over = ${cloudOver('texture2D( uCloudField, up ).rg', 'uCloudShare')};
+		float shine = 1.0 - over.x * over.y * uCloudDrift.z;
 		reflectedLight.directDiffuse *= shine;
 		reflectedLight.directSpecular *= shine;
 	}
@@ -195,7 +200,7 @@ const LIGHTS = /* glsl */ `
 	if ( uNight > 0.02 ) {
 		vec3 facing = ( vec4( geometryNormal, 0.0 ) * viewMatrix ).xyz;
 		vec2 mapAt = ( lampSpot.xz - uLampBox.xy ) * uLampBox.zw;
-		vec3 glow = vec3( 0.0 );
+		vec3 glow = vec3( 0.0 ), head = vec3( 0.0 );
 		if ( mapAt.x > 0.0 && mapAt.y > 0.0 && mapAt.x < 1.0 && mapAt.y < 1.0 ) {
 			// Red: how much light there is. Green: the same, times how high the lamps there stand
 			vec2 lamps = texture2D( uLampMap, mapAt ).rg;
@@ -209,11 +214,9 @@ const LIGHTS = /* glsl */ `
 			vec3 ray = lampSpot - uBeamAt;
 			vec3 own = ray * uBeamTurn;
 			if ( own.z > 0.35 && uBeam.x > 0.0 && own.z < 170.0 ) {
-				vec3 head = headLight( own ) * uBeam.x;
+				head = headLight( own ) * uBeam.x;
 				glow += head * ( 0.18 + 0.82 * max( - dot( facing, ray ) / length( own ), 0.0 ) );
-				#ifdef WEATHER_RETRO
-					reflectedLight.directDiffuse += head * uNight * diffuseColor.rgb * headBack( WEATHER_RETRO, cameraPosition - lampSpot, - ray ) * ( 1.0 - 0.75 * uWet * step( WEATHER_RETRO, 1.5 ) );
-				#endif
+				if ( uRetro > 0.0 ) reflectedLight.directDiffuse += head * uNight * diffuseColor.rgb * headBack( uRetro, cameraPosition - lampSpot, - ray ) * ( 1.0 - 0.75 * uWet * step( uRetro, 1.5 ) );
 			}
 			// The tail lamps redden what is close behind
 			vec3 tail = own - vec3( 0.0, 0.1, - uBeam.z );
@@ -224,7 +227,7 @@ const LIGHTS = /* glsl */ `
 		}
 		#ifdef STANDARD
 			reflectedLight.directDiffuse += glow * uNight * material.diffuseContribution;
-			nightShine( lampSpot, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
+			nightShine( lampSpot, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, head, reflectedLight );
 		#else
 			reflectedLight.directDiffuse += glow * uNight * diffuseColor.rgb;
 		#endif
@@ -232,10 +235,10 @@ const LIGHTS = /* glsl */ `
 }
 `;
 
-/** Lamps mirrored in whatever is smooth or wet: each is a point, and the shape of its reflection is worked out exactly */
+/** Lamps mirrored in whatever is smooth or wet: each is a point, and the shape of its reflection is worked out exactly. beam: what gets there from the lamps of the car */
 const SHINE = /* glsl */ `
 #ifdef STANDARD
-void nightShine( vec3 spot, vec3 geometryPosition, vec3 geometryNormal, vec3 geometryViewDir, vec3 geometryClearcoatNormal, PhysicalMaterial material, inout ReflectedLight reflectedLight ) {
+void nightShine( vec3 spot, vec3 geometryPosition, vec3 geometryNormal, vec3 geometryViewDir, vec3 geometryClearcoatNormal, PhysicalMaterial material, vec3 beam, inout ReflectedLight reflectedLight ) {
 	#ifndef USE_CLEARCOAT
 		// On what is dull they are part of the light above
 		float gloss = 1.0 - smoothstep( 0.5, 0.68, material.roughness );
@@ -250,29 +253,30 @@ void nightShine( vec3 spot, vec3 geometryPosition, vec3 geometryNormal, vec3 geo
 	#endif
 	IncidentLight lamp;
 	lamp.visible = true;
-	for ( int i = 0; i < ${NEAR_LAMPS}; i ++ ) {
-		if ( uNearLamps[ i ].w <= 0.0 ) continue;
-		vec3 to = uNearLamps[ i ].xyz - spot;
-		float away2 = dot( to, to );
+	// Last the lamps of the car. All of them shine at one spot of the shader: whatever is written twice is built twice, in every material
+	for ( int i = 0; i <= ${NEAR_LAMPS}; i ++ ) {
+		vec3 to;
+		float wideness = 0.0;
+		if ( i < ${NEAR_LAMPS} ) {
+			vec4 lantern = ${pick('uNearLamps', 'i', NEAR_LAMPS)};
+			if ( lantern.w <= 0.0 ) continue;
+			to = lantern.xyz - spot;
+			float away2 = dot( to, to );
+			// A lantern is no point: a calm puddle shows it as wide as it is
+			wideness = 0.16 / sqrt( away2 + 0.1 );
+			// As bright as on the map of lamps, see LampMap, but without its limit: the water shows a lamp from afar
+			lamp.color = vec3( 1.0, 0.66, 0.34 ) * ( 7.2 * gloss * uNight * lantern.w / ( 1.0 + away2 / 15.0 ) );
+		} else {
+			if ( beam.r + beam.g + beam.b <= 0.0 ) continue;
+			to = uBeamAt - spot;
+			lamp.color = beam * ( 3.14 * gloss * uNight );
+		}
 		lamp.direction = normalize( ( viewMatrix * vec4( to, 0.0 ) ).xyz );
-		// A lantern is no point: a calm puddle shows it as wide as it is
-		float wideness = 0.16 / sqrt( away2 + 0.1 );
 		material.roughness = sqrt( min( alpha + wideness, 1.0 ) );
 		#ifdef USE_CLEARCOAT
 			material.clearcoatRoughness = sqrt( min( alphaCoat + wideness, 1.0 ) );
 		#endif
-		// As bright as on the map of lamps, see LampMap, but without its limit: the water shows a lamp from afar
-		lamp.color = vec3( 1.0, 0.66, 0.34 ) * ( 7.2 * gloss * uNight * uNearLamps[ i ].w / ( 1.0 + away2 / 15.0 ) );
 		RE_Direct( lamp, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
-	}
-	if ( uBeam.x > 0.0 ) {
-		vec3 ray = spot - uBeamAt;
-		vec3 own = ray * uBeamTurn;
-		if ( own.z > 0.35 && own.z < 170.0 ) {
-			lamp.direction = normalize( ( viewMatrix * vec4( - ray, 0.0 ) ).xyz );
-			lamp.color = headLight( own ) * ( 3.14 * gloss * uNight * uBeam.x );
-			RE_Direct( lamp, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
-		}
 	}
 	reflectedLight.directDiffuse = dull;
 }
@@ -302,12 +306,15 @@ export function expose(mat: THREE.Material, { soaks = false, puddles = false, le
   if (seen.has(mat)) return;
   seen.add(mat);
   if ((mat as THREE.ShaderMaterial).isShaderMaterial) return;
+  // Where some that share a program are moved towards the eye and others are not, everything is made twice, once for each.
+  // So all of them are moved, these by far less than a depth can tell.
+  if (!mat.polygonOffset) Object.assign(mat, { polygonOffset: true, polygonOffsetFactor: 1e-12, polygonOffsetUnits: 0 });
   if (!lit(mat) || isPatched(mat, 'weather-')) return;
   const standard = (mat as THREE.MeshStandardMaterial).isMeshStandardMaterial;
   const wet = soaks && standard;
-  const defines = [wet && 'WEATHER_SOAKS', wet && puddles && 'WEATHER_PUDDLES', leaf && 'WEATHER_LEAF', retro && `WEATHER_RETRO ${retro.toFixed(1)}`, wet && soft && 'WEATHER_MUD', soft === 'grown' && 'MUD_GROWN', `WEATHER_FILM ${soft ? '0.45 * ( 1.0 - 0.8 * mudBare )' : '0.45'}`].filter(Boolean).map((d) => `#define ${d}\n`).join('');
-  chainOnBeforeCompile(mat, `weather-${defines.length}-${soft}-${mirrors}-${retro}`, (shader) => {
-    Object.assign(shader.uniforms, SHINING, HEADLIGHT);
+  const defines = [wet && 'WEATHER_SOAKS', wet && puddles && 'WEATHER_PUDDLES', leaf && 'WEATHER_LEAF', wet && soft && 'WEATHER_MUD', soft === 'grown' && 'MUD_GROWN', `WEATHER_FILM ${soft ? '0.45 * ( 1.0 - 0.8 * mudBare )' : '0.45'}`].filter(Boolean).map((d) => `#define ${d}\n`).join('');
+  chainOnBeforeCompile(mat, `weather-${defines.length}-${soft}-${mirrors}`, (shader) => {
+    Object.assign(shader.uniforms, SHINING, HEADLIGHT, { uRetro: { value: retro ?? 0 } });
     const u = CLIMATE;
     Object.assign(shader.uniforms, {
       uArc: u.uArc, uNight: u.uNight, uWet: u.uWet, uRain: u.uRain, uWeatherClock: u.uClock, uShore: u.uShore, uCloudDrift: u.uCloudAt, uCloudSun: u.uSkySun, uCloudShare: u.uCloudCover, uCloudField: u.uCloudMap,

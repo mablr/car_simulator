@@ -3,8 +3,9 @@ import type { Mesher, Point } from './city';
 import { randomFrom } from './city';
 import { type Building, type CityGround, type Finish, pairs, type Roof, type VillageStyle } from './cityGround';
 import type { CityMaterial } from './cityMaterials';
-import { chanceAt } from '../random';
-import { paintByte, PAINTS } from './painter';
+import { chance, chanceAt, hash } from '../random';
+import { paintByte, PAINTS, repaint } from './painter';
+import { clutterRoof, dressShop, SHOP_BAYS, SHOPS, shopRow } from './shopfront';
 import { V } from './villageMaterials';
 
 type VillageBuilding = Building & { s: VillageStyle };
@@ -20,12 +21,16 @@ const CLAY = new THREE.Color(0xb5694a);
 const STONE = new THREE.Color(0xd8ccb4);
 const IRON_FOOT = new THREE.Color(0x8f9490);
 
-/** A house on a slope: its doors follow the street, its windows line up under the eaves. */
-export function addVillageBuilding(m: Mesher, b: VillageBuilding, ground: CityGround) {
+/**
+ * A house on a slope: its doors follow the street, its windows line up under the eaves.
+ * @param town whether there are town houses too: the sheet of small things is out then anyway, and aerials cost no draw of their own
+ */
+export function addVillageBuilding(m: Mesher, b: VillageBuilding, ground: CityGround, town = false) {
   const random = randomFrom(b.p[0][0] * 3.1 + b.p[0][1]);
   const tint = new THREE.Color(b.c ?? (b.s === 'rubble' || b.s === 'church' || b.s === 'wall' || b.s === 'hall' ? '#ffffff' : RENDERS[Math.floor(random() * RENDERS.length)]));
   const roofColor = b.rc ? new THREE.Color(b.rc) : WHITE;
   const some = Math.floor(random() * PAINTS.length);
+  const seed = hash(Math.round(b.p[0][0] * 10), Math.round(b.p[0][1] * 10));
   const paint = paintByte(b.sh ?? some, chanceAt(b.p[0][0], b.p[0][1], 0.1));
   const bare: CityMaterial = b.s === 'rubble' || b.s === 'church' || b.s === 'wall' ? 'rubble' : b.s === 'shed' ? 'shed' : b.s === 'hall' ? 'stone' : dressed('render', b.f);
   const stone = b.s === 'rubble';
@@ -59,9 +64,9 @@ export function addVillageBuilding(m: Mesher, b: VillageBuilding, ground: CityGr
       const at = (s: number, y: number): Point => [c[0] + (a[0] - c[0]) * s, y, c[1] + (a[1] - c[1]) * s];
       const top = (s: number) => tc + (ta - tc) * s;
       // Seen from outside, s runs from the left end of the wall to its right end
-      const strip = (mat: CityMaterial, s0: number, s1: number, low: number, high: number | null, uv: (s: number, y: number) => number[], foot = 1) => {
+      const strip = (mat: CityMaterial, s0: number, s1: number, low: number, high: number | null, uv: (s: number, y: number) => number[], foot = 1, own = paint) => {
         const [h0, h1] = [high ?? top(s0), high ?? top(s1)];
-        if (Math.max(h0, h1) - low > 0.01) m.quad(mat, [at(s0, low), at(s1, low), at(s1, h1), at(s0, h0)], [...uv(s0, low), ...uv(s1, low), ...uv(s1, h1), ...uv(s0, h0)], tint, foot, paint);
+        if (Math.max(h0, h1) - low > 0.01) m.quad(mat, [at(s0, low), at(s1, low), at(s1, h1), at(s0, h0)], [...uv(s0, low), ...uv(s1, low), ...uv(s1, h1), ...uv(s0, h0)], tint, foot, own);
       };
       const metres = (s: number, y: number) => [s * len, y];
       const floor = (s: number) => (raised ? b.y0 : ground.hump(c[0] + (a[0] - c[0]) * s, c[1] + (a[1] - c[1]) * s));
@@ -139,7 +144,17 @@ export function addVillageBuilding(m: Mesher, b: VillageBuilding, ground: CityGr
           const head = Math.min(clear, line);
           if (street && head - door > 2) {
             const mat: CityMaterial = hall ? 'hall-ground' : b.s === 'shop' && k === 0 ? 'village-shops' : stone ? 'rubble-ground' : dressed('village-ground', b.f);
-            strip(mat, s0, s1, door, head, (s, y) => [u(s), 0.004 + ((y - door) / G) * 0.99], 0.85);
+            if (mat === 'village-shops') {
+              for (const row of shopRow(Math.max(1, Math.round((s1 - s0) * bays)), hash(seed, k * 100 + i, q))) {
+                const own = repaint(paint, chance(seed, i, row.at + q));
+                const [r0, r1, from] = [s0 + row.at / bays, s0 + (row.at + row.bays) / bays, SHOPS[row.shop][0] + SHOP_BAYS * ((q + row.at) % 16)];
+                strip(mat, r0, r1, door, head, (s, y) => [(from + (s - r0) * bays) / SHOP_BAYS, 0.004 + ((y - door) / G) * 0.99], 0.85, own);
+                if (head - door < G * 0.9) continue;
+                m.trim = true;
+                dressShop(m, (s, o, y) => { const p = at(s / len, y); return [p[0] + out[0] * o, y, p[2] + out[1] * o]; }, r0 * len, r1 * len, door, G, 1, hash(seed, i, row.at), own);
+                m.trim = false;
+              }
+            } else strip(mat, s0, s1, door, head, (s, y) => [u(s), 0.004 + ((y - door) / G) * 0.99], 0.85);
             strip(bare, s0, s1, head, line, metres);
             strip(bare, s0, s1, skirt, door, metres, 0.76);
           } else strip(bare, s0, s1, skirt, line, metres, 0.76);
@@ -171,6 +186,7 @@ export function addVillageBuilding(m: Mesher, b: VillageBuilding, ground: CityGr
   const cover: CityMaterial = b.s === 'wall' ? 'stone' : COVER[b.rm ?? 'canal'];
   const roofTint = b.s === 'wall' ? STONE : roofColor;
   let ridge: number[] | null = null;
+  const faces: Point[][][] = [];
   for (let fi = 0; fi < b.r.length; fi++) {
     const f = b.r[fi];
     const rings: Point[][] = new Array(f.length);
@@ -182,8 +198,14 @@ export function addVillageBuilding(m: Mesher, b: VillageBuilding, ground: CityGr
       rings[ri] = pts;
     }
     m.face(cover, rings, roofTint);
+    faces.push(rings);
     const r0 = rings[0];
     for (let i = 0; i < r0.length; i++) if (!ridge || r0[i][1] > ridge[1]) ridge = r0[i];
+  }
+  if (town && b.rm && b.solid && (b.s === 'village' || b.s === 'shop')) {
+    m.trim = true;
+    clutterRoof(m, faces, seed, b.rm !== 'gravel');
+    m.trim = false;
   }
   if (raised) {
     const under = pairs(b.p[0]);

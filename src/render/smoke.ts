@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { Vehicle } from '../physics/vehicle';
 import { clamp, smoothstep } from '../physics/util';
+import { fades } from './fades';
 import { disc, Haze, plumeMaterial } from './plume';
 import { createSoil, type Soil } from './soil';
 import { type CarShape, Contact } from './carShape';
@@ -246,7 +247,8 @@ export class Smoke {
     p.p.copy(at);
     p.v.copy(v);
     p.floor = this.heightAt(at.x, at.z);
-    p.slopeX = p.slopeZ = 0;
+    p.slopeX = clamp((this.heightAt(at.x + 0.8, at.z) - p.floor) * 1.25, -0.8, 0.8);
+    p.slopeZ = clamp((this.heightAt(at.x, at.z + 0.8) - p.floor) * 1.25, -0.8, 0.8);
     const seed = Math.random();
     p.look = 0.15 + 0.3 * seed;
     p.age = 0;
@@ -311,7 +313,7 @@ export class Smoke {
       if (dirt) {
         const landed = !wasGround && (w.travelRate > 0.45 || w.load > 3600);
         const pace = smoothstep(2.5, 16, car.speed);
-        const roll = 0.40 * smoothstep(5.5, 28, car.speed);
+        const roll = 0.8 * smoothstep(5.5, 28, car.speed);
         const slide = 0.66 * smoothstep(1.25, 8.6, tire.slideSpeed) * clamp(w.load / 2600, 0.35, 1.2) + 0.22 * car.gravelSpray;
         // A wheel that digs in raises as much as it tears up
         const digs = 0.55 * clamp((w.soil?.thrown ?? 0) / 0.012, 0, 1);
@@ -354,7 +356,7 @@ export class Smoke {
             vel,
             this.dustTint,
             0.18 + 0.10 * thick,
-            0.66 + (0.85 + 0.8 * Math.random()) * thick * (0.55 + 0.45 * pace),
+            0.7 + (1.1 + 1.1 * Math.random()) * thick * (0.55 + 0.45 * pace),
             1.35 + (1.45 + 1.0 * Math.random()) * (0.35 + 0.65 * thick),
             (0.17 + 0.29 * thick) * (0.62 + 0.38 * pace),
             0.06 + 0.10 * thick,
@@ -377,7 +379,9 @@ export class Smoke {
         dust[1] = DUST[1] + (lg * 1.3 - DUST[1]) * sand;
         dust[2] = DUST[2] + (lb * 1.3 - DUST[2]) * sand;
         this.trail(turfThick * (0.4 + 0.6 * sand), dust);
-        this.due[i] = Math.min(this.due[i] + (7 + 26 * turfThick + 0.5 * car.speed * turfThick) * plenty * dt, 4);
+        // Close enough behind each other to be one body, each as much thinner as there are more of them
+        const often = 7 + 26 * turfThick + 0.5 * car.speed * turfThick, more = clamp((car.speed * 1.3) / often, 1, 3.5);
+        this.due[i] = Math.min(this.due[i] + often * more * plenty * dt, 5);
         ahead.set(Math.sin(w.steerAngle), 0, Math.cos(w.steerAngle)).applyQuaternion(car.orientation);
         right.set(w.side, 0, 0).applyQuaternion(car.orientation);
         const spin = car.wheelSpeed(i) * tire.radius - car.velocity.dot(ahead);
@@ -398,7 +402,7 @@ export class Smoke {
             0.18 + 0.08 * turfThick,
             0.62 + (0.48 + 0.42 * Math.random()) * turfThick,
             0.95 + (0.85 + 0.55 * Math.random()) * turfThick,
-            0.19 + 0.25 * turfThick,
+            (0.19 + 0.25 * turfThick) / more ** 0.75,
             0,
             0.7 * (1 - calm),
           );
@@ -522,12 +526,15 @@ export class Smoke {
     const d = car.damage;
     const steaming = d.leak > 0.05 && d.coolant > 0 ? 0.3 + d.leak : 0;
     const burning = d.temperature > 118 || (d.engine <= 0 && d.temperature > 60) ? 0.7 : 0;
-    this.steamDue += Math.max(steaming, burning) * 18 * Math.min(1, this.max / 250) * dt;
+    // On the move it is drawn out behind the car: more puffs of less each, or they hang there one by one like balls
+    const many = 1 + car.speed / 5, thin = 1 / (1 + car.speed / 11);
+    this.steamDue += Math.max(steaming, burning) * 18 * many * Math.min(1, this.max / 250) * dt;
     for (; this.steamDue >= 1; this.steamDue--) {
       const back = car.bodywork.offsetNear(this.probe, 0.5, this.nose).z;
       this.pos.set(about(0.8), 0.34, 1.75 + back).applyQuaternion(car.orientation).add(car.position);
+      this.pos.addScaledVector(car.velocity, -Math.random() * dt);
       this.vel.set(about(0.8), 1 + Math.random() * 0.6, about(0.8)).addScaledVector(car.velocity, 0.3);
-      this.emit(this.pos, this.vel, burning ? BURNT : STEAM, 0.18, 1 + Math.random() * 0.6, 2 + Math.random(), burning ? 0.42 : 0.26, 1.6);
+      this.emit(this.pos, this.vel, burning ? BURNT : STEAM, 0.18, 1 + Math.random() * 0.6, (2 + Math.random()) * (0.55 + 0.45 * thin), (burning ? 0.42 : 0.26) * thin, 1.6);
     }
   }
 
@@ -637,21 +644,27 @@ export class Smoke {
     const road = car.position.y - car.spec.cgHeight;
     const speed = car.velocity.dot(ahead);
     const fast = Math.abs(speed);
+    // The same for each of them: how soon the air takes drops along, and dust where no car stirs it
+    const drops = 1 - Math.exp(-9 * dt), calm = 1 - Math.exp(-2.6 * dt);
     let kept = 0, hits = 0;
     const liveLen = live.length;
     for (let i = 0; i < liveLen; i++) {
       const p = live[i];
       p.age += dt;
       if (p.age >= p.life) continue;
-      let size = p.from + (p.to - p.from) * (1 - Math.exp(-p.age * (p.cover > 0 ? 1.4 + 0.07 * p.rush : 1.45)));
+      let size = p.from + (p.to - p.from) * (1 - fades(p.age * (p.cover > 0 ? 1.4 + 0.07 * p.rush : 1.45)));
       // Where the air around this puff is going: a light breeze, buoyant thermal rise + gentle turbulent curl for hot tire smoke
-      const phase = p.age * 2.8 + p.seed * 31.4;
-      const thermalCurl = p.heat > 0.35 ? Math.min(1, p.heat * 0.65) * (1 - Math.exp(-p.age * 1.8)) * 0.34 : 0;
+      const thermalCurl = p.heat > 0.35 ? Math.min(1, p.heat * 0.65) * (1 - fades(p.age * 1.8)) * 0.34 : 0;
       // Close to the ground there is hardly any wind
       const blows = Math.min(0.3 + 0.55 * Math.sqrt(Math.max(p.p.y - p.floor, 0)), 1.25);
-      let ax = windX * blows + Math.sin(phase) * thermalCurl;
-      let ay = p.heat > 0 ? p.heat * 0.78 * Math.exp(-p.age * 0.68) : -0.08 * Math.min(1, p.age * 0.5);
-      let az = windZ * blows + Math.cos(phase * 0.87) * thermalCurl;
+      let ax = windX * blows;
+      let ay = p.heat > 0 ? p.heat * 0.78 * fades(p.age * 0.68) : -0.08 * Math.min(1, p.age * 0.5);
+      let az = windZ * blows;
+      if (thermalCurl > 0) {
+        const phase = p.age * 2.8 + p.seed * 31.4;
+        ax += Math.sin(phase) * thermalCurl;
+        az += Math.cos(phase * 0.87) * thermalCurl;
+      }
       let grip = 2.6;
       const dx = p.p.x - car.position.x;
       const dz = p.p.z - car.position.z;
@@ -698,11 +711,13 @@ export class Smoke {
         ax += car.velocity.x * along + right.x * across;
         az += car.velocity.z * along + right.z * across;
       }
-      const k = 1 - Math.exp(-grip * dt);
+      const k = grip === 2.6 ? calm : grip === 9 ? drops : 1 - fades(grip * dt);
       p.v.x += (ax - p.v.x) * k;
       p.v.y += (ay - p.v.y) * k;
       p.v.z += (az - p.v.z) * k;
       p.p.addScaledVector(p.v, dt);
+      // Until it next looks the ground up it follows its slope, or a hill would cut it off along a line
+      p.floor += (p.slopeX * p.v.x + p.slopeZ * p.v.z) * dt;
       // The ground where it is now, not where it rose
       if ((p.look -= dt) < 0) {
         p.look = 0.35 + 0.3 * p.seed;
@@ -735,7 +750,7 @@ export class Smoke {
       return;
     }
     live.sort(byFar);
-    const { atArr: at, lookArr: look, tintArr: tint } = this;
+    const { atArr: at, lookArr: look, tintArr: tint } = this, foot = this.foot.array as Float32Array;
     for (let i = 0; i < kept; i++) {
       const p = live[i];
       const t = p.age / p.life;
@@ -748,14 +763,15 @@ export class Smoke {
       look[j + 1] = 0.02 + 0.42 * t * t;
       look[j + 2] = p.cover > 0
         // The picture of a puff covers some 0.45 of its disc: all of it together hides as much as its drops do
-        ? 0.72 * (1 - Math.exp(-p.cover / (1.1 * p.size * p.size))) * Math.min(1, p.age * 14) * (1 - t * t)
-        : p.alpha * Math.min(1, p.age * 9) * (1 - t) ** 1.25;
+        ? 0.72 * (1 - fades(p.cover / (1.1 * p.size * p.size))) * Math.min(1, p.age * 14) * (1 - t * t)
+        : p.alpha * Math.min(1, p.age * 9) * (1 - t) * Math.sqrt(Math.sqrt(1 - t));
       look[j + 3] = p.quad;
       tint[j] = p.r;
       tint[j + 1] = p.g;
       tint[j + 2] = p.b;
       tint[j + 3] = p.floor;
-      this.foot.setXY(i, p.slopeX, p.slopeZ);
+      foot[i * 2] = p.slopeX;
+      foot[i * 2 + 1] = p.slopeZ;
     }
     const floats = kept * 4;
     this.at.clearUpdateRanges();

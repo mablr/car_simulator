@@ -1,4 +1,3 @@
-import type { Vector3 } from 'three';
 import type { SoilKind } from './ground';
 import { clamp, lerp } from './util';
 
@@ -66,6 +65,17 @@ export class Ruts {
     return this.whose[i] === (((c >> 9) << 16) | ((r >> 9) & 0xffff)) ? this.depth[i] : 0;
   }
 
+  /** Five points in a row, along x, z from one end to the other. Neighbours often share a cell. */
+  pressAcross(x: number, z: number, alongX: number, alongZ: number, depth: number) {
+    let was = NaN, wasR = NaN;
+    for (let o = -0.5; o <= 0.5; o += 0.25) {
+      const px = x + alongX * o, pz = z + alongZ * o, c = Math.floor(px / CELL), r = Math.floor(pz / CELL);
+      if (c === was && r === wasR) continue;
+      was = c; wasR = r;
+      this.press(px, pz, depth);
+    }
+  }
+
   press(x: number, z: number, depth: number) {
     const c = Math.floor(x / CELL), r = Math.floor(z / CELL);
     const i = (r & (COLUMNS - 1)) * COLUMNS + (c & (COLUMNS - 1));
@@ -93,6 +103,38 @@ export class SoilWheel {
   /** Ground thrown up, m³/s */
   thrown = 0;
 
+  /** What follows from the ground, its wetness and the tyre alone. Powers are dear, and the ground is seldom another than a millisecond ago. */
+  private kind?: SoilKind;
+  private readonly same = new Float64Array(3).fill(NaN);
+  private stiff = 0;
+  private flat = 0;
+  /** Up to here the wheel is as good as rigid */
+  private firm = 0;
+  private passive = 0;
+
+  private know(kind: SoilKind, wet: number, b: number, pressure: number, n: number, grip: number) {
+    const { same } = this;
+    if (kind === this.kind && same[0] === wet && same[1] === b && same[2] === pressure) return;
+    this.kind = kind;
+    same[0] = wet; same[1] = b; same[2] = pressure;
+    const [dry, soaked] = SOILS[kind];
+    this.stiff = (dry.kc / b + dry.kphi) ** (1 - wet) * (soaked.kc / b + soaked.kphi) ** wet;
+    this.flat = (pressure / this.stiff) ** (1 / n);
+    this.firm = this.flat ** ((2 * n + 1) / 2) * (1 + 1e-9);
+    const s = Math.sin(Math.atan(grip));
+    this.passive = (1 + s) / (1 - s);
+  }
+
+  private readonly rut = new Float64Array(3);
+
+  /** `before ** e`: for a few steps in a row the wheel follows the same bit of a rut */
+  private stood(before: number, e: number) {
+    const { rut } = this;
+    if (!(before > 0)) return 0;
+    if (rut[0] !== before || rut[1] !== e) { rut[0] = before; rut[1] = e; rut[2] = before ** e; }
+    return rut[2];
+  }
+
   clear() {
     this.sink = 0;
     this.release();
@@ -110,20 +152,22 @@ export class SoilWheel {
     const [dry, soaked] = SOILS[kind];
     const wet = p[At.wet], b = p[At.width], r = p[At.radius];
     const n = lerp(dry.n, soaked.n, wet);
-    const stiff = (dry.kc / b + dry.kphi) ** (1 - wet) * (soaked.kc / b + soaked.kphi) ** wet;
     const c = lerp(dry.c, soaked.c, wet), grip = lerp(dry.tan, soaked.tan, wet), k = lerp(dry.k, soaked.k, wet);
 
+    this.know(kind, wet, b, p[At.pressure], n, grip);
+    const { stiff, flat, passive } = this;
+
     const rolling = p[At.spin] * r;
-    const slide = Math.hypot(rolling - along, across);
-    const speed = Math.hypot(along, across);
+    const slide = Math.sqrt((rolling - along) ** 2 + across * across);
+    const speed = Math.sqrt(along * along + across * across);
     const slip = clamp(slide / Math.max(speed, Math.abs(rolling), 0.3), 0, 1);
     const dig = slip * lerp(dry.dig, soaked.dig, wet);
 
     // Rigid wheel, unless the ground is so firm that the tyre goes flat instead
-    const rigid = ((3 * load) / (b * (3 - n) * stiff * Math.sqrt(2 * r))) ** (2 / (2 * n + 1));
-    const flat = (p[At.pressure] / stiff) ** (1 / n);
+    const pressing = (3 * load) / (b * (3 - n) * stiff * Math.sqrt(2 * r));
+    const stands = pressing > this.firm ? flat : Math.min(pressing ** (2 / (2 * n + 1)), flat);
     // Slip digs deeper: Lyasko, Slip sinkage effect in soil-vehicle mechanics, J. Terramechanics 47 (2010)
-    const fresh = (Math.min(rigid, flat) * (1 + dig)) / (1 - 0.5 * dig);
+    const fresh = (stands * (1 + dig)) / (1 - 0.5 * dig);
     const way = along < 0 ? -1 : 1;
     const ax = p[At.aheadX], az = p[At.aheadZ];
     // The track of whoever went before, a little ahead of this wheel's own
@@ -131,16 +175,15 @@ export class SoilWheel {
     const before = 0.5 * (ruts.at(fx + (az * b) / 4, fz - (ax * b) / 4) + ruts.at(fx - (az * b) / 4, fz + (ax * b) / 4));
     // Every pass adds less: z = z1 N^(1/3) (Abebe et al., Soil and Tillage Research 14, 1989). Past a certain
     // depth the sides cave in, or a car going round in its own track would end up under the ground.
-    const aim = Math.min(Math.cbrt(before * before * before + fresh * fresh * fresh), DEEPEST * r);
+    const aim = Math.min(before > 0 ? Math.cbrt(before * before * before + fresh * fresh * fresh) : fresh, DEEPEST * r);
     const patch = Math.sqrt(2 * r * this.sink) + 0.1;
     this.sink += (aim - this.sink) * (1 - Math.exp(-((speed + slide) * dt) / patch - dt / 0.25));
     const z = this.sink;
 
     // Work done on the ground per metre
     const e = n + 1;
-    const pressed = Math.max(0, ((b * stiff) / e) * (z ** e - Math.min(before, z) ** e));
+    const pressed = before < z ? Math.max(0, ((b * stiff) / e) * (z ** e - this.stood(before, e))) : 0;
     // Passive earth pressure on whatever is pushed through it (Rankine), sideways on the wheel's length, lengthways if it drags
-    const s = Math.sin(Math.atan(grip)), passive = (1 + s) / (1 - s);
     const wall = 0.5 * WEIGHT * z * z * passive + 2 * c * z * Math.sqrt(passive);
     const dragged = clamp((Math.abs(along) - Math.abs(rolling)) / Math.max(Math.abs(along), 0.5), 0, 1);
     this.along = -(pressed * clamp(along / 0.3, -1, 1) + wall * b * dragged * clamp(along / 0.3, -1, 1));
@@ -159,13 +202,6 @@ export class SoilWheel {
     this.thrown = b * Math.min(z, 0.03) * (TORN * slide + 0.012 * speed);
 
     const bx = p[At.x] - ax * way * 0.1, bz = p[At.z] - az * way * 0.1;
-    for (let o = -0.5; o <= 0.5; o += 0.25) ruts.press(bx + az * b * o, bz - ax * b * o, z);
+    ruts.pressAcross(bx, bz, az * b, -ax * b, z);
   }
-}
-
-/** Velocity of what the tread throws up, m/s: that of the tread itself where it comes out of the ground */
-export function ejection(out: Vector3, ahead: Vector3, up: Vector3, along: number, rolling: number, sink: number, radius: number) {
-  // Lumps stay between the lugs for another twenty degrees or so
-  const angle = Math.acos(clamp(1 - sink / radius, 0, 1)) + 0.35;
-  return out.copy(ahead).multiplyScalar(along - rolling * Math.cos(angle)).addScaledVector(up, Math.abs(rolling) * Math.sin(angle));
 }

@@ -11,29 +11,33 @@ import { isHandheld } from '../render/quality';
 import { mirrorStreet } from '../render/reflections';
 import { chainOnBeforeCompile, enhanceBackdropMaterial } from '../render/shaders';
 import { loadLeaves } from '../render/foliage';
+import { type Berth, mooring } from './boats';
 import { Breakage, type PostPart } from './breakage';
 import { readCity } from './cityFile';
-import { type BackdropBox, BREAK, type Bridge, type Building, CityGround, type CityMap, cityWalls, isShrub, KERB, pairs, PARAPET, solidBox, treeTrunk } from './cityGround';
-import { BAY, cityMaterials, type CityMaterial, FLOOR, GROUND_FLOOR, LANCET, type Materials, PAINT, VARIANTS, WEST_FRONT } from './cityMaterials';
+import { type BackdropBox, BREAK, type Bridge, type Building, CityGround, BEACH, type CityMap, cityWalls, isShrub, KERB, pairs, PARAPET, SANDY, solidBox, treeTrunk } from './cityGround';
+import { cityMaterials, type CityMaterial, type Materials, PAINT, WEST_FRONT } from './cityMaterials';
 import { CHART, type Chart, type WaterBody, type World } from './kit';
 import { digSea } from './sea';
 import type { Turf } from '../render/grass';
-import { insideRing } from './shapes';
+import { insideRing, ringBounds } from './shapes';
 import { Crowd, type Level, type Member } from './crowd';
 import { type Decks, outline } from './decks';
 import { type Spot, Terrain } from './relief';
 import { PowerLines } from './powerLines';
-import { halfSize, type Kind, kindOf, parkedCar, parkedCarAcross, parkedCarFar, parkedCarOutline } from './parkedCar';
+import { cabin, halfSize, type Kind, kindOf, lived, parkedCar, parkedCarAcross, parkedCarFar, parkedCarOutline } from './parkedCar';
 import { isPortugalMap, isSpaMap } from './catalog';
 import type { RallyScenery } from './rallyScenery';
-import { paintByte } from './painter';
 import { colorGeo, openBox, welded } from './shapes';
 import { Kerbs } from './kerbs';
+import { Course, LINE_TILE, RUBBER_REACH, RUBBER_TILE, STRIP_HALF, closed, drivenLine, edgeLines, rubber, type Piece } from './circuit';
 import type { SpaScenery } from './spaScenery';
 import { type Fixture, standing } from './fixtures';
 import { type Planted, Trees } from './trees';
+import { Strewn } from './strewn';
 import { callThinner, Thin } from './thin';
+import { addTownhouse, type CityStyle, TINTS } from './townhouse';
 import { addVillageBuilding, isVillage } from './village';
+import { still } from './scatter';
 
 export type Point = [x: number, y: number, z: number];
 const UP = new THREE.Vector3(0, 1, 0);
@@ -49,6 +53,29 @@ const HORIZON_CHUNK = 1200;
 const INV_HORIZON_CHUNK = 1 / HORIZON_CHUNK;
 /** Coarse chunk side for distant 3D backdrop scenery boxes, m (1–4 draw calls total) */
 const BACKDROP_CHUNK = 2400;
+/** Longest side of a triangle of the ground round about, m */
+const GROUND_SIDE = 200;
+
+/**
+ * Halves the longest side of each triangle until none is too long, and adds the new corners to `pts`. Slivers kilometres long that
+ * reach behind the camera get a wrong depth, and show as dashes at eye level in front of the houses. Both neighbours halve a side alike.
+ */
+function shortened(triangles: number[][], pts: Point[]) {
+  const middles = new Map<string, number>(), open = [...triangles], done: number[][] = [];
+  for (let t = open.pop(); t; t = open.pop()) {
+    const side = (i: number) => Math.hypot(pts[t![i]][0] - pts[t![(i + 1) % 3]][0], pts[t![i]][2] - pts[t![(i + 1) % 3]][2]);
+    const i = side(0) >= side(1) && side(0) >= side(2) ? 0 : side(1) >= side(2) ? 1 : 2;
+    if (side(i) <= GROUND_SIDE) { done.push(t); continue; }
+    const [a, b, c] = [t[i], t[(i + 1) % 3], t[(i + 2) % 3]], key = a < b ? `${a}/${b}` : `${b}/${a}`;
+    let mid = middles.get(key);
+    if (mid === undefined) {
+      middles.set(key, (mid = pts.length));
+      pts.push([(pts[a][0] + pts[b][0]) / 2, (pts[a][1] + pts[b][1]) / 2, (pts[a][2] + pts[b][2]) / 2]);
+    }
+    open.push([a, mid, c], [mid, b, c]);
+  }
+  return done;
+}
 
 function larger<T extends Float32Array | Int8Array | Uint8Array | Uint32Array>(old: T): T {
   const next = new (old.constructor as new (n: number) => T)(old.length * 2);
@@ -219,7 +246,7 @@ function layNormals(g: THREE.BufferGeometry, material: CityMaterial, normal: Int
 const FLAT_MATERIALS = new Set<CityMaterial>([
   'asphalt', 'sett', 'fan', 'walk', 'plaza', 'park', 'grass', 'lower', 'backdrop', 'base', 'kerb', 'field', 'stream', 'paint',
   'river', 'chippings', 'flags', 'cobble', 'gravel', 'earth', 'dirt', 'verge',
-  'pineFloor', 'mountainMeadow', 'graniteRock', 'dirtVerge',
+  'pineFloor', 'mountainMeadow', 'graniteRock', 'dirtVerge', 'edgeLine', 'rubber',
 ]);
 
 /** Where one building's triangles ended up, so that they can be taken out of the picture */
@@ -319,6 +346,7 @@ export class Mesher {
     }
     const pts = rings.flat();
     if (!pts.length) return;
+    if (material === 'backdrop') triangles = shortened(triangles, pts);
     const p = this.part(material, pts[0][0], pts[0][2]);
     // Triangles of one plane share their corners, their light and the lie of their texture
     const planes: { n: Point; along: Point; up: Point; corners: Int32Array }[] = [];
@@ -504,6 +532,22 @@ export class Mesher {
     const gz = (h[j1 * cols + i] - h[j0 * cols + i]) / ((j1 - j0 || 1) * step);
     const invL = 1 / Math.hypot(gx, 1, gz);
     return part.corner(x, y, z, -gx * invL, invL, -gz * invL, x, -z, tint, 1, 255, bare);
+  }
+
+  /** Something painted on a road: a convex polygon laid on the terrain, `look` giving place on its picture, brightness and strength at a point */
+  strip(material: CityMaterial, polygon: Spot[], terrain: Terrain, height: number, look: (x: number, z: number) => readonly [u: number, v: number, shade: number, strength: number]) {
+    terrain.cut(polygon, (piece) => {
+      const part = this.part(material, piece[0][0], piece[0][1]);
+      const corners: number[] = [];
+      let turn = 0;
+      piece.forEach(([x, z], k) => {
+        const [c, d] = piece[k + 1 < piece.length ? k + 1 : 0], [u, v, shade, strength] = look(x, z);
+        const gx = terrain.gradientX(x, z), gz = terrain.gradientZ(x, z), l = 1 / Math.hypot(gx, 1, gz);
+        turn += x * d - c * z;
+        corners.push(part.corner(x, terrain.at(x, z) + height, z, -gx * l, l, -gz * l, u, v, WHITE, shade, Math.round(strength * 255)));
+      });
+      for (let k = 2; k < corners.length; k++) turn > 0 ? part.tri(corners[0], corners[k], corners[k - 1]) : part.tri(corners[0], corners[k - 1], corners[k]);
+    });
   }
 
   /** The hills themselves, except where `hidden` holds all over a triangle */
@@ -694,7 +738,7 @@ export class Mesher {
     for (const parts of kinds.values()) {
       const { material, isHorizon, trim } = parts[0];
       const mat = materials(material);
-      const casts = !isHorizon && !FLAT_MATERIALS.has(material) && material !== 'rail';
+      const casts = !isHorizon && !FLAT_MATERIALS.has(material) && material !== 'trimmings';
       for (const square of gather(parts, isHorizon ? 16000 : casts ? 9000 : 13500, trim ? 2 : 3)) {
         const geo = Part.merge(square, mat.vertexColors);
         const mesh = new THREE.Mesh(geo, mat);
@@ -734,27 +778,6 @@ function portugalHillMaterial(c: THREE.Color): CityMaterial {
 }
 
 const WARM = new THREE.Color(0xb8a184);
-
-/** Some cars were washed yesterday, others have stood in the street for months: dust from the sills up and on all that lies flat */
-function weathered(mat: THREE.MeshPhysicalMaterial) {
-  chainOnBeforeCompile(mat, 'weathered-car', (shader) => {
-    shader.vertexShader = `varying vec4 vDust;\n${HASH_GLSL}\n${shader.vertexShader}`.replace('#include <begin_vertex>', `#include <begin_vertex>
-	#ifdef USE_INSTANCING_COLOR
-		float months = luck( ivec3( instanceColor * 8191.0 ) );
-		vDust = vec4( position, months * months );
-	#else
-		vDust = vec4( 0.0 );
-	#endif`);
-    shader.fragmentShader = `varying vec4 vDust;\n${HASH_GLSL}\n${shader.fragmentShader}`
-      .replace('#include <color_fragment>', `#include <color_fragment>
-	vec3 dustAt = vDust.xyz * vec3( 5.0, 9.0, 5.0 );
-	float cloudy = 0.5 + 0.25 * ( sin( dustAt.x + 1.7 * sin( dustAt.z * 0.7 + vDust.w * 40.0 ) ) + sin( dustAt.z * 1.3 + dustAt.y + vDust.w * 90.0 ) );
-	float dusty = vDust.w * clamp( 0.24 * cloudy + 0.85 - 0.85 * smoothstep( 0.2, 0.62 + 0.16 * cloudy, vDust.y ), 0.0, 0.85 );
-	diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.25, 0.205, 0.15 ), dusty );`)
-      .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n\troughnessFactor = mix( roughnessFactor, 0.92, dusty );')
-      .replace('#include <lights_physical_fragment>', '#include <lights_physical_fragment>\n\t#ifdef USE_CLEARCOAT\n\t\tmaterial.clearcoat *= 1.0 - dusty;\n\t#endif');
-  });
-}
 
 /** Grass and rock give way to what lies below them in tufts and tongues, not along the sides of triangles */
 function raggedEdge(mat: THREE.Material) {
@@ -829,150 +852,10 @@ function gather(parts: Part[], most: number, rounds: number): Part[][] {
 const WHITE = new THREE.Color(1, 1, 1);
 const QUAY = new THREE.Color(0.86, 0.79, 0.66);
 const PINE_VERGE_TINT = new THREE.Color(0xb8936e);
-type CityStyle = 'haussmann' | 'old' | 'civic' | 'gothic';
-const TINTS: Record<CityStyle, number[]> = {
-  haussmann: [0xfff4df, 0xf7ead2, 0xefe0c4, 0xfffaf0, 0xe9dcc6],
-  old: [0xffffff, 0xf6efe0, 0xeadfca, 0xf4e6cf, 0xe6e2d8, 0xf0dcc0],
-  civic: [0xf6e6c6, 0xeedcb8],
-  gothic: [0xe6d9bd, 0xe0d2b4],
-};
-
 /** Repeatable per-building randomness, so the city looks the same every time */
 export function randomFrom(seed: number) {
   let s = (Math.abs(Math.floor(seed * 7919)) % 2147483646) + 1;
   return () => (s = (s * 48271) % 2147483647) / 2147483647;
-}
-
-const _lerpCream = new THREE.Color(0xfff6e6);
-const _clayColor = new THREE.Color(0xb5694a);
-const _gothicRoofColor = new THREE.Color(0xc3cbc4);
-
-function addBuilding(m: Mesher, b: Building & { s: CityStyle }, detailed: boolean, terrain?: Terrain) {
-  const random = randomFrom(b.p[0][0] * 3.1 + b.p[0][1]);
-  const tint = new THREE.Color(b.c && /^(#|[a-z]+$)/i.test(b.c) ? b.c : TINTS[b.s][Math.floor(random() * TINTS[b.s].length)]);
-  if (b.c) tint.lerp(_lerpCream, 0.5);
-  const blank = tint.clone().multiplyScalar(0.82);
-  const paint = paintByte(5, chanceAt(b.p[0][0], b.p[0][1], 0.1));
-  let top = b.y1;
-  for (let fi = 0; fi < b.r.length; fi++) {
-    const r0 = b.r[fi][0];
-    for (let k = 1; k < r0.length; k += 3) if (r0[k] > top) top = r0[k];
-  }
-  const shops = b.s === 'haussmann' ? random() < 0.85 : random() < 0.5;
-  b.glazed = shops && b.s !== 'civic';
-  // On hills the ground floor starts level with the middle of the slope, on a plain stone base
-  const corners = pairs(b.p[0]);
-  const foot = terrain ? corners.reduce((s, q) => s + terrain.at(q[0], q[1]), 0) / corners.length : 0;
-  const base = terrain && b.y0 < foot + 1 ? Math.max(foot, b.y0) : b.y0;
-
-  b.p.forEach((flat, k) => {
-    const ring = pairs(flat);
-    ring.forEach((a, i) => {
-      const j = (i + 1) % ring.length;
-      const c = ring[j];
-      const len = Math.hypot(c[0] - a[0], c[1] - a[1]);
-      if (len < 0.02) return;
-      const d = [(c[0] - a[0]) / len, (c[1] - a[1]) / len];
-      const heading = Math.atan2(d[0], d[1]);
-      const [ta, tc] = [b.t?.[k][i] ?? b.y1, b.t?.[k][j] ?? b.y1];
-      const shared = b.w[k][i] === '1';
-      // Seen from outside, the wall runs from c (left) to a (right)
-      const wall = (mat: CityMaterial, y0: number, ya: number, yc: number, uv: (s: number, y: number) => number[], color = tint) =>
-        m.quad(mat, [[c[0], y0, c[1]], [a[0], y0, a[1]], [a[0], ya, a[1]], [c[0], yc, c[1]]], [...uv(0, y0), ...uv(1, y0), ...uv(1, ya), ...uv(0, yc)], color, y0 < 0.5 ? 0.8 : 1, paint);
-      const metres = (s: number, y: number) => [s * len, y];
-      const out = (u: number, o: number, y: number): Point => [a[0] + d[0] * u + d[1] * o, y, a[1] + d[1] * u - d[0] * o];
-
-      if (b.s === 'gothic') {
-        const bays = Math.round(len / LANCET.width);
-        const rows = Math.max(1, Math.round((b.y1 - b.y0) / LANCET.height));
-        if (bays < 1 || len < 2.6 || b.y1 - b.y0 < 5) wall('stone', b.y0, ta, tc, metres);
-        else wall('gothic', b.y0, ta, tc, (s, y) => [s * bays, ((y - b.y0) / (b.y1 - b.y0)) * rows]);
-        return;
-      }
-      if (len < 1.5 || (shared && b.s !== 'civic') || b.y1 - b.y0 < 2.4) {
-        wall('stone', b.y0, ta, tc, metres, shared ? blank : tint);
-      } else {
-        const bays = Math.max(1, Math.round(len / BAY));
-        const shift = Math.floor(random() * VARIANTS);
-        const u = (s: number) => (shift + s * bays) / VARIANTS;
-        let y = b.y0;
-        if (base < foot + 1 && b.y1 > foot + GROUND_FLOOR + 2) {
-          y = foot + GROUND_FLOOR;
-          if (base > b.y0) wall('stone', b.y0, base, base, metres);
-          wall(b.s === 'civic' ? 'civic-ground' : shops && k === 0 ? 'shops' : 'old-ground', base, y, y, (s, v) => [u(s), (v - base) / (y - base)]);
-        }
-        const floors = Math.max(1, Math.round((b.y1 - y) / FLOOR));
-        const from = Math.floor(random() * VARIANTS);
-        const v = (h: number) => (from + ((h - y) / (b.y1 - y)) * floors) / VARIANTS;
-        wall(`${b.s}-upper`, y, ta, tc, (s, h) => [u(s), v(h)]);
-
-        if (!detailed || shared || len < 3) return;
-        // Cornice under the roof
-        const ledge = (y0: number, h: number, o: number) => {
-          m.quad('stone', [out(len + o, o, y0), out(-o, o, y0), out(-o, o, y0 + h), out(len + o, o, y0 + h)], [0, 0, len, 0, len, h, 0, h], tint);
-          m.quad('stone', [out(len + o, o, y0 + h), out(-o, o, y0 + h), out(0, 0, y0 + h), out(len, 0, y0 + h)], [0, 0, len, 0, len, o, 0, o], tint);
-          m.quad('stone', [out(len, 0, y0), out(0, 0, y0), out(-o, o, y0), out(len + o, o, y0)], [0, 0, len, 0, len, o, 0, o], blank);
-        };
-        m.trim = true;
-        if (!b.t) ledge(b.y1 - 0.35, 0.4, b.s === 'old' ? 0.22 : 0.4);
-        // Running balconies on the second and fifth floors
-        if (b.s === 'haussmann' && k === 0 && len > 5) {
-          const h = (b.y1 - y) / floors;
-          for (const f of [1, floors - 1]) {
-            if (f < 1 || (f === 1 && floors < 4)) continue;
-            const at = y + f * h;
-            ledge(at - 0.12, 0.18, 0.7);
-            m.quad('rail', [out(len, 0.66, at + 0.06), out(0, 0.66, at + 0.06), out(0, 0.66, at + 1.0), out(len, 0.66, at + 1.0)], [0, 0, len, 0, len, 1, 0, 1], WHITE);
-          }
-        }
-        m.trim = false;
-        if (b.m && b.s !== 'civic') {
-          for (let n = 0; n < bays; n += 1) {
-            if (bays > 2 && n % 2 !== shift % 2) continue;
-            const [mid, y0, w, h] = [((n + 0.5) * len) / bays, b.y1 + 0.45, 0.62, 1.75];
-            // Window cut from the facade texture, stone cheeks, zinc lid
-            const [cu, cv] = [(n % VARIANTS) / VARIANTS, (shift % VARIANTS) / VARIANTS];
-            const [u0, u1, v0, v1] = [cu + 0.32 / VARIANTS, cu + 0.68 / VARIANTS, cv + 0.42 / VARIANTS, cv + 0.86 / VARIANTS];
-            m.quad(`${b.s}-upper`, [out(mid + w, -0.35, y0), out(mid - w, -0.35, y0), out(mid - w, -0.35, y0 + h), out(mid + w, -0.35, y0 + h)], [u0, v0, u1, v0, u1, v1, u0, v1], tint);
-            m.quad('slate', [out(mid - w, -0.35, y0), out(mid - w, -2, y0), out(mid - w, -2, y0 + h), out(mid - w, -0.35, y0 + h)], [0, 0, 1.6, 0, 1.6, h, 0, h], WHITE);
-            m.quad('slate', [out(mid + w, -2, y0), out(mid + w, -0.35, y0), out(mid + w, -0.35, y0 + h), out(mid + w, -2, y0 + h)], [0, 0, 1.6, 0, 1.6, h, 0, h], WHITE);
-            m.quad('zinc', [out(mid + w + 0.1, -0.2, y0 + h), out(mid - w - 0.1, -0.2, y0 + h), out(mid - w - 0.1, -2.6, y0 + h + 0.35), out(mid + w + 0.1, -2.6, y0 + h + 0.35)], [0, 0, 1.4, 0, 1.4, 2.4, 0, 2.4], WHITE);
-          }
-        }
-      }
-      // Chimney stacks stand on the walls between neighbours
-      if (detailed && shared && b.m && len > 6 && random() < 0.55) {
-        const p = out(len * (0.35 + random() * 0.3), -0.35, 0);
-        const w = 1.4 + random() * 1.8;
-        const baseY = b.y1;
-        const h = top - baseY + 1.3;
-        m.box('stone', p[0], baseY, p[2], 0.55, h, w, heading, blank);
-        m.trim = true;
-        for (let q = -w / 2 + 0.25; q < w / 2 - 0.1; q += 0.42) m.box('stone', p[0] + d[0] * q, baseY + h, p[2] + d[1] * q, 0.2, 0.55, 0.2, heading, _clayColor);
-        m.trim = false;
-      }
-    });
-  });
-
-  const tiled = b.s === 'old' && random() < 0.4;
-  for (const f of b.r) {
-    const rings = f.map((r) => {
-      const out: Point[] = [];
-      for (let i = 0; i < r.length; i += 3) out.push([r[i], r[i + 1], r[i + 2]]);
-      return out;
-    });
-    let minY = Infinity, maxY = -Infinity;
-    for (let ri = 0; ri < rings.length; ri++) {
-      for (let pi = 0; pi < rings[ri].length; pi++) {
-        const y = rings[ri][pi][1];
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-      }
-    }
-    const pitched = maxY - minY > 0.3;
-    const mat: CityMaterial = b.s === 'gothic' ? (pitched ? 'zinc' : 'stone') : tiled && pitched ? 'tiles' : pitched ? 'slate' : 'zinc';
-    m.face(mat, rings, b.s === 'gothic' && pitched ? _gothicRoofColor : WHITE);
-  }
 }
 
 function bridgeShape(b: Bridge, water: number) {
@@ -1042,7 +925,7 @@ interface Fallen {
 interface Rolling { crowd: Crowd; index: number; home: THREE.Matrix4; base: THREE.Matrix4; stirred: boolean }
 /** Things that can be knocked about, looked after only when the car is near */
 interface Reach<T> extends Extent { all: T[]; awakened?: boolean }
-interface Parked { x: number; z: number; obstacle: Obstacle; kind: Kind; /** Among those of its kind */ index: number }
+interface Parked { x: number; z: number; obstacle: Obstacle; kind: Kind; /** Its size, against the usual one of its kind */ build: THREE.Vector3; /** Among those of its kind */ index: number }
 /** Of parked cars, kg */
 const MASS: Record<Kind, number> = { mini: 930, hatch: 1180, saloon: 1380, crossover: 1420, van: 1350 };
 
@@ -1192,7 +1075,7 @@ async function sceneryOf(name: string) {
 
 /** A town drawn from a map file: Île de la Cité, or one of the player's own. */
 export class City implements World {
-  readonly group = new THREE.Group();
+  readonly group = still(new THREE.Group());
   readonly ground: CityGround;
   readonly obstacles = new ObstacleSet();
   readonly breakage: Breakage;
@@ -1210,15 +1093,18 @@ export class City implements World {
   private readonly extraMaterials: THREE.Material[] = [];
   private readonly extraGeometries: THREE.BufferGeometry[] = [];
   readonly water?: WaterBody;
+  readonly moorings: Berth[] = [];
   readonly trees?: Trees;
   readonly lines: PowerLines[] = [];
   private readonly casters: Caster[] = [];
   private readonly trims: (Caster & { seen?: number })[] = [];
   private readonly thin = new Thin();
-  private readonly stones: Member[] = [];
+  /** For `strew`: STREWN_SIZE numbers for each */
+  private readonly stones: number[] = [];
+  private pebbles?: Strewn;
   /** Where the car was when distances were last looked at */
   private readonly sorted = new THREE.Vector2(Infinity, Infinity);
-  private readonly crowds: Crowd[] = [];
+  private readonly crowds: Pick<Crowd, 'look' | 'dispose'>[] = [];
   private readonly cars = new Map<Kind, Crowd>();
   private readonly props: Reach<Fallen>[] = [];
   private readonly fragile: Fallen[] = [];
@@ -1243,16 +1129,18 @@ export class City implements World {
 
   /** Colours of open ground, linear */
   private readonly blades: number[][];
-  /** Quays at the foot of the walls, just above the water */
-  private readonly low: number[][];
+  /** Quays at the foot of the walls, just above the water, and the box around each: whoever looks for a berth asks a million times */
+  private readonly low: { ring: number[]; box: ReturnType<typeof ringBounds> }[];
 
   private constructor(private readonly map: CityMap, readonly name: string, { rally, spa }: Awaited<ReturnType<typeof sceneryOf>>) {
     this.portugal = isPortugalMap(name);
     this.spa = isSpaMap(name);
     this.credit = map.credit;
     this.water = this.spa ? undefined : map.relief ? digSea(map) : { kind: 'river', level: map.level.water };
-    this.low = map.surfaces.filter((s) => s.k === 'lower').flatMap((s) => s.p);
+    this.low = map.surfaces.filter((s) => s.k === 'lower').flatMap((s) => s.p).map((ring) => ({ ring, box: ringBounds(ring) }));
     this.ground = new CityGround(map);
+    // By the sea sand is washed and pale, not the clay of a gravel trap. The ground has to know it by its old colour first.
+    if (this.water?.kind === 'sea') for (const r of [map.relief, map.horizon]) if (r) r.palette = r.palette.map((c) => BEACH[SANDY.indexOf(c)] ?? c);
     this.blades = (map.relief?.palette ?? []).map((c) => new THREE.Color(c).toArray());
     this.start = map.start;
     this.haze = this.handheld
@@ -1260,7 +1148,7 @@ export class City implements World {
       : (this.spa ? [1800, 7800] : map.horizon ? [1500, 7500] : [180, 1250]);
     this.chart = cityChart(map);
     this.streetIndex = new StreetIndex(map.streets);
-    this.materials = cityMaterials();
+    this.materials = cityMaterials(this.spa, this.portugal || /copacabana|rio/i.test(name) ? 'pt' : 'fr');
     const materials = this.materials;
     if (this.portugal) {
       // Match `field` polygonOffset so draped y = 0 rally dirt/asphalt tracks never z-fight at hillside edges
@@ -1280,15 +1168,18 @@ export class City implements World {
     if (this.ground.decks) this.spans(m, this.ground.decks);
     const traced = new Map<Building, Traced>();
     const [x0, z0, x1, z1] = map.bounds;
+    const town = map.buildings.filter((b) => b.s === 'haussmann' || b.s === 'old').length > 40;
     for (const b of map.buildings) {
       const [x, z] = b.p[0];
-      if (isVillage(b) && b.s === 'wall') traced.set(b, m.trace(() => addVillageBuilding(m, b, this.ground)));
-      else if (isVillage(b)) addVillageBuilding(m, b, this.ground);
-      else addBuilding(m, b as Building & { s: CityStyle }, x > x0 && x < x1 && z > z0 && z < z1, this.ground.terrain);
+      if (this.water?.kind === 'river' && !b.solid && b.y0 <= this.water.level) this.moorings.push(mooring(b.p[0]));
+      else if (isVillage(b) && b.s === 'wall') traced.set(b, m.trace(() => addVillageBuilding(m, b, this.ground, town)));
+      else if (isVillage(b)) addVillageBuilding(m, b, this.ground, town);
+      else addTownhouse(m, b as Building & { s: CityStyle }, x > x0 && x < x1 && z > z0 && z < z1, this.ground);
     }
     this.westFront(m);
     for (const line of map.hedge) this.hedge(m, line);
     this.markings(m);
+    if (spa) this.circuit(m, spa.SPA_SCENERY_DATA.trackLoop);
     m.build(materials, this.group, map.bounds, this.casters, this.trims, this.thin);
     this.bridges(materials('stone'));
 
@@ -1296,7 +1187,7 @@ export class City implements World {
 
     const garden = new Map<Building, Wall>();
     this.obstacles.items.push(...cityWalls(map, this.ground, garden));
-    this.breakage = new Breakage(this.obstacles);
+    this.breakage = new Breakage(this.obstacles, true);
     this.group.add(this.breakage.group);
     for (const [b, wall] of garden) {
       const t = traced.get(b)!;
@@ -1395,7 +1286,7 @@ export class City implements World {
     if (!terrain) return;
     const { relief } = terrain;
     const colors = relief.palette.map((c) => new THREE.Color(c));
-    const tint = new THREE.Color();
+    const tint = new THREE.Color(), stone = new THREE.Color();
     m.trim = true;
     for (const s of map.surfaces) if (!s.under && ['asphalt', 'chippings', 'gravel', 'earth', 'park', 'walk'].includes(s.k)) for (const flat of s.p) {
       const ring = pairs(flat);
@@ -1417,7 +1308,7 @@ export class City implements World {
           const dirtRoad = this.portugal && (s.k === 'park' || s.k === 'gravel' || s.k === 'earth');
           if (dirtRoad) {
             if (portugalHillMaterial(tint) === 'pineFloor') tint.copy(PINE_VERGE_TINT);
-            else tint.lerp(WHITE, 0.48);
+            else tint.lerp(WHITE, 0.25);
           }
           const lift = (s.k === 'asphalt' || s.k === 'chippings' || s.k === 'park' || s.k === 'gravel' || s.k === 'earth' ? 0 : KERB) + 0.018;
           const spot = (o: Spot, out: number): Point => { const [x, z] = [o[0] + n[0] * out, o[1] + n[1] * out]; return [x, terrain.at(x, z) + (out > 0 ? 0.03 : lift), z]; };
@@ -1431,8 +1322,8 @@ export class City implements World {
             const [x, z] = at(draw(0)).map((v, axis) => v + n[axis] * (0.05 + 1.1 * draw(1) ** 1.6));
             if (ground.kindAt(x, z) !== 7) continue;
             const size = (dirtRoad ? 0.035 : 0.02) * (1 + 2.4 * draw(2) ** 4);
-            const lie = new THREE.Matrix4().makeRotationY(draw(3) * 6.283).scale(new THREE.Vector3(size * (0.8 + 0.7 * draw(4)), size * (0.5 + 0.4 * draw(5)), size));
-            this.stones.push({ at: lie.setPosition(x, terrain.at(x, z) + size * 0.15, z), color: new THREE.Color(0x8a8175).lerp(tint, 0.15 + 0.3 * draw(6)).multiplyScalar(0.7 + 0.6 * draw(7)) });
+            const { r, g, b } = stone.set(0x8a8175).lerp(tint, 0.15 + 0.3 * draw(6)).multiplyScalar(0.7 + 0.6 * draw(7));
+            this.stones.push(x, terrain.at(x, z) + size * 0.15, z, draw(3) * 6.283, size * (0.8 + 0.7 * draw(4)), size * (0.5 + 0.4 * draw(5)), size, r, g, b);
           }
         }
       });
@@ -1453,8 +1344,9 @@ export class City implements World {
     geometry.computeVertexNormals();
     const material = new THREE.MeshStandardMaterial({ roughness: 0.95 });
     this.extraMaterials.push(material);
-    const reach = this.handheld ? 26 : 48;
-    this.crowd([{ upTo: reach, pieces: [{ geometry, material, tinted: true, name: 'verge-stones' }] }, { upTo: reach + 1, pieces: [] }], this.stones);
+    this.pebbles = new Strewn(geometry, material, this.stones, this.handheld ? 26 : 48);
+    this.pebbles.mesh.name = 'verge-stones';
+    this.group.add(this.pebbles.mesh);
     this.stones.length = 0;
   }
 
@@ -1531,6 +1423,17 @@ export class City implements World {
       m.quad('stone', [p(c, y0), p(a, y0), p(a, ya), p(c, yc)], [0, y0, l, y0, l, ya, 0, yc], QUAY);
     };
     const T = PARAPET.thickness;
+    // A quay and a bridge are separate lines that meet: what goes on where one ends, and what came before it
+    // Not always to the centimetre, so the nearest end counts and no rounded place.
+    const lines = map.edges.map((e) => pairs(e.pts)).filter((p) => p.length > 1);
+    const beyond = (q: number[], end: 0 | -1) => {
+      let next: number[] | undefined, least = 0.2;
+      for (const p of lines) {
+        const at = p.at(end)!, off = Math.hypot(at[0] - q[0], at[1] - q[1]);
+        if (off < least) [least, next] = [off, p.at(end ? -2 : 1)];
+      }
+      return next;
+    };
     for (const e of map.edges) {
       const p = pairs(e.pts);
       for (let i = 1; i < p.length; i++) {
@@ -1541,9 +1444,14 @@ export class City implements World {
         const [ya, yc] = [ground.hump(...a) + KERB, ground.hump(...c) + KERB];
         const high = PARAPET.height;
         wall(a, c, 0, e.bridge ? Math.min(ya, yc) - 1.1 : map.level.water - 1, ya + high, yc + high);
-        const inner = (q: number[]): [number, number] => [q[0] - n[0] * T, q[1] - n[1] * T];
-        wall(inner(c), inner(a), 0, Math.min(ya, yc) - 0.05, yc + high, ya + high);
-        const [ia, ic] = [inner(a), inner(c)];
+        // Mitred where the wall turns: two inner faces, each set back on its own, leave a slot in every inward corner
+        const way = (u: number[], v: number[]): [number, number] | undefined => { const k = Math.hypot(v[0] - u[0], v[1] - u[1]); return k < 0.03 ? undefined : [(v[1] - u[1]) / k, -(v[0] - u[0]) / k]; };
+        const inner = (q: number[], beside?: number[]): [number, number] => {
+          const [nx, ny] = beside ? [n[0] + beside[0], n[1] + beside[1]] : [2 * n[0], 2 * n[1]], k = (2 * T) / Math.max(nx * nx + ny * ny, 0.8);
+          return [q[0] - nx * k, q[1] - ny * k];
+        };
+        const [ia, ic] = [inner(a, way(p[i - 2] ?? beyond(a, -1) ?? a, a)), inner(c, way(c, p[i + 1] ?? beyond(c, 0) ?? c))];
+        wall(ic, ia, 0, Math.min(ya, yc) - 0.05, yc + high, ya + high);
         m.quad('stone', [[c[0], yc + high, c[1]], [a[0], ya + high, a[1]], [ia[0], ya + high, ia[1]], [ic[0], yc + high, ic[1]]], [0, 0, l, 0, l, T, 0, T], QUAY);
       }
     }
@@ -1707,6 +1615,32 @@ export class City implements World {
         this.obstacles.items.push(solidBox(u, v, heading, 0.4, l / n / 2, 1.6, low, 'leaf'));
       }
     }
+  }
+
+  /** White lines along a race track, and the rubber that is left on it */
+  private circuit(m: Mesher, loop: Spot[]) {
+    const { streets } = this.map, { terrain } = this.ground;
+    if (!terrain) return;
+    const own = streets.find((s) => s.n === 'Circuit de Spa-Francorchamps');
+    const course = new Course(own ? closed(own.p) : loop), driven = drivenLine(course);
+    const paved = ({ corners: [a, , c] }: Piece) => this.ground.kindAt((a[0] + c[0]) / 2, (a[1] + c[1]) / 2) === 1;
+    m.trim = true;
+    for (const p of rubber(course, driven)) {
+      const [from, to] = [driven.laid(p.from), driven.laid(p.to)];
+      if (paved(p)) m.strip('rubber', p.corners, terrain, 0.006, (x, z) => {
+        const [across, along] = p.picture(x, z);
+        return [along / RUBBER_TILE, 0.5 + across / (2 * RUBBER_REACH), 1, from + ((to - from) * (along - p.from)) / (p.to - p.from)];
+      });
+    }
+    for (const p of edgeLines(course, streets.filter((s) => /Pit Lane/.test(s.n)).map((s) => s.p))) {
+      if (paved(p)) m.strip('edgeLine', p.corners, terrain, 0.012, (x, z) => {
+        const [across, along] = p.picture(x, z);
+        // Some stretches were painted last winter, others have been driven on for years: most of all on the inside of bends
+        const worn = 0.5 + 0.5 * Math.sin(along * 0.031 + p.side * 2) * Math.sin(along * 0.0117 + 1), crossed = Math.min(1, Math.max(0, (driven.off(along) * p.side - 3) / 1.8));
+        return [along / LINE_TILE, 0.5 + across / (2 * STRIP_HALF), 1 - 0.12 * worn, 1 - 0.3 * worn - 0.25 * crossed];
+      });
+    }
+    m.trim = false;
   }
 
   private markings(m: Mesher) {
@@ -1958,16 +1892,16 @@ export class City implements World {
 
   private parked() {
     if (!this.map.cars.length) return;
-    const coat = { roughness: 0.42, metalness: 0.2, clearcoat: 1, clearcoatRoughness: 0.06 };
+    const coat = { roughness: 0.34, metalness: 0.25, clearcoat: 1, clearcoatRoughness: 0.03, envMapIntensity: 1.25 };
     const paint = mirrorStreet(new THREE.MeshPhysicalMaterial(coat));
     const whole = mirrorStreet(new THREE.MeshPhysicalMaterial({ ...coat, vertexColors: true }));
-    const glass = smashable(mirrorStreet(new THREE.MeshStandardMaterial({ color: 0x0d1012, roughness: 0.06 })));
+    const glass = smashable(cabin(mirrorStreet(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.04 }))));
     // Rubber is dull, rims and lamps shine
     const trim = chainOnBeforeCompile(new THREE.MeshStandardMaterial({ vertexColors: true }), 'car-trim', (shader) => {
       shader.fragmentShader = shader.fragmentShader.replace('#include <roughnessmap_fragment>', 'float roughnessFactor = mix( 0.8, 0.22, smoothstep( 0.1, 0.35, max( vColor.r, vColor.g ) ) );');
     });
     this.extraMaterials.push(paint, whole, glass, trim);
-    for (const mat of [paint, whole]) weathered(mat);
+    for (const mat of [paint, whole]) lived(mat);
     // The body's shadow holds those of the glass and the wheels
     const close = (kind: Kind, upTo: number): Level => {
       const shape = parkedCar(kind, 2);
@@ -1978,7 +1912,7 @@ export class City implements World {
       return { upTo, pieces: [{ geometry: shape.whole, material: whole, casts: true, tinted: true }, { geometry: shape.glass, material: glass, marked: 'aSmashed' }] };
     };
     // Mostly white, black and greys, as on any street
-    const colors = [0xe9e9e6, 0xe9e9e6, 0x141517, 0x141517, 0x8c9196, 0x8c9196, 0x4a4e53, 0x4a4e53, 0xb9bcbe, 0x1f3560, 0x2f5d8c, 0x7a1717, 0xa8231c, 0x33473a, 0xb5a78c, 0xc46a1f].map((c) => new THREE.Color(c));
+    const colors = [0xe9e9e6, 0xe9e9e6, 0x141517, 0x141517, 0x8c9196, 0x8c9196, 0x4a4e53, 0x4a4e53, 0xb9bcbe, 0x1f3560, 0x2f5d8c, 0x7a1717, 0xa8231c, 0x33473a, 0xb5a78c, 0xc46a1f, 0x5d6f7a, 0x8fa3a8, 0x3c1f2b, 0xd8cfb8].map((c) => new THREE.Color(c));
     const { terrain } = this.ground;
     /** The same car at the same place every time */
     const chance = (index: number, of: number) => {
@@ -1990,15 +1924,17 @@ export class City implements World {
       const kind = kindOf(chance(i, 1));
       const up = new THREE.Vector3(0, 1, 0);
       if (terrain) up.set(-terrain.gradientX(x, z), 1, -terrain.gradientZ(x, z)).normalize();
-      const half = halfSize(kind);
+      // Every maker builds it a little longer, taller or wider than the next
+      const build = new THREE.Vector3(0.98 + 0.04 * chance(i, 6), 0.97 + 0.08 * chance(i, 7), 0.95 + 0.1 * chance(i, 8));
+      const half = halfSize(kind).multiply(build);
       const obstacle = new Obstacle({ kind: 'box', half }, new THREE.Vector3(x, this.ground.hump(x, z), z).addScaledVector(up, half.y), { heading, mass: MASS[kind], up });
       this.obstacles.items.push(obstacle);
       let same = members.get(kind);
       if (!same) members.set(kind, (same = []));
       const paintwork = colors[kind === 'van' && chance(i, 2) < 0.7 ? 0 : Math.floor(chance(i, 3) * colors.length)];
-      // No two of the same shade, and from the shade follows how dusty a car is, see `weathered`
+      // No two of the same shade, and from the shade follows how dusty a car is, see `lived`
       const color = paintwork.clone().multiplyScalar(0.86 + 0.2 * chance(i, 4)).lerp(WARM, 0.05 * chance(i, 5));
-      return { x, z, obstacle, kind, index: same.push({ at: this.carAt(obstacle).clone(), color }) - 1 };
+      return { x, z, obstacle, kind, build, index: same.push({ at: this.carAt(obstacle, build).clone(), color }) - 1 };
     });
     const h = this.handheld;
     for (const [kind, same] of members) this.cars.set(kind, this.crowd([close(kind, h ? 14 : 22), across(kind, h ? 36 : 54),
@@ -2008,8 +1944,8 @@ export class City implements World {
   }
 
   /** Where the picture of a parked car goes */
-  private carAt(o: Obstacle) {
-    return this._mat.makeRotationFromQuaternion(o.rotation).setPosition(this._v1.set(0, -o.hy, 0).applyQuaternion(o.rotation).add(o.position));
+  private carAt(o: Obstacle, build: THREE.Vector3) {
+    return this._mat.makeRotationFromQuaternion(o.rotation).scale(build).setPosition(this._v1.set(0, -o.hy, 0).applyQuaternion(o.rotation).add(o.position));
   }
 
   private updateLOD(px: number, pz: number) {
@@ -2023,6 +1959,7 @@ export class City implements World {
     for (const t of this.trims) t.mesh.visible = distanceSq(px, pz, t) < (t.seen ? t.seen * t.seen * (trimSq / TRIM_SQ) : trimSq);
     this.thin.look(px, pz);
     for (const crowd of this.crowds) crowd.look(px, pz);
+    this.pebbles?.look(px, pz);
   }
 
   /** The map is open and on the screen */
@@ -2043,7 +1980,7 @@ export class City implements World {
 
     for (const park of this.parks) {
       if (!park.awakened && distanceSq(px, pz, park) > HIT_SQ) continue;
-      for (const { obstacle, kind, index } of park.all) {
+      for (const { obstacle, kind, build, index } of park.all) {
         const crowd = this.cars.get(kind)!;
         if (obstacle.jolt > 9000 && !crowd.marked(index)) {
           const side = this._v1.copy(carPos).sub(obstacle.position).applyQuaternion(this._turn.copy(obstacle.rotation).conjugate()).x;
@@ -2052,7 +1989,7 @@ export class City implements World {
         }
         if (!obstacle.awake) continue;
         park.awakened = true;
-        crowd.move(index, this.carAt(obstacle));
+        crowd.move(index, this.carAt(obstacle, build));
       }
     }
 
@@ -2122,7 +2059,7 @@ export class City implements World {
     // Thick on green ground, straw here and there on dry ground, next to nothing on sand and rock
     const green = (2 * g - r - b) / (r + g + b), dry = (r - b) / (r + g + b);
     const chance = Math.abs(Math.sin(x * 12.9898 + z * 78.233) * 43758.5453) % 1;
-    if (chance > (r > 0.4 ? 0.012 : green > 0.22 ? 0.95 : dry > 0.2 && green > 0.05 ? 0.6 : 0.03) || this.covered(x, z)) return false;
+    if (chance > (r > 0.4 ? 0 : green > 0.22 ? 0.95 : dry > 0.2 && green > 0.05 ? 0.6 : 0.03) || this.covered(x, z)) return false;
     if (ground.decks?.covers(x, z)) return false;
     out.y = ground.heightAt(x, z);
     const straw = green > 0.22 ? 0.12 + 0.3 * ((chance * 7.7) % 1) : 0.75;
@@ -2137,7 +2074,7 @@ export class City implements World {
     if (!this.water) return false;
     const { ground } = this;
     if (ground.terrain) return ground.hump(x, z) < this.water.level + 0.3;
-    return ground.kindAt(x, z) === 0 && !this.low.some((ring) => insideRing(ring, x, z));
+    return ground.kindAt(x, z) === 0 && !this.low.some(({ ring, box }) => x >= box[0] && z >= box[1] && x <= box[2] && z <= box[3] && insideRing(ring, x, z));
   }
 
   lost(at: THREE.Vector3) {
@@ -2168,7 +2105,7 @@ export class City implements World {
       for (const { kind, index } of park.all) this.cars.get(kind)!.mark(index, 0);
       if (!park.awakened) continue;
       park.awakened = false;
-      for (const { obstacle, kind, index } of park.all) this.cars.get(kind)!.move(index, this.carAt(obstacle));
+      for (const { obstacle, kind, build, index } of park.all) this.cars.get(kind)!.move(index, this.carAt(obstacle, build));
     }
   }
 
@@ -2200,6 +2137,7 @@ export class City implements World {
     this.rallyScenery?.dispose();
     this.spaScenery?.dispose();
     for (const crowd of this.crowds) crowd.dispose();
+    this.pebbles?.dispose();
     const geos = new Set<THREE.BufferGeometry>(this.extraGeometries);
     this.group.traverse((obj) => {
       const mesh = obj as THREE.Mesh;

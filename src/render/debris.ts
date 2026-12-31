@@ -111,10 +111,10 @@ export class Pieces {
     this.mesh.visible = false;
   }
 
-  /** @param scale from the way it is drawn: one number, or each way by itself */
+  /** @param scale from the way it is drawn: one number, or each way by itself. @returns whether there was room for it */
   launch(at: THREE.Vector3, v: THREE.Vector3, spin: number, scale: number | THREE.Vector3, color: THREE.Color) {
     // A piece without a place would count every obstacle of the map as its neighbour, and never lie still
-    if (!Number.isFinite(at.x + at.y + at.z + v.x + v.y + v.z)) return;
+    if (!Number.isFinite(at.x + at.y + at.z + v.x + v.y + v.z)) return false;
     const i = this.next;
     this.next = (i + 1) % this.bits.length;
     const { body } = this.spare[i];
@@ -136,9 +136,14 @@ export class Pieces {
     this.live = Math.max(this.live, i + 1);
     this.mesh.count = Math.max(this.mesh.count, this.live);
     this.mesh.visible = true;
-    if (this.rigid.settle(body)) this.show(i);
-    else this.drop(i);
+    const room = this.rigid.settle(body);
+    if (room) this.show(i);
+    else {
+      this.drop(i);
+      this.next = i;
+    }
     markDirtyRange(this.mesh.instanceMatrix, i * 16, 16);
+    return room;
   }
 
   private drop(i: number) {
@@ -606,7 +611,7 @@ export class Debris {
     const die = new THREE.BoxGeometry(1, 0.55, 0.9), c = die.attributes.position;
     for (let i = 0; i < c.count; i++) c.setX(i, c.getX(i) + 0.35 * c.getZ(i));
     die.computeVertexNormals();
-    this.dice = new Crumbs(dice * 4, this.fastHeight, { geometry: die, material: new THREE.MeshStandardMaterial({ color: 0xb9d6d2, roughness: 0.08, metalness: 0.35, envMapIntensity: 1.8 }), bounce: 0.28, air: 2e-4 }, obstacles);
+    this.dice = new Crumbs(dice * 4, this.fastHeight, { geometry: die, material: crumbGlass(), bounce: 0.28, air: 2e-4 }, obstacles);
     this.grit = new Crumbs(most * 20, this.fastHeight, { geometry: new THREE.TetrahedronGeometry(0.75).scale(1, 0.6, 0.8), material: new THREE.MeshStandardMaterial({ roughness: 0.95, flatShading: true }), bounce: 0.25, air: 2.4e-4 }, obstacles);
     this.crumbs = dice;
     this.group.add(...this.shards.map((s) => s.mesh), this.strips.mesh, this.chips.mesh, this.splinters.mesh, this.dice.mesh, this.churn.earth.group, this.lumps.mesh, this.grit.mesh, shade.mesh, this.churn.curtain.mesh);
@@ -642,6 +647,7 @@ export class Debris {
   tell(movers: Pick<Movers, 'own' | 'flock'>) {
     for (const { mesh } of [...this.shards, this.strips, this.chips, this.lumps, this.splinters, this.dice, this.grit]) movers.flock(mesh);
     this.churn.earth.tell(movers);
+    this.churn.curtain.tell(movers);
   }
 
   /** Stones, sods and lumps in the air */
@@ -702,14 +708,18 @@ export class Debris {
     push.normalize();
     const wide = Math.abs(out.z) > 1 ? 1.3 : 0.4;
     for (; this.given < worth; this.given++) {
-      pos.set(out.x * 0.6 + about(wide), Math.max(0.15, out.y + 0.45) - car.spec.cgHeight + about(0.3), out.z + about(1.7 - wide)).applyQuaternion(car.orientation).add(car.position);
-      shape.free(pos, 0.03);
-      this.squeeze(pos, hard, 1);
       // Carbon shatters into small sharp pieces, plastic and sheet metal tear into larger ones
       const size = broken(0.05, carbon ? 0.12 + 0.16 * strength : 0.12 + 0.24 * strength, 1.6);
       this.size.set(size, size, size * (0.7 + 0.6 * Math.random()));
       const paint = colors[Math.floor(Math.random() * colors.length)];
-      this.shards[carbon ? 2 + (this.given & 1) : this.given & 1].launch(pos, vel, 20, this.size, paint);
+      const kind = this.shards[carbon ? 2 + (this.given & 1) : this.given & 1];
+      // Between car and wall there may be no room for it where it broke off: then beside that
+      for (let tries = 0; tries < 5; tries++) {
+        pos.set(out.x * 0.6 + about(wide), Math.max(0.15, out.y + 0.45) - car.spec.cgHeight + about(0.3), out.z + about(1.7 - wide)).applyQuaternion(car.orientation).add(car.position);
+        shape.free(pos, 0.03);
+        this.squeeze(pos, hard, 1);
+        if (kind.launch(pos, vel, 20, this.size, paint)) break;
+      }
       if (carbon) {
         for (let k = 0; k < 2; k++) {
           this.squeeze(pos, hard, 1.4);
@@ -886,6 +896,23 @@ export class Debris {
     this.dice.update(dt, car);
     this.grit.update(dt, car);
   }
+}
+
+/** A die of tempered glass: clear through its faces, bright along its broken edges, with the sky in it */
+function crumbGlass() {
+  const mat = new THREE.MeshStandardMaterial({ color: 0xd3e6e0, roughness: 0.08, metalness: 0.06, envMapIntensity: 1.8, transparent: true, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor });
+  mat.defines = { ...mat.defines, USE_UV: '' };
+  return chainOnBeforeCompile(mat, 'crumb-glass', (shader) => {
+    // What it mirrors is added in full to what is seen through it
+    shader.fragmentShader = shader.fragmentShader.replace('#include <opaque_fragment>', /* glsl */ `
+vec2 toRim = abs( vUv - 0.5 ) * 2.0;
+float rim = max( toRim.x, toRim.y ), soft = max( fwidth( vUv.x ), fwidth( vUv.y ) ) * 2.0;
+// From afar the edges are all that is left of it
+float body = mix( 0.1, 0.62, smoothstep( 0.74 - soft, 0.94 + soft, rim ) );
+outgoingLight -= totalDiffuse * ( 1.0 - body );
+diffuseColor.a = clamp( body + 0.8 * dot( totalSpecular, vec3( 0.25, 0.65, 0.1 ) ), 0.0, 1.0 );
+#include <opaque_fragment>`);
+  });
 }
 
 /** Freshly broken concrete: grey-white cement with pebbles in it, no two alike, and no picture needed */

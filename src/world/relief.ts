@@ -308,17 +308,43 @@ export class Terrain {
     const i1 = clamp(Math.ceil((highX - x0) * invStep - 1e-6) - 1, 0, columns - 2);
     const j0 = clamp(Math.floor((lowZ - z0) * invStep + 1e-6), 0, rows - 2);
     const j1 = clamp(Math.ceil((highZ - z0) * invStep - 1e-6) - 1, 0, rows - 2);
-    const halves = (p: Spot[], i: number, j: number) => {
+    // Like `joins`: a flat square takes over the corners of finer ones beside it, or the sky shines through the seam
+    const whole = (p: Spot[], i: number, j: number, n: number) => {
+      if (n === 1) return piece(p);
+      const ring: Spot[] = [];
+      for (let k = 0; k < p.length; k++) {
+        const a = p[k], b = p[k + 1 < p.length ? k + 1 : 0];
+        ring.push(a);
+        for (const axis of [0, 1] as const) {
+          const from = axis ? z0 : x0, other = axis ? x0 : z0, own = axis ? j : i, cross = axis ? i : j;
+          const on = (line: number) => Math.abs(a[axis] - line) < 1e-4 && Math.abs(b[axis] - line) < 1e-4;
+          const low = from + own * step, high = from + (own + n) * step;
+          const side = on(low) ? own - 1 : on(high) ? own + n : undefined;
+          if (side === undefined) continue;
+          const line = side < own ? low : high, up = b[1 - axis] > a[1 - axis];
+          for (let v = 1; v < n; v++) {
+            const at = cross + (up ? v : n - v), w = other + at * step;
+            if ((w - a[1 - axis]) * (w - b[1 - axis]) >= -1e-4 || !(axis ? this.meets(at, side, at) : this.meets(side, at, at))) continue;
+            ring.push(axis ? [w, line] : [line, w]);
+          }
+        }
+      }
+      if (ring.length === p.length) return piece(p);
+      const middle: Spot = [0, 0];
+      for (const q of p) { middle[0] += q[0] / p.length; middle[1] += q[1] / p.length; }
+      for (let k = 0; k < ring.length; k++) piece([middle, ring[k], ring[k + 1 < ring.length ? k + 1 : 0]]);
+    };
+    const halves = (p: Spot[], i: number, j: number, n: number) => {
       if (p.length < 3) return;
       const c = x0 + i * step - (z0 + j * step);
       const h1 = clip(p, 1, -1, c);
-      if (h1.length > 2) piece(h1);
+      if (h1.length > 2) whole(h1, i, j, n);
       const h2 = clip(p, -1, 1, -c);
-      if (h2.length > 2) piece(h2);
+      if (h2.length > 2) whole(h2, i, j, n);
     };
     // A square of n cells whole if it is flat, or else its quarters
     const square = (p: Spot[], i: number, j: number, n: number) => {
-      if (n <= this.size[(j >> 1) * this.across + (i >> 1)]) return halves(p, i, j);
+      if (n <= this.size[(j >> 1) * this.across + (i >> 1)]) return halves(p, i, j, n);
       const m = n >> 1;
       for (let r = j; r < j + n; r += m) {
         if (r + m <= j0 || r > j1) continue;

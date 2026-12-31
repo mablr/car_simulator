@@ -13,16 +13,22 @@ import { CameraRig } from './render/cameras';
 import { CarModel } from './render/carModel';
 import { CLIMATE } from './render/climate';
 import { CarShape } from './render/carShape';
+import { rehearse } from './render/rehearsal';
 import { Debris, Sparks } from './render/debris';
 import { ForceArrows } from './render/forceArrows';
-import { setupLighting } from './render/lighting';
-import { takeLate } from './render/late';
+import { Climate } from './render/climate';
+import type { Clouds } from './render/clouds';
+import { paintClouds, setupLighting } from './render/lighting';
+import { shadowKinds, takeLate } from './render/late';
 import { airThickness, Lens } from './render/lens';
 import { GpuClock } from './render/gpuQueries';
-import { Living } from './render/living';
+import { Early, seenFrom } from './render/early';
+import { exposeWorld, Living } from './render/living';
+import { sortDraws } from './render/order';
 import { CAR_SHADE, expectPhotos, loadPhotos, reglaze, shatter, texturesSettled } from './render/photo';
 import { chosenQuality, effectiveCost, isHandheld, type Quality, saveQuality, Sharpness, Thrift } from './render/quality';
 import { StreetMirror } from './render/reflections';
+import { meetPrograms, sendLess } from './render/send';
 import { SkidMarks } from './render/skidMarks';
 import { slimShadow } from './render/textureStream';
 import { CHAFF, DUST, Smoke } from './render/smoke';
@@ -41,9 +47,6 @@ import type { Break } from './world/breakage';
 import type { Pose } from './world/landing';
 import { chosenCar, chosenMap, openMap } from './world/maps';
 import { sightline } from './world/sightline';
-
-/** What three.js puts in order before it draws */
-interface RenderItem { groupOrder: number; renderOrder: number; z: number; id: number }
 
 const BLUR = 'car-simulator-blur';
 /** Off from the start for those who ask their device for less movement */
@@ -79,6 +82,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     powerPreference: 'high-performance',
     stencil: false,
   });
+  sendLess(renderer);
   const maxDpr = Math.min(devicePixelRatio || 1, handheld ? 1.5 : 2);
   // The lens draws a smaller picture larger, along its edges. Without it the browser does, and that is not pretty.
   const minDpr = handheld ? 0.7 : cost.air ? maxDpr * (cost.steady ? 0.5 : 0.55) : 1;
@@ -91,8 +95,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
   renderer.setPixelRatio(cost.air ? maxDpr : sharpness.ratio);
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.autoUpdate = false;
-  // Near things first, whatever they are made of: what they hide is not painted at all
-  renderer.setOpaqueSort((a: RenderItem, b: RenderItem) => a.groupOrder - b.groupOrder || a.renderOrder - b.renderOrder || a.z - b.z || a.id - b.id);
+  sortDraws(renderer);
 
   // Guard WebGL context loss early so preventDefault() always fires even during map load
   let contextLost = false;
@@ -151,7 +154,9 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
   expectPhotos(renderer);
   if (handheld) addEventListener('pagehide', releaseWakeLock);
 
+  // Or three.js would work out anew in each picture where a thousand things are that never move
   const scene = new THREE.Scene();
+  scene.matrixAutoUpdate = false;
 
   const mapId = mpSession ? 'spa' : chosenMap();
   const loading = document.getElementById('loading')!;
@@ -173,9 +178,13 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
         import('./multiplayer/spaRecovery'),
       ])
     : null;
-  const world = await openMap(mapId, (name) => {
+  const climate = new Climate();
+  let clouds: Clouds | undefined;
+  const world = await openMap(mapId, async (name) => {
     loading.querySelector('h1')!.textContent = name;
-    return say('Building the streets');
+    await say('Building the streets');
+    // Not before that, or the words would only be shown when the sky is done
+    clouds = paintClouds(renderer, handheld);
   }).catch((e: unknown) => {
     const back = Object.assign(document.createElement('a'), { href: './', textContent: 'Main menu' });
     loading.classList.add('stopped');
@@ -191,6 +200,9 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     haze: world.haze,
     handheld,
     sheet: cost.air > 0,
+    climate,
+    clouds,
+    town: !!world.lamps?.at.length,
   });
   scene.traverse((o) => { if (o instanceof THREE.DirectionalLight && o.castShadow) slimShadow(o.shadow); });
   const mirror = cost.reflections ? new StreetMirror(renderer, scene, cost.reflections) : undefined;
@@ -204,6 +216,10 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
   // Starts now, so that it is done by the time the first picture is shown
   const bounce = new Bounce(renderer, world, { spots: cost.bounceSpots, rays: cost.bounceRays });
   let shadowHold = 0;
+  scene.add(world.group);
+  exposeWorld(world.group, cost, handheld);
+  // About where the car will be seen from
+  const early = new Early(renderer, scene, seenFrom(world.start, world.ground.sample(world.start.x, world.start.z, createGroundSample()).height), () => lens?.prepare() ?? null);
 
   // --- World and car
   const carId: CarId = mpSession ? mpSession.car : chosenCar(mapId);
@@ -220,6 +236,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
   const gridPos = mpSession ? car.position.clone() : null;
   const gridQuat = mpSession ? car.orientation.clone() : null;
   const model = new CarModel(car);
+  early.look();
   const beams = new VolumetricBeams(car.spec);
   model.root.add(beams.group);
   const skids = new SkidMarks(cost.marks);
@@ -241,7 +258,10 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
   if (straw) straw.shape = shape;
   debris.dress(carId);
   debris.rehearse(car);
-  scene.add(world.group, model.root, model.loose, skids.mesh, arrows.group, debris.group, sparks.mesh, smoke.mesh, arcs.mesh);
+  rehearse(car, model, heightAt, cost.debris, cost.dice);
+  model.prepare(cost.dice * 1.3);
+  early.look();
+  scene.add(model.root, model.loose, skids.mesh, arrows.group, debris.group, sparks.mesh, smoke.mesh, arcs.mesh);
   if (straw) scene.add(straw.group);
 
   if (lens) {
@@ -254,6 +274,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     if (world.lamps) lens.lamps = { ...world.lamps, heightAt, shine: world.breakage?.shine, clear: sightline(world.obstacles) };
   }
   const living = new Living(renderer, scene, world, car, model, lighting.climate, smoke, heightAt, cost, shape);
+  early.look();
 
   const rig = new CameraRig(canvas, model.eye);
   const audio = new CarAudio();
@@ -1012,6 +1033,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
       // Another car is sheet metal, like this one: it does not ring
       if (on?.movable && on.mass < 500) audio.strike(on.matter, strength, on.hy * 2);
       rig.crash(car.crash.frameG);
+      mirror?.rest();
       debris.crash(car.crash.point, car, strength);
       const hard = on?.matter ?? 'stone';
       if (strength > 0.3 && hard === 'stone') {
@@ -1083,12 +1105,16 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     CAR_SHADE.value.set(car.position.x, car.position.y - car.spec.cgHeight, car.position.z, Math.atan2(facing.x, facing.z));
   }
 
+  let gliding = false;
   function updateLighting(dt = 0) {
     if (shadowHold > 0) shadowHold = Math.max(0, shadowHold - dt);
     // Small bits only matter in the fine shadow map; large ones also in the wide one
     const heavy = !!world.stirring || car.parts.loose.some((p) => p.body.awake);
     lighting.update(dt, car.position, rig.camera, car.orientation, shadowHold > 0 || debris.moving || heavy, heavy);
-    if (bounce.update(rig.camera.position, lighting.climate.light, dt, lighting.sun)) mirror?.renew();
+    const rested = bounce.update(rig.camera.position, lighting.climate.light, dt, lighting.sun), { changing } = lighting.climate;
+    // While it gets dark or starts to rain, wet road and paint are not to show the sky of before, and once more when that is over
+    if (rested || changing || gliding) mirror?.renew();
+    gliding = changing;
   }
 
   // Pre-compile all shader programs behind the loading screen (including initially hidden effects & LOD chunks)
@@ -1103,10 +1129,15 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
       obj.visible = true;
     }
   });
+  // Nothing has been thrown yet, so there is nowhere for it to be in sight, and none of its buffers would be made
+  const nowhere: THREE.Object3D[] = [];
+  for (const thrown of [debris.group, sparks.mesh, smoke.mesh, arcs.mesh]) thrown.traverse((o) => { if (o.frustumCulled) nowhere.push(o); });
+  for (const o of nowhere) o.frustumCulled = false;
   const backstage = takeLate();
   scene.add(backstage);
   living.settle();
   if (!contextLost) {
+    model.glazing.warm(renderer);
     // Made for the target they will be used on
     lens?.warm();
     if (lens) renderer.setRenderTarget(lens.prepare());
@@ -1114,19 +1145,25 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     if (renderer.extensions.has('KHR_parallel_shader_compile')) await Promise.race([renderer.compileAsync(scene, rig.camera), new Promise((r) => setTimeout(r, 20000))]);
     else renderer.compile(scene, rig.camera);
     if (lens) renderer.setRenderTarget(lens.prepare());
-    // Shadows have programs of their own, made at the first drawing
+    // Shadows have programs of their own, made at the first drawing. Not before this, or some would be made for looking at them as well
+    backstage.add(shadowKinds());
     renderer.shadowMap.needsUpdate = true;
     renderer.render(scene, rig.camera);
     renderer.setRenderTarget(null);
     lens?.compile(rig.camera);
+    meetPrograms(renderer);
   }
   scene.remove(backstage);
+  backstage.traverse((o) => { o.frustumCulled = true; });
+  for (const o of nowhere) o.frustumCulled = true;
   for (let i = 0; i < hiddenDuringCompile.length; i++) hiddenDuringCompile[i].visible = false;
 
   let last = performance.now();
   let paused = document.hidden;
   let resetClock = false;
   let started = false;
+  /** How long a picture takes as a rule, s */
+  let stride = 0.05;
 
   const isSuspended = () => paused || portraitBlocked || contextLost;
 
@@ -1169,10 +1206,12 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
   };
   onContextRestoredHook = () => {
     resetClock = true;
+    sendLess(renderer);
     clock.reset();
     last = performance.now();
     resize();
     lighting.restore(rig.camera.position);
+    mirror?.forget();
     lighting.markShadowDirty();
     renderer.shadowMap.needsUpdate = true;
     hud.toast('Graphics restored', 2.4);
@@ -1214,7 +1253,9 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     const rawMs = Math.max(0, now - last);
     last = now;
     // Cap simulation step at 50 ms (50 substeps max) to prevent spiral-of-death lag spikes after hiccups
-    const dt = rawMs > 0 ? Math.min(rawMs * 0.001, 0.05) : 0;
+    // One late picture is not to make the next one late: the longer the step, the more there is to compute. In a race the clock goes on.
+    const took = Math.min(rawMs * 0.001, 0.05), dt = mpRuntime ? took : Math.min(took, 2 * stride);
+    stride += (took - stride) * 0.1;
     if (sharpness.frame(rawMs, clock.read())) {
       if (lens) lens.scale = sharpness.ratio / maxDpr;
       else renderer.setPixelRatio(sharpness.ratio);
@@ -1312,6 +1353,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
       }, now);
     }
     shade();
+    model.glazing.send(renderer);
     clock.begin();
     living.updateReflections(rig.camera, thrift.level);
     if (lens) lens.render(scene, rig.camera, car, lighting.climate.light, rig.take, dt);

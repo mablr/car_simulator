@@ -10,6 +10,7 @@ import { bend, FIXED, type Form, formOf, SHAPELY, STIFF } from '../render/treeFo
 import { chosenQuality, COST, isHandheld } from '../render/quality';
 import { noiseTexture } from './kit';
 import { EUCALYPTUS, GORSE, PALM, PINE, SHRUB, SMALL, SPRUCE, TALL, TRUNK, treeShapes, trunkRadius, type TreeShape, type TreeSpecies } from './treeShapes';
+import { still } from './scatter';
 
 export type { TreeSpecies };
 export type TreeBiome = 'default' | 'portugal';
@@ -246,7 +247,7 @@ function sortNear(trees: Tree[], d2: Float64Array, lo: number, hi: number) {
 
 /** Trees that move in the wind, shudder when hit, and snap or keel over when hit hard enough */
 export class Trees {
-  readonly group = new THREE.Group();
+  readonly group = still(new THREE.Group());
   /** Something large is moving, so shadows must follow */
   stirring = false;
   /** What has cracked, fallen or rustled since somebody last emptied the list */
@@ -321,7 +322,7 @@ export class Trees {
     const keep = <T extends THREE.BufferGeometry>(g: T) => (this.geometries.push(g), g);
     const leaf = { full: leafMaterial('full'), mid: leafMaterial('mid'), light: leafMaterial('light'), far: leafMaterial('far'), felled: leafMaterial('felled') };
     const bark = { full: barkMaterial('full', this.bark), mid: barkMaterial('mid', this.bark), light: barkMaterial('light', this.bark), felled: barkMaterial('felled', this.bark) };
-    const depth = { bark: piecesDepth(false), leaves: piecesDepth(true), standingBark: standingDepth(), standing: standingDepth() };
+    const depth = { bark: piecesDepth(false), leaves: piecesDepth(true), standingBark: standingDepth(), standing: standingDepth(), standingPine: standingDepth(3), standingPalm: standingDepth(4) };
     // Needles have a picture of their own
     const needles = planted.some((p) => p.species === 'spruce') ? { full: leafMaterial('full', true), mid: leafMaterial('mid', true), light: leafMaterial('light', true), far: leafMaterial('far', true), felled: leafMaterial('felled', true) } : leaf;
     const foliage = (shape: number) => (shape === SPRUCE ? needles : leaf);
@@ -351,18 +352,18 @@ export class Trees {
               : Math.min(height * (shape === SHRUB ? 0.5 : 0.32), shape === SHRUB ? 1.5 : widest) * (0.88 + luck(1) * 0.26);
       const [wide, tall] = [spread / s.spread, height / s.height];
       const matrix = new THREE.Matrix4().compose(new THREE.Vector3(x, y - 0.04, z), new THREE.Quaternion().setFromAxisAngle(UP, luck(2) * 6.28), new THREE.Vector3(wide, tall, wide));
-      // Neighbours tend to be of one kind; pines, eucalyptus & gorse use col 3 (plus col 4 needle/shoot cards via UV offset)
-      const kind = shape === PALM
+      // Neighbours tend to be of one kind; 0 to 2 are broad leaves, 3 pine needles, 4 palms and gums
+      const kind = shape === PALM || shape === EUCALYPTUS
         ? 4
         : shape === SPRUCE
           ? 0
-        : shape === PINE || shape === EUCALYPTUS || shape === GORSE
+        : shape === PINE || shape === GORSE
           ? 3
           : biome === 'portugal' && shape !== SHRUB
-            ? (luck(3) < 0.55 ? 3 : 2)
+            ? (luck(3) < 0.55 ? 2 : 1)
             : shape === SHRUB
               ? 2
-              : (luck(3) < 0.75 ? Math.floor(hash(Math.floor(x / 70), Math.floor(z / 70), 9) * 4) : Math.floor(luck(4) * 4));
+              : (luck(3) < 0.75 ? Math.floor(hash(Math.floor(x / 70), Math.floor(z / 70), 9) * 3) : Math.floor(luck(4) * 3));
       let leafColor: THREE.Color;
       let barkColor: THREE.Color;
       if (shape === PINE) {
@@ -374,8 +375,8 @@ export class Trees {
       } else if (shape === EUCALYPTUS) {
         const tone = 0.88 + luck(5) * 0.24;
         const glaucous = luck(6);
-        // Silvery blue-green eucalyptus foliage & pale grey-tan peeling bark
-        leafColor = new THREE.Color(tone * (0.86 + glaucous * 0.14), tone * (1.08 + glaucous * 0.14), tone * (2.35 + glaucous * 0.55));
+        // Grey-green eucalyptus foliage, some with a silvery bloom, & pale grey-tan peeling bark
+        leafColor = new THREE.Color(tone * (1 + glaucous * 0.14), tone * (1.04 + glaucous * 0.12), tone * (1.5 + glaucous * 0.4));
         barkColor = new THREE.Color(1.46, 1.44, 1.36).multiplyScalar(0.88 + luck(7) * 0.22);
       } else if (shape === SPRUCE) {
         const tone = 0.86 + luck(5) * 0.36;
@@ -485,6 +486,8 @@ export class Trees {
       const mesh = new THREE.InstancedMesh(keep(withRoom(g, attributes)), mat, most);
       mesh.setColorAt(0, new THREE.Color());
       mesh.count = 0;
+      // three.js puts everything in place for a mesh before it finds that there is none of it. Many of these never get any.
+      mesh.visible = false;
       mesh.frustumCulled = false;
       mesh.boundingSphere = new THREE.Sphere();
       mesh.matrixAutoUpdate = false;
@@ -540,7 +543,7 @@ export class Trees {
     this.roots.castShadow = true;
     this.holes = still(hole(), pit, this.cost.trees);
     const bit = singleLeaf();
-    bit.setAttribute('aKind', new THREE.InstancedBufferAttribute(Float32Array.from({ length: this.cost.leaves }, (_, i) => i % 4), 1));
+    bit.setAttribute('aKind', new THREE.InstancedBufferAttribute(Float32Array.from({ length: this.cost.leaves }, (_, i) => i % 3), 1));
     this.flying = still(bit, flying, this.cost.leaves);
     for (let i = 0; i < this.cost.leaves; i++) {
       this.flying.setColorAt(i, new THREE.Color(1.1, 1.05, 0.8));
@@ -600,10 +603,10 @@ export class Trees {
   }
 
   /** Seen by one lamp only, and by no camera */
-  private caster(d: Drawn, shape: number, lamp: number, depth: { standingBark: THREE.Material; standing: THREE.Material }) {
+  private caster(d: Drawn, shape: number, lamp: number, depth: { standingBark: THREE.Material; standing: THREE.Material; standingPine: THREE.Material; standingPalm: THREE.Material }) {
     for (const mesh of [d.bark, d.leaves]) {
       mesh.castShadow = true;
-      mesh.customDepthMaterial = mesh === d.bark ? depth.standingBark : depth.standing;
+      mesh.customDepthMaterial = mesh === d.bark ? depth.standingBark : shape === PINE ? depth.standingPine : shape === PALM || shape === EUCALYPTUS ? depth.standingPalm : depth.standing;
       mesh.onBeforeShadow = (_r, _o, _c, eye) => { mesh.count = eye.userData.lamp === lamp ? this.shadeCounts[lamp][shape] : 0; };
       mesh.onAfterShadow = () => { mesh.count = 0; };
     }
@@ -1467,11 +1470,11 @@ function hole() {
   return paintWith(g, (x, _, z) => [1, 1, 1, Math.hypot(x, z) > 0.95 ? 0 : 0.95], 4);
 }
 
-/** One leaf out of the picture, as a small tilted square */
+/** One leaf as a small square: the loose one in the corner of each sort of spray */
 function singleLeaf() {
   const g = new THREE.PlaneGeometry(0.15, 0.15);
   const uv = g.attributes.uv;
-  for (let i = 0; i < uv.count; i++) uv.setXY(i, (0.125 - 0.016 + uv.getX(i) * 0.034) * 0.8, 0.915 + uv.getY(i) * 0.068);
+  for (let i = 0; i < uv.count; i++) uv.setXY(i, (0.01 + uv.getX(i) * 0.16) * 0.2, 0.5 + (0.005 + uv.getY(i) * 0.16) * 0.5);
   g.setAttribute('aSway', new THREE.Float32BufferAttribute([0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0], 4));
   return g;
 }

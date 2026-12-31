@@ -5,7 +5,7 @@ import type { Rail } from '../physics/rail';
 import { Timber } from '../physics/timber';
 import type { Blow } from '../physics/vehicle';
 import type { Wall } from '../physics/wall';
-import { late } from '../render/late';
+import { lateThing } from '../render/late';
 import type { Movers } from '../render/movers';
 import { photo } from '../render/photo';
 import { chosenQuality, COST } from '../render/quality';
@@ -55,6 +55,11 @@ const WHITE = new THREE.Color(1, 1, 1);
 const DARK = new THREE.Color(0x4a4640);
 /** How a street lamp dies: from each moment on, s, how bright it still is */
 const DYING = [[0, 0.1], [0.06, 0.9], [0.13, 0], [0.24, 0.6], [0.3, 0.05], [0.42, 0.35], [0.47, 0]];
+/** Copies kept of each shape that bends: as many of one kind go down in a single crash, as a rule */
+const SPARE = 3;
+/** Walls that may lie in ruins before more room has to be made, and vertices in each: one cracked all over takes about as many */
+const RUINS = 4;
+const ROOM = 9000;
 /** Bends in one crack */
 const STEPS = 6;
 const PIECES_DROP = [0.92];
@@ -111,6 +116,63 @@ function bend(from: THREE.BufferGeometry, to: THREE.BufferGeometry, angle: numbe
   to.computeBoundingSphere();
 }
 
+/** Where the one of a flock of one stands: nowhere else. The same for all, or each would send it anew. */
+const ONE = new THREE.InstancedBufferAttribute(new Float32Array(new THREE.Matrix4().elements), 16);
+
+/**
+ * Copies of whatever bends, to be bent in its place. A few of each shape are made while the map loads, and sent to the graphics
+ * card then rather than in the middle of a crash. None is ever thrown away: they share with the sound one all that bending leaves alone.
+ */
+class Spares {
+  /** @param flocks whether the sound ones are copies of one shape that are drawn together */
+  constructor(private readonly flocks: boolean) {}
+
+  /** Drawn like the sound ones, a bent one needs no shaders of its own: a flock of one */
+  mesh(g: THREE.BufferGeometry, material: THREE.Material) {
+    if (!this.flocks) return new THREE.Mesh(g, material);
+    const flock = new THREE.InstancedMesh(g, material, 1);
+    flock.instanceMatrix = ONE;
+    // It bends, and what is kept of it by itself would stay as it is now
+    if (!g.boundingSphere) g.computeBoundingSphere();
+    flock.boundingSphere = g.boundingSphere;
+    return flock;
+  }
+
+  private readonly heaps = new Map<THREE.BufferGeometry, THREE.BufferGeometry[]>();
+
+  ready(shape: THREE.BufferGeometry, material: THREE.Material, many: number) {
+    if (this.heaps.has(shape)) return;
+    const heap = Array.from({ length: many }, () => this.copy(shape));
+    this.heaps.set(shape, heap);
+    for (const g of heap) {
+      const mesh = this.mesh(g, material);
+      mesh.castShadow = mesh.receiveShadow = true;
+      lateThing(mesh);
+    }
+  }
+
+  private copy(shape: THREE.BufferGeometry) {
+    const g = new THREE.BufferGeometry();
+    for (const [name, a] of Object.entries(shape.attributes)) g.setAttribute(name, name === 'position' || name === 'normal' ? a.clone() : a);
+    g.setIndex(shape.index);
+    for (const { start, count, materialIndex } of shape.groups) g.addGroup(start, count, materialIndex);
+    return g;
+  }
+
+  take(shape: THREE.BufferGeometry) {
+    return this.heaps.get(shape)?.pop() ?? this.copy(shape);
+  }
+
+  give(shape: THREE.BufferGeometry, g: THREE.BufferGeometry) {
+    this.heaps.get(shape)?.push(g);
+  }
+
+  dispose() {
+    for (const heap of this.heaps.values()) for (const g of heap) g.dispose();
+    this.heaps.clear();
+  }
+}
+
 /** A lump of masonry lies on the corners it is drawn with, not on those of the box around it */
 class Lump extends Obstacle {
   /** @param points its outermost ones, for a box 1 across */
@@ -152,6 +214,9 @@ export class Breakage {
   private readonly free: number[][];
   private readonly raw: THREE.MeshStandardMaterial;
   private readonly crack = new THREE.MeshBasicMaterial({ color: DARK, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2 });
+  private readonly spares: Spares;
+  /** Room for what is left of walls, used again and again */
+  private readonly ruins: THREE.BufferGeometry[] = [];
   private readonly fences: Fence[] = [];
   private bent: Fence[] = [];
   private hats: Hat[] = [];
@@ -167,11 +232,11 @@ export class Breakage {
   private readonly size = new THREE.Vector3();
   private readonly tint = new THREE.Color();
 
-  constructor(private readonly obstacles: ObstacleSet) {
+  /** @param flocks whether posts and railings that stand are drawn together, many at a time */
+  constructor(private readonly obstacles: ObstacleSet, flocks = false) {
+    this.spares = new Spares(flocks);
     const map = noiseTexture([158, 152, 143], 60, 2, 1);
     this.raw = photo(new THREE.MeshStandardMaterial({ map, roughness: 0.97, vertexColors: true, flatShading: true }), 'concrete', { replace: true, loose: true });
-    late(this.raw);
-    late(this.crack);
     const loose = photo(new THREE.MeshStandardMaterial({ map, roughness: 0.97, vertexColors: true }), 'concrete', { replace: true });
     const shapes = [1, 2, 3].map((seed) => chunk(seed, 1, true).geometry);
     this.corners = shapes.map((g) => outermost(g.attributes.position.array, 8));
@@ -194,7 +259,7 @@ export class Breakage {
   /** @param show puts the sound one on the map, or takes it away. @param lamp which of the map's street lamps it carries */
   post(post: Post, parts: PostPart[], home: THREE.Matrix4, show: (on: boolean) => void, lamp = -1) {
     if (lamp >= 0) this.shine[lamp] = 1;
-    for (const p of parts) late(p.material);
+    for (const p of parts) this.spares.ready(p.geometry, p.material, SPARE);
     const entry: Bent = { post, parts, home, show, shape: 0, wobble: 0, age: 0, glassGone: false, active: false, lamp };
     this.posts.push(entry);
     this.postByObs.set(post, entry);
@@ -202,6 +267,23 @@ export class Breakage {
 
   wall(wall: Wall, look: WallLook, show: (on: boolean) => void) {
     const entry: Broken = { wall, look, show, seen: 0, queued: false };
+    if (!this.walls.length) for (let i = 0; i < RUINS; i++) {
+      const g = rubbleOf(ROOM);
+      // A triangle without a size for each part: drivers finish a program only once they are to draw something with it
+      for (let part = 0; part < 4; part++) g.addGroup(0, 3, part);
+      g.boundingSphere = new THREE.Sphere();
+      this.ruins.push(g);
+      const mesh = new THREE.Mesh(g, [look.skin, look.cap ?? look.skin, this.raw, this.crack]);
+      mesh.castShadow = mesh.receiveShadow = true;
+      lateThing(mesh);
+    }
+    // Broken it is drawn by programs of its own, with the soot in its colours. Those are to be there before the first blow
+    else if (!this.walls.some((w) => w.look.skin === look.skin && w.look.cap === look.cap)) {
+      const g = rubbleOf(3), mesh = new THREE.Mesh(g, [look.skin, look.cap ?? look.skin]);
+      for (let part = 0; part < 2; part++) g.addGroup(0, 3, part);
+      mesh.castShadow = mesh.receiveShadow = true;
+      lateThing(mesh);
+    }
     this.walls.push(entry);
     wall._onDirty = () => {
       if (!entry.queued) {
@@ -213,7 +295,7 @@ export class Breakage {
 
   /** A panel of railings, modelled like a post, its length along z. `home` may stretch it and make it follow a slope. */
   rail(rail: Rail, geometry: THREE.BufferGeometry, material: THREE.Material, home: THREE.Matrix4, show: (on: boolean) => void) {
-    late(material);
+    this.spares.ready(geometry, material, SPARE);
     const foot = new THREE.Matrix4().makeRotationY(rail.heading).setPosition(rail.position.x, rail.position.y - rail.hy, rail.position.z);
     const entry: Fence = { rail, own: foot.invert().multiply(home), geometry, material, home, show, seen: 0, queued: false };
     this.fences.push(entry);
@@ -397,7 +479,7 @@ export class Breakage {
         b.show(false);
         b.group = new THREE.Group();
         for (const p of b.parts) {
-          const mesh = new THREE.Mesh(p.geometry.clone(), p.material);
+          const mesh = this.spares.mesh(this.spares.take(p.geometry), p.material);
           mesh.castShadow = !p.glass;
           mesh.receiveShadow = true;
           mesh.matrixAutoUpdate = false;
@@ -506,7 +588,7 @@ export class Breakage {
       body.spin.set(way.z * 3 + about(3), about(4), -way.x * 3 + about(3));
       body.awake = true;
       this.obstacles.add(body);
-      const mesh = new THREE.Mesh(g, p.material);
+      const mesh = this.spares.mesh(g, p.material);
       mesh.castShadow = mesh.receiveShadow = true;
       mesh.matrixAutoUpdate = false;
       this.group.add(mesh);
@@ -565,7 +647,7 @@ export class Breakage {
   private discard(b: Bent) {
     if (!b.group) return;
     this.group.remove(b.group);
-    for (const c of b.group.children) (c as THREE.Mesh).geometry.dispose();
+    b.parts.forEach((p, i) => this.spares.give(p.geometry, (b.group!.children[i] as THREE.Mesh).geometry));
     b.group = undefined;
   }
 
@@ -580,7 +662,7 @@ export class Breakage {
     const { rail } = f;
     if (!f.mesh) {
       f.show(false);
-      f.mesh = new THREE.Mesh(f.geometry.clone(), f.material);
+      f.mesh = this.spares.mesh(this.spares.take(f.geometry), f.material);
       f.mesh.castShadow = f.mesh.receiveShadow = true;
       f.mesh.matrixAutoUpdate = false;
       f.mesh.matrix.copy(f.home);
@@ -605,8 +687,9 @@ export class Breakage {
         const z = p.getZ(i);
         const s = rail.shift(z * long, y);
         // It gets no longer by folding, and bars bow a little each their own way
-        const own = s * 0.12 * (hash(Math.round(z * 8), 3) - 0.5);
-        const dy = (0.32 * s * s) / (y > 0.3 ? y : 0.3);
+        const own = rail.beam ? 0 : s * 0.12 * (hash(Math.round(z * 8), 3) - 0.5);
+        // A beam keeps its shape: all of it comes down with the posts
+        const dy = rail.beam ? (y > 0 ? 0.24 * s * s : 0) : (0.32 * s * s) / (y > 0.3 ? y : 0.3);
         q.setXYZ(i, x + s, y - (dy < y ? dy : y), z + own);
       }
       q.needsUpdate = true;
@@ -632,14 +715,17 @@ export class Breakage {
     const { wall, look } = b;
     if (!b.mesh) {
       b.show(false);
-      b.mesh = new THREE.Mesh(undefined, [look.skin, look.cap ?? look.skin, this.raw, this.crack]);
+      b.mesh = new THREE.Mesh(this.ruins.pop() ?? rubbleOf(ROOM), [look.skin, look.cap ?? look.skin, this.raw, this.crack]);
       b.mesh.castShadow = b.mesh.receiveShadow = true;
       b.mesh.matrixAutoUpdate = false;
       this.group.add(b.mesh);
     }
     b.seen = wall.version;
-    b.mesh.geometry.dispose();
-    b.mesh.geometry = ruin(wall, look);
+    const was = b.mesh.geometry, now = ruin(wall, look, was);
+    if (now !== was) {
+      was.dispose();
+      b.mesh.geometry = now;
+    }
     this.masonry.prune(wall);
     this.moving = true;
     if (!wall.out.length) return;
@@ -758,7 +844,7 @@ export class Breakage {
       b.queued = false;
       if (!b.mesh) continue;
       this.group.remove(b.mesh);
-      b.mesh.geometry.dispose();
+      this.ruins.push(b.mesh.geometry);
       b.mesh = undefined;
       b.show(true);
     }
@@ -769,7 +855,7 @@ export class Breakage {
       f.body = undefined;
       if (!f.mesh) continue;
       this.group.remove(f.mesh);
-      f.mesh.geometry.dispose();
+      this.spares.give(f.geometry, f.mesh.geometry);
       f.mesh = undefined;
       f.show(true);
     }
@@ -792,6 +878,8 @@ export class Breakage {
     this.reset();
     for (const mesh of this.lumps) mesh.geometry.dispose();
     this.masonry.dispose();
+    this.spares.dispose();
+    for (const g of this.ruins) g.dispose();
     this.raw.map!.dispose();
     for (const mat of [this.raw, this.crack, this.lumps[0].material]) (mat as THREE.Material).dispose();
   }
@@ -807,8 +895,10 @@ const _ruinPos: [number[], number[], number[], number[]] = [[], [], [], []];
 const _ruinUvs: [number[], number[], number[], number[]] = [[], [], [], []];
 const _ruinCol: [number[], number[], number[], number[]] = [[], [], [], []];
 
-/** What is left of a wall. Lumps meet at corners that are out of line, so holes get ragged edges. */
-export function ruin(wall: Wall, look: WallLook) {
+const _ruinBox = new THREE.Box3();
+
+/** What is left of a wall. Lumps meet at corners that are out of line, so holes get ragged edges. @param into is used again if there is room in it */
+export function ruin(wall: Wall, look: WallLook, into?: THREE.BufferGeometry) {
   const { cols, rows, layers, long } = wall;
   const pos = _ruinPos;
   const uvs = _ruinUvs;
@@ -1020,27 +1110,53 @@ export function ruin(wall: Wall, look: WallLook) {
       }
     }
   }
-  let totalPos = 0, totalUvs = 0, totalCol = 0;
-  for (let p = 0; p < 4; p++) { totalPos += pos[p].length; totalUvs += uvs[p].length; totalCol += col[p].length; }
-  const flatPos = new Float32Array(totalPos);
-  const flatUvs = new Float32Array(totalUvs);
-  const flatCol = new Float32Array(totalCol);
-  const g = new THREE.BufferGeometry();
+  let totalPos = 0;
+  for (let p = 0; p < 4; p++) totalPos += pos[p].length;
+  const g = into && totalPos <= into.attributes.position.array.length ? into : rubbleOf(totalPos / 3);
+  const { position, uv, color, normal } = g.attributes as Record<string, THREE.BufferAttribute>;
+  const at = position.array as Float32Array, n = normal.array as Float32Array;
+  g.clearGroups();
   let pOff = 0, uOff = 0, cOff = 0, vFrom = 0;
   for (let p = 0; p < 4; p++) {
     const pp = pos[p];
     if (pp.length > 0) {
-      flatPos.set(pp, pOff); pOff += pp.length;
-      flatUvs.set(uvs[p], uOff); uOff += uvs[p].length;
-      flatCol.set(col[p], cOff); cOff += col[p].length;
+      at.set(pp, pOff); pOff += pp.length;
+      uv.array.set(uvs[p], uOff); uOff += uvs[p].length;
+      color.array.set(col[p], cOff); cOff += col[p].length;
       const vCount = pp.length / 3;
       g.addGroup(vFrom, vCount, p);
       vFrom += vCount;
     }
   }
-  g.setAttribute('position', new THREE.BufferAttribute(flatPos, 3));
-  g.setAttribute('uv', new THREE.BufferAttribute(flatUvs, 2));
-  g.setAttribute('color', new THREE.BufferAttribute(flatCol, 4));
-  g.computeVertexNormals();
+  g.setDrawRange(0, vFrom);
+  // Each triangle by itself, and the box around them
+  const { min, max } = _ruinBox.makeEmpty();
+  for (let i = 0; i < totalPos; i += 9) {
+    const ux = at[i + 6] - at[i + 3], uy = at[i + 7] - at[i + 4], uz = at[i + 8] - at[i + 5];
+    const vx = at[i] - at[i + 3], vy = at[i + 1] - at[i + 4], vz = at[i + 2] - at[i + 5];
+    const x = uy * vz - uz * vy, y = uz * vx - ux * vz, z = ux * vy - uy * vx, l = 1 / (Math.sqrt(x * x + y * y + z * z) || 1);
+    for (let k = i; k < i + 9; k += 3) {
+      n[k] = x * l; n[k + 1] = y * l; n[k + 2] = z * l;
+      if (at[k] < min.x) min.x = at[k];
+      if (at[k] > max.x) max.x = at[k];
+      if (at[k + 1] < min.y) min.y = at[k + 1];
+      if (at[k + 1] > max.y) max.y = at[k + 1];
+      if (at[k + 2] < min.z) min.z = at[k + 2];
+      if (at[k + 2] > max.z) max.z = at[k + 2];
+    }
+  }
+  _ruinBox.getBoundingSphere(g.boundingSphere ??= new THREE.Sphere());
+  for (const a of [position, uv, color, normal]) {
+    a.clearUpdateRanges();
+    a.addUpdateRange(0, vFrom * a.itemSize);
+    a.needsUpdate = true;
+  }
+  return g;
+}
+
+/** Room for what is left of a wall, in so many vertices */
+function rubbleOf(vertices: number) {
+  const g = new THREE.BufferGeometry();
+  for (const [name, size] of [['position', 3], ['uv', 2], ['color', 4], ['normal', 3]] as const) g.setAttribute(name, new THREE.BufferAttribute(new Float32Array(vertices * size), size));
   return g;
 }

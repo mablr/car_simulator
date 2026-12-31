@@ -40,9 +40,13 @@ export const TALL = 0, SMALL = 1, SHRUB = 2, PALM = 3, PINE = 4, EUCALYPTUS = 5,
 export const TRUNK = 15;
 /** Columns of the picture with the foliage */
 const COLUMN = 0.2;
+/** How much each card is lit by the way it faces itself, beside that of the crown */
+const OWN = 0.38;
 
 /** Rows of the picture with the foliage: a twig above, a clump below */
 const TWIG = [0.5, 1], CLUMP = [0, 0.5];
+/** Below the fresh palm frond, twigs of a gum tree */
+const HANGING = [0, 0.5];
 
 const randomFrom = (seed: number) => {
   let s = seed;
@@ -127,15 +131,21 @@ function card(sheet: Sheet, at: THREE.Vector3, out: THREE.Vector3, face: THREE.V
   const p = new THREE.Vector3();
   const o = sheet.position.length / 3;
   // A twig folds along its middle and hangs at the tip; a clump, or a twig further off, stays a plain card
-  const hangs = rows === TWIG;
+  const hangs = rows !== CLUMP;
   const folded = hangs && !flat;
   const halfW = (size * aspect) / 2;
+  // Each card has a beat of its own, near that of its bough. The shader tells its shade of green by it, too.
+  const own = Math.sin(at.x * 12.9898 + at.y * 78.233 + at.z * 37.719) * 43758.5453, stiff = Math.floor(sway[0]);
+  const beat = stiff + Math.min(0.999, Math.max(0, sway[0] - stiff + (own - Math.floor(own) - 0.5) * 0.12));
   for (const [u, v] of folded ? [[-1, 0], [0, 0], [1, 0], [-1, 1], [0, 1], [1, 1]] : [[-1, 0], [1, 0], [1, 1], [-1, 1]]) {
     p.copy(at).addScaledVector(across, u * halfW).addScaledVector(out, v * size);
     if (folded) p.addScaledVector(face, (0.2 * (1 - Math.abs(u)) - 0.12) * size);
     if (hangs) p.y -= v * size * droop;
     const x = (flip ? -u : u) * 0.5 + 0.5;
-    sheet.add(p, light(p), col * COLUMN + 0.002 + x * (COLUMN - 0.004), rows[0] + 0.002 + v * (rows[1] - rows[0] - 0.004), [sway[0], sway[1] * (0.7 + 0.5 * v), sway[2], sway[3]]);
+    const n = light(p);
+    // Lit as part of the crown, yet not all alike: some lean towards the light more than others
+    if (stiff === 0) n.addScaledVector(face, n.dot(face) < 0 ? -OWN : OWN).normalize();
+    sheet.add(p, n, col * COLUMN + 0.002 + x * (COLUMN - 0.004), rows[0] + 0.002 + v * (rows[1] - rows[0] - 0.004), [beat, sway[1] * (0.7 + 0.5 * v), sway[2], sway[3]]);
   }
   if (folded) sheet.index.push(o, o + 1, o + 4, o, o + 4, o + 3, o + 1, o + 2, o + 5, o + 1, o + 5, o + 4);
   else sheet.index.push(o, o + 1, o + 2, o, o + 2, o + 3);
@@ -185,7 +195,7 @@ function grow(plan: Plan): TreeShape {
     if (limb.level < 2) tube(barkLight, { ...limb, path: limb.path.filter((_, i, all) => limb.level ? i % 3 === 0 : i % 2 === 0 || i === all.length - 1) }, limb.level ? 3 : 6, limb.level || shrub ? 0 : 0.5, undefined, limb.level > 0);
   }
 
-  const foliage = (sheet: Sheet, count: number, size: number, rows: number[], from: number, to: number, dim: number) => {
+  const foliage = (sheet: Sheet, count: number, size: number, rows: number[], from: number, to: number, dim: number, flatly = sheet !== leaves) => {
     const out = new THREE.Vector3(), face = new THREE.Vector3(), at = new THREE.Vector3(), turn = random() * 6;
     for (let i = 0; i < count; i++) {
       const lobe = lobes[i % lobes.length];
@@ -220,18 +230,20 @@ function grow(plan: Plan): TreeShape {
         out.addScaledVector(face, -out.dot(face)).normalize();
         at.addScaledVector(out, -one * 0.5);
       }
-      card(sheet, at, out, face, one, rows, light, [lobe.phase, 0.6 + 0.5 * f, open, i % lobes.length], random() < 0.5, sheet !== leaves);
+      card(sheet, at, out, face, one, rows, light, [lobe.phase, 0.6 + 0.5 * f, open, i % lobes.length], random() < 0.5, flatly);
     }
   };
   const leaves = new Sheet(), leavesMid = new Sheet(), leavesLight = new Sheet(), leavesFar = new Sheet();
   const wide = lobes[0].r;
-  foliage(leaves, plan.twigs, twig, TWIG, 0.45, 1, 1.06);
-  foliage(leaves, Math.round(plan.clumps * 0.8), wide * 1.15, CLUMP, 0, 0.42, 0.66);
-  foliage(leavesLight, Math.round(plan.clumps * 0.8), wide * 1.2, CLUMP, 0.2, 0.68, 0.94);
+  // Large sprays that fold and hang, and between and beyond them small flat ones: together no more to draw, but a fine outline
+  foliage(leaves, Math.round(plan.twigs * 0.5), twig * 1.02, TWIG, 0.3, 0.92, 1);
+  foliage(leaves, Math.round(plan.twigs * 0.8), twig * 0.82, TWIG, 0.6, 1.08, 1.1, true);
+  foliage(leaves, Math.round(plan.clumps * 0.85), wide * 0.98, CLUMP, 0, 0.42, 0.78);
+  foliage(leavesLight, Math.round(plan.clumps * 0.8), wide * 1.2, CLUMP, 0.2, 0.68, 1.02);
   foliage(leavesLight, Math.round(plan.clumps * 0.9), wide * 0.95, TWIG, 0.55, 1, 1.04);
-  foliage(leavesFar, lobes.length + 3, wide * 2.35, CLUMP, 0, 0.35, 1);
-  foliage(leavesMid, Math.round(plan.twigs * 0.42), twig * 1.42, TWIG, 0.45, 1, 1.06);
-  foliage(leavesMid, Math.round(plan.clumps * 0.7), wide * 1.2, CLUMP, 0, 0.5, 0.72);
+  foliage(leavesFar, lobes.length + 3, wide * 2.35, CLUMP, 0, 0.35, 1.2);
+  foliage(leavesMid, Math.round(plan.twigs * 0.45), twig * 1.3, TWIG, 0.4, 1.04, 1.06);
+  foliage(leavesMid, Math.round(plan.clumps * 0.7), wide * 1.08, CLUMP, 0, 0.5, 0.82);
   return { height, spread, bark: bark.build(), leaves: leaves.build(), barkMid: barkMid.build(), leavesMid: leavesMid.build(), barkLight: barkLight.build(), leavesLight: leavesLight.build(), leavesFar: leavesFar.build(), limbs: lobes.map((l) => ({ from: l.from, to: l.at, r: l.thick, spread: l.r, twigs: l.twigs })), trunk: { path: wood[0].path, r0: trunk, r1: trunk * 0.3 } };
 }
 
@@ -263,29 +275,36 @@ function palm(): TreeShape {
     const long = 3.5 + random() * 0.7 - 0.7 * (1 - age) ** 3;
     const [rise, droop] = [1.25 - 1.75 * age, 0.95 + 0.75 * random() + 0.35 * age];
     const phase = FIXED + random(), part = i % GROUPS;
+    // The wind has rolled each one to its side, more so towards the tip, and swept it round a little
+    const roll = (random() - 0.5) * 1.5, sweep = (random() - 0.5) * 0.7;
     const lay = (sheet: Sheet, steps: number, wide: number, row: number[], dim: number) => {
-      const out = new THREE.Vector3(Math.cos(a), 0, Math.sin(a)), across = new THREE.Vector3(-out.z, 0, out.x);
+      const out = new THREE.Vector3(Math.cos(a), 0, Math.sin(a)), across = new THREE.Vector3(), rolled = new THREE.Vector3();
       const at = crown.clone(), p = new THREE.Vector3(), n = new THREE.Vector3();
       const first = sheet.position.length / 3;
       for (let s = 0; s <= steps; s++) {
         const t = s / steps;
         const pitch = rise - droop * t ** 1.3 * 1.25;
+        out.set(Math.cos(a + sweep * t * t), 0, Math.sin(a + sweep * t * t));
         if (s) at.addScaledVector(out, (Math.cos(pitch) * long) / steps).setY(at.y + (Math.sin(pitch) * long) / steps);
         n.copy(out).multiplyScalar(-Math.sin(pitch)).setY(Math.cos(pitch));
+        across.set(-out.z, 0, out.x);
+        const tilt = roll * t;
+        rolled.copy(across).multiplyScalar(Math.cos(tilt)).addScaledVector(n, Math.sin(tilt));
+        n.multiplyScalar(Math.cos(tilt)).addScaledVector(across, -Math.sin(tilt));
         // Leaflets hang to both sides of the rib
         for (const u of [-1, 0, 1]) {
-          p.copy(at).addScaledVector(across, u * wide).addScaledVector(n, u ? -wide * (0.25 + 0.55 * age) : 0);
-          const normal = n.clone().addScaledVector(across, u * 0.55).setY(n.y + 0.3).normalize();
+          p.copy(at).addScaledVector(rolled, u * wide * (1 - 0.25 * age)).addScaledVector(n, u ? -wide * (0.22 + 0.3 * age + 0.3 * t) : 0).setY(p.y - (u ? wide * 0.22 : 0));
+          const normal = n.clone().addScaledVector(rolled, u * 0.55).setY(n.y + 0.3).normalize();
           sheet.add(p, normal, 0.002 + (u * 0.5 + 0.5) * (COLUMN - 0.004), row[0] + 0.004 + t * 0.492, [phase, 0.25 + 1.5 * t * t, dim * (1 - 0.3 * age) * (0.72 + 0.28 * t), part]);
         }
         if (s) for (const k of [0, 1]) { const o = first + s * 3 + k; sheet.index.push(o - 3, o - 2, o + 1, o - 3, o + 1, o); }
       }
       return at;
     };
-    const tip = lay(leaves, 7, 0.62, age > 0.8 ? CLUMP : TWIG, 1.08);
-    lay(leavesMid, 5, 0.64, age > 0.8 ? CLUMP : TWIG, 1.07);
+    const tip = lay(leaves, 7, 0.62, TWIG, 1.08);
+    lay(leavesMid, 5, 0.64, TWIG, 1.07);
     if (i % 2 === 0) lay(leavesLight, 4, 0.78, TWIG, 1.05);
-    if (i % 3 === 0) lay(leavesFar, 2, 0.95, TWIG, 1);
+    if (i % 3 === 0) lay(leavesFar, 2, 1.25, TWIG, 1);
     if (i < GROUPS) limbs.push({ from: crown.clone(), to: crown.clone().lerp(tip, 0.7), r: 0.03, spread: 0.7, twigs: [] });
     else limbs[part].twigs.push([crown.clone(), crown.clone().lerp(tip, 0.7)]);
   }
@@ -371,7 +390,7 @@ function pine(): TreeShape {
     }
   }
 
-  const foliage = (sheet: Sheet, count: number, size: number, rows: number[], from: number, to: number, dim: number, col: number) => {
+  const foliage = (sheet: Sheet, count: number, size: number, rows: number[], from: number, to: number, dim: number) => {
     const out = new THREE.Vector3(), face = new THREE.Vector3(), at = new THREE.Vector3(), turn = random() * 6;
     for (let i = 0; i < count; i++) {
       const lobe = lobes[i % lobes.length];
@@ -410,19 +429,19 @@ function pine(): TreeShape {
         out.normalize();
         at.addScaledVector(out, -one * 0.5);
       }
-      card(sheet, at, out, face, one, rows, light, [lobe.phase, 0.45 + 0.45 * f, open, i % lobes.length], random() < 0.5, sheet !== leaves, col, rows === TWIG ? 0.88 : 1.05, -0.06);
+      card(sheet, at, out, face, one, rows, light, [lobe.phase, 0.45 + 0.45 * f, open, i % lobes.length], random() < 0.5, sheet !== leaves, 0, rows === TWIG ? 0.88 : 1.05, -0.06);
     }
   };
 
   const leaves = new Sheet(), leavesMid = new Sheet(), leavesLight = new Sheet(), leavesFar = new Sheet();
   const wide = lobes[0].r;
-  foliage(leaves, 420, 1.08, TWIG, 0.38, 1, 1.04, 1);
-  foliage(leaves, 72, wide * 1.12, CLUMP, 0, 0.52, 0.68, 0);
-  foliage(leavesLight, 50, wide * 1.24, CLUMP, 0.15, 0.66, 0.94, 0);
-  foliage(leavesLight, 46, wide * 0.9, TWIG, 0.5, 1, 1.02, 1);
-  foliage(leavesFar, 18, wide * 2.15, CLUMP, 0, 0.28, 1, 0);
-  foliage(leavesMid, 190, 1.46, TWIG, 0.38, 1, 1.04, 1);
-  foliage(leavesMid, 54, wide * 1.16, CLUMP, 0, 0.55, 0.74, 0);
+  foliage(leaves, 420, 1.08, TWIG, 0.38, 1.04, 1.04);
+  foliage(leaves, 72, wide * 1.12, CLUMP, 0, 0.52, 0.68);
+  foliage(leavesLight, 50, wide * 1.24, CLUMP, 0.15, 0.66, 1.04);
+  foliage(leavesLight, 46, wide * 0.9, TWIG, 0.5, 1, 1.02);
+  foliage(leavesFar, 18, wide * 2.15, CLUMP, 0, 0.28, 1.4);
+  foliage(leavesMid, 190, 1.46, TWIG, 0.38, 1.04, 1.04);
+  foliage(leavesMid, 54, wide * 1.16, CLUMP, 0, 0.55, 0.74);
   return {
     height, spread,
     bark: bark.build(), leaves: leaves.build(),
@@ -504,7 +523,7 @@ function eucalyptus(): TreeShape {
     }
   }
 
-  const foliage = (sheet: Sheet, count: number, size: number, rows: number[], from: number, to: number, dim: number, col: number) => {
+  const foliage = (sheet: Sheet, count: number, size: number, rows: number[], from: number, to: number, dim: number) => {
     const out = new THREE.Vector3(), face = new THREE.Vector3(), at = new THREE.Vector3(), turn = random() * 6;
     for (let i = 0; i < count; i++) {
       const lobe = lobes[i % lobes.length];
@@ -538,19 +557,19 @@ function eucalyptus(): TreeShape {
         out.normalize();
         at.addScaledVector(out, -one * 0.5);
       }
-      card(sheet, at, out, face, one, rows, light, [lobe.phase, 0.75 + 0.6 * f, open, i % lobes.length], random() < 0.5, sheet !== leaves, col, rows === TWIG ? 0.62 : 0.78, 0.24);
+      card(sheet, at, out, face, one, rows === TWIG ? HANGING : CLUMP, light, [lobe.phase, 0.75 + 0.6 * f, open, i % lobes.length], random() < 0.5, sheet !== leaves, 0, rows === TWIG ? 0.62 : 0.78, 0.24);
     }
   };
 
   const leaves = new Sheet(), leavesMid = new Sheet(), leavesLight = new Sheet(), leavesFar = new Sheet();
   const wide = lobes[0].r;
-  foliage(leaves, 400, 1.18, TWIG, 0.4, 1, 1.08, 1);
-  foliage(leaves, 54, wide * 1.05, CLUMP, 0, 0.45, 0.72, 0);
-  foliage(leavesLight, 42, wide * 1.15, CLUMP, 0.18, 0.68, 0.96, 0);
-  foliage(leavesLight, 52, wide * 1.02, TWIG, 0.5, 1, 1.06, 1);
-  foliage(leavesFar, 16, wide * 2.1, CLUMP, 0, 0.34, 1, 0);
-  foliage(leavesMid, 185, 1.55, TWIG, 0.4, 1, 1.08, 1);
-  foliage(leavesMid, 42, wide * 1.1, CLUMP, 0, 0.48, 0.78, 0);
+  foliage(leaves, 400, 1.18, TWIG, 0.4, 1, 1.08);
+  foliage(leaves, 54, wide * 1.05, CLUMP, 0, 0.45, 0.72);
+  foliage(leavesLight, 42, wide * 1.5, CLUMP, 0.18, 0.68, 1.04);
+  foliage(leavesLight, 52, wide * 1.4, TWIG, 0.5, 1, 1.06);
+  foliage(leavesFar, 16, wide * 2.55, CLUMP, 0, 0.34, 1.4);
+  foliage(leavesMid, 185, 1.55, TWIG, 0.4, 1, 1.08);
+  foliage(leavesMid, 42, wide * 1.1, CLUMP, 0, 0.48, 0.78);
   return {
     height, spread,
     bark: bark.build(), leaves: leaves.build(),
@@ -649,9 +668,7 @@ function gorse(): TreeShape {
         out.normalize();
         at.addScaledVector(out, -one * 0.5);
       }
-      // Mix spiky needle-like gorse shoots (col 1) and fine heath twigs (col 0)
-      const col = rows === TWIG && (i % 3 !== 0) ? 1 : 0;
-      card(sheet, at, out, face, one, rows, light, [lobe.phase, 0.38 + 0.35 * f, open, i % lobes.length], random() < 0.5, sheet !== leaves, col, rows === TWIG ? 0.84 : 1.05, 0.08);
+      card(sheet, at, out, face, one, rows, light, [lobe.phase, 0.38 + 0.35 * f, open, i % lobes.length], random() < 0.5, sheet !== leaves, 0, rows === TWIG ? 0.84 : 1.05, 0.08);
     }
   };
 
@@ -660,7 +677,7 @@ function gorse(): TreeShape {
   foliage(leaves, 34, 0.68, CLUMP, 0, 0.48, 0.64);
   foliage(leavesLight, 28, 0.76, CLUMP, 0.15, 0.65, 0.94);
   foliage(leavesLight, 24, 0.56, TWIG, 0.52, 1, 1.04);
-  foliage(leavesFar, 10, 1.25, CLUMP, 0, 0.3, 1);
+  foliage(leavesFar, 10, 1.25, CLUMP, 0, 0.3, 1.2);
   foliage(leavesMid, 96, 0.6, TWIG, 0.38, 1, 1.08);
   foliage(leavesMid, 24, 0.72, CLUMP, 0, 0.5, 0.7);
   return {

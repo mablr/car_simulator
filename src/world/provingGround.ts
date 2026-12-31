@@ -15,6 +15,7 @@ import { PowerLines } from './powerLines';
 import { type Planted, Trees } from './trees';
 import { SLENDER, treeStrength, trunkRadius } from './treeShapes';
 import { CHART, type Chart, type Loose, noiseTexture, tumble, type World, worldUv } from './kit';
+import { still } from './scatter';
 
 /**
  * Test map: a flat proving ground with a long straight, a skidpad,
@@ -52,7 +53,9 @@ function height(x: number, z: number) {
 function offRoad(x: number, z: number) {
   const dx = Math.max(STRAIGHT.x0 - x, x - STRAIGHT.x1, 0);
   const dz = Math.max(STRAIGHT.z0 - z, z - STRAIGHT.z1, 0);
-  return Math.min(Math.hypot(dx, dz), Math.max(0, Math.hypot(x - PAD.x, z - PAD.z) - PAD.r));
+  // Not Math.hypot: it makes garbage each time, and every wheel asks for this forty times in one step of the car
+  const px = x - PAD.x, pz = z - PAD.z;
+  return Math.min(Math.sqrt(dx * dx + dz * dz), Math.max(0, Math.sqrt(px * px + pz * pz) - PAD.r));
 }
 
 function groundHeight(x: number, z: number) {
@@ -66,11 +69,15 @@ export const provingGround: Ground & { sample(x: number, z: number, out?: Ground
   level: (x, z) => groundHeight(x, z),
   sample(x, z, out): GroundSample {
     const e = 0.05;
-    const h = groundHeight(x, z);
-    const nx = (groundHeight(x - e, z) - groundHeight(x + e, z)) / (2 * e);
-    const nz = (groundHeight(x, z - e) - groundHeight(x, z + e)) / (2 * e);
-    const inv = 1 / Math.hypot(nx, 1, nz);
-    const grass = offRoad(x, z) > 0;
+    // With tarmac all round there is no edge to look for: five times less to work out for nearly every wheel
+    const px = x - PAD.x, pz = z - PAD.z, r = PAD.r - 2 * e;
+    const inside = (x > STRAIGHT.x0 + e && x < STRAIGHT.x1 - e && z > STRAIGHT.z0 + e && z < STRAIGHT.z1 - e) || px * px + pz * pz < r * r;
+    const at = inside ? height : groundHeight;
+    const h = at(x, z);
+    const nx = (at(x - e, z) - at(x + e, z)) / (2 * e);
+    const nz = (at(x, z - e) - at(x, z + e)) / (2 * e);
+    const inv = 1 / Math.sqrt(nx * nx + 1 + nz * nz);
+    const grass = !inside && offRoad(x, z) > 0;
     if (out) {
       out.height = h;
       out.normal.set(nx * inv, inv, nz * inv);
@@ -135,7 +142,7 @@ function stripes(w: number, h: number) {
 export class ProvingGround implements World {
   readonly name = 'Test track';
   readonly haze: World['haze'] = [350, 2600];
-  readonly group = new THREE.Group();
+  readonly group = still(new THREE.Group());
   readonly ground = provingGround;
   readonly start = { x: 0, z: 0, heading: 0 };
   readonly shadowReach = 14;
@@ -234,7 +241,8 @@ export class ProvingGround implements World {
     const paint = new THREE.MeshStandardMaterial({ color: 0xe9e8e2, roughness: 0.7, ...layer(2) });
     paint.userData.retro = 1;
     for (const x of [-59.4, 59.4, -5.5, 5.5]) add(flat(0.2, 1596, x, 600), paint);
-    const dash = new THREE.InstancedMesh(flat(0.15, 3, 0, 0), paint, 178);
+    // Paint of their own: one shader draws many at once, another one at a time, and a material would change over twice a picture
+    const dash = new THREE.InstancedMesh(flat(0.15, 3, 0, 0), paint.clone(), 178);
     const dashMat = new THREE.Matrix4();
     for (let i = 0; i < 178; i++) dash.setMatrixAt(i, dashMat.makeTranslation(0, 0, -196 + i * 9));
     dash.instanceMatrix.needsUpdate = true;

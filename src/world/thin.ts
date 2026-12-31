@@ -7,8 +7,8 @@ export interface ThinReply { id: number; levels: Uint32Array[] }
 /** From this distance on, m, and how far the surface may then be from where it was, m: less than a dot of the picture */
 type Steps = readonly (readonly [from: number, error: number])[];
 const STEPS: Steps = [[260, 0.22], [620, 0.6], [1400, 1.6]];
-/** Streets are cut along the grid of the hills, and so into many pieces even where they are level. No one sees, however close, that these are gone. */
-const GROUND: Steps = [[-1, 0.003], [110, 0.05], ...STEPS];
+/** Streets and hills lie at the same height: thinned close by, a road sinks a hand below the grass here and there, and the grass shows as triangles on it */
+const GROUND: Steps = [[110, 0.05], ...STEPS];
 /** Fewer triangles than this are not worth it */
 const LEAST = 700;
 /** So many meshes at a time are with the worker */
@@ -52,7 +52,13 @@ export class Thin {
 
   /** @param x where the car is: what gains most comes first */
   start(x: number, z: number) {
-    if (typeof Worker === 'undefined' || !this.waiting.length || this.worker) return;
+    if (this.worker) return;
+    if (typeof Worker === 'undefined' || !this.waiting.length) {
+      // Nothing to do for the one that was called ahead
+      called?.terminate();
+      called = undefined;
+      return;
+    }
     const gain = (t: Waiting) => t.mesh.geometry.index!.count * Math.min(1, (t.steps === GROUND ? 0.5 : 0) + far(t.box, x, z) / 600);
     this.waiting.sort((a, b) => gain(b) - gain(a));
     this.worker = called ?? call();
@@ -136,5 +142,6 @@ export class Thin {
 }
 
 function far({ x0, x1, z0, z1 }: Thinned['box'], x: number, z: number) {
-  return Math.hypot(Math.max(x0 - x, x - x1, 0), Math.max(z0 - z, z - z1, 0));
+  const dx = Math.max(x0 - x, x - x1, 0), dz = Math.max(z0 - z, z - z1, 0);
+  return Math.sqrt(dx * dx + dz * dz);
 }

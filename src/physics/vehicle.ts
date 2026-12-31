@@ -10,7 +10,7 @@ import { createGroundSample, levelOf, SURFACE_ASPHALT, surfaceCode, type Ground,
 import { ObstacleSet, type Obstacle } from './obstacles';
 import { Parts } from './parts';
 import { roughnessAt } from './roughness';
-import { At, ejection, Ruts, SoilWheel } from './soil';
+import { At, Ruts, SoilWheel } from './soil';
 import { soak, type Soaked } from './standing';
 import { Timber } from './timber';
 import { Tire } from './tire';
@@ -50,8 +50,6 @@ export class Wheel {
   readonly force = new Vector3();
   /** The ground under it, where that gives way: `sink` is how deep it stands, `thrown` how much it throws up, m³/s */
   readonly soil = new SoilWheel();
-  /** World velocity of that ground as it leaves the tread, m/s */
-  readonly ejecta = new Vector3();
   /** Water it pushes aside, m³/s */
   splash = 0;
   /** Unevenness of what it rolls on, 1 = class A */
@@ -220,6 +218,10 @@ export class Vehicle {
   private _wx = 0;
   private _wy = 0;
   private _wz = 1;
+
+  /** How far each front wheel is turned, but for its toe, with the steering at `steered` */
+  private readonly ackermann = new Float64Array(2);
+  private steered = NaN;
 
   constructor(readonly spec: CarSpec, public ground: Ground, public obstacles = new ObstacleSet()) {
     const { front, rear } = spec;
@@ -407,8 +409,12 @@ export class Vehicle {
     {
       const steerAngle = clamp(controls.steer, -1, 1) * spec.steering.maxAngle;
       const wb = spec.front.z - spec.rear.z;
-      const tan = Math.tan(steerAngle);
       const halfTrack = spec.front.halfTrack;
+      if (steerAngle !== this.steered) {
+        this.steered = steerAngle;
+        const tan = Math.tan(steerAngle);
+        for (let i = 0; i < 2; i++) this.ackermann[i] = Math.atan((wb * tan) / (wb - wheels[i].side * halfTrack * tan));
+      }
       const ease = 1 - Math.exp(-dt / BUSH);
       for (let i = 0; i < 4; i++) {
         const wheel = wheels[i];
@@ -418,7 +424,7 @@ export class Vehicle {
         const inward = toe + bumpToe * wheel.travel + brakeCompliance * fx;
         wheel.give += (-wheel.side * inward - sideCompliance * fy - wheel.give) * ease;
         let a = this.damage.wheels[i].toe + wheel.give;
-        if (i < 2) a += Math.atan((wb * tan) / (wb - wheel.side * halfTrack * tan));
+        if (i < 2) a += this.ackermann[i];
         wheel.steerAngle = a;
       }
     }
@@ -436,6 +442,8 @@ export class Vehicle {
     let dirtIntensitySum = 0;
     let gravelSpraySum = 0;
     let gravelSprayMax = 0;
+    // How far it gets in this step from the feel of one surface to that of the next: the same for each wheel
+    const settles = 1 - Math.exp(-(0.5 + this.speed) * 2 * dt);
     const wheelForce = this._wheelForce;
     const roadTorque = this._roadTorque;
     const axles = this._axles;
@@ -507,7 +515,7 @@ export class Vehicle {
       if (!g.soil && soil.sink > 0) soil.sink = soil.sink > 1e-5 ? soil.sink * Math.exp(-(0.5 + this.speed) * dt) : 0;
       let level = g.height - soil.sink;
       // From one surface to the next it changes over half a metre, or there would be a step
-      const uneven = (wheel.rough += ((g.rough ?? 0) - wheel.rough) * (1 - Math.exp(-(0.5 + this.speed) * 2 * dt)));
+      const uneven = (wheel.rough += ((g.rough ?? 0) - wheel.rough) * settles);
       if (uneven > 0.01) {
         const r = this._rough;
         roughnessAt(hwx, hwz, r);
@@ -663,10 +671,6 @@ export class Vehicle {
         const counted = tire.spec.rollingResistance * (g.drag - 1) * load;
         pushLong += Math.sign(soil.along) * Math.max(0, Math.abs(soil.along) - counted);
         pushLat += soil.across;
-        if (soil.thrown > 0) {
-          const f = this._hub.set(ux * fwdX + vx * fwdY + wx * fwdZ, uy * fwdX + vy * fwdY + wy * fwdZ, uz * fwdX + vz * fwdY + wz * fwdZ);
-          ejection(wheel.ejecta, f, g.normal, vLong, this.wheelSpeeds[index] * tire.radius, soil.sink, tire.radius);
-        }
       }
       if (wades && load > 0 && soaked.drag > 0) {
         // Wading holds back each wheel for itself, so deeper water on one side pulls the car that way
@@ -901,7 +905,8 @@ export class Vehicle {
       const relative = wheelForce[i] / wheel.axle.unsprungMass - G * vy - bodyAccel;
       wheel.travelRate += relative * dt;
       wheel.travel += wheel.travelRate * dt;
-      wheel.spinAngle = (wheel.spinAngle + ws[i] * dt) % TWO_PI;
+      const spun = wheel.spinAngle + ws[i] * dt;
+      wheel.spinAngle = spun > -TWO_PI && spun < TWO_PI ? spun : spun % TWO_PI;
     }
 
     // --- Integrate the body (semi-implicit Euler)

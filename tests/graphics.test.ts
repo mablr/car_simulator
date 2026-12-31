@@ -1,8 +1,8 @@
 import * as THREE from 'three';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { photo, type PhotoOptions } from '../src/render/photo';
 import { COST, QUALITIES } from '../src/render/quality';
-import { mirrorStreet, STREET_RADIANCE } from '../src/render/reflections';
+import { mirrorStreet, STREET_RADIANCE, STREET_UNIFORMS, StreetMirror } from '../src/render/reflections';
 import { installSoftShadows } from '../src/render/softShadows';
 import { expose } from '../src/render/weathered';
 
@@ -124,6 +124,16 @@ describe('photographed surfaces', () => {
         })(),
       ],
       [
+        'front (rooms + relief + railings + mirrors)',
+        (() => {
+          const mat = new THREE.MeshStandardMaterial({ map: makeTex(), roughnessMap: makeTex(), normalMap: makeTex() });
+          mat.normalMap!.userData.height = true;
+          photo(mat, 'stone', { bay: [2.6, 3.15], front: { hole: [0.6, 0.32, 2.57], rail: [0.68, 0.32, 1.17], rings: true, drips: true, flakes: 1 }, relief: 0.8 });
+          expose(mat, { soaks: true, puddles: true, mirrors: true });
+          return mat;
+        })(),
+      ],
+      [
         'asphalt (road + mirrors)',
         (() => {
           const mat = photo(new THREE.MeshStandardMaterial({ map: makeTex() }), 'asphalt', { replace: true, loose: true, ground: true, road: true });
@@ -166,9 +176,54 @@ describe('shadows and reflections', () => {
     expect(compiled(mirrorStreet(new THREE.MeshPhysicalMaterial())).fragmentShader).toContain('samplerCube uStreet');
   });
 
+  it('are drawn again for a parked car once the light has changed or the graphics chip has lost them', () => {
+    let drawn = 0, now = 0;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => (now += 1000));
+    const renderer = { coordinateSystem: THREE.WebGLCoordinateSystem, shadowMap: {}, setRenderTarget() {}, clear() {}, render() { drawn++; } } as unknown as THREE.WebGLRenderer;
+    const mirror = new StreetMirror(renderer, new THREE.Scene(), 64), sky = Object.assign(new THREE.Object3D(), { material: { uniforms: {} } as THREE.ShaderMaterial });
+    const at = new THREE.Vector3(3, 0, 4), rest = () => { drawn = 0; for (let i = 0; i < 80; i++) mirror.update(at, [], sky); return drawn; };
+    expect(rest()).toBe(6);
+    expect(rest()).toBe(0);
+    mirror.renew();
+    expect(rest()).toBeGreaterThan(4);
+    expect(STREET_UNIFORMS.uStreetOn.value).toBe(1);
+    mirror.forget();
+    expect(STREET_UNIFORMS.uStreetOn.value).toBe(0);
+    mirror.update(at, [], sky);
+    expect(STREET_UNIFORMS.uStreetOn.value).toBe(0);
+    expect(rest()).toBe(5);
+    expect(STREET_UNIFORMS.uStreetOn.value).toBe(1);
+    STREET_UNIFORMS.uStreetOn.value = 0;
+    clock.mockRestore();
+  });
+
   it('are left out on Low, which never costs more than High', () => {
     expect(Object.keys(COST)).toEqual(Object.keys(QUALITIES));
     expect(COST.low).toMatchObject({ fineSurroundings: false, reflections: 0 });
     for (const [part, low] of Object.entries(COST.low)) expect(Number(low), part).toBeLessThanOrEqual(Number(COST.high[part as keyof typeof COST.high]));
   });
+});
+
+it('leaves the street in the paint alone in the first pictures of a crash, but not for as long as one scrapes along a wall', () => {
+  let now = 1000, drawn = 0;
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+  try {
+    const renderer = { coordinateSystem: THREE.WebGLCoordinateSystem, shadowMap: { autoUpdate: false, needsUpdate: false }, toneMappingExposure: 1, setRenderTarget() {}, clear() {}, render: () => { drawn++; } };
+    const mirror = new StreetMirror(renderer as unknown as THREE.WebGLRenderer, new THREE.Scene(), 64);
+    const sky = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.ShaderMaterial({ uniforms: { showSunDisc: { value: 1 } } })), at = new THREE.Vector3();
+    /** How many sides are drawn in so many pictures at 90 km/h */
+    const drive = (pictures: number, hit = false) => {
+      const before = drawn;
+      for (let i = 0; i < pictures; i++) { now += 1000 / 60; at.x += 0.42; if (hit) mirror.rest(); mirror.update(at, [], sky); }
+      return drawn - before;
+    };
+    drive(60);
+    const usual = drive(60);
+    expect(usual).toBeGreaterThan(5);
+    while (!drive(1));
+    mirror.rest();
+    expect(drive(5)).toBe(0);
+    expect(drive(60)).toBeGreaterThan(usual / 2);
+    expect(drive(60, true)).toBeGreaterThan(1);
+  } finally { clock.mockRestore(); }
 });

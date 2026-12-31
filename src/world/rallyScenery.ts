@@ -18,7 +18,7 @@ import { Cordon, type Ram, type Run } from './cordon';
 import { FAFE_SCENERY_DATA, type FafeSceneryData } from './fafeSceneryData';
 import { noiseTexture } from './kit';
 import { type Pole, PowerLines } from './powerLines';
-import { byDistance, type Place, scatter, squareOf } from './scatter';
+import { byDistance, type Place, scatter, squareOf, still } from './scatter';
 import { Tents } from './tents';
 
 /**
@@ -1129,7 +1129,7 @@ interface Sign {
 // ---------------------------------------------------------------------------
 
 export class RallyScenery {
-  readonly group = new THREE.Group();
+  readonly group = still(new THREE.Group());
   readonly lines?: PowerLines;
   /** Whether there are bales of straw that may burst */
   bales = false;
@@ -2222,7 +2222,11 @@ export class RallyScenery {
     for (let i = 0; i < this.rotors.length; i++) {
       this.rotorPhase[i] = (this.rotorPhase[i] + this.rotorOmega[i] * stepDt) % twoPi;
       const { mesh, index } = this.rotors[i];
-      mesh.setMatrixAt(index, this.rotorPose(i, this._mat));
+      // Only two of its axes turn, where it stands and how large it is stay as they were
+      const m = mesh.instanceMatrix.array, o = index * 16, size = this.rotorScale[i], yaw = this.rotorYaw[i];
+      const c = Math.cos(this.rotorPhase[i]) * size, s = Math.sin(this.rotorPhase[i]) * size, cy = Math.cos(yaw), sy = Math.sin(yaw);
+      m[o] = cy * c; m[o + 1] = s; m[o + 2] = -sy * c;
+      m[o + 4] = -cy * s; m[o + 5] = c; m[o + 6] = sy * s;
       // Uploaded only when it is drawn
       mesh.instanceMatrix.needsUpdate = true;
     }

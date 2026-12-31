@@ -39,6 +39,27 @@ describe('hills', () => {
     expect(covered).toBeCloseTo(area(shape), 3);
   });
 
+  it('leave no seams between pieces of different sizes, through which the sky would shine', () => {
+    // Level on one side, bumpy on the other: large pieces beside small ones
+    const terrain = new Terrain(relief((x, z) => (x < 3 ? 2 : 2 + 0.6 * Math.sin(x * 0.9) * Math.cos(z * 0.7))));
+    const pieces: Spot[][] = [];
+    terrain.cut([[-30, -30], [30, -30], [30, 30], [-30, 30]], (p) => pieces.push(p.map((q) => [...q] as Spot)));
+    const corners = new Map<string, Spot>();
+    for (const p of pieces) for (const q of p) corners.set(q.map((c) => Math.round(c * 1e3)).join(), q);
+    let seams = 0;
+    for (const p of pieces) p.forEach((a, k) => {
+      const b = p[(k + 1) % p.length], l = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      if (l < 1e-3) return;
+      for (const q of corners.values()) {
+        const along = ((q[0] - a[0]) * (b[0] - a[0]) + (q[1] - a[1]) * (b[1] - a[1])) / l;
+        const off = Math.abs((q[0] - a[0]) * (b[1] - a[1]) - (q[1] - a[1]) * (b[0] - a[0])) / l;
+        if (along < 1e-3 || along > l - 1e-3 || off > 1e-3) continue;
+        seams++;
+      }
+    });
+    expect(seams).toBe(0);
+  });
+
   it('draw even slopes with fewer triangles', () => {
     const count = (h: (x: number, z: number) => number) => {
       let n = 0;

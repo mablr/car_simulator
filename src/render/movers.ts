@@ -1,13 +1,16 @@
 import * as THREE from 'three';
+import { Runs } from './runs';
+import { solid, Suit } from './suit';
 
 /** Things that can move by themselves at once, with the scenery as number 0 */
 const MOST = 48;
 /** Dots in the table for each: how it moved, how much of that the shutter sees, and for a wheel how far it turned, where its spokes are and the way to its hub and back */
 const ROW = 16;
 /** Number of whatever is too small for a line in the table, and writes its own way into the picture */
-const OWN = 255;
+const OWN = MOST * 8;
 /** Other cars further away than this, m, hardly move otherwise than the road around them */
 const FAR = 60;
+const runs = new Runs();
 /** Radians between two pictures up to which one can follow a spot on a wheel; faster, it only looks smeared */
 export const FOLLOWED = 0.12;
 /** Share of the sharpness lost to movement that the own car gets: it is what one looks at */
@@ -103,14 +106,13 @@ export function spins(object: THREE.Object3D, speed: number, gap = 0, face = 0) 
 interface Track { before: THREE.Matrix4; seen: number }
 type Twin = THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial> & { row: number };
 
-const solid = ({ material }: THREE.Mesh) => (Array.isArray(material) ? material.some((m) => m.depthWrite && m.visible) : material.depthWrite && material.visible);
-
 /**
  * Which dots of the picture show something that moves by itself, and how it moved.
  *
  * The depth of the picture tells where a dot was a moment ago only if one knows what it belongs to. So the cars and
  * their torn-off parts are drawn once more, against the finished depth and with nothing but a number for each: the
  * graphics chip drops all that is hidden before it paints anything. How each number has moved stands in a small table.
+ * All of a car goes in one draw, see suit.ts; only what has changed so much that it does not fit any more is drawn by itself.
  * Grass between the wheels, stones under a wreck and the post in front of it have no number: they are scenery.
  */
 export class Movers {
@@ -127,6 +129,8 @@ export class Movers {
   readonly uniforms = { uWho: { value: this.nobody as THREE.Texture }, uMoves: { value: this.moves }, uBack: { value: new THREE.Matrix4() } };
   private readonly scene = new THREE.Scene();
   private readonly twins: Twin[] = [];
+  /** One for each car */
+  private readonly suits = new Map<THREE.Object3D, Suit>();
   private readonly small: { of: THREE.Mesh; twin: THREE.Mesh }[] = [];
   private readonly flocks: { of: THREE.InstancedMesh; twin: THREE.InstancedMesh; was: THREE.InstancedBufferAttribute; seen: number }[] = [];
   private flockWay?: THREE.ShaderMaterial;
@@ -218,11 +222,17 @@ export class Movers {
     this.camera = camera;
     this.used = this.open = 0;
     this.rows = 1;
+    for (const [car, suit] of this.suits) {
+      suit.begin(this.turn);
+      if (car.parent || car === this.car) continue;
+      suit.dispose();
+      this.suits.delete(car);
+    }
     carBack.identity();
     if (this.car) {
       const now = this.car.matrixWorld, { before } = this.track(this.car);
       carBack.multiplyMatrices(before, this.m.copy(now).invert());
-      this.take(this.car, this.enter(now, before, HERO), HERO);
+      this.dress(this.car, this.enter(now, before, HERO), HERO);
       before.copy(now);
     }
     for (const heap of this.heaps) for (const part of heap.children) this.part(part);
@@ -231,12 +241,13 @@ export class Movers {
       const e = car.matrixWorld.elements;
       if (!car.visible || !car.children.length) continue;
       const { before } = this.track(car);
-      if (Math.hypot(e[12] - this.at.x, e[13] - this.at.y, e[14] - this.at.z) < FAR) this.take(car, this.enter(car.matrixWorld, before, 1), 1);
+      if (Math.hypot(e[12] - this.at.x, e[13] - this.at.y, e[14] - this.at.z) < FAR) this.dress(car, this.enter(car.matrixWorld, before, 1), 1);
       before.copy(car.matrixWorld);
     }
     for (let i = this.used; i < this.twins.length; i++) this.twins[i].visible = false;
     for (let i = this.open; i < this.gaps.length; i++) this.gaps[i].visible = false;
     let any = this.used > 0;
+    for (const suit of this.suits.values()) any = suit.end() || any;
     for (const { of, twin } of this.small) {
       twin.visible = of.visible;
       any ||= of.visible;
@@ -318,27 +329,45 @@ export class Movers {
     gap.matrixWorld.makeScale(1, radius, radius).setPosition(face, 0, 0).premultiply(hub);
     gap.row = row;
     // Over everything that is seen through the wheel, and over the spokes, which lie right behind it
-    gap.renderOrder = MOST + row;
+    gap.renderOrder = (MOST + row) * 4;
   }
 
   private numbered(it: { row: number }): THREE.Object3D['onBeforeRender'] {
     return (_renderer, _scene, _camera, _geometry, material) => {
-      const m = material as THREE.ShaderMaterial;
-      m.uniforms.uNumber.value = it.row / 255;
+      const m = material as THREE.ShaderMaterial, number = it.row / 255;
+      if (m.uniforms.uNumber.value === number) return;
+      m.uniforms.uNumber.value = number;
       m.uniformsNeedUpdate = true;
     };
   }
 
+  private suit(car: THREE.Object3D) {
+    let suit = this.suits.get(car);
+    if (!suit) {
+      this.suits.set(car, suit = new Suit(car, HELD));
+      this.scene.add(suit.mesh);
+      suit.begin(this.turn);
+    }
+    return suit;
+  }
+
+  private dress(car: THREE.Object3D, row: number, share: number) {
+    const suit = this.suit(car);
+    // All its wheels come after it, and within the draw they do as well
+    suit.mesh.renderOrder = row * 4;
+    this.take(car, row, share, suit);
+  }
+
   /** @param wheels what their hubs share of the movement, or 0 where nothing turns by itself */
-  private take(o: THREE.Object3D, row: number, wheels: number) {
+  private take(o: THREE.Object3D, row: number, wheels: number, suit?: Suit) {
     if (!o.visible || !row) return;
     if (wheels) {
       const spin = o.userData as Spin;
       if (spin.spins !== undefined) row = this.wheel(o, spin, wheels) || row;
     }
     const mesh = o as THREE.Mesh;
-    if (mesh.isMesh && this.camera.layers.test(o.layers) && solid(mesh)) this.show(mesh, row);
-    for (const child of o.children) this.take(child, row, wheels);
+    if (mesh.isMesh && this.camera.layers.test(o.layers) && solid(mesh) && !suit?.wear(mesh, row, this.camera.matrixWorldInverse)) this.show(mesh, row);
+    for (const child of o.children) this.take(child, row, wheels, suit);
   }
 
   private show(mesh: THREE.Mesh, row: number) {
@@ -356,15 +385,34 @@ export class Movers {
     twin.geometry = mesh.geometry;
     twin.matrixWorld = mesh.matrixWorld;
     twin.frustumCulled = mesh.frustumCulled;
-    twin.material = this.sides[(Array.isArray(material) ? material[0] : material).side];
-    // Where two of them nearly touch, the wheel is in front of the body
-    twin.renderOrder = twin.row = row;
+    const { side } = Array.isArray(material) ? material[0] : material;
+    twin.material = this.sides[side];
+    // Where two of them nearly touch, the wheel is in front of the body. All of one number are the same, so those of one shader go together.
+    twin.row = row;
+    twin.renderOrder = row * 4 + side;
   }
 
-  compile(renderer: THREE.WebGLRenderer, camera: THREE.Camera) {
-    renderer.setRenderTarget(this.sheet);
-    renderer.compile(this.scene, camera);
-    renderer.setRenderTarget(null);
+  /** Have all shaders made, and all buffers sent, that are only needed once something flies about */
+  warm(renderer: THREE.WebGLRenderer, camera: THREE.Camera) {
+    for (const { twin } of [...this.small, ...this.flocks]) twin.visible = true;
+    // All of the car, so that nothing of it has to be sent while driving
+    if (this.car) {
+      const row = this.rows;
+      this.camera = camera;
+      this.dress(this.car, row, 0);
+      this.suit(this.car).end();
+    }
+    // Nothing has been thrown yet, so there is nowhere for it to be in sight
+    for (const { twin } of this.small) twin.frustumCulled = false;
+    // The car is one piece as long as it is whole. Whatever comes off is drawn by itself, with shaders that nothing has asked for so far
+    // (With normals, as all parts have them: three.js makes another program for shapes without)
+    const none = new THREE.BufferAttribute(new Float32Array(9), 3), dot = new THREE.BufferGeometry().setAttribute('position', none).setAttribute('normal', none);
+    const alone = this.sides.map((material) => new THREE.Mesh(dot, material));
+    for (const mesh of alone) { mesh.frustumCulled = false; this.scene.add(mesh); }
+    this.paint(renderer, camera);
+    this.scene.remove(...alone);
+    dot.dispose();
+    for (const { twin } of this.small) twin.frustumCulled = true;
   }
 
   /** @param any whether there is anything to draw: what `follow` has said */
@@ -375,8 +423,17 @@ export class Movers {
       const { instanceMatrix } = f.of;
       if (f.seen === instanceMatrix.version) continue;
       f.seen = instanceMatrix.version;
-      (f.was.array as Float32Array).set(instanceMatrix.array);
-      f.was.needsUpdate = true;
+      // Of thousands only a few have moved
+      const was = f.was.array as Float32Array, now = instanceMatrix.array, end = f.of.count * 16;
+      runs.begin();
+      for (let i = 0; i < end; i++) if (was[i] !== now[i]) {
+        const one = i >> 4;
+        runs.add(one);
+        i = one * 16;
+        for (let k = 0; k < 16; k++) was[i + k] = now[i + k];
+        i += 15;
+      }
+      runs.send(f.was);
     }
   }
 
@@ -397,6 +454,8 @@ export class Movers {
     this.nobody.dispose();
     for (const m of [...this.sides, this.gapWay]) m.dispose();
     this.gapShape?.dispose();
+    for (const suit of this.suits.values()) suit.dispose();
+    this.suits.clear();
     for (const { twin } of this.small) (twin.material as THREE.Material).dispose();
     for (const { twin } of this.flocks) twin.geometry.dispose();
     this.flockWay?.dispose();

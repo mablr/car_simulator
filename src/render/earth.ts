@@ -3,7 +3,7 @@ import { createGroundSample, type Ground } from '../physics/ground';
 import type { Obstacle } from '../physics/obstacles';
 import { ARCH, BODY, type CarShape, Contact, FLOOR, GLASS, GROUND, NOTHING, TYRE } from './carShape';
 import { CLIMATE } from './climate';
-import { flownAt, flownTo, LANDED, landingOver } from './flight';
+import { flownAt, flownTo, LANDED, landingOver, put } from './flight';
 import { BLADE, CLOD, LOOSE_GLSL, looseGeometry, looseTexture, LUMP, shapeOf, SIDES, SOD, STONE, stretch } from './looseShapes';
 import { type Movers, OWN_WAY, ownWay } from './movers';
 import { MUD, MUD_CELLS } from './mud';
@@ -142,6 +142,13 @@ const LOOSE = /* glsl */ `
 		if ( looseShape > 13 && looseOn < 0.5 ) looseTurns += vec3( 0.9, 0.0, 0.7 ) * sin( looseAge * 23.0 + float( looseId ) );
 		looseP = looseTurned( looseP, looseTurns );
 		looseN = looseTurned( looseN, looseTurns );
+		if ( looseShape == 13 && looseOn < 0.5 ) {
+			// Wet earth is drawn out as it goes: a blob ahead, and a tail behind it
+			float looseFast = length( looseV ), looseLong = min( looseFast * 0.09, 1.5 ) * ( 0.3 + 1.7 * luck( ivec2( looseId, 104 ) ) );
+			vec3 looseWay = looseV / max( looseFast, 0.01 );
+			float looseTo = dot( looseP, looseWay ), looseTail = smoothstep( 0.3, - 1.1, looseTo ) * min( looseLong, 1.0 );
+			looseP = mix( looseP, looseWay * looseTo, looseTail * 0.62 ) + looseWay * looseTo * looseLong * ( looseTo < 0.0 ? 1.0 : 0.25 );
+		}
 		vec3 up = normalize( vec3( - aLand.z, 1.0, - aLand.w ) );
 		if ( looseShape == 13 && looseOn > 0.5 ) {
 			// A splat of mud
@@ -456,8 +463,8 @@ export class Earth {
     d[o + At.gone] = this.uNow.value + it.lies;
     const pack = (c: number) => Math.round(Math.sqrt(Math.min(1, Math.max(0, c))) * 255);
     d[o + At.colour] = pack(it.r) * 65536 + pack(it.g) * 256 + pack(it.b);
-    _q.set(about(2), about(2), about(2), about(2) + 0.01).normalize().toArray(d as unknown as number[], o + At.qx);
-    it.spin.toArray(d as unknown as number[], o + At.wx);
+    putTurn(_q.set(about(2), about(2), about(2), about(2) + 0.01).normalize(), d, o + At.qx);
+    put(it.spin, d, o + At.wx);
     this.listed[i] = this.moving;
     this.busy[this.moving++] = i;
     d[o + At.phase] = FLIES;
@@ -503,8 +510,8 @@ export class Earth {
     this.write(o, at, v, now + after, now + meets.t);
     d[o + At.air] = air;
     d[o + At.part] = meets.part;
-    meets.normal.toArray(d as unknown as number[], o + At.nx);
-    meets.velocity.toArray(d as unknown as number[], o + At.sx);
+    put(meets.normal, d, o + At.nx);
+    put(meets.velocity, d, o + At.sx);
     d[o + At.epoch] = shape && meets.close ? shape.epoch : -1;
     d[o + At.ground] = ground;
     d[o + At.slopeX] = slopeX;
@@ -661,13 +668,13 @@ export class Earth {
       // As far as it was looked ahead: it lies, or goes on rolling
       const left = d[o + At.fast] - 2 * d[o + At.ease] * t;
       if (left * Math.hypot(d[o + At.vx], d[o + At.vz]) < 0.05) { this.rest(i, at); return; }
-      _q.toArray(d as unknown as number[], o + At.qx);
+      putTurn(_q, d, o + At.qx);
       _go.set(d[o + At.vx], d[o + At.vy], d[o + At.vz]).multiplyScalar(left);
       this.roll(i, at, _go, after);
       return;
     }
     flownAt(_k.set(d[o + At.vx], d[o + At.vy], d[o + At.vz]), d[o + At.air], t, _go);
-    _q.toArray(d as unknown as number[], o + At.qx);
+    putTurn(_q, d, o + At.qx);
     const part = d[o + At.part];
     if (part === NOTHING || !Number.isFinite(at.x + at.y + at.z)) { this.drop(i); return; }
     const hits = ++d[o + At.hits];
@@ -701,7 +708,7 @@ export class Earth {
       this.bounce(_go, _w, _g, _s, size * THICK, (soft.gives * LIVELY[kind]) / (1 + Math.max(hard, 0) * 0.04), soft.grip);
       let up = _go.dot(_n);
       if (up < 0) { _go.addScaledVector(_n, -up); up = 0; }
-      _w.toArray(d as unknown as number[], o + At.wx);
+      put(_w, d, o + At.wx);
       if (up < 0.55 || hits >= TIRED) {
         this.roll(i, at, _go.addScaledVector(_n, -up), after);
         return;
@@ -728,7 +735,7 @@ export class Earth {
     // Never into it
     const in1 = _b.subVectors(_go, _s).dot(_n);
     if (in1 < 0.05) _go.addScaledVector(_n, 0.05 - in1);
-    _w.toArray(d as unknown as number[], o + At.wx);
+    put(_w, d, o + At.wx);
     if (part !== WALL) this.shape?.free(at, size * THICK, after);
     this.send(i, _p.copy(at), _go, after);
   }
@@ -798,7 +805,7 @@ export class Earth {
       d[o + At.slopeX] = -n.x / n.y;
       d[o + At.slopeZ] = -n.z / n.y;
     }
-    _w.toArray(d as unknown as number[], o + At.wx);
+    put(_w, d, o + At.wx);
     d[o + At.ground] = mid;
     _p.copy(at);
     _s.set(x - at.x, there + high - at.y, z - at.z);
@@ -874,7 +881,7 @@ export class Earth {
         return;
       }
     }
-    this.turned(i, now, _q).toArray(d as unknown as number[], o + At.qx);
+    putTurn(this.turned(i, now, _q), d, o + At.qx);
     this.send(i, _p.copy(_at), _go, 0);
   }
 
@@ -893,7 +900,7 @@ export class Earth {
     const size = d[o + At.size] * THICK, deep = shape!.free(_at, size);
     if (deep < 0.003) return;
     shape!.near(_at, meets);
-    this.turned(i, now, _q).toArray(d as unknown as number[], o + At.qx);
+    putTurn(this.turned(i, now, _q), d, o + At.qx);
     const t = now - d[o + At.start];
     _go.set(d[o + At.vx], d[o + At.vy], d[o + At.vz]);
     if (phase === FLIES) flownAt(_go, d[o + At.air], t, _go);
@@ -912,7 +919,7 @@ export class Earth {
       if (hard > 0.5) this.struck?.(meets, kind, d[o + At.size], hard);
       const off = _b.subVectors(_go, _s).dot(_n);
       if (off < 0.1) _go.addScaledVector(_n, 0.1 - off);
-      _w.toArray(d as unknown as number[], o + At.wx);
+      put(_w, d, o + At.wx);
       if (++d[o + At.hits] > TIRED * 2) { this.drop(i); return; }
     }
     // The front wing and the tyres of a Formula 1 car all but touch
@@ -1063,6 +1070,7 @@ export class Earth {
     this.shapes.dispose();
   }
 }
+const putTurn = (q: THREE.Quaternion, row: Float64Array, at: number) => { put(q, row, at); row[at + 3] = q.w; };
 const KEPT = [0, 0, 0, 0, 0, 0];
 const TIP = new THREE.Quaternion();
 

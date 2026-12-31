@@ -50,7 +50,7 @@ class Tubes {
 
   /** @param torn how ragged each end is, m */
   lay(slot: number, a: THREE.Vector3, b: THREE.Vector3, height: number, chord: number, tornA = 0, tornB = 0) {
-    const { d, across, up, n } = this;
+    const { d, across, up, n } = this, position = this.position.array, normal = this.normal.array;
     d.subVectors(b, a).normalize();
     // Flat to the wind: wide along the car
     across.set(0, 0, 1).addScaledVector(d, -d.z).normalize();
@@ -58,18 +58,20 @@ class Tubes {
     const at = slot * PER_ARM;
     for (let k = 0; k < SIDES; k++) {
       const t = (k / SIDES) * Math.PI * 2;
-      const [c, s] = [Math.cos(t), Math.sin(t)];
+      const c = Math.cos(t), s = Math.sin(t);
       n.set(0, 0, 0).addScaledVector(across, c * height).addScaledVector(up, s * chord).normalize();
       for (let r = 0; r < RINGS; r++) {
-        const i = at + r * SIDES + k;
-        const [end, torn] = r ? [b, tornB] : [a, tornA];
+        const i = (at + r * SIDES + k) * 3;
+        const end = r ? b : a, torn = r ? tornB : tornA;
         // Splinters: some fibres reach further than others
         const more = torn ? (r ? 1 : -1) * torn * (noise(slot * 9 + k * 3.7 + r) * 1.6 - 0.8) : 0;
-        this.position.setXYZ(i,
-          end.x + across.x * c * chord * 0.5 + up.x * s * height * 0.5 + d.x * more,
-          end.y + across.y * c * chord * 0.5 + up.y * s * height * 0.5 + d.y * more,
-          end.z + across.z * c * chord * 0.5 + up.z * s * height * 0.5 + d.z * more);
-        this.normal.setXYZ(i, n.x, n.y, n.z);
+        // Straight into the lists: every wheel does this in every picture
+        position[i] = end.x + across.x * c * chord * 0.5 + up.x * s * height * 0.5 + d.x * more;
+        position[i + 1] = end.y + across.y * c * chord * 0.5 + up.y * s * height * 0.5 + d.y * more;
+        position[i + 2] = end.z + across.z * c * chord * 0.5 + up.z * s * height * 0.5 + d.z * more;
+        normal[i] = n.x;
+        normal[i + 1] = n.y;
+        normal[i + 2] = n.z;
       }
     }
     this.position.setXYZ(at + SIDES * RINGS, a.x, a.y, a.z);

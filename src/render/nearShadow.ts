@@ -5,6 +5,8 @@ import * as THREE from 'three';
  * drawn when the car has come some way: there its shadow would stay behind on the road.
  */
 export const CAR_LAYER = 1;
+/** Only the sun sees what is on this one. Nothing is while one drives, but three.js only heeds the layers of a lamp that has more than the first. */
+export const SPARE_LAYER = 2;
 
 /** What a shadow map covers, as the sun sees it: a square of the world, some way around where the car was when it was drawn */
 export class ShadowSquare {

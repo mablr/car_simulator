@@ -80,6 +80,8 @@ export class Pass {
     this.quad = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), material);
     this.quad.frustumCulled = false;
     this.scene.add(this.quad);
+    // Nothing here ever moves, and a dozen of these are drawn in every picture
+    for (const o of [this.scene, this.camera, this.quad]) o.matrixAutoUpdate = o.matrixWorldAutoUpdate = false;
   }
 
   /** @param layer of a target that has several */

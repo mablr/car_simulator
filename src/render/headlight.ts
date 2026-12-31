@@ -32,7 +32,8 @@ float headLobe( float side, float high ) {
 /** Light of both on something that faces them. own: from the middle between them, x to the left, z ahead, m */
 vec3 headLight( vec3 own ) {
 	float inv = 1.0 / own.z, high = own.y * inv;
-	float both = headLobe( ( own.x - ${HALF.toFixed(2)} ) * inv, high ) + headLobe( ( own.x + ${HALF.toFixed(2)} ) * inv, high );
+	float both = 0.0;
+	for ( int i = 0; i < 2; i ++ ) both += headLobe( ( own.x + ( i == 0 ? - ${HALF.toFixed(2)} : ${HALF.toFixed(2)} ) ) * inv, high );
 	return uBeamKind.rgb * ( both * 1900.0 / ( 12.0 + dot( own, own ) ) * smoothstep( 0.35, 1.1, own.z ) * smoothstep( 170.0, 110.0, own.z ) );
 }
 /**

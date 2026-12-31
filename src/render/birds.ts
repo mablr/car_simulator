@@ -56,6 +56,11 @@ export interface Perches {
   country: boolean;
 }
 
+/** How far they lean into a bend: `turn` is 1 or -1 */
+const BANK = 0.35, COS_BANK = Math.cos(BANK), SIN_BANK = Math.sin(BANK);
+/** Sine and cosine of how far round each bird of a flock flies from the first one: half a radian from one to the next */
+const STEPS = Float64Array.from({ length: 64 }, (_, i) => (i % 2 ? Math.cos : Math.sin)((i >> 1) * 0.5));
+
 /** Birds: some peck about on squares and pavements until a car comes too near, others circle overhead */
 export class Birds {
   readonly mesh: THREE.InstancedMesh<THREE.BufferGeometry, THREE.MeshLambertMaterial>;
@@ -64,11 +69,6 @@ export class Birds {
   private readonly birds: Bird[] = [];
   private readonly flocks: Flock[] = [];
   private readonly beat: THREE.InstancedBufferAttribute;
-  private readonly m = new THREE.Matrix4();
-  private readonly q = new THREE.Quaternion();
-  private readonly e = new THREE.Euler(0, 0, 0, 'YXZ');
-  private readonly p = new THREE.Vector3();
-  private readonly s = new THREE.Vector3();
   private clock = 0;
 
   constructor(count: number, private readonly where: Perches) {
@@ -139,17 +139,19 @@ if ( aWing > 0.0 || abs( position.x ) > 0.04 ) {
     mesh.visible = CLIMATE.uNight.value < 0.75 && CLIMATE.uRain.value < 0.35;
     if (!mesh.visible || dt <= 0) return;
     this.clock += dt;
-    const beats = beat.array as Float32Array;
+    const beats = beat.array as Float32Array, to = mesh.instanceMatrix.array as Float32Array;
+    // Not Math.hypot in here: it makes a scrap of garbage for each number, and there are many birds
+    const driven = Math.sqrt(v.x * v.x + v.z * v.z);
     for (const f of flocks) {
       const away = Math.hypot(f.x - car.x, f.z - car.z);
       if (!(away < 230) || (f.fled > 9 && !f.high)) this.settle(f, car, v);
       if (f.fled) f.fled += dt;
-      const middle = this.clock * 0.16 * f.turn;
+      const middle = this.clock * 0.16 * f.turn, sin = Math.sin(middle), cos = Math.cos(middle);
       for (let k = f.first; k < f.first + f.count; k++) {
         const b = birds[k];
-        const dx = b.x - car.x, dz = b.z - car.z, d = Math.hypot(dx, dz);
+        const dx = b.x - car.x, dz = b.z - car.z, d = Math.sqrt(dx * dx + dz * dz);
         if (!f.high && !b.air) {
-          const near = 5 + Math.min(14, Math.hypot(v.x, v.z) * 0.8);
+          const near = 5 + Math.min(14, driven * 0.8);
           if (d < near || (f.fled && Math.random() < dt * 5)) {
             b.air = 1;
             if (!f.fled) f.fled = dt;
@@ -169,20 +171,19 @@ if ( aWing > 0.0 || abs( position.x ) > 0.04 ) {
         } else if (b.air) {
           let ax: number, ay: number, az: number;
           if (f.high || f.fled) {
-            const a = middle + (k - f.first) * 0.5;
+            const n = (k - f.first) * 2, sa = sin * STEPS[n + 1] + cos * STEPS[n], ca = cos * STEPS[n + 1] - sin * STEPS[n];
             const h = f.high || 11;
             const wide = f.wide + (k % 5) * 2.2;
             const out = !f.high && f.fled < 2 ? 0 : 1;
-            ax = (f.x + Math.sin(a) * wide - b.x) * 0.5 * out + Math.cos(a) * f.turn * 5;
-            az = (f.z + Math.cos(a) * wide - b.z) * 0.5 * out - Math.sin(a) * f.turn * 5;
+            ax = (f.x + sa * wide - b.x) * 0.5 * out + ca * f.turn * 5;
+            az = (f.z + ca * wide - b.z) * 0.5 * out - sa * f.turn * 5;
             ay = (f.floor + h + Math.sin(this.clock * 0.7 + k) * 2.5 - b.y) * 0.6;
           } else ax = ay = az = 0;
-          const pull = Math.min(1, 9 / (Math.hypot(ax, ay, az) + 1e-6));
+          const pull = Math.min(1, 9 / (Math.sqrt(ax * ax + ay * ay + az * az) + 1e-6));
           b.vx += ax * pull * dt; b.vy += (ay * pull - b.vy * 0.5) * dt; b.vz += az * pull * dt;
-          const speed = Math.hypot(b.vx, b.vz), most = this.where.sea ? 9.5 : 11.5;
+          const speed = Math.sqrt(b.vx * b.vx + b.vz * b.vz), most = this.where.sea ? 9.5 : 11.5;
           if (speed > most) { b.vx *= most / speed; b.vz *= most / speed; }
           b.x += b.vx * dt; b.y += b.vy * dt; b.z += b.vz * dt;
-          b.heading = Math.atan2(b.vx, b.vz);
           // Gulls and hawks mostly glide
           b.due -= dt;
           if (b.due < 0) { b.gliding = b.gliding ? 0 : 1; b.due = b.gliding ? (this.where.sea || this.where.country ? 2 + Math.random() * 4 : 0.5 + Math.random()) : 0.8 + Math.random() * 1.6; }
@@ -191,10 +192,25 @@ if ( aWing > 0.0 || abs( position.x ) > 0.04 ) {
         beats[k * 2] = b.beat = (b.beat + dt * (this.where.sea ? 13 : 24) * (0.85 + 0.03 * (k % 9))) % 6.2832;
         beats[k * 2 + 1] += (flaps - beats[k * 2 + 1]) * Math.min(1, dt * 7);
         const peck = !b.air && !b.gliding ? 0.5 + 0.35 * Math.sin(this.clock * 9 + k * 1.7) : 0;
-        const turned = b.air ? Math.max(-0.7, Math.min(0.7, 0.35 * f.turn)) : 0;
-        this.e.set(b.air ? -Math.max(-0.6, Math.min(0.8, b.vy * 0.08)) : peck, b.heading, -turned);
         const size = this.where.sea ? 1.15 : this.where.country && f.high ? 1 : f.high ? 0.5 : 0.62;
-        this.m.compose(this.p.set(b.x, b.y, b.z), this.q.setFromEuler(this.e), this.s.setScalar(size)).toArray(mesh.instanceMatrix.array, k * 16);
+        // Turned by its heading, then up or down, then on its side, written out: there are many of them in each picture
+        const up = b.air ? -Math.max(-0.6, Math.min(0.8, b.vy * 0.08)) : peck;
+        const cx = Math.cos(up) * size, sx = Math.sin(up) * size, cz = b.air ? COS_BANK : 1, sz = b.air ? -SIN_BANK * f.turn : 0, o = k * 16;
+        // In the air it looks where it flies
+        const fast = b.air ? Math.sqrt(b.vx * b.vx + b.vz * b.vz) : 0, cy = fast > 0 ? b.vz / fast : Math.cos(b.heading), sy = fast > 0 ? b.vx / fast : Math.sin(b.heading);
+        to[o] = cy * cz * size + sy * sz * sx;
+        to[o + 1] = cx * sz;
+        to[o + 2] = cy * sz * sx - sy * cz * size;
+        to[o + 4] = sy * cz * sx - cy * sz * size;
+        to[o + 5] = cx * cz;
+        to[o + 6] = sy * sz * size + cy * cz * sx;
+        to[o + 8] = cx * sy;
+        to[o + 9] = -sx;
+        to[o + 10] = cx * cy;
+        to[o + 12] = b.x;
+        to[o + 13] = b.y;
+        to[o + 14] = b.z;
+        to[o + 15] = 1;
       }
     }
     mesh.instanceMatrix.needsUpdate = true;

@@ -102,7 +102,7 @@ export function guardrails(runs: Stretch[]): Fixture {
     homes: runs.map(([a, b]) => between(a, b, ARMCO)),
     obstacles: runs.map(([a, b]) => {
       const long = Math.hypot(b[0] - a[0], b[2] - a[2]);
-      return new Rail(new THREE.Vector3((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2), Math.atan2(b[0] - a[0], b[2] - a[2]), long, 0.88, 95000, 12 + 34 * long);
+      return new Rail(new THREE.Vector3((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2), Math.atan2(b[0] - a[0], b[2] - a[2]), long, 0.88, 95000, 12 + 34 * long, true, true);
     }),
     bent: [{ geometry: supple(armco(18, true)), material: steel }],
   };

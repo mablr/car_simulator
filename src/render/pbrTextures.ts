@@ -911,10 +911,11 @@ export function concreteBarrierPbr(): PbrSet {
       const macro = tileFbm(u, v, 6, 6, 3, 239);
       const micro = tileNoise(u, v, 48, 48, 241);
       const rainStreak = tileFbm(u, v, 16, 2, 3, 251);
-      const scuffNoise = tileFbm(u, v, 4, 10, 3, 257);
+      // A tyre leaves a long thin streak, here and there; blots would show how often the picture repeats
+      const scuffNoise = tileFbm(u, v, 2, 56, 2, 257), here = smoothstep(0.42, 0.7, tileFbm(u, v, 3, 5, 2, 263));
 
       const rainDark = topWet * smoothstep(0.45, 0.85, rainStreak) * 0.26;
-      const tireRub = rubBand * smoothstep(0.52, 0.8, scuffNoise) * 0.72;
+      const tireRub = rubBand * here * smoothstep(0.5, 0.78, scuffNoise) * 0.34;
 
       let base = lerp(152, 194, macro * 0.65 + micro * 0.25 + liftLine * 0.1);
       base *= 1 - rainDark - seam * 0.34 - tieHole * 0.42;

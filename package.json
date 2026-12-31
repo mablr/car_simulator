@@ -10,6 +10,8 @@
     "preview": "vite preview",
     "test": "vitest run --dir tests --testTimeout=30000",
     "bench": "node scripts/bench.mjs",
+    "crash": "node scripts/crash.mjs",
+    "stage": "node scripts/stage.mjs",
     "shaders": "node scripts/shaders.mjs",
     "smoke": "node scripts/smoke.mjs",
     "map": "node scripts/import-cite.mjs",

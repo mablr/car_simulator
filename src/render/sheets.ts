@@ -122,7 +122,9 @@ void main() {
 	float edgeOn = 1.0 - abs( dot( n, normalize( vSeen - cameraPosition ) ) ), mirror = edgeOn * edgeOn * edgeOn;
 	// Drawn out thin there is less and less of it to see
 	float a = holds * rim * min( 1.0, 0.3 + vHow.x * 0.9 ) * clamp( 0.2 + 0.72 * froth + 0.6 * mirror, 0.0, 0.94 );
-	a *= clamp( vHow.y, 0.0, 1.0 ) * vHow.z * vHow.w * smoothstep( 1.0, 0.7, through ) * smoothstep( 0.0, 0.05, vAt.z + through );
+	a *= clamp( vHow.y, 0.0, 1.0 ) * vHow.z * vHow.w * smoothstep( 1.0, 0.7, through ) * smoothstep( - 0.02, 0.05 + 0.5 * through, vAt.z + 0.1 * through );
+	// Once it tears it is a cloud of drops, which has no outline: where it curls over and is seen along its skin it must not end in a line
+	a *= mix( 1.0, smoothstep( 0.05, 0.6, 1.0 - edgeOn ), smoothstep( 0.0, 0.22, through ) ) * ( 1.0 - 0.3 * smoothstep( 0.1, 0.5, through ) );
 	if ( a < 0.01 ) discard;
 	gl_FragColor = vec4( vLight * ( 0.7 + 0.35 * web + 0.25 * mirror ), a );
 	#include <tonemapping_fragment>

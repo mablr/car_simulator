@@ -19,9 +19,14 @@ export interface Layer {
 
 export const squareOf = (x: number, z: number, side: number) => `${Math.floor(x / side)}/${Math.floor(z / side)}`;
 
-function still(o: THREE.Object3D) {
+/**
+ * This stays where it is. For a group that matters even more than for a mesh: three.js works out anew where everything in a
+ * group is that may have moved. What does move in there, and says so, is still followed.
+ */
+export function still<T extends THREE.Object3D>(o: T) {
   o.updateMatrix();
   o.matrixAutoUpdate = false;
+  return o;
 }
 
 /** Show each mesh, in world coordinates, until the camera is further than `upTo` from all that is in it, then the next one, then nothing */
@@ -38,7 +43,7 @@ export function byDistance(looks: { mesh: THREE.Mesh; upTo: number }[]) {
     lod.addLevel(mesh, from);
     from = upTo + radius;
   }
-  if (Number.isFinite(from)) lod.addLevel(new THREE.Object3D(), from);
+  if (Number.isFinite(from)) lod.addLevel(still(new THREE.Object3D()), from);
   return lod;
 }
 

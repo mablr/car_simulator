@@ -5,6 +5,7 @@ import { chance, stream } from '../random';
 import type { CarModel } from './carModel';
 import { chainOnBeforeCompile } from './shaders';
 import { createSoil, type Soil } from './soil';
+import { pick } from './pick';
 
 /** Middle and half size of the box around the car that directions are taken in, from its centre of gravity, m */
 const HALF = new THREE.Vector3(0.95, 0.66, 2.15);
@@ -47,15 +48,16 @@ if ( uGrimeOn > 0.0 ) {
 	vec3 grimeP = cameraPosition - uGrimeAt + ( vec4( - vViewPosition, 0.0 ) * viewMatrix ).xyz;
 	grimeP = grimeP * uGrimeTurn;
 	#ifdef GRIME_WHEEL
-		vec4 coat = uGrimeWheels[ ( grimeP.z > 0.0 ? 0 : 2 ) + ( grimeP.x > 0.0 ? 0 : 1 ) ];
+		int grimeCorner = ( grimeP.z > 0.0 ? 0 : 2 ) + ( grimeP.x > 0.0 ? 0 : 1 );
+		vec4 coat = ${pick('uGrimeWheels', 'grimeCorner', 4)};
 		float grimeRim = length( vGrimeAt.yz );
 		vec4 grain = texture2D( uGrimeGrain, ( vGrimeAt.yz + vGrimeAt.x * vec2( 0.8, 0.6 ) ) * ${(1.6 / REPEAT).toFixed(3)} );
 		// Most of it sticks where the wheel meets the ground
 		coat.xy *= 0.55 + 0.6 * smoothstep( 0.16, 0.33, grimeRim );
 		#ifdef GRIME_TYRE
 			// The road wears the tread clean while the wall stays as it is, first the middle and last what sits in the grooves
-			vec3 form = uGrimeTyres[ grimeP.z > 0.0 ? 0 : 1 ];
-			vec4 trod = uGrimeTreads[ ( grimeP.z > 0.0 ? 0 : 2 ) + ( grimeP.x > 0.0 ? 0 : 1 ) ];
+			vec3 form = grimeP.z > 0.0 ? uGrimeTyres[ 0 ] : uGrimeTyres[ 1 ];
+			vec4 trod = ${pick('uGrimeTreads', 'grimeCorner', 4)};
 			vec2 left = mix( trod.xy, trod.zw, smoothstep( 0.5, 0.95, abs( vGrimeAt.x ) / form.y ) );
 			left = mix( left, sqrt( left ), form.z * smoothstep( 0.0085, 0.0055, diffuseColor.g ) );
 			coat.xy = mix( coat.xy, left, smoothstep( form.x - 0.034, form.x - 0.014, grimeRim ) );
@@ -72,6 +74,8 @@ if ( uGrimeOn > 0.0 ) {
 		// Projected from two sides, so that there is no seam where one gives way to the other
 		vec3 grimeS = grimeP * ${(1 / REPEAT).toFixed(3)};
 		float grimeSide = smoothstep( - 0.16, 0.16, max( grimeN.x, grimeN.z ) - grimeN.y );
+		// Along the flanks the wind draws it out
+		grimeS.z *= 0.58;
 		vec2 grimeWall = grimeN.x > grimeN.z ? grimeS.zy : grimeS.xy + vec2( 0.37, 0.0 );
 		vec2 wallX = grimeN.x > grimeN.z ? dFdx( grimeS.zy ) : dFdx( grimeS.xy ), wallY = grimeN.x > grimeN.z ? dFdy( grimeS.zy ) : dFdy( grimeS.xy );
 		vec2 roofX = dFdx( grimeS.xz ), roofY = dFdy( grimeS.xz );
@@ -300,12 +304,12 @@ export class Grime {
     this.map.needsUpdate = true;
   }
 
-  /** Something wet lands on it. All in m from the middle of the car. @param mud 0: clear water, which washes */
-  splash(x: number, y: number, z: number, wide: number, mud: number) {
+  /** Something wet lands on it. All in m from the middle of the car. @param mud 0: clear water, which washes @param drawn how much further the wind takes it along the car than across */
+  splash(x: number, y: number, z: number, wide: number, mud: number, drawn = 1) {
     const { coat, spot } = this;
     this.struck = true;
     for (let k = 0; k < coat.length; k += PARTS) {
-      const d = ((spot[k] - x) ** 2 + (spot[k + 1] - y) ** 2 + (spot[k + 2] - z) ** 2) / (wide * wide);
+      const d = ((spot[k] - x) ** 2 + (spot[k + 1] - y) ** 2 + ((spot[k + 2] - z) / drawn) ** 2) / (wide * wide);
       if (d >= 1) continue;
       const share = (1 - d) * (1 - d);
       if (mud > 0) {
@@ -352,7 +356,7 @@ export class Grime {
         own.x = Math.min(1, own.x + dt * thrown * dry * 0.16);
         // Mud needs water in the ground
         const soggy = Math.max(smoothstep(0.15, 0.7, wet), depth > 0.004 ? 0.8 : 0);
-        const much = soggy * (0.2 * rolls * pace + slip) * (0.4 + 0.6 * rolls);
+        const much = soggy * (0.5 * rolls * pace + slip) * (0.4 + 0.6 * rolls);
         own.y = Math.min(1, own.y + dt * much * 0.5);
         own.w = Math.max(own.w, soggy);
         this.due[i] = Math.min(this.due[i] + dt * 26 * much, 4);
@@ -361,7 +365,7 @@ export class Grime {
           const up = Math.random() ** 1.9, low = 0.14 - cgHeight + up * (0.75 + 0.35 * pace);
           // Off the front wheels along the flank, off the rear ones up the tail, some of it over the arch
           const back = Math.random();
-          if (z > 0 || Math.random() < 0.4) this.splash(side * HALF.x, low, z - way * (0.28 + back * (z > 0 ? 1.7 : 0.6)), 0.05 + 0.17 * Math.random() ** 2, 0.22 + 0.4 * Math.random());
+          if (z > 0 || Math.random() < 0.4) this.splash(side * HALF.x, low, z - way * (0.28 + back * (z > 0 ? 1.7 : 0.6)), 0.05 + 0.17 * Math.random() ** 2, 0.22 + 0.4 * Math.random(), 1 + 1.6 * pace);
           else this.splash(x + (Math.random() - 0.5) * 0.7, low + 0.1, -HALF.z * way, 0.06 + 0.2 * Math.random() ** 2, 0.2 + 0.4 * Math.random());
         }
       } else {
@@ -410,7 +414,7 @@ export class Grime {
     if (t.y > 0.4) t.y -= (t.y - 0.4) * Math.min(1, thick);
     if (t.w > 0.4) t.w -= (t.w - 0.4) * Math.min(1, thick * 0.6);
     if (!w.onGround || w.load <= 0) return;
-    const rolled = Math.hypot(car.velocity.x, car.velocity.z) * dt, slid = w.tire.slideSpeed * dt;
+    const rolled = Math.sqrt(car.velocity.x ** 2 + car.velocity.z ** 2) * dt, slid = w.tire.slideSpeed * dt;
     if (earth) {
       const soggy = Math.max(smoothstep(0.15, 0.7, wet), depth > 0.004 ? 0.8 : 0), much = 1 - Math.exp(-(rolled + 2 * slid) / COVERED);
       const dust = (w.groundKind === 'dirt' ? 0.95 : 0.6) * (1 - soggy);
@@ -434,18 +438,33 @@ export class Grime {
     // The first slices know only part of the time that a round takes
     const dt = (step * SLICES) / (slice + 1), mean = this.uniforms.uGrimeMean.value;
     const from = Math.floor((size * slice) / SLICES) * size * PARTS, to = Math.floor((size * (slice + 1)) / SLICES) * size * PARTS;
+    // In dry weather nothing is washed off, and most of the sums are about nothing
+    const pouring = rain > 0 || spray > 0 || depth > 0;
     let s0 = 0, s1 = 0, s2 = 0, s3 = 0;
     for (let k = from; k < to; k += PARTS) {
-      const up = spot[k + 3], y = spot[k + 1] + cgHeight, all = wake[k / PARTS];
-      const low = clamp(1 - y / 0.7, 0, 1);
+      const all = wake[k / PARTS];
       let dust = coat[k], mud = coat[k + 1], water = coat[k + 2], damp = coat[k + 3];
+      if (!pouring && mud === 0 && water === 0 && damp === 0) {
+        // Nothing but dust there, as nearly everywhere: the other three are 0 already and stay so
+        dust += (1 - dust) * dusty * all * 0.09 * dt;
+        if (dust < 1e-3) dust = 0;
+        coat[k] = dust;
+        const byte = Math.floor(coat[k] * 255);
+        if (bytes[k] !== byte) { bytes[k] = byte; this.changed = true; }
+        s0 += dust;
+        continue;
+      }
       dust += (1 - dust) * dusty * all * 0.09 * dt;
-      const pours = Math.min(1, rain * (0.55 + 0.45 * up) + spray * (low * 0.8 + 0.5 * all));
-      const drowned = depth > 0 && y < depth ? 1 : 0;
-      const goal = Math.max(pours, drowned);
-      water += (goal - water) * Math.min(1, dt * (goal > water ? 0.5 + 8 * drowned : 0.045));
-      dust *= Math.exp(-dt * (0.09 * water * pours + 1.2 * drowned));
-      mud *= Math.exp(-dt * (0.012 * rain * (0.5 + up) + 0.1 * drowned));
+      let goal = 0;
+      if (pouring) {
+        const up = spot[k + 3], y = spot[k + 1] + cgHeight, low = clamp(1 - y / 0.7, 0, 1);
+        const pours = Math.min(1, rain * (0.55 + 0.45 * up) + spray * (low * 0.8 + 0.5 * all));
+        const drowned = depth > 0 && y < depth ? 1 : 0;
+        goal = Math.max(pours, drowned);
+        water += (goal - water) * Math.min(1, dt * (goal > water ? 0.5 + 8 * drowned : 0.045));
+        dust *= Math.exp(-dt * (0.09 * water * pours + 1.2 * drowned));
+        mud *= Math.exp(-dt * (0.012 * rain * (0.5 + up) + 0.1 * drowned));
+      } else if (water > 0) water -= water * Math.min(1, dt * 0.045);
       damp = clamp(damp + dt * (goal * 0.6 - 0.03), 0, 1);
       if (dust < 1e-3) dust = 0;
       if (mud < 1e-3) mud = 0;

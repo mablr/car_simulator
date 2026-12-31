@@ -2,10 +2,11 @@ import * as THREE from 'three';
 import { Obstacle, type ObstacleSet } from '../physics/obstacles';
 import { Timber, type Wood } from '../physics/timber';
 import type { Blow } from '../physics/vehicle';
-import { late } from '../render/late';
+import { lateThing } from '../render/late';
 import { chosenQuality, COST } from '../render/quality';
 import { Marks, sleeve, stage } from '../render/wounds';
 import type { Break } from './breakage';
+import { still } from './scatter';
 
 export interface Pole { x: number; y: number; z: number; /** Across the line, for its arms */ yaw: number }
 
@@ -134,7 +135,7 @@ function tornEnd(whole: THREE.BufferGeometry, radius: number, top: boolean) {
  * The cables next to a snapped pole come to life. They hold it back until they tear off or part, and then lie where they fell.
  */
 export class PowerLines {
-  readonly group = new THREE.Group();
+  readonly group = still(new THREE.Group());
   readonly events: Break[] = [];
   /** A pole is on its way down */
   stirring = false;
@@ -193,11 +194,14 @@ export class PowerLines {
       this.chunks.push({ mesh, x: center.x, z: center.z, r });
     }
     // Once snapped, a pole is drawn on its own, with raw wood at the end
-    late(material);
-    late(this.raw);
     this.topOf = broken(geometry, radius, grain, true);
     this.stumpOf = broken(geometry, radius, grain, false);
     this.ends = [tornEnd(geometry, radius, true), tornEnd(geometry, radius, false)];
+    for (const [g, m] of [[this.topOf, material], [this.stumpOf, material], [this.ends[0], this.raw], [this.ends[1], this.raw]] as const) {
+      const mesh = new THREE.Mesh(g, m);
+      mesh.castShadow = mesh.receiveShadow = true;
+      lateThing(mesh);
+    }
     this.gashes = new Marks(sleeve(), true, this.cost.gashes);
     this.group.add(this.gashes.mesh);
 

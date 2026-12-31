@@ -3,6 +3,7 @@ import type { Ground } from '../physics/ground';
 import type { ObstacleSet } from '../physics/obstacles';
 import type { TurfAt } from '../render/grass';
 import { drawn } from '../render/texture';
+import type { Berth } from './boats';
 import type { Breakage } from './breakage';
 import type { PowerLines } from './powerLines';
 import type { Trees } from './trees';
@@ -63,6 +64,8 @@ export interface World {
   /** Street name at a point, if the map has any */
   streetAt?(x: number, z: number): string;
   readonly water?: WaterBody;
+  /** Where boats lie in the river */
+  readonly moorings?: readonly Berth[];
   /** Whether it is a town, with cars parked in the streets */
   readonly busy?: boolean;
   /** Whether a point is paved and free of cars, for those who sit down there */

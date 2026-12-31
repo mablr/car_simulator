@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { pick } from './pick';
 
 /**
  * How the shaders ask whether the sun gets to a spot.
@@ -33,6 +34,8 @@ export const TAPS = { full: [8, 16], light: [4, 4] } as const;
 export const PROBES = { full: 6, light: 2 } as const;
 
 const MARKER = 'SUN_PLAN';
+/** Which map is asked after which */
+const TURNS = [FINE, WIDE, FAR, CAR];
 
 /** For any shader with the plan, the sheet and a spot as the sun sees it: whether one single look finds light there */
 export const SUN_LOOK = /* glsl */ `
@@ -50,9 +53,8 @@ function shade(light: boolean) {
 #if defined( USE_SHADOWMAP ) && NUM_DIR_LIGHT_SHADOWS > 0 && defined( SHADOWMAP_TYPE_PCF )
 	// ${MARKER}_${light ? 'LIGHT' : 'FULL'}
 	uniform vec4 uSunPlan[ 17 ];
-	/** @param lean how much nearer to the sun the surface gets for a metre to the side. @returns 1 in the light */
-	float sunThrough( int c, vec3 at, vec2 lean ) {
-		vec4 place = uSunPlan[ c * 4 ], small = uSunPlan[ c * 4 + 1 ], deep = uSunPlan[ c * 4 + 3 ];
+	/** @param place, small, deep of the plan for one map. @param lean how much nearer to the sun the surface gets for a metre to the side. @returns 1 in the light */
+	float sunThrough( vec4 place, vec4 small, vec4 deep, vec3 at, vec2 lean ) {
 		float dotWide = deep.z;
 		// How much nearer to the sun the surface may be a dot further on. What could get into its own shadow by that was
 		// pushed back when the map was drawn, so next to nothing is left to do here and shadows begin where things stand.
@@ -66,11 +68,11 @@ ${light ? `
 		float wide = 1.5;` : `
 		// Twice as far away, twice as soft: from where the edge gets as wide as a dot
 		float off = dotWide / uSunPlan[ 16 ].x * deep.y;
-		float far = 4.0
-			- textureLod( directionalShadowMap[ 0 ], vec3( on, z - off ), 0.0 )
-			- textureLod( directionalShadowMap[ 0 ], vec3( on, z - off * 2.0 ), 0.0 )
-			- textureLod( directionalShadowMap[ 0 ], vec3( on, z - off * 4.0 ), 0.0 )
-			- textureLod( directionalShadowMap[ 0 ], vec3( on, z - off * 8.0 ), 0.0 );
+		float far = 4.0;
+		for ( int i = 0; i < ${PROBES.full - 2}; i ++ ) {
+			far -= textureLod( directionalShadowMap[ 0 ], vec3( on, z - off ), 0.0 );
+			off *= 2.0;
+		}
 		float wide = max( 1.6, 0.55 * exp2( far ) );`}
 		float spin = interleavedGradientNoise( gl_FragCoord.xy ) * PI2;
 		vec2 way = vec2( cos( spin ), sin( spin ) );
@@ -89,18 +91,23 @@ ${light ? `
 		// Which way the surface leans; hardly any light falls on one that the sun only grazes
 		vec2 lean = - face.xy * sign( face.z ) / max( abs( face.z ), 0.05 * length( face ) + 1e-20 );
 		float lit = 1.0, left = 1.0;
-		for ( int c = ${FINE}; c <= ${FAR}; c ++ ) {
-			vec4 square = uSunPlan[ c * 4 + 2 ];
+		// The car lies on a map of its own, over whatever the others say, and comes last. All of them are read at this one
+		// spot of the shader, as every further one makes every material on the map dearer to build. What the plan says is
+		// picked by hand: \`uSunPlan[ turn ]\` costs twice what a second spot does, see pick().
+		for ( int turn = 0; turn < 4; turn ++ ) {
+			bool own = turn == 3;
+			vec4 square = ${pick('uSunPlan', 'turn', 4, (t) => TURNS[t] * 4 + 2)};
 			vec2 off = abs( at.xy - square.xy );
-			float share = left * clamp( ( square.z - max( off.x, off.y ) ) * square.w, 0.0, 1.0 );
+			float within = square.z - max( off.x, off.y );
+			float share = own ? step( 1e-6, within ) * lit : left * clamp( within * square.w, 0.0, 1.0 );
 			if ( share <= 0.0 ) continue;
-			lit -= share * ( 1.0 - sunThrough( c, at, lean ) );
-			left -= share;
-			if ( left <= 0.0 ) break;
+			float through = sunThrough( ${[0, 1, 3].map((n) => pick('uSunPlan', 'turn', 4, (t) => TURNS[t] * 4 + n)).join(', ')}, at, lean );
+			if ( own ) lit = min( lit, through );
+			else {
+				lit -= share * ( 1.0 - through );
+				left -= share;
+			}
 		}
-		// The car lies on a map of its own, over whatever the others say
-		vec2 off = abs( at.xy - uSunPlan[ 2 ].xy );
-		if ( lit > 0.0 && max( off.x, off.y ) < uSunPlan[ 2 ].z ) lit = min( lit, sunThrough( ${CAR}, at, lean ) );
 		return 1.0 - uSunPlan[ 16 ].y * ( 1.0 - lit );
 	}
 #endif

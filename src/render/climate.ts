@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { wake } from './awake';
 import { airAhead, airView, skyLight, sunThrough, VIEW_H, VIEW_W } from './atmosphere';
 
 /**
@@ -22,9 +23,14 @@ const viewMap = new THREE.DataTexture(VIEW, VIEW_W, VIEW_H, THREE.RGBAFormat, TH
 viewMap.minFilter = viewMap.magFilter = THREE.LinearFilter;
 
 /** Clouds stand on a field that repeats after this many metres, which nobody sees; and where their middle hangs, m up */
-export const CLOUD_TILE = 24000, CLOUD_HIGH = 1500;
+export const CLOUD_TILE = 24000, CLOUD_HIGH = 1350;
 /** From the first thin edge of a cloud to its full depth, as a share of the field */
 export const CLOUD_EDGE = 0.32;
+/**
+ * GLSL for how much of a low cloud stands over a spot, 0..1 each, from red and green of uCloudMap: first any of it, then what
+ * is broad. The shadow is their product, as torn wisps are half clear and throw hardly any.
+ */
+export const cloudOver = (look: string, cover: string) => `smoothstep( vec2( 1.0, 0.97 ) - ${cover}, vec2( ${(1 + CLOUD_EDGE).toFixed(2)}, 1.22 ) - ${cover}, ${look} )`;
 /** Shared by the sky, the water, the ground and the cars */
 export const CLIMATE = {
   /** Straight up, and along the horizon: towards the sun, across, and away from it */
@@ -45,7 +51,7 @@ export const CLIMATE = {
   uSkyMoon: { value: new THREE.Vector3(0.45, 0.62, 0.64).normalize() },
   /** Colour times brightness of whichever of the two gives the light */
   uSunLight: { value: col(1, 0.93, 0.84) },
-  /** Red: where low clouds stand; it is dark below where it exceeds 1 - uCloudCover. Green: how tall. Blue, alpha: ice clouds */
+  /** Red: where low clouds stand; it is dark below where it exceeds 1 - uCloudCover. Green: how broad and tall. Blue, alpha: ice clouds */
   uCloudMap: { value: null as THREE.Texture | null },
   /** All clouds as seen from the ground, two pictures side by side: the older one goes as the newer comes */
   uCloudDome: { value: null as THREE.Texture | null },
@@ -200,7 +206,7 @@ export function sunAt(hour: number, out: THREE.Vector3) {
 interface Air { cover: number; rain: number; /** How much of the sun gets through */ sun: number; /** Grey over everything, 0..1 */ grey: number; near: number; far: number; wind: number; /** How thick it hangs over the horizon of the sky */ veil: number }
 const AIR: Record<Weather, Air> = {
   clear: { cover: 0.42, rain: 0, sun: 1, grey: 0, near: 1, far: 1, wind: 1, veil: 0 },
-  mist: { cover: 0.58, rain: 0, sun: 0.46, grey: 0.46, near: 0.0, far: 0.055, wind: 0.5, veil: 0.32 },
+  mist: { cover: 0.58, rain: 0, sun: 0.46, grey: 0.46, near: 0.0, far: 0.055, wind: 0.5, veil: 1.15 },
   rain: { cover: 1.04, rain: 0.62, sun: 0.1, grey: 0.86, near: 0.03, far: 0.2, wind: 1.6, veil: 0.1 },
   storm: { cover: 1.12, rain: 1, sun: 0.03, grey: 1, near: 0.015, far: 0.12, wind: 2.6, veil: 0.12 },
 };
@@ -269,6 +275,13 @@ export class Climate {
   get dark() { return CLIMATE.uNight.value > 0.3 || this.air.grey > 0.4; }
   /** While the light changes */
   get changing() { return this.glide < 1; }
+
+  /** The map has street lamps, which light the air. Unless it is told before the sky is first drawn, all of that is painted over twice while the first pictures are shown. */
+  lampsAhead() {
+    if (this.town === 1) return;
+    this.town = 1;
+    this.work();
+  }
 
   setMoment(moment: Moment) {
     if (moment === this.moment) return;
@@ -341,6 +354,7 @@ export class Climate {
     const u = CLIMATE;
     const { air, light } = this;
     const sun = sunAt(this.hour % 24, u.uSkySun.value);
+    wake(this.hour);
     const { smoothstep, clamp } = THREE.MathUtils;
     const height = THREE.MathUtils.radToDeg(Math.asin(clamp(sun.y, -1, 1)));
     let i = 0;
@@ -433,7 +447,8 @@ export class Climate {
     // Sand and stone, lit by both
     const lit = [0.5, 0.42, 0.32].map((v, c) => v * (light.sun.toArray()[c] * light.power * Math.max(light.toLight.y, 0.25) + mean[c] * 3));
     light.hemiGround.fromArray(tuned(lit, 0.42)).lerp(light.hemiSky, 0.4 * grey);
-    light.hemi = num('hemi') * (1 + 0.75 * grey * heavy);
+    // Clouds hang low over the lamps of the land and give their light back, so that a wet night is not blacker than a clear one, moon and all
+    light.hemi = num('hemi') * (1 + 0.75 * grey * heavy) + 0.22 * night * grey;
     light.exposure = num('exposure') * (1 + 0.12 * grey);
     light.near = air.near;
     light.far = air.far;

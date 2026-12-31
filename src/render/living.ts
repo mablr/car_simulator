@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { CarAudio } from '../audio/carAudio';
 import type { Ambience } from '../audio/ambience';
 import { Afloat } from '../physics/afloat';
+import { isF1Car } from '../physics/carSpec';
 import type { Vehicle } from '../physics/vehicle';
 import { createGroundSample } from '../physics/ground';
 import type { World } from '../world/kit';
@@ -30,6 +31,26 @@ import { type Exposed, exposeAll, LampGlow, LampMap, SHINING } from './weathered
 const NONE = [0, 0, 0, 0];
 /** Things in the world that water runs off without leaving a trace */
 const DRY = new Set(['MeshBasicMaterial', 'ShaderMaterial']);
+
+/**
+ * Hands the map over to the weather. Can be called again: whatever has been handed over stays as it is.
+ * @returns whether any of its ground takes ruts
+ */
+export function exposeWorld(group: THREE.Object3D, cost: Cost, handheld: boolean): boolean {
+  const mirrors = cost.reflections > 0, puddlesOn = cost.puddles > 0;
+  let yields = false;
+  exposeAll(group, (mat): Exposed | undefined => {
+    const standard = mat as THREE.MeshStandardMaterial;
+    const leaf = standard.alphaTest > 0.2 || !!mat.userData.wire;
+    // Nothing is looked at more than once a dot there, and it would be a wall: blend it instead
+    if (mat.alphaToCoverage && handheld && !cost.air) { mat.alphaToCoverage = false; mat.transparent = true; mat.alphaTest = 0.03; mat.depthWrite = false; }
+    const soft = cost.mud ? (mat.userData.soft as Exposed['soft']) : undefined;
+    yields ||= !!soft;
+    // Earth mirrors nothing, and has enough pictures to look at as it is
+    return { retro: mat.userData.retro as number | undefined, soaks: !DRY.has(mat.type), leaf, soft, puddles: puddlesOn && !leaf && !mat.transparent, mirrors: mirrors && !leaf && !soft };
+  });
+  return yields;
+}
 
 /** What the hour and the weather bring to a map: light from lamps, wet ground, and whatever moves about */
 export class Living {
@@ -100,7 +121,7 @@ export class Living {
       const sample = createGroundSample();
       const covers = (x: number, z: number) => world.covered?.(x, z) ?? false;
       const { bounds } = world.chart;
-      const berths = world.water.kind === 'sea' ? atSea(covers, bounds, 9) : berthsAlong(covers, bounds, 14);
+      const berths = world.water.kind === 'sea' ? atSea(covers, bounds, 9) : berthsAlong(covers, bounds, 14, world.moorings);
       if (berths.length) scene.add((this.boats = new Boats(world.water.kind === 'sea', berths, level, (x, z) => water.heightAt(x, z), covers, water.sails)).mesh);
       this.afloat = new Afloat(car, {
         surface: (x, z) => level + water.heightAt(x, z),
@@ -126,20 +147,8 @@ export class Living {
     smoke.shape = shape;
     scene.add(this.rain.mesh, this.shower.spray.mesh, this.shower.sheets.mesh);
     this.unmirrored.push(this.rain.mesh, this.shower.spray.mesh, this.shower.sheets.mesh);
-    this.screen = new WetScreen(model.glazing.panes[0]);
-    const mirrors = cost.reflections > 0;
-    const puddlesOn = cost.puddles > 0;
-    let yields = false;
-    exposeAll(world.group, (mat): Exposed | undefined => {
-      const standard = mat as THREE.MeshStandardMaterial;
-      const leaf = standard.alphaTest > 0.2 || !!mat.userData.wire;
-      // Nothing is looked at more than once a dot there, and it would be a wall: blend it instead
-      if (mat.alphaToCoverage && handheld && !cost.air) { mat.alphaToCoverage = false; mat.transparent = true; mat.alphaTest = 0.03; mat.depthWrite = false; }
-      const soft = cost.mud ? (mat.userData.soft as Exposed['soft']) : undefined;
-      yields ||= !!soft;
-      // Earth mirrors nothing, and has enough pictures to look at as it is
-      return { retro: mat.userData.retro as number | undefined, soaks: !DRY.has(mat.type), leaf, soft, puddles: puddlesOn && !leaf && !mat.transparent, mirrors: mirrors && !leaf && !soft };
-    });
+    this.screen = new WetScreen(model.glazing.panes[0], !isF1Car(car.spec));
+    const yields = exposeWorld(world.group, cost, handheld);
     // A phone has less memory: it remembers half as far
     if (yields) this.mud = new Mud(renderer, handheld ? Math.min(cost.mud, 1024) : cost.mud);
     exposeAll(model.root, (mat) => ({ retro: mat.userData.retro as number | undefined }));
@@ -168,6 +177,7 @@ export class Living {
 
   /** Whatever else is in the scene takes the light of the hour, but does not get wet */
   settle() {
+    this.mud?.warm();
     exposeAll(this.scene, (mat) => ({ retro: mat.userData.retro as number | undefined }));
   }
 
@@ -295,9 +305,12 @@ export class Living {
     this.up.set(0, 1, 0).applyQuaternion(car.orientation);
     this.ahead.set(0, 0, 1).applyQuaternion(car.orientation);
     const { side: s, up: v, ahead: a } = this;
-    u.uBeamTurn.value.set(s.x, v.x, a.x, s.y, v.y, a.y, s.z, v.z, a.z);
-    u.uBeamAt.value.copy(car.position).addScaledVector(a, front).addScaledVector(v, 0.62 - car.spec.cgHeight);
     const on = model.lampsOn ? 1 : 0;
+    // Nobody asks where lamps are that are off, and by day a hundred shaders need not be told
+    if (on) {
+      u.uBeamTurn.value.set(s.x, v.x, a.x, s.y, v.y, a.y, s.z, v.z, a.z);
+      u.uBeamAt.value.copy(car.position).addScaledVector(a, front).addScaledVector(v, 0.62 - car.spec.cgHeight);
+    }
     u.uBeam.value.set(on * (model.beams[0] + model.beams[1]) * 0.5, on * (0.35 + 1.1 * brake), front + 1.9);
     // High beams where no street lamps are, once under way; dipped in rain, which would only shine back
     const kind = HEADLIGHT.uBeamKind.value;

@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { asset } from '../assets';
 import { CLIMATE } from './climate';
 import { photo } from './photo';
-import { chosenQuality, COST } from './quality';
+import { chosenQuality, COST, isHandheld } from './quality';
 import { chainOnBeforeCompile, SHARED_FOG_UNIFORMS } from './shaders';
 import { drawn } from './texture';
 import { stream } from '../random';
@@ -16,6 +16,11 @@ export const TREE_FOCUS = { value: new THREE.Vector4(0, 0, 0, 200) };
 export const TREE_FADE = 0.82;
 /** Up to here every twig is drawn, m */
 export const TREE_CLOSE = { value: 0 };
+
+/** Cover from which on there is a leaf. blockEncoder.ts keeps to it in the smaller copies of the picture. */
+const LEAF_FROM = 0.42;
+/** Whether each edge is looked at several times in the picture being drawn. In the mirrors it is not: there a leaf covers all of a dot or nothing. */
+const MANY_LOOKS = { value: 0 };
 
 interface Pictures { map: THREE.Texture; relief?: THREE.Texture }
 let pictures: Pictures | undefined;
@@ -56,13 +61,18 @@ export async function loadLeaves(needles = false) {
 function drawnLeaves() {
   const random = stream('leaves');
   const map = drawn(256, 256, (ctx) => {
-    for (let i = 0; i < 900; i++) {
+    for (let i = 0; i < 700; i++) {
       const a = random() * 6.3, r = Math.sqrt(random()) * 104, v = 0.5 + (i / 900) * 0.5;
       ctx.fillStyle = `rgb(${88 * v} ${116 * v} ${50 * v})`;
       ctx.beginPath();
       ctx.ellipse(128 + Math.cos(a) * r, 128 + Math.sin(a) * r, 10, 5, random() * 6.3, 0, 7);
       ctx.fill();
     }
+    // The loose one in the corner, see singleLeaf in trees.ts
+    ctx.fillStyle = 'rgb(88 116 50)';
+    ctx.beginPath();
+    ctx.ellipse(23, 234, 8, 18, 0, 0, 7);
+    ctx.fill();
   }, 4);
   map.repeat.set(5, 2);
   return map;
@@ -72,16 +82,17 @@ const SWAY = /* glsl */ `
 uniform float uWind;
 uniform vec4 uTreeFocus;
 uniform float uTreeClose;
-#ifdef TREE_FADES
-	varying vec2 vShown;
-#endif
 #ifdef TREE_LEAVES
 	varying vec2 vCanopyAo;
 #else
 	varying float vRootAo;
 #endif
 attribute vec4 aSway;
-#ifdef TREE_PUSHED
+#ifdef TREE_NEAR
+	// 0 all of it, 1 without its twigs, 2 light. One program for the three: they differ in the vertices only, and by next to nothing.
+	uniform float uTreePart;
+#endif
+#if defined( TREE_PUSHED ) || defined( TREE_NEAR )
 	attribute vec3 aPush;
 #endif
 #ifdef TREE_PARTS
@@ -126,9 +137,15 @@ const MOVE = /* glsl */ `
 		lean = vec2( 0.0 ); // what lies on the ground only rustles
 		gust *= 0.4;
 	#endif
-	#ifdef TREE_PUSHED
-		lean += aPush.xy;
-		shake = aPush.z * aSway.y * vec3( sin( uWind * 31.0 + aSway.x * 40.0 ), 0.7 * sin( uWind * 37.0 + aSway.x * 60.0 ), sin( uWind * 27.0 + aSway.x * 50.0 ) );
+	#if defined( TREE_PUSHED ) || defined( TREE_NEAR )
+	#ifdef TREE_NEAR
+		// The others have no such attribute: what is read then is whatever was left there
+		if ( uTreePart < 0.5 )
+	#endif
+		{
+			lean += aPush.xy;
+			shake = aPush.z * aSway.y * vec3( sin( uWind * 31.0 + aSway.x * 40.0 ), 0.7 * sin( uWind * 37.0 + aSway.x * 60.0 ), sin( uWind * 27.0 + aSway.x * 50.0 ) );
+		}
 	#endif
 	#ifndef TREE_STILL
 		float limb = sin( uWind * 1.7 + aSway.x * 6.28 + own );
@@ -147,7 +164,8 @@ const MOVE = /* glsl */ `
 		if ( limbGone( stands, aSway ) ) transformed = vec3( 0.0 );
 	#endif
 	#ifdef TREE_FADES
-		// One way of drawing a tree melts into the next: each gets the share of pixels the other leaves
+		// One way of drawing a tree turns into the next spray by spray: each is drawn whole, by one of the two. A screen of dots would
+		// show, close by as well as in a wood on the horizon, as nothing evens it out while one drives.
 		float away = distance( stands, uTreeFocus.xy );
 		float close = 1.0 - smoothstep( uTreeFocus.z * ${TREE_FADE}, uTreeFocus.z, away );
 		float whole = min( close, 1.0 - smoothstep( uTreeClose * ${TREE_FADE}, uTreeClose, away ) );
@@ -156,44 +174,52 @@ const MOVE = /* glsl */ `
 		#else
 			float remote = smoothstep( uTreeFocus.w + 40.0, uTreeFocus.w + 90.0, away );
 		#endif
-		#if defined( TREE_LIGHT )
-			vShown = vec2( close, 1.0 - remote );
+		#if defined( TREE_NEAR )
+			vec2 shown = uTreePart > 1.5 ? vec2( close, 1.0 - remote ) : uTreePart > 0.5 ? vec2( whole, close ) : vec2( 0.0, whole );
+		#elif defined( TREE_LIGHT )
+			vec2 shown = vec2( close, 1.0 - remote );
 		#elif defined( TREE_STILL )
-			vShown = vec2( 1.0 - remote, 1.0 );
-		#elif defined( TREE_MID )
-			vShown = vec2( whole, close );
+			vec2 shown = vec2( 1.0 - remote, 1.0 );
 		#else
-			vShown = vec2( 0.0, whole );
+			vec2 shown = vec2( 0.0, whole );
 		#endif
-		if ( vShown.x >= vShown.y ) transformed = vec3( 0.0 );
+		float luck = fract( sin( ( aSway.x + own ) * 127.1 ) * 43758.5453 );
+		if ( luck < shown.x || luck >= shown.y ) transformed = vec3( 0.0 );
 	#endif
 }
+`;
+
+/** No two boughs of a tree are of quite the same green, nor two sprays on them: some in new leaf, some old and dark. On the whole it stays the green of the tree. */
+const GREENS = /* glsl */ `	#ifndef TREE_LOOSE
+	{
+		#ifdef TREE_PARTS
+			vec2 grew = aHome; // it keeps its colours when it falls
+		#else
+			vec2 grew = instanceMatrix[ 3 ].xz;
+		#endif
+		float spray = fract( aSway.x * 57.0 ), bough = fract( aSway.w * 0.618 + dot( grew, vec2( 0.37, 0.53 ) ) );
+		vColor.rgb *= mix( vec3( 0.8, 0.9, 1.16 ), vec3( 1.22, 1.1, 0.78 ), 0.55 * spray + 0.45 * bough ) * ( 0.87 + 0.26 * fract( spray * 7.3 ) );
+	}
+	#endif
 `;
 
 type Part = 'full' | 'mid' | 'light' | 'far' | 'felled' | 'loose';
 
 function sway<T extends THREE.MeshStandardMaterial>(mat: T, part: Part, leaves: boolean): T {
-  const flags = [leaves && 'TREE_LEAVES', (part === 'full' || part === 'felled') && 'TREE_PUSHED', part === 'light' && 'TREE_LIGHT', part === 'mid' && 'TREE_MID', part === 'loose' && 'TREE_LOOSE', (part === 'far' || part === 'loose') && 'TREE_STILL', part !== 'felled' && part !== 'loose' && 'TREE_FADES', part === 'felled' && 'TREE_PARTS', part === 'felled' && !leaves && 'TREE_CUT'].filter(Boolean) as string[];
+  // Light leaves are lit more simply
+  const near = part === 'full' || part === 'mid' || (part === 'light' && !leaves);
+  const flags = [leaves && 'TREE_LEAVES', near && 'TREE_NEAR', part === 'felled' && 'TREE_PUSHED', part === 'light' && !near && 'TREE_LIGHT', part === 'loose' && 'TREE_LOOSE', (part === 'far' || part === 'loose') && 'TREE_STILL', part !== 'felled' && part !== 'loose' && 'TREE_FADES', part === 'felled' && 'TREE_PARTS', part === 'felled' && !leaves && 'TREE_CUT'].filter(Boolean) as string[];
   const defines = flags.map((f) => `#define ${f}\n`).join('');
   return chainOnBeforeCompile<T>(mat, `tree-${flags.join('-')}`, (shader) => {
     shader.uniforms.uWind = WIND_TIME;
     shader.uniforms.uTreeFocus = TREE_FOCUS;
     shader.uniforms.uTreeClose = TREE_CLOSE;
+    if (near) shader.uniforms.uTreePart = { value: part === 'full' ? 0 : part === 'mid' ? 1 : 2 };
     shader.vertexShader = defines + shader.vertexShader
       .replace('#include <common>', `#include <common>\n${SWAY}${leaves ? 'attribute float aKind;\n' : ''}`)
       .replace('#include <begin_vertex>', MOVE)
-      .replace('#include <color_vertex>', '#include <color_vertex>\n#ifdef USE_INSTANCING_COLOR\n\tvColor.rgb *= aSway.z;\n#endif');
+      .replace('#include <color_vertex>', `#include <color_vertex>\n#ifdef USE_INSTANCING_COLOR\n\tvColor.rgb *= aSway.z;\n${leaves ? GREENS : ''}#endif`);
     shader.fragmentShader = defines + shader.fragmentShader;
-    if (flags.includes('TREE_FADES')) {
-      shader.fragmentShader = shader.fragmentShader
-        .replace('#include <common>', '#include <common>\nvarying vec2 vShown;')
-        .replace('#include <clipping_planes_fragment>', /* glsl */ `
-#include <clipping_planes_fragment>
-if ( vShown.x > 0.0 || vShown.y < 1.0 ) {
-	float grain = fract( 52.9829189 * fract( dot( gl_FragCoord.xy, vec2( 0.06711056, 0.00583715 ) ) ) );
-	if ( grain < vShown.x || grain >= vShown.y ) discard;
-}`);
-    }
     if (part === 'felled' && !leaves) {
       shader.fragmentShader = shader.fragmentShader
         .replace('#include <common>', '#include <common>\nvarying vec3 vCut;')
@@ -230,25 +256,36 @@ vMapUv = ( mapTransform * vec3( uv + vec2( aKind * 0.2, 0.0 ), 1.0 ) ).xy;
 #ifdef USE_ALPHAMAP
 	vAlphaMapUv = vMapUv;
 #endif`);
-    shader.fragmentShader = shader.fragmentShader
+    shader.uniforms.uManyLooks = MANY_LOOKS;
+    // Out of a softer copy of the picture a spray comes as one large leaf. Sharper than by half a copy it would flicker: no picture is added to the one before.
+    shader.fragmentShader = `#define LEAF_SHARP -0.5\n${shader.fragmentShader}`
       .replace('#include <common>', /* glsl */ `
 #include <common>
 uniform vec3 uLeafSun;
 uniform vec3 uLeafSunLight;
-uniform float uLeafNight;
+uniform float uLeafNight, uManyLooks;
 varying vec2 vCanopyAo;`)
       .replace('#include <alphamap_fragment>', /* glsl */ `
 #ifdef USE_ALPHAMAP
-	vec4 leafNr = texture2D( alphaMap, vAlphaMapUv );
-	vec2 leafDx = dFdx( vAlphaMapUv ) * vec2( textureSize( alphaMap, 0 ) ), leafDy = dFdy( vAlphaMapUv ) * vec2( textureSize( alphaMap, 0 ) );
-	// Averaged from afar, gaps would eat the leaves: make up for it
-	diffuseColor.a *= leafNr.g * ( 1.0 + 0.16 * max( 0.0, 0.5 * log2( max( dot( leafDx, leafDx ), dot( leafDy, leafDy ) ) ) ) );
+	vec4 leafNr = texture2D( alphaMap, vAlphaMapUv, LEAF_SHARP );
+	// The smaller copies cover as much as the first, see blockEncoder.ts
+	diffuseColor.a *= leafNr.g;
 #endif`)
+      .replace('#include <alphatest_fragment>', /* glsl */ `
+#ifdef ALPHA_TO_COVERAGE
+	// Even to both sides of the edge, so that leaves get neither thinner nor fatter
+	diffuseColor.a = clamp( ( diffuseColor.a - alphaTest ) / max( fwidth( diffuseColor.a ), 1e-3 ) + 0.5, 0.0, 1.0 );
+	if ( uManyLooks < 0.5 ) diffuseColor.a = step( 0.5, diffuseColor.a );
+	if ( diffuseColor.a == 0.0 ) discard;
+#else
+	if ( diffuseColor.a < alphaTest ) discard;
+#endif`)
+      .replace('#include <map_fragment>', '#ifdef USE_MAP\n\tdiffuseColor *= texture2D( map, vMapUv, LEAF_SHARP );\n#endif')
       // A crown is lit as a whole, whichever side of a leaf one sees
       .replace('#include <normal_fragment_maps>', /* glsl */ `
 #include <normal_fragment_maps>
 normal = normalize( vNormal );
-#if defined( TREE_PUSHED ) && defined( USE_ALPHAMAP )
+#if ( defined( TREE_PUSHED ) || defined( TREE_NEAR ) ) && defined( USE_ALPHAMAP )
 {
 	vec3 q0 = dFdx( - vViewPosition ), q1 = dFdy( - vViewPosition );
 	vec2 st0 = dFdx( vAlphaMapUv ), st1 = dFdy( vAlphaMapUv );
@@ -262,7 +299,15 @@ normal = normalize( vNormal );
       .replace('#include <lights_fragment_end>', /* glsl */ `
 #include <lights_fragment_end>
 {
+	// The crown is lit like one round thing, but it does not shine like one: against the low sun it would turn to chalk
+	reflectedLight.directSpecular *= 0.3;
 	float sssDay = ( 1.0 - uLeafNight ) * smoothstep( -0.02, 0.08, uLeafSun.y );
+	float sssLit = 1.0;
+	#if defined( USE_SHADOWMAP ) && NUM_DIR_LIGHT_SHADOWS > 0
+		// Light that comes through a leaf has to reach it first. A little finds its way through the crown.
+		vec3 sssAt = vDirectionalShadowCoord[ 0 ].xyz, sssFace = cross( dFdx( sssAt ), dFdy( sssAt ) );
+		if ( receiveShadow && sssDay > 0.002 ) sssLit = mix( 0.12, 1.0, dot( geometryNormal, directLight.direction ) > 0.0 ? directLight.color.g / max( directionalLights[ 0 ].color.g, 1e-4 ) : sunLight( sssAt, sssFace ) );
+	#endif
 	if ( sssDay > 0.002 ) {
 		vec3 sssSunV = normalize( ( viewMatrix * vec4( uLeafSun, 0.0 ) ).xyz );
 		// View-dependent Henyey-Greenstein / normal-distorted backlit transmission
@@ -282,7 +327,7 @@ normal = normalize( vNormal );
 		// Sun-elevation palette: warm golden-amber-emerald at Golden Hour, fresh luminous green at midday
 		float golden = 1.0 - smoothstep( 0.08, 0.48, uLeafSun.y );
 		vec3 sssTint = mix( vec3( 1.05, 1.38, 0.42 ), vec3( 1.65, 1.18, 0.36 ), golden );
-		vec3 sunRad = uLeafSunLight * sssDay;
+		vec3 sunRad = uLeafSunLight * ( sssDay * sssLit );
 		float rimLift = 0.55 + 0.45 * clamp( - sssNL * 0.5 + 0.5, 0.0, 1.0 );
 		reflectedLight.directDiffuse += sunRad * diffuseColor.rgb * sssTint * ( backLight * thinness * rimLift * ( 1.45 + 0.75 * golden ) + wrapFill * 0.45 );
 	}
@@ -302,8 +347,11 @@ normal = normalize( vNormal );
 
 export function leafMaterial(part: Part, needles = false) {
   const { map, relief } = (needles && needlePictures) || (pictures ??= { map: drawnLeaves() });
-  const mat = new THREE.MeshStandardMaterial({ map, alphaTest: 0.42, roughness: 0.85, side: THREE.DoubleSide, envMapIntensity: 0.3 });
+  const mat = new THREE.MeshStandardMaterial({ map, alphaTest: LEAF_FROM, roughness: 0.85, side: THREE.DoubleSide, envMapIntensity: 0.3 });
   if (relief) mat.alphaMap = relief;
+  // The picture is looked at several times along an edge: let a leaf cover part of a dot, rather than all or nothing
+  mat.alphaToCoverage = chosenQuality() === 'high' && !isHandheld();
+  if (mat.alphaToCoverage) mat.onBeforeRender = (renderer) => { MANY_LOOKS.value = renderer.getRenderTarget()?.samples ? 1 : 0; };
   return sway(mat, part, true);
 }
 
@@ -385,10 +433,14 @@ export function barkMaterial(part: Part, drawing: THREE.Texture) {
   return sway(photo(mat, 'bark', { replace: true, relief: 1.3 }), part, false);
 }
 
+/** three.js asks for more cover from the shadow of a leaf whose edges are soft: that would thin out the shadow of the crown, but not the crown */
+const SHADE_OF_LEAF = `#ifdef USE_ALPHATEST\nif ( diffuseColor.a < ${LEAF_FROM} ) discard;\n#endif`;
+
 /** Shadows of trees in pieces: only the pieces that are there */
 export function piecesDepth(leaves: boolean) {
   const mat = new THREE.MeshDepthMaterial({ side: THREE.DoubleSide });
   mat.onBeforeCompile = (shader) => {
+    shader.fragmentShader = shader.fragmentShader.replace('#include <alphatest_fragment>', SHADE_OF_LEAF);
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', `#include <common>\nattribute vec4 aSway;\nattribute float aParts;\nattribute vec2 aHome;\nattribute float ${leaves ? 'aKind' : 'aCut'};\n${FORM_GLSL}`)
       .replace('#include <uv_vertex>', leaves ? '#include <uv_vertex>\n#ifdef USE_MAP\nvMapUv = ( mapTransform * vec3( uv + vec2( aKind * 0.2, 0.0 ), 1.0 ) ).xy;\n#endif\n#ifdef USE_ALPHAMAP\nvAlphaMapUv = vMapUv;\n#endif' : '#include <uv_vertex>')
@@ -401,12 +453,18 @@ if ( ( ( int( aParts ) >> int( aSway.w + 0.5 ) ) & 1 ) == 0 ) transformed = vec3
   return mat;
 }
 
-/** Shadows of trees that stand: as bent, and with as many limbs, as the trees themselves */
-export function standingDepth() {
+/**
+ * Shadows of trees that stand: as bent, and with as many limbs, as the trees themselves.
+ * @param kind column of the picture their leaves are in. three.js itself hands on the picture.
+ */
+export function standingDepth(kind = 0) {
   const mat = new THREE.MeshDepthMaterial();
   mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uKind = { value: kind };
+    shader.fragmentShader = shader.fragmentShader.replace('#include <alphatest_fragment>', SHADE_OF_LEAF);
     shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', `#include <common>\nattribute vec4 aSway;\n${FORM_GLSL}`)
+      .replace('#include <common>', `#include <common>\nuniform float uKind;\nattribute vec4 aSway;\n${FORM_GLSL}`)
+      .replace('#include <uv_vertex>', '#include <uv_vertex>\n#ifdef USE_ALPHAMAP\nvAlphaMapUv.x += uKind * 0.2;\n#endif')
       .replace('#include <begin_vertex>', `#include <begin_vertex>
 transformed = limbGone( instanceMatrix[ 3 ].xz, aSway ) ? vec3( 0.0 ) : bent( transformed, instanceMatrix[ 3 ].xz, aSway );`);
   };

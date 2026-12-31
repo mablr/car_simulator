@@ -144,6 +144,27 @@ describe('Circuit de Spa-Francorchamps map & scenery', () => {
     scenery.dispose();
   });
 
+  it('hides the legs only of those who sit behind the wall or behind others', () => {
+    const scenery = new SpaScenery(makeHost([]), SPA_SCENERY_DATA);
+    let shown = 0, all = 0;
+    for (const mesh of scenery.audience!.group.children as THREE.InstancedMesh[]) {
+      const { array } = mesh.geometry.attributes.aMood;
+      const seats = Array.from({ length: mesh.count }, (_, i) => ({ x: mesh.instanceMatrix.array[i * 16 + 12], y: mesh.instanceMatrix.array[i * 16 + 13], z: mesh.instanceMatrix.array[i * 16 + 14], clear: array[i * 4 + 2] > 7 }));
+      const front = Math.min(...seats.map((s) => s.y));
+      for (const s of seats) {
+        all++;
+        if (s.clear) shown++;
+        if (s.y < front + 0.1) { expect(s.clear).toBe(false); continue; }
+        // One row down, 0.88 m further forward
+        const before = seats.filter((o) => Math.abs(o.y - s.y + 0.52) < 0.1 && Math.hypot(o.x - s.x, o.z - s.z) < 1.45).length;
+        if (!s.clear) expect(before).toBeGreaterThan(2);
+      }
+    }
+    expect(shown / all).toBeGreaterThan(0.02);
+    expect(shown / all).toBeLessThan(0.5);
+    scenery.dispose();
+  });
+
   it('registers zero obstacles overlapping the GP track start/finish straight', () => {
     const obstacles: Obstacle[] = [];
     const scenery = new SpaScenery(makeHost(obstacles), SPA_SCENERY_DATA);

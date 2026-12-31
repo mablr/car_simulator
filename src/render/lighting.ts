@@ -30,6 +30,10 @@ export interface LightingOptions {
   handheld?: boolean;
   /** The hour and the weather; as last chosen if missing */
   climate?: Climate;
+  /** Of this climate, if they have been painted already */
+  clouds?: Clouds;
+  /** Whether the map has street lamps, which light the sky from below */
+  town?: boolean;
   /** Reuse an existing DirectionalLight instead of creating a new one. */
   sun?: THREE.DirectionalLight;
   /** Sky box scale in metres (default 9000). */
@@ -79,6 +83,14 @@ export interface LightingRig {
   restore(eye: THREE.Vector3): void;
   /** Release GPU resources owned by the rig (PMREM environment texture & Sky noise target). */
   dispose(): void;
+}
+
+/** Needs nothing but the hour and the weather, so it can be asked for while the map is still being built: it keeps the graphics chip busy for a while */
+export function paintClouds(renderer: THREE.WebGLRenderer, handheld = isHandheld()): Clouds {
+  const fineSky = !handheld && effectiveCost(chosenQuality(), handheld).air > 0;
+  const clouds = new Clouds(renderer, fineSky ? 1024 : 512, fineSky ? 64 : 32);
+  clouds.finish(new THREE.Vector3());
+  return clouds;
 }
 
 /**
@@ -171,6 +183,7 @@ export function setupLighting(
 
   // --- Sun direction (shared singleton updated in-place for zero-config shader alignment)
   const climate = opts.climate ?? new Climate();
+  if (opts.town) climate.lampsAhead();
   const { light } = climate;
   const sunDirection = SHARED_SUN_DIRECTION.copy(light.toLight);
 
@@ -180,9 +193,7 @@ export function setupLighting(
   installAerialPerspective();
 
   // --- Sky dome, and what it lights things with: a small filtered picture of it, taken again when the hour changes
-  const fineSky = !handheld && effectiveCost(chosenQuality(), handheld).air > 0;
-  const clouds = new Clouds(renderer, fineSky ? 1024 : 512, fineSky ? 64 : 32);
-  clouds.finish(new THREE.Vector3());
+  const clouds = opts.clouds ?? paintClouds(renderer, handheld);
   const sky = new SkyDome(skyScale);
   const { showSunDisc } = sky.material.uniforms;
   const envScene = new THREE.Scene();

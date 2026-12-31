@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import { ANCHORS, levelsOf, PAIRS, weightOf } from '../src/render/blockEncoder';
-import { blocksFor, candidates, condense, Doorman, prominence, slimShadow, swap, TextureStream } from '../src/render/textureStream';
+import { blocksFor, candidates, condense, Doorman, prominence, sendRest, slimShadow, swap, TextureStream } from '../src/render/textureStream';
 
 const data = (size: number, height = size) => {
   const t = new THREE.DataTexture(new Uint8Array(size * height * 4), size, height);
@@ -139,12 +139,34 @@ describe('packing what the game drew itself', () => {
     expect(candidates([new THREE.Group().add(mesh({ map: t }))])).toHaveLength(0);
   });
 
+  it('sends large drawn pictures ahead where they cannot be packed, never two at once', async () => {
+    let pictures = 0;
+    const sent: [THREE.Texture, number][] = [], maps = [data(1024), data(512), data(64)];
+    const renderer = { properties: { has: () => false }, initTexture: (t: THREE.Texture) => { sent.push([t, pictures]); if (t === maps[0]) throw new Error('full'); } } as unknown as THREE.WebGLRenderer;
+    await sendRest(renderer, maps.map((map) => mesh({ map })), new Doorman(2, async () => { pictures++; }));
+    expect(sent.map(([t]) => t)).toEqual(maps);
+    expect(sent[1][1]).toBeGreaterThan(sent[0][1]);
+  });
+
   it('does not freeze a picture that changed while it was being packed', async () => {
     const t = data(512);
     const stream = { blocks: 'bc7', pack: async () => { t.needsUpdate = true; return { levels: levels(512), mean: [0, 0, 0, 0] }; } } as unknown as TextureStream;
     await condense({ initTexture() {} } as unknown as THREE.WebGLRenderer, [mesh({ map: t })], stream, new Doorman(2, async () => {}));
     expect((t as THREE.Texture & { isCompressedTexture?: boolean }).isCompressedTexture).toBeFalsy();
   });
+});
+
+it('sends what nothing in view has shown yet, and only that', async () => {
+  const [seen, front, changed, own] = [data(8), data(16), data(8), data(4)], target = new THREE.WebGLRenderTarget(8, 8).texture;
+  const known = new Map<object, object>([[seen, { __version: seen.version }], [changed, { __version: 0 }]]);
+  const facade = mesh({ map: front, normalMap: target }), hidden = mesh({ map: changed });
+  hidden.visible = false;
+  known.set(facade.material, { uniforms: { crest: { value: own }, map: { value: null } } });
+  const sent: THREE.Texture[] = [];
+  const renderer = { properties: { has: (o: object) => known.has(o), get: (o: object) => known.get(o) }, initTexture: (t: THREE.Texture) => void sent.push(t) };
+  await sendRest(renderer as unknown as THREE.WebGLRenderer, [new THREE.Group().add(mesh({ map: seen }), facade, hidden, mesh({ map: front }))], new Doorman(2, async () => {}));
+  expect(new Set(sent)).toEqual(new Set([front, own, changed]));
+  expect(sent).toHaveLength(3);
 });
 
 it('ranks surfaces by how much of the view they fill', () => {

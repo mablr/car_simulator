@@ -5,6 +5,7 @@ import { isF1Car, type F1CarId, type TireSpec } from '../physics/carSpec';
 import type { Vehicle } from '../physics/vehicle';
 import { smoothstep } from '../physics/util';
 import { Deformer } from './deform';
+import { lateThing } from './late';
 import type { Debris } from './debris';
 import { Glazing, type Shed } from './glazing';
 import { EYE, Interior } from './interior';
@@ -542,7 +543,9 @@ const badge = (text: string, color: string, spacing: number, background?: string
  */
 function tattered(whole: THREE.BufferGeometry, rim: number) {
   const chunks = 14;
-  const g = whole.clone();
+  const g = new THREE.BufferGeometry();
+  // All but its shape is as it was
+  for (const [name, a] of Object.entries(whole.attributes)) g.setAttribute(name, name === 'position' || name === 'normal' ? a.clone() : a);
   const p = g.attributes.position;
   const noise = (n: number) => Math.abs((Math.sin(n * 127.1) * 43758.5) % 1);
   for (let i = 0; i < p.count; i++) {
@@ -553,7 +556,7 @@ function tattered(whole: THREE.BufferGeometry, rim: number) {
     const k = r > rim ? (rim + (r - rim) * height) / r : 1;
     p.setXYZ(i, x * (1 + (r > rim ? 0.3 * noise(piece + 50) : 0)) + (r > rim * 1.1 ? 0.03 * (noise(piece + 9) - 0.5) : 0), y * k, z * k);
   }
-  const from = g.index!.array.slice();
+  const from = whole.index!.array.slice();
   // Whole triangles only
   const size = Math.floor(from.length / 3 / chunks) * 3;
   const mixed = new Uint32Array(size * chunks);
@@ -981,12 +984,12 @@ export class CarModel {
     const brushedAlu = bareMetal('aluminium');
     const darkAnodized = bareMetal('dark');
     const coilRed = new THREE.MeshPhysicalMaterial({
-      color: 0xc81b22,
-      metalness: 0.52,
-      roughness: 0.24,
-      clearcoat: 0.85,
-      clearcoatRoughness: 0.08,
-      envMapIntensity: 1.4,
+      color: 0x6a1014,
+      metalness: 0.3,
+      roughness: 0.5,
+      clearcoat: 0.3,
+      clearcoatRoughness: 0.3,
+      envMapIntensity: 0.4,
     });
     const mirrorGlass = new THREE.MeshPhysicalMaterial({ color: 0xd0d8e2, metalness: 0.96, roughness: 0.04, clearcoat: 1.0, clearcoatRoughness: 0.03, envMapIntensity: 2.0 });
     const add = (geo: THREE.BufferGeometry, mat: THREE.Material, x = 0, y = 0, z = 0) => {
@@ -1067,7 +1070,7 @@ export class CarModel {
       const { position, normal } = skin.attributes;
       for (let i = 0; i < position.count; i++) {
         const [x, y, z] = [position.getX(i), position.getY(i), position.getZ(i)];
-        if (x * s < 0.7 || y > crest(z) - 0.02 || !arches.some((a) => Math.abs(z - a.z) < a.r + 0.05)) continue;
+        if (x * s < 0.55 || y > crest(z) - 0.02) continue;
         const hit = plain.at(z, y);
         if (hit) normal.setXYZ(i, ...(hit.n.toArray() as [number, number, number]));
       }
@@ -1286,14 +1289,16 @@ export class CarModel {
     }
 
     // Visible mid-mounted engine bay display glimpsed through the rear glass & engine slats (culled inside cockpit view via `cabin: true`)
+    // It stands in the dark under glass, which the light of the sky here knows nothing of: bare metal would shine like a sheet of paper
+    const cast = new THREE.MeshStandardMaterial({ color: 0x33363a, metalness: 0.7, roughness: 0.6, envMapIntensity: 0.3 });
     const engineTray = add(new THREE.BoxGeometry(0.72, 0.02, 0.52), liner, 0, 0.875, -1.19);
     engineTray.castShadow = false;
     engineTray.userData = { panel: -1, cabin: true };
-    const intakePlenum = add(assignPlanarUvs(new THREE.BoxGeometry(0.46, 0.048, 0.24), 'xz', 4, 4), brushedAlu, 0, 0.912, -1.09);
+    const intakePlenum = add(assignPlanarUvs(new THREE.BoxGeometry(0.46, 0.048, 0.24), 'xz', 4, 4), cast, 0, 0.912, -1.09);
     intakePlenum.castShadow = false;
     intakePlenum.userData = { panel: -1, cabin: true };
     for (const rx of [-0.15, -0.05, 0.05, 0.15]) {
-      const runner = add(new THREE.CylinderGeometry(0.016, 0.016, 0.20, 12).rotateX(Math.PI / 2), brushedAlu, rx, 0.935, -1.09);
+      const runner = add(new THREE.CylinderGeometry(0.016, 0.016, 0.20, 12).rotateX(Math.PI / 2), cast, rx, 0.935, -1.09);
       runner.castShadow = false;
       runner.userData = { panel: -1, cabin: true };
     }
@@ -1720,12 +1725,30 @@ export class CarModel {
     this.brakeGlow.update(car, brake);
   }
 
+  /**
+   * Have all that comes off, bursts or cracks made and sent to the graphics card while the map loads: in the middle of a crash there
+   * is no time for it. @param share see `glaze`
+   */
+  prepare(share: number) {
+    lateThing(...this.deformer.prepare(panelsFor(this.car.spec.bodyProfile)));
+    this.wheels.forEach((wheel, i) => {
+      wheel.torn ??= tattered(wheel.whole, this.car.wheels[i].axle.tire.rimRadius);
+      lateThing(new THREE.Mesh(wheel.torn, wheel.tyre.material));
+    });
+    this.glazing.prepare(share);
+  }
+
+  /** Bend the bodywork with that of another car of the same kind for as long as `play` lasts. It is as before after that. */
+  rehearse(stunt: Vehicle, play: (bend: () => void) => void) {
+    this.deformer.rehearse(stunt.bodywork, () => play(() => this.deformer.update()));
+  }
+
   /** Move torn-off parts from the car into the world, and back after a repair. */
   private showLoose() {
     const { loose } = this.car.parts;
     if (loose.length === 0 && this.shown.size === 0) return;
     if (loose.length < this.shown.size) {
-      this.shown.forEach((object, part) => {
+      this.shown.forEach((_, part) => {
         if (part.kind === 'wheel') {
           const { hub, spin, upright } = this.wheels[part.index];
           hub.add(spin);
@@ -1735,8 +1758,6 @@ export class CarModel {
           }
           aboard(spin, true);
           spin.position.set(0, 0, 0);
-        } else {
-          for (const piece of object.children) (piece as THREE.Mesh).geometry.dispose();
         }
       });
       this.shown.clear();
@@ -1744,6 +1765,8 @@ export class CarModel {
       this.deformer.mend();
     }
     const panels = panelsFor(this.car.spec.bodyProfile);
+    // The backs of those cut out before: the hardest blow may take off half a dozen panels at once
+    for (let k = 0; k < 2; k++) this.deformer.finish();
     for (let i = 0; i < loose.length; i++) {
       const part = loose[i];
       let object = this.shown.get(part);
@@ -1760,8 +1783,7 @@ export class CarModel {
           const { cgHeight } = this.car.spec;
           const { at, thick, spring } = panels[part.index];
           const centre = part.centre.clone().setY(part.centre.y + cgHeight);
-          object = new THREE.Group();
-          for (const piece of this.deformer.cut(part.index, centre, centre.clone().sub(at), thick, spring)) object.add(piece);
+          object = this.deformer.cut(part.index, centre, centre.clone().sub(at), thick, spring);
         }
         this.loose.add(object);
         this.shown.set(part, object);
@@ -1850,6 +1872,7 @@ export class CarModel {
     }
 
     this.glazing.dispose();
+    this.deformer.dispose();
     this.disposeInterior?.();
     this.brakeGlow.dispose();
     this.contact.mesh.material.map?.dispose();

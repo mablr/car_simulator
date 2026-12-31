@@ -145,7 +145,9 @@ const KERBSTONE: Feel = [0.93, 1.05, 'asphalt', 1];
 const RACE_TRACK: Feel = [1, 1, 'asphalt', 0.8];
 /** Gravel traps and beaches. A map only knows them by the colours carmap.ts paints them in. */
 const SAND: Feel = [0.72, 2.1, 'dirt', 4, 'sand'];
-const SANDY = ['#c0ab7c', '#b8a375'];
+export const SANDY = ['#c0ab7c', '#b8a375'];
+/** What a beach is painted in instead */
+export const BEACH = ['#d9c9a4', '#d0bf99'];
 
 const IS_CARR = new Uint8Array([0, 1, 1, 0, 0, 1, 0, 1, 1]);
 const IS_RAISED = new Uint8Array([1, 0, 0, 1, 1, 0, 1, 0, 0]);
@@ -433,6 +435,16 @@ export class CityGround implements Ground {
     return false;
   }
 
+  /** Whether there may be one within `SAMPLE_E` of here */
+  private byArch(x: number, z: number) {
+    const spans = this.spans;
+    for (let i = 0; i < spans.length; i++) {
+      const s = spans[i], px = x - s.x, pz = z - s.z, along = px * s.dx + pz * s.dz;
+      if (along > -2 * SAMPLE_E && along < s.length + 2 * SAMPLE_E && Math.abs(px * s.dz - pz * s.dx) < s.half + 2 * SAMPLE_E) return true;
+    }
+    return false;
+  }
+
   private arch(x: number, z: number) {
     const spans = this.spans;
     for (let i = 0; i < spans.length; i++) {
@@ -625,8 +637,11 @@ export class CityGround implements Ground {
       // 2. Bridge arch contribution (skipped unless block bit 2 is set)
       if ((state & 4) !== 0 && this.spans.length > 0 && this.nearBridge(x, z)) {
         own += this.arch(x, z);
-        nx += (this.arch(x - SAMPLE_E, z) - this.arch(x + SAMPLE_E, z)) * INV_2E;
-        nz += (this.arch(x, z - SAMPLE_E) - this.arch(x, z + SAMPLE_E)) * INV_2E;
+        // Its box is far larger than a bridge that lies across the map
+        if (this.byArch(x, z)) {
+          nx += (this.arch(x - SAMPLE_E, z) - this.arch(x + SAMPLE_E, z)) * INV_2E;
+          nz += (this.arch(x, z - SAMPLE_E) - this.arch(x, z + SAMPLE_E)) * INV_2E;
+        }
       }
 
       if (ridge > 0) {

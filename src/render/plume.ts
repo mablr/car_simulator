@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { CAR_SHAPE, CAR_SHAPE_GLSL } from './carShape';
-import { CLIMATE, CLOUD_EDGE, CLOUD_HIGH, CLOUD_TILE } from './climate';
+import { CLIMATE, CLOUD_HIGH, CLOUD_TILE, cloudOver } from './climate';
 import { CAR, FINE, PLAN, SUN_LOOK, WIDE } from './softShadows';
 import { HEADLIGHT, HEADLIGHT_GLSL } from './headlight';
 import { CAR_SHADE } from './photo';
@@ -78,7 +78,8 @@ float plumeSun( vec3 p ) {
 	#endif
 	if ( uCloudAt.z > 0.0 ) {
 		vec2 up = ( p.xz + uSkySun.xz / max( uSkySun.y, 0.12 ) * ${CLOUD_HIGH.toFixed(1)} ) * ${(1 / CLOUD_TILE).toExponential(5)} + uCloudAt.xy;
-		lit *= 1.0 - uCloudAt.z * smoothstep( 1.0 - uCloudCover, ${(1 + CLOUD_EDGE).toFixed(2)} - uCloudCover, textureLod( uCloudMap, up, 0.0 ).r );
+		vec2 over = ${cloudOver('textureLod( uCloudMap, up, 0.0 ).rg', 'uCloudCover')};
+		lit *= 1.0 - over.x * over.y * uCloudAt.z;
 	}
 	return lit;
 }

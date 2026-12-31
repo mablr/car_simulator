@@ -6,7 +6,8 @@ import { CLIMATE } from './climate';
 import { NOISE_PARS, RELIEF, SURFACE, useNoise } from './noise';
 import { STREET, STREET_RADIANCE, STREET_UNIFORMS } from './reflections';
 import { HASH_GLSL } from '../random';
-import { condense, Doorman, heft, nextFrame, prominence, TextureStream } from './textureStream';
+import { type Front, FRONT_DEEP, FRONT_NORMAL, FRONT_PANE, FRONT_PARS, FRONT_RAIL, FRONT_ROOM, FRONT_ROOM_PARS, FRONT_SHADE, FRONT_WEAR, frontUniforms } from './facade';
+import { condense, Doorman, heft, nextFrame, prominence, sendRest, TextureStream } from './textureStream';
 
 /**
  * Photographed surfaces (CC0, from ambientCG) laid over the materials drawn in code.
@@ -128,6 +129,8 @@ export interface PhotoOptions {
   loose?: boolean;
   /** Width and height of one bay, m, for facades: their panes get rooms behind them */
   bay?: [number, number];
+  /** What is drawn in each bay (see facade.ts) */
+  front?: Front;
   /** Whether the car can stand on it */
   ground?: boolean;
   /** Tarmac with a past: cracks and mended patches */
@@ -170,6 +173,8 @@ export function photo<T extends THREE.MeshStandardMaterial>(mat: T, name: Photo,
   const dark = options.shade && shot(options.shade);
   const tile: [number, number] = mat.map.userData.tile ?? [1 / mat.map.repeat.x, 1 / mat.map.repeat.y];
   const rooms = !!bay && cost.rooms;
+  // The drawn tilts come with the height, see Painter
+  const tall = !!bay && !!mat.normalMap?.userData.height;
   const prof = SURFACE_PROFILE[name];
   const courses = fine && !hex ? COURSES[name] : undefined;
   // Ground-floor facades have tile height matching 1 tall ground storey (>= 2.8m); upper facades pack 2–4 storeys per tile.
@@ -201,10 +206,10 @@ export function photo<T extends THREE.MeshStandardMaterial>(mat: T, name: Photo,
     else waiting.set(name, [...(waiting.get(name) ?? []), clearDrawnRelief]);
   }
 
-  const flags = ['PHOTO', fine && 'PHOTO_FINE', replace && 'PHOTO_REPLACE', whole && 'PHOTO_WHOLE', plain && 'PHOTO_PLAIN', hex && 'PHOTO_HEX', hex && ground && !rubble && 'PHOTO_TURNED', courses && 'PHOTO_COURSES', courses?.upright && 'PHOTO_UPRIGHT', ground && 'PHOTO_GROUND', road && 'PHOTO_ROAD', options.wall && 'PHOTO_WALL', options.shade && 'PHOTO_SHADE', rooms && 'PHOTO_ROOMS', bay && !rooms && 'PHOTO_BAYS'].filter(Boolean) as string[];
+  const flags = ['PHOTO', fine && 'PHOTO_FINE', replace && 'PHOTO_REPLACE', whole && 'PHOTO_WHOLE', plain && 'PHOTO_PLAIN', hex && 'PHOTO_HEX', hex && ground && !rubble && 'PHOTO_TURNED', courses && 'PHOTO_COURSES', courses?.upright && 'PHOTO_UPRIGHT', ground && 'PHOTO_GROUND', road && 'PHOTO_ROAD', options.wall && 'PHOTO_WALL', options.shade && 'PHOTO_SHADE', bay && 'PHOTO_FRONT', tall && 'PHOTO_TALL', tall && rooms && 'PHOTO_DEEP', rooms && 'PHOTO_ROOMS', bay && !rooms && 'PHOTO_BAYS'].filter(Boolean) as string[];
   return chainOnBeforeCompile<T>(mat, `photo-${flags.join('-')}`, (shader) => {
     useNoise(shader);
-    Object.assign(shader.uniforms, own, { uPhoto: s.map, uPhotoNr: s.relief, uPhotoMean: s.mean, uPhotoOn: s.on, uCarShade: CAR_SHADE, uShattered: SHATTERED }, dark && { uShade: dark.map, uShadeNr: dark.relief, uShadeMean: dark.mean, uShadeSpan: { value: SPAN[name] / SPAN[options.shade!] } }, bay && { uDusk: CLIMATE.uNight }, rooms ? STREET_UNIFORMS : {});
+    Object.assign(shader.uniforms, own, { uPhoto: s.map, uPhotoNr: s.relief, uPhotoMean: s.mean, uPhotoOn: s.on, uCarShade: CAR_SHADE, uShattered: SHATTERED }, dark && { uShade: dark.map, uShadeNr: dark.relief, uShadeMean: dark.mean, uShadeSpan: { value: SPAN[name] / SPAN[options.shade!] } }, bay && { uDusk: CLIMATE.uNight, ...frontUniforms(options.front ?? { hole: [bay[0] * 0.25, bay[1] * 0.2, bay[1] * 0.85] }) }, rooms ? STREET_UNIFORMS : {});
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', '#include <common>\nvarying vec3 vPhotoAt;')
       .replace('#include <project_vertex>', /* glsl */ `#include <project_vertex>
@@ -218,11 +223,11 @@ vec4 photoWp = vec4( transformed, 1.0 );
 vPhotoAt = ( modelMatrix * photoWp ).xyz;`);
     const defines = flags.map((f) => `#define ${f}\n`).join('');
     shader.fragmentShader = defines + shader.fragmentShader
-      .replace('#include <common>', `#include <common>\n${NOISE_PARS}\n${HASH_GLSL}\n${PARS}`)
+      .replace('#include <common>', `#include <common>\n${NOISE_PARS}\n${HASH_GLSL}\n${PARS}${bay ? FRONT_PARS + FRONT_ROOM_PARS : ''}`)
       .replace('#include <map_fragment>', COLOUR)
       .replace('#include <roughnessmap_fragment>', ROUGHNESS)
       .replace('#include <normal_fragment_maps>', NORMAL)
-      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>\n${ROOM}`)
+      .replace('#include <emissivemap_fragment>', bay ? `#include <emissivemap_fragment>\n${FRONT_ROOM}` : '#include <emissivemap_fragment>')
       .replace('#include <aomap_fragment>', `#include <aomap_fragment>\n${SHADE}`);
     if (rooms) shader.fragmentShader = shader.fragmentShader.replace('#include <envmap_physical_pars_fragment>', `${STREET}\n${STREET_RADIANCE}`);
   });
@@ -254,7 +259,7 @@ uniform vec4 uCarShade;
 #ifdef PHOTO_ROOMS
 	uniform vec4 uShattered[ 8 ];
 #endif
-#if defined( PHOTO_ROOMS ) || defined( PHOTO_BAYS )
+#ifdef PHOTO_FRONT
 	uniform float uDusk;
 #endif
 #ifdef PHOTO_HEX
@@ -278,7 +283,7 @@ uniform vec4 uCarShade;
 		vec4 sumNr = vec4( 0.0 );
 		float all = 0.0, squares = 0.0;
 		for ( int i = 0; i < 3; i ++ ) {
-			float weight = w[ i ];
+			float weight = i == 0 ? w.x : i == 1 ? w.y : w.z;
 			if ( weight < 0.08 ) continue;
 			ivec2 cell = base + ( i == 0 ? ivec2( s ) : i == 1 ? ivec2( s, 1 - s ) : ivec2( 1 - s, s ) );
 			uint luck1 = hash3( ivec3( cell, 11 ) );
@@ -314,7 +319,11 @@ uniform vec4 uCarShade;
 const TILT_LOOKS = 2;
 
 const COLOUR = /* glsl */ `
-#ifdef USE_ROUGHNESSMAP
+#ifdef PHOTO_FRONT
+	${SURFACE}
+	${FRONT_DEEP}
+	vec4 photoDrawnRough = wallDrawn( roughnessMap );
+#elif defined( USE_ROUGHNESSMAP )
 	vec4 photoDrawnRough = texture2D( roughnessMap, vRoughnessMapUv );
 #endif
 #ifdef PHOTO_PLAIN
@@ -326,6 +335,8 @@ const COLOUR = /* glsl */ `
 		if ( uPhotoOn < 1.0 ) drawnColour = mix( texture2D( map, vMapUv ).rgb, uPhotoDrawn, uPhotoOn );
 		diffuseColor.rgb *= drawnColour;
 	}
+#elif defined( PHOTO_FRONT )
+	diffuseColor *= wallDrawn( map );
 #else
 	#include <map_fragment>
 #endif
@@ -333,6 +344,9 @@ ${SURFACE}
 vec2 photoAt = vMapUv * uPhotoTile;
 vec2 photoUv = photoAt * uPhotoSpan;
 vec2 photoDx = dFdx( photoUv ), photoDy = dFdy( photoUv ), photoMid = amongFour( photoUv );
+#ifdef PHOTO_FRONT
+	${FRONT_RAIL}
+#endif
 // Every building has a number, told by the last colour byte of its walls (see painter.ts)
 int photoSeed = 0;
 #if defined( USE_COLOR_ALPHA ) && ! defined( PHOTO_GROUND )
@@ -358,7 +372,6 @@ float photoWallWeight = 1.0;
 	photoMask *= photoDrawnRough.r;
 #endif
 float photoMicroVar = 0.5;
-float photoTireRut = 0.0;
 float photoCrackAo = 0.0;
 float photoSlopeRock = 0.0;
 /** How dirty this wall is compared to others */
@@ -425,6 +438,10 @@ float surfLost = 0.0;
 		// Only how the photo differs from its own average: the drawn tone stays.
 		// Tamed: a white petal in a photo that has next to no blue would shine out of all proportion
 		grain = mix( grain, clamp( mix( vec3( 1.0 ), shotColour, uPhotoColour ), 0.0, 2.2 ), photoNear );
+		#ifdef PHOTO_SHADE
+			// The photo is of a meadow. On sand no blade of it may show: only light and dark are kept
+			grain = mix( grain, vec3( mix( 1.0, dot( grain, vec3( 0.3, 0.6, 0.1 ) ), 0.45 ) ), smoothstep( 0.3, 0.48, vColor.r ) );
+		#endif
 		photoNr = mix( vec4( 0.5, 0.5, uPhotoMean.w, 1.0 ), photoNr, photoNear );
 	}
 	#ifdef PHOTO_WHOLE
@@ -454,12 +471,8 @@ float surfLost = 0.0;
 			float gAmp = uPbrDetail.y;
 			photoMicroVar = surfMid.g * 0.55 + surfFine.g * 0.45;
 			if ( style > 0.5 && style < 1.5 ) {
-				// Asphalt / Chippings: bitumen-dark hollows + longitudinal tire-worn wheel ruts
-				float rutBand = sin( photoAt.x * 1.65 + surfWide.g * 1.4 );
-				#ifdef PHOTO_ROAD
-					photoTireRut = smoothstep( 0.25, 0.88, abs( rutBand ) ) * ( 0.55 + 0.45 * macroVar );
-				#endif
-				diffuseColor.rgb *= 1.0 + ( ( surfFine.g - 0.5 ) * 0.22 + ( surfFine.r - 0.5 ) * 0.10 - photoTireRut * 0.095 ) * fineNear;
+				// Asphalt / Chippings: bitumen-dark hollows
+				diffuseColor.rgb *= 1.0 + ( ( surfFine.g - 0.5 ) * 0.22 + ( surfFine.r - 0.5 ) * 0.10 ) * fineNear;
 			} else if ( style > 1.5 && style < 2.5 ) {
 				// Gravel / Earth (Fafe Portugal): ochre pebbles, dry aggregate quartz sparkle
 				float pebbles = surfFine.r * 0.6 + surfFine.g * 0.4;
@@ -504,6 +517,9 @@ float surfLost = 0.0;
 				diffuseColor.rgb *= 1.0 - damp * 0.17 * surfGrime;
 			}
 		#endif
+	#endif
+	#ifdef PHOTO_FRONT
+		${FRONT_WEAR}
 	#endif
 	#ifdef PHOTO_ROAD
 		float roadNear = max( photoMask, 0.5 ) * ( 1.0 - smoothstep( 35.0, 90.0, surfAway ) );
@@ -557,8 +573,6 @@ float surfPorous = uPbrRough.z * photoWallWeight;
 	float calRough = mix( uPbrRough.x, uPbrRough.y, photoMicroVar );
 	// Blend photo's measured roughness variation around its mean
 	calRough = clamp( calRough + ( photoNr.b - uPhotoMean.w ) * 0.65 * photoMask, uPbrRough.x * 0.88, min( 0.99, uPbrRough.y * 1.04 ) );
-	// Tire-worn wheel paths on asphalt polish smoothly for raking golden-hour glints
-	calRough = mix( calRough, clamp( uPbrRough.x - 0.17, 0.56, 0.68 ), photoTireRut * 0.78 );
 	// Steep exposed rock strata tighten slightly relative to loose flat earth/grass
 	calRough = mix( calRough, 0.80, photoSlopeRock * 0.55 );
 	// Road cracks and mortar crevices are ultra-matte
@@ -575,7 +589,9 @@ float surfPorous = uPbrRough.z * photoWallWeight;
 `;
 
 const NORMAL = /* glsl */ `
-#if defined( PHOTO_REPLACE ) && defined( USE_NORMALMAP_TANGENTSPACE )
+#ifdef PHOTO_TALL
+	${FRONT_NORMAL}
+#elif defined( PHOTO_REPLACE ) && defined( USE_NORMALMAP_TANGENTSPACE )
 	// Drawn relief is switched off once a photo has taken its place: spare its look at the texture
 	{
 		if ( normalScale != vec2( 0.0 ) ) {
@@ -610,6 +626,9 @@ float surfRough = uPbrRough.w * photoWallWeight * 0.3;
 		normal = normalize( mix( nonPerturbedNormal, normal, smoothstep( 0.3, 0.7, photoDrawn ) ) );
 	#endif
 	normal = normalize( normal + photoT * slope.x + photoB * slope.y );
+	#ifdef PHOTO_FRONT
+		${FRONT_PANE}
+	#endif
 	#ifdef PHOTO_FINE
 		// Wind-rippled sand
 		if ( uPbrDetail.z > 2.5 && uPbrDetail.z < 3.5 && surfFlat && surfAway < 52.0 ) {
@@ -619,90 +638,6 @@ float surfRough = uPbrRough.w * photoWallWeight * 0.3;
 	#endif
 }
 ${RELIEF}
-`;
-
-/** Panes show a room behind them, worked out for each pixel without any extra geometry */
-const ROOM = /* glsl */ `
-#ifdef PHOTO_ROOMS
-if ( photoGlass > 0.01 ) {
-	vec3 look = normalize( - vViewPosition );
-	vec3 ray = vec3( dot( look, photoT ), dot( look, photoB ), max( - dot( look, nonPerturbedNormal ), 0.05 ) );
-	ray.xy += step( abs( ray.xy ), vec2( 1e-4 ) ) * 1e-3;
-	vec2 cell = floor( photoAt / uPhotoBay );
-	vec3 room = vec3( uPhotoBay, 4.2 );
-	vec3 from = vec3( photoAt - cell * uPhotoBay, 0.0 );
-	vec3 t = ( step( 0.0, ray ) * room - from ) / ray;
-	float reach = min( t.x, min( t.y, t.z ) );
-	vec3 hit = from + ray * reach;
-	ivec3 home3 = ivec3( cell, photoSeed );
-	float luckA = luck( home3 ), other = luck( home3 + ivec3( 0, 0, 100 ) ), veil = luck( home3 + ivec3( 0, 0, 200 ) );
-	vec3 wall = mix( vec3( 0.62, 0.55, 0.45 ), vec3( 0.42, 0.47, 0.5 ), other );
-	vec3 inside = wall;
-	if ( reach == t.y ) inside = ray.y < 0.0 ? vec3( 0.24, 0.15, 0.09 ) : vec3( 0.75, 0.73, 0.68 );
-	else if ( reach == t.z ) {
-		// Something against the far wall: a door, a picture, a shelf
-		vec2 w = hit.xy / uPhotoBay - vec2( 0.25 + 0.5 * luckA, 0.3 );
-		if ( abs( w.x ) < 0.17 && abs( w.y ) < 0.3 ) inside *= mix( vec3( 0.3, 0.22, 0.17 ), vec3( 0.8, 0.8, 0.85 ), step( 0.6, other ) );
-	}
-	// After dark somebody is at home behind some of the windows
-	float home = uDusk * step( 0.56, luck( home3 + ivec3( 0, 0, 300 ) ) );
-	vec3 bulb = mix( vec3( 1.0, 0.62, 0.3 ), vec3( 0.95, 0.85, 0.7 ), step( 0.75, other ) );
-	float day = 1.0 - 0.96 * uDusk;
-	#ifdef BOUNCE_ON
-		// By day a room is as bright as the lane before it
-		bounceFind( ( vec4( - vViewPosition, 0.0 ) * viewMatrix ).xyz + cameraPosition, ( vec4( nonPerturbedNormal, 0.0 ) * viewMatrix ).xyz );
-		day *= bounceDay();
-	#endif
-	inside *= mix( ( 0.35 + 0.9 * luckA ) * exp( - hit.z * 0.42 ) * day, 1.0, home ) * mix( vec3( 1.0 ), bulb * ( 1.3 + 1.6 * luckA ), home );
-	if ( veil < 0.62 ) {
-		// Curtains to both sides, a blind let down some way, or a net across it all, a hand's breadth behind the glass
-		vec2 hang = ( from.xy + ray.xy / ray.z * 0.09 ) / uPhotoBay;
-		float folds = 0.82 + 0.18 * sin( hang.x * 70.0 + other * 40.0 );
-		float cloth = veil < 0.3 ? step( 0.10 + 0.17 * other, abs( hang.x - 0.5 ) ) : veil < 0.46 ? step( 0.35 + 0.55 * other, hang.y ) : 0.55;
-		if ( veil >= 0.3 && veil < 0.46 ) folds = 0.9 + 0.1 * step( 0.5, fract( hang.y * 36.0 ) );
-		vec3 stuff = mix( vec3( 0.62, 0.58, 0.5 ), luckA < 0.3 ? vec3( 0.42, 0.2, 0.15 ) : vec3( 0.72, 0.72, 0.68 ), other ) * folds;
-		inside = mix( inside, stuff * mix( vec3( 0.62 * day ), bulb * ( 0.6 + 0.7 * luckA ), home ), cloth );
-	}
-	diffuseColor.rgb *= 1.0 - 0.85 * photoGlass;
-	// Broken panes: big ragged pieces are out, and nothing mirrors there any more
-	float gone = 0.0, edge = 0.0;
-	for ( int i = 0; i < 8; i ++ ) {
-		float wide = uShattered[ i ].w;
-		if ( wide <= 0.0 ) continue;
-		float away = distance( vPhotoAt, uShattered[ i ].xyz );
-		if ( away > wide * 1.3 ) continue;
-		vec2 at = photoAt * 5.0 + 0.6 * vec2( surfMid.g, surfMid.r );
-		vec2 f = fract( at );
-		ivec3 id = ivec3( floor( at ), f.x + f.y > 1.0 ? 1 : 0 );
-		float left = away - wide * ( 0.55 + 0.7 * luck( id ) );
-		gone = max( gone, 1.0 - step( 0.0, left ) );
-		edge = max( edge, 1.0 - smoothstep( 0.0, 0.05, min( min( f.x, f.y ), abs( f.x + f.y - 1.0 ) ) ) );
-	}
-	gone *= photoGlass;
-	roughnessFactor = mix( roughnessFactor, 1.0, gone );
-	// Double glazing mirrors more of the street than one clean surface does
-	#ifdef USE_ENVMAP
-		inside = mix( inside * 0.34, getIBLRadiance( - look, nonPerturbedNormal, 0.04 ), ( 0.13 + 0.05 * other ) * ( 1.0 - gone ) );
-	#endif
-	inside = mix( inside, vec3( 0.55, 0.62, 0.62 ), edge * ( 1.0 - gone ) * 0.5 );
-	totalEmissiveRadiance += inside * photoGlass;
-}
-#endif
-#if ( defined( PHOTO_BAYS ) || defined( PHOTO_ROOMS ) ) && defined( USE_ROUGHNESSMAP )
-#ifdef PHOTO_ROOMS
-	// There are rooms only once the photo is there
-	float plain = 1.0 - uPhotoOn * ( 1.0 - smoothstep( 110.0, 160.0, surfAway ) );
-#else
-	const float plain = 1.0;
-#endif
-{
-	ivec3 home3 = ivec3( floor( photoAt / uPhotoBay ), photoSeed );
-	float pane = ( 1.0 - smoothstep( 0.14, 0.24, photoDrawnRough.g ) ) * plain;
-	// Some rooms are darker than others, by day too
-	diffuseColor.rgb *= 1.0 + pane * ( luck( home3 + ivec3( 0, 0, 100 ) ) - 0.5 ) * 0.9;
-	if ( uDusk * plain > 0.02 ) totalEmissiveRadiance += vec3( 0.62, 0.38, 0.18 ) * pane * uDusk * step( 0.56, luck( home3 + ivec3( 0, 0, 300 ) ) ) * ( 0.4 + 0.8 * luck( home3 ) );
-}
-#endif
 `;
 
 const SHADE = /* glsl */ `
@@ -754,6 +689,9 @@ const SHADE = /* glsl */ `
 	reflectedLight.indirectDiffuse *= pbrAo;
 	reflectedLight.indirectSpecular *= mix( 1.0, pbrAo, 0.72 );
 }
+#ifdef PHOTO_FRONT
+	${FRONT_SHADE}
+#endif
 `;
 
 /** Which photos matter most where nothing is known about the view: road and ground first */
@@ -803,13 +741,17 @@ function createAverager(renderer: THREE.WebGLRenderer) {
   const out = new Uint16Array(4);
 
   return {
-    async measure(map: THREE.Texture, relief: THREE.Texture, dst: THREE.Vector4) {
+    /** Its program is made at the first drawing, so there is one before the first photo arrives */
+    draw(map: THREE.Texture | null = null, relief = map) {
       material.uniforms.map.value = map;
       material.uniforms.relief.value = relief;
       const before = renderer.getRenderTarget();
       renderer.setRenderTarget(target);
       renderer.render(quad, camera);
       renderer.setRenderTarget(before);
+    },
+    async measure(map: THREE.Texture, relief: THREE.Texture, dst: THREE.Vector4) {
+      this.draw(map, relief);
       await renderer.readRenderTargetPixelsAsync(target, 0, 0, 1, 1, out);
       dst.set(
         THREE.DataUtils.fromHalfFloat(out[0]),
@@ -829,8 +771,13 @@ function createAverager(renderer: THREE.WebGLRenderer) {
 /** Everything the graphics card gets while driving goes through here */
 let streaming: Promise<void> = Promise.resolve();
 let opening: ReturnType<typeof TextureStream.open> | undefined;
-/** Start the worker early: it gets ready while the map is built */
-export const expectPhotos = (renderer: THREE.WebGLRenderer) => void (opening = TextureStream.open(renderer, isHandheld()));
+let ready: ReturnType<typeof createAverager> | undefined;
+/** Start the worker early: it gets ready while the map is built. The program that measures photos as well: it was made while one drove. */
+export function expectPhotos(renderer: THREE.WebGLRenderer) {
+  opening = TextureStream.open(renderer, isHandheld());
+  ready = createAverager(renderer);
+  ready.draw();
+}
 /** Until the textures asked for so far are all there */
 export const texturesSettled = () => streaming;
 
@@ -858,7 +805,8 @@ async function stream(renderer: THREE.WebGLRenderer, scene?: THREE.Object3D, eye
 
   const worker = await (opening ?? TextureStream.open(renderer, handheld));
   opening = undefined;
-  const averager = createAverager(renderer);
+  const averager = ready ?? createAverager(renderer);
+  ready = undefined;
 
   const fetchOne = async (file: string, colour: boolean) => {
     const url = asset(`textures/${size}/${file}.avif`);
@@ -935,6 +883,8 @@ async function stream(renderer: THREE.WebGLRenderer, scene?: THREE.Object3D, eye
       void driveFades();
     }
     if (worker && scene) await condense(renderer, [scene], worker, doorman);
+    // A phone has no room for what may never come into sight
+    if (scene && !handheld) await sendRest(renderer, [scene], doorman);
   } finally {
     averager.dispose();
     worker?.close();

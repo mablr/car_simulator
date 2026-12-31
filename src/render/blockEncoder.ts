@@ -412,7 +412,7 @@ export class BlockEncoder {
   }
 
   /** What each of the ten sorts of foliage must be multiplied with, copy by copy, to cover as much as it does close by */
-  private covers(source: WebGLTexture, width: number, height: number, levels: number, limit: number, boost: number) {
+  private covers(source: WebGLTexture, width: number, height: number, levels: number, limit: number) {
     const { gl } = this;
     const gains: Float32Array[] = [];
     const shown = new Float64Array(10);
@@ -438,15 +438,14 @@ export class BlockEncoder {
         }
         let v = 255;
         for (; v > 1; v--) if ((above += count[k * 256 + v]) >= shown[k] * total) break;
-        // The material already lifts the smaller copies by a rule of thumb: leave that part to it
-        gain[k] = Math.min(4, Math.max(0.5, (limit * 255) / v / (1 + boost * l)));
+        gain[k] = Math.min(4, Math.max(0.5, (limit * 255) / v));
       }
     }
     return gains;
   }
 
-  /** @param limit cover below which a leaf is not drawn, and how much the material lifts it per smaller copy */
-  async pack(image: TexImageSource | { data: Uint8Array; width: number; height: number }, { blocks, holds, pairs = 16, flip = false }: Packing, limit: [number, number] = [0.42, 0.16]): Promise<Packed> {
+  /** @param limit cover below which a leaf is not drawn */
+  async pack(image: TexImageSource | { data: Uint8Array; width: number; height: number }, { blocks, holds, pairs = 16, flip = false }: Packing, limit = 0.42): Promise<Packed> {
     const { gl } = this;
     const { width, height } = image as { width: number; height: number };
     const levels = levelsOf(width, height);
@@ -469,7 +468,7 @@ export class BlockEncoder {
         gl.bindTexture(gl.TEXTURE_2D, moments);
         gl.generateMipmap(gl.TEXTURE_2D);
       }
-      const gains = holds === 'cover' ? this.covers(source, width, height, levels, ...limit) : undefined;
+      const gains = holds === 'cover' ? this.covers(source, width, height, levels, limit) : undefined;
       const mean = this.average(source, width, height, levels, holds);
       if (mean[3] < 0.999) throw new Error(SEE_THROUGH);
 

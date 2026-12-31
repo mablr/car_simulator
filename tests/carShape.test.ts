@@ -81,6 +81,22 @@ describe('the shape of a car', () => {
     expect(c.point.y - car.position.y + car.spec.cgHeight).toBeCloseTo(0.323 + 0.365, 2);
   });
 
+  it.each(IDS)('%s: takes out whatever is in it, and leaves alone what is not', (id) => {
+    const { car, shape } = parked(id), luck = stream(`${id} free`), c = new Contact(), was = new Vector3(), at = new Vector3();
+    let inside = 0, beside = 0;
+    for (let n = 0; n < 6000; n++) {
+      was.set(luck() * 3 - 1.5, luck() * 1.6 - 0.4, luck() * 6 - 3).add(car.position);
+      const size = [0, 0.01, 0.2][n % 3], gap = shape.near(was, c), moved = shape.free(at.copy(was), size);
+      if (gap < -0.001) { inside++; expect(moved, `${n}`).toBeGreaterThan(0); }
+      if (gap <= size + 0.001) continue;
+      beside++;
+      expect(moved, `${n}`).toBe(0);
+      expect(at).toEqual(was);
+    }
+    expect(inside).toBeGreaterThan(300);
+    expect(beside).toBeGreaterThan(1000);
+  });
+
   it('crumples with the car, and loses what the car loses', () => {
     const wall = new Obstacle({ kind: 'box', half: new Vector3(4, 1, 0.5) }, new Vector3(0, 1, 6));
     const car = new Vehicle(CAR_SPECS.rb19, FLAT, new ObstacleSet([wall]));

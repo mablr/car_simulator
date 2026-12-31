@@ -254,8 +254,9 @@ export class Cordon {
   /** The car goes through stakes and tape */
   private meet({ at, turn, v }: Ram) {
     const { x, z } = at;
-    for (let i = -1; i < 2; i++) for (let j = -1; j < 2; j++) {
-      const cell = this.cells.get(squareOf(x + i * CELL * 0.5, z + j * CELL * 0.5, CELL));
+    // Half a square to each side: that is two by two of them
+    for (let i = -0.5; i < 1; i++) for (let j = -0.5; j < 1; j++) {
+      const cell = this.cells.get(squareOf(x + i * CELL, z + j * CELL, CELL));
       if (!cell) continue;
       for (const s of cell.stakes) if (s.obstacle.broken && !s.body) this.fell(s);
       for (const r of cell.ribbons) {

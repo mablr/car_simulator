@@ -7,6 +7,12 @@ import type { Vector3 } from 'three';
 
 export const G = 9.81;
 
+/** Into a row of numbers and out of it. As three.js does it, but its own ways are used with every kind of row, which makes each of them slow. */
+export function put(v: { x: number; y: number; z: number }, row: Float64Array, at: number) {
+  row[at] = v.x; row[at + 1] = v.y; row[at + 2] = v.z;
+}
+export const taken = (out: Vector3, row: Float64Array, at: number) => out.set(row[at], row[at + 1], row[at + 2]);
+
 type HeightAt = (x: number, z: number) => number;
 
 /** Air that stands still */

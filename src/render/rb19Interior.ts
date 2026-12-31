@@ -1215,6 +1215,15 @@ export class Rb19Interior {
     // 1. Inner woven carbon-fiber survival-cell tub walls cleanly inset inside the exterior monocoque
     //    (rb19Model upperHalfW = 0.265..-0.22 / 0.255..0.44 / 0.225..0.85, x5 ≈ 0.184 at z=0.58)
     //    Strict inward-facing FrontSide normals & 2–5 cm clearance prevent any Z-fighting with exterior skin!
+    const tubHalfWidth = (y: number, z: number) => {
+      const v = (y - 0.255) / 0.34;
+      const fwdTaper = THREE.MathUtils.smoothstep(z, 0.20, 0.60);
+      const widthAtZ = 0.232 - 0.036 * fwdTaper; // 0.232 beside driver -> 0.196 at front bulkhead
+      // Slight lower trough curve + gentle upper-forward inward tumblehome staying strictly inside exterior x5
+      const lowerInset = 0.018 * (1 - v) * (1 - v);
+      const upperFwdInset = 0.024 * THREE.MathUtils.smoothstep(v, 0.65, 1.0) * fwdTaper;
+      return widthAtZ - lowerInset - upperFwdInset;
+    };
     for (const s of [-1, 1]) {
       kit.add(
         tubCarbonMat,
@@ -1225,13 +1234,7 @@ export class Rb19Interior {
             // s = -1 (right wall): u runs +Z -> -Z (-Z × +Y = +X inward)
             const z = s > 0 ? -0.38 + 0.98 * u : 0.60 - 0.98 * u;
             const y = 0.255 + 0.34 * v; // 0.255 .. 0.595
-            const fwdTaper = THREE.MathUtils.smoothstep(z, 0.20, 0.60);
-            const widthAtZ = 0.232 - 0.036 * fwdTaper; // 0.232 beside driver -> 0.196 at front bulkhead
-            // Slight lower trough curve + gentle upper-forward inward tumblehome staying strictly inside exterior x5
-            const lowerInset = 0.018 * (1 - v) * (1 - v);
-            const upperFwdInset = 0.024 * THREE.MathUtils.smoothstep(v, 0.65, 1.0) * fwdTaper;
-            const x = s * (widthAtZ - lowerInset - upperFwdInset);
-            return [x, y, z];
+            return [s * tubHalfWidth(y, z), y, z];
           },
           16,
           10,
@@ -1262,17 +1265,16 @@ export class Rb19Interior {
     // Monocoque tub floor & recessed front pedal bulkhead (strictly enclosed inside the inset inner tub walls)
     kit.add(carbonMat, move(block(0.42, 0.022, 0.98, 0.005), 0, 0.25, 0.11), CARBON_DARK);
     kit.add(carbonMat, move(block(0.35, 0.33, 0.026, 0.006), 0, 0.42, 0.605), CARBON_DARK);
-    // Front cockpit upper inner cowl beneath nose deck (seals gap behind steering wheel inside monocoque)
+    // Front cockpit upper inner cowl beneath nose deck (seals gap behind steering wheel inside monocoque).
+    // It ends at the walls: shoulders that hung through them would show as two pale blades beside a turned wheel
     kit.add(
       carbonMat,
       sheet(
         (u, v) => {
           const s = u * 2 - 1;
-          const x = s * (0.205 - 0.035 * v);
-          const arch = 1 - s * s * 0.18;
-          const y = 0.584 * arch - 0.022 * v;
+          const y = 0.584 - 0.012 * s * s - 0.022 * v;
           const z = 0.46 + 0.16 * v;
-          return [x, y, z];
+          return [s * (tubHalfWidth(y, z) + 0.003), y, z];
         },
         14,
         6,

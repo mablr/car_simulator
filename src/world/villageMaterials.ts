@@ -1,12 +1,19 @@
 import * as THREE from 'three';
+import type { Front } from '../render/facade';
 import { type Photo, photo, type PhotoOptions } from '../render/photo';
 import { enhanceTerrainMaterial, enhanceWaterMaterial } from '../render/shaders';
 import type { Finish } from './cityGround';
 import { noiseTexture } from './kit';
 import { ashlar, GLASS, IRON, Painter, pick, roll, sash } from './painter';
+import { drawShops, SHOP_BAYS, SHOP_ENDS, SHOP_PAINTS } from './shopfront';
 
 /** Village fronts: tinted render or bare rubble, louvred shutters, stone frames. */
 export const V = { bay: 2.7, floor: 2.8, ground: 3, attic: 1.5, variants: 4, church: { width: 5, height: 10 }, hall: { bay: 2.9, floor: 4 } };
+
+/** Where the openings are in each bay, see render/facade.ts */
+const UPPER: Front = { hole: [0.47, 0.72, 2.27], drips: true };
+const ATTIC: Front = { hole: [0.28, 0.5, 1.06], drips: true };
+const DOORS: Front = { hole: [1.3, 0, 2.7] };
 
 const FRAME = '#d3c8b0';
 const { bay: B, floor: F, ground: G, variants: N } = V;
@@ -124,12 +131,12 @@ function windowAt(p: Painter, cx: number, y: number, w: number, h: number, shut:
     return;
   }
   sash(p, cx - w / 2, y, w, h, 3, rustic ? pick(['#efeee8', '#7d5f43', '#6b5139']) : pick(['#efeee8', '#efeee8', '#8a6a4c']));
-  if (bars) for (let u = 0.1; u < w; u += 0.13) p.rect(cx - w / 2 + u, y, 0.025, h, IRON, 0.5, 1);
+  if (bars) for (let u = 0.1; u < w; u += 0.13) p.rect(cx - w / 2 + u, y, 0.025, h, IRON, 0.5, 0.24);
   else for (const s of [-1, 1]) louvres(p, cx + s * (w / 2 + 0.1 + w / 4) - w / 4, y - 0.02, w / 2, h + 0.04);
   if (!bars && shut > 0.75) {
     p.part = 0;
-    p.rect(cx - w / 2, y + 0.42, w, 0.035, IRON, 0.5, 1);
-    for (let u = 0.04; u < w; u += 0.12) p.rect(cx - w / 2 + u, y, 0.02, 0.42, IRON, 0.5, 1);
+    p.rect(cx - w / 2, y + 0.42, w, 0.035, IRON, 0.5, 0.24);
+    for (let u = 0.04; u < w; u += 0.12) p.rect(cx - w / 2 + u, y, 0.02, 0.42, IRON, 0.5, 0.24);
   }
 }
 
@@ -140,7 +147,7 @@ function upper(wall: (p: Painter) => void) {
   if (rustic) quoins(p, 0, 0, p.height);
   for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) windowAt(p, (i + 0.5) * B, j * F + 0.72, 0.94, 1.55, roll(), false, rustic);
   p.grain(12);
-  return p.material();
+  return p.material({}, 3, true);
 }
 
 /** The low storey under the eaves, with small square openings */
@@ -155,7 +162,7 @@ function attic(wall: (p: Painter) => void) {
     p.rect((i + 0.5) * B - 0.02, 0.5, 0.04, 0.56, rustic ? '#7c6147' : '#d8d6ce', 0.65, 0.45);
   }
   p.grain(12);
-  return p.material();
+  return p.material({}, 3, true);
 }
 
 const boards = (p: Painter, x: number, y: number, w: number, h: number, size: number) => {
@@ -203,28 +210,16 @@ function ground(wall: (p: Painter) => void) {
   p.part = 0;
   p.rect(at(3) + 0.72, 1.0, 0.3, 0.42, '#cfcdc4', 0.6, 0.95); // meter box
   p.grain(12);
-  return p.material();
+  return p.material({}, 3, true);
 }
 
 function shops() {
-  const p = new Painter(B * N, G + 0.3);
+  const p = new Painter(B * SHOP_BAYS, G + 0.3);
   render(p);
-  for (let i = 0; i < N; i++) {
-    const x = i * B + 0.1;
-    const w = B - 0.2;
-    p.part = 2;
-    p.rect(x, 0, w, 2.95, '#e2e2e2', 0.5, 0.9);
-    p.rect(x, 2.4, w, 0.55, '#f6f6f6', 0.45, 1);
-    p.part = 0;
-    const ink = pick(['#2b2b2b', '#f3f1ea', '#6d1f22', '#d6b65a']);
-    for (let u = 0.35; u < w - 0.5; u += 0.17) if (roll() < 0.82) p.rect(x + u, 2.56, 0.1, 0.12 + roll() * 0.12, ink, 0.5, 1);
-    if (i % 2) p.rect(x + 0.12, 0.05, 0.85, 2.2, pick(GLASS), 0.06, 0.3);
-    p.rect(x + (i % 2 ? 1.08 : 0.14), 0.5, i % 2 ? w - 1.2 : w - 0.28, 1.78, pick(GLASS), 0.06, 0.3);
-    for (let k = 0; k < 5; k++) p.rect(x + (i % 2 ? 1.15 : 0.25) + k * (i % 2 ? 0.24 : 0.4), 0.53, 0.14, 0.2 + roll() * 0.6, pick(['#b98b5a', '#c9c2ae', '#8a3f3a', '#6f8a6a', '#e4dcc8']), 0.4, 0.3);
-  }
-  p.rect(0, 0, p.width, 0.14, '#8f897d', 0.95, 0.9);
+  drawShops(p, B, G + 0.3);
+  p.paints = SHOP_PAINTS;
   p.grain(10);
-  return p.material();
+  return p.material({}, 3, true);
 }
 
 /** Houses since the war: smooth render, wide windows with roller shutters */
@@ -247,7 +242,7 @@ function villa() {
     }
   }
   p.grain(9);
-  return p.material();
+  return p.material({}, 3, true);
 }
 
 function shed() {
@@ -310,7 +305,7 @@ function hall(street: boolean) {
   }
   p.rect(0, p.height - 0.2, p.width, 0.2, '#f7efdc', 0.9, 1);
   p.grain(12);
-  return p.material();
+  return p.material({}, 3, true);
 }
 
 /** Half-round clay tiles, phase-locked 2× to tiles.avif (2.9 m = 19×11 tiles) so each kiln-fired tile carries authentic sun-baked terracotta variation. */
@@ -423,16 +418,15 @@ export function villageMaterials() {
     if (m.map) m.map.userData.tile = [size, size];
     return m;
   };
-  const front = (h: number): PhotoOptions => ({ bay: [B, h], relief: 0.8 });
-  const stones = (h: number): PhotoOptions => ({ bay: [B, h], wall: true, replace: true, colour: 1.08, relief: 1.28 });
+  const stones = (h: number, front: Front): PhotoOptions => ({ bay: [B, h], front, wall: true, replace: true, colour: 1.08, relief: 1.28 });
   // Drawn once each; every finish is another look at the same drawing
   const drawings = {
-    'village-upper': { draw: () => upper(render), bay: [B, F] },
-    'village-attic': { draw: () => attic(render), bay: [B, V.attic] },
-    'village-ground': { draw: () => ground(render), bay: [B, G] },
-    villa: { draw: villa, bay: [3.2, F] },
-    render: { draw: () => per(plain(4, render), 4), bay: undefined },
-  } satisfies Record<string, { draw: () => THREE.MeshStandardMaterial; bay?: [number, number] }>;
+    'village-upper': { draw: () => upper(render), bay: [B, F], front: UPPER },
+    'village-attic': { draw: () => attic(render), bay: [B, V.attic], front: ATTIC },
+    'village-ground': { draw: () => ground(render), bay: [B, G], front: DOORS },
+    villa: { draw: villa, bay: [3.2, F], front: { hole: [0.95, 0.06, 2.21] } },
+    render: { draw: () => per(plain(4, render), 4), bay: undefined, front: undefined },
+  } satisfies Record<string, { draw: () => THREE.MeshStandardMaterial; bay?: [number, number]; front?: Front }>;
   const drawn = new Map<string, THREE.MeshStandardMaterial>();
   const dressed = (name: string) => {
     const [what, finish] = name.split(':') as [keyof typeof drawings, Finish | undefined];
@@ -440,27 +434,27 @@ export function villageMaterials() {
     if (!base) drawn.set(what, (base = drawings[what].draw()));
     const mat = base.clone();
     mat.onBeforeCompile = base.onBeforeCompile;
-    const bay = drawings[what].bay as [number, number] | undefined;
-    if (!finish) return photo(mat, 'plaster', bay ? { bay, relief: 0.8 } : {});
+    const { bay, front } = drawings[what] as { bay?: [number, number]; front?: Front };
+    if (!finish) return photo(mat, 'plaster', bay ? { bay, front: front && { ...front, flakes: 1 }, relief: 0.8 } : {});
     const [shot, options] = FINISH[finish];
-    return photo(mat, shot, { bay, wall: true, ...options });
+    return photo(mat, shot, { bay, front, wall: true, ...options });
   };
   return {
     dressed,
     'village-upper': () => dressed('village-upper'),
     'village-attic': () => dressed('village-attic'),
     'village-ground': () => dressed('village-ground'),
-    'village-shops': () => photo(shops(), 'plaster', front(G + 0.3)),
-    'rubble-upper': () => photo(upper(rubble), 'granite', stones(F)),
-    'rubble-attic': () => photo(attic(rubble), 'granite', stones(V.attic)),
-    'rubble-ground': () => photo(ground(rubble), 'granite', stones(G)),
+    'village-shops': () => photo(shops(), 'plaster', { bay: [B, G + 0.3], front: { hole: [B / 2, 0.05, 2.3], shops: SHOP_ENDS }, relief: 0.8 }),
+    'rubble-upper': () => photo(upper(rubble), 'granite', stones(F, UPPER)),
+    'rubble-attic': () => photo(attic(rubble), 'granite', stones(V.attic, ATTIC)),
+    'rubble-ground': () => photo(ground(rubble), 'granite', stones(G, DOORS)),
     villa: () => dressed('villa'),
     render: () => dressed('render'),
     rubble: () => photo(per(plain(4, (p) => rubble(p, -6, 0)), 4), 'granite', { replace: true, colour: 1.1, relief: 1.32 }),
     shed: () => photo(per(shed(), 4), 'metal', { replace: true, colour: 0.6, relief: 0.25 }),
     church: () => photo(church(), 'stone'),
-    'hall-upper': () => photo(hall(false), 'stone', { bay: [V.hall.bay, V.hall.floor], colour: 0.7 }),
-    'hall-ground': () => photo(hall(true), 'stone', { bay: [V.hall.bay, V.hall.floor], colour: 0.7 }),
+    'hall-upper': () => photo(hall(false), 'stone', { bay: [V.hall.bay, V.hall.floor], front: { hole: [0.74, 0.85, 3.17], drips: true }, colour: 0.7 }),
+    'hall-ground': () => photo(hall(true), 'stone', { bay: [V.hall.bay, V.hall.floor], front: { hole: [0.7, 0, 2.9] }, colour: 0.7 }),
     canal: () => photo(per(canal(), 5.8), 'tiles', { colour: 0.95, relief: 1.18 }),
     tile: () => photo(per(tile(), 2), 'flat-tile', { replace: true }),
     fan: () => photo(per(fan(), 3), 'concrete', { ground: true }),

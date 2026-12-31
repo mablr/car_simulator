@@ -88,14 +88,14 @@ vec3 stars( vec3 d, float wide ) {
 		vec3 off = d - folded( spot * 2.0 - 1.0 );
 		float bright = min( pow( is / 0.62 + 2e-4, -0.85 ), 90.0 );
 		// As small as a dot of the picture allows, with the same light on however many dots it falls; bright ones dazzle a little
-		float size = max( wide * 0.75, 0.00055 ) * ( 1.0 + 0.012 * bright );
+		float size = max( wide * 0.6, 0.0005 ) * ( 1.0 + 0.1 * sqrt( bright ) );
 		float shine = exp( - dot( off, off ) / ( size * size ) ) * min( 0.0011 / wide, 1.6 ) * ( 1.0 - smoothstep( 0.0022, 0.0036, length( off ) ) );
 		// Blue giants, white, yellow and orange stars
 		float warm = luck( ivec3( cell, 4 ) );
 		vec3 tint = warm < 0.55 ? mix( vec3( 0.66, 0.8, 1.25 ), vec3( 1.0 ), warm / 0.55 ) : mix( vec3( 1.0 ), vec3( 1.3, 0.82, 0.5 ), ( warm - 0.55 ) / 0.45 );
 		// Low ones look through more unquiet air
 		float quiver = min( 0.12 / ( d.y + 0.12 ), 0.75 );
-		c += tint * shine * bright * 0.016 * ( 1.0 + quiver * sin( uClock * ( 5.0 + 9.0 * warm ) + is * 900.0 ) * sin( uClock * 3.1 + warm * 700.0 ) );
+		c += tint * shine * bright * bright / ( bright + 2.5 ) * 0.02 * ( 1.0 + quiver * sin( uClock * ( 5.0 + 9.0 * warm ) + is * 900.0 ) * sin( uClock * 3.1 + warm * 700.0 ) );
 	}
 	return c;
 }

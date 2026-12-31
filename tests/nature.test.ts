@@ -1,6 +1,6 @@
 // @ts-expect-error node types are not installed; tests run in node
 import { readFileSync } from 'node:fs';
-import { PerspectiveCamera } from 'three';
+import { InstancedBufferAttribute, PerspectiveCamera } from 'three';
 import { describe, expect, it } from 'vitest';
 import { Afloat } from '../src/physics/afloat';
 import { CAR_SPECS } from '../src/physics/carSpec';
@@ -15,7 +15,7 @@ import { foamPattern } from '../src/render/water';
 import { Patches, Wetness } from '../src/render/waterMesh';
 import { CHOP, raise, TILES, TURNED, Waves, waveTrains } from '../src/render/waves';
 import { stream } from '../src/random';
-import { berthsAlong } from '../src/world/boats';
+import { berthsAlong, mooring } from '../src/world/boats';
 import { readCity } from '../src/world/cityFile';
 import { digSea, distanceToShore, seabed } from '../src/world/sea';
 import { insideRing } from '../src/world/shapes';
@@ -280,6 +280,28 @@ it('sows grass once per place and carries the square along with the camera', () 
   for (let k = 0; k < at.length; k += 4) expect(Math.abs(at[k] - 1)).toBeLessThan(5.6);
 });
 
+it('sends the graphics chip every tuft that is sown again, and little else', () => {
+  // Lawn, then a road for longer than the square is wide, then lawn
+  const grass = new Grass(2500, (x, z, out) => { Object.assign(out, { y: z, r: 0.1, g: 0.2, b: 0.05, tall: 0.3 }); return Math.abs(x - 40) > 15; }, false);
+  const car = new Vehicle(CAR_SPECS.a110, FLAT, new ObstacleSet()), eye = new PerspectiveCamera().position;
+  const { aTuft, aBlade } = grass.mesh.geometry.attributes as Record<string, InstancedBufferAttribute>;
+  const there = [aTuft, aBlade].map((a) => a.array.slice());
+  let sent = 0;
+  for (let n = 0; n < 200; n++) {
+    eye.set(n * 0.4, 0, Math.sin(n / 9) * 6);
+    grass.update(car, eye, 1);
+    let now = 0;
+    [aTuft, aBlade].forEach((a, i) => {
+      if (!grass.mesh.visible) return;
+      for (const { start, count } of a.updateRanges) { there[i].set(a.array.subarray(start, start + count), start); now += count; }
+      a.clearUpdateRanges();
+      if (grass.mesh.geometry.instanceCount) expect(there[i]).toEqual(a.array);
+    });
+    if (n) sent += now;
+  }
+  expect(sent / 200).toBeLessThan(2 * aTuft.array.length * 0.35);
+});
+
 it('carries grass on beyond the fine turf, and draws only what has grown', () => {
   const car = new Vehicle(CAR_SPECS.a110, FLAT, new ObstacleSet());
   const eye = new PerspectiveCamera().position;
@@ -305,6 +327,15 @@ it('moors boats along a wall, clear of it and of each other', () => {
     expect(Math.abs(b.z)).toBeGreaterThan(14);
     expect(Math.abs(Math.sin(b.heading))).toBeGreaterThan(0.9);
   }
+});
+
+it('takes what a map has standing in the river for a boat, and keeps its place free', () => {
+  const b = mooring([-17, 13, 17, 13, 18, 15.5, 17, 18, -17, 18]);
+  expect([b.x, b.z]).toEqual([0.5, 15.5]);
+  expect(Math.abs(Math.sin(b.heading))).toBeCloseTo(1);
+  const berths = berthsAlong((x, z) => Math.abs(z) < 20 && Math.abs(x) < 300, [-300, -25, 300, 25], 6, [b]);
+  expect(berths[0]).toBe(b);
+  for (const o of berths.slice(1)) expect(Math.hypot(o.x - b.x, o.z - b.z)).toBeGreaterThanOrEqual(36);
 });
 
 it('tells what lies inside a ring', () => {

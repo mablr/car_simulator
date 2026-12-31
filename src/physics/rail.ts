@@ -3,10 +3,14 @@ import { Obstacle } from './obstacles';
 
 /** Pushed in this far at bumper height, a panel comes off its fixings, m */
 const TEAR = 0.7;
+/** Pushed this far out of its place, a guardrail comes off its posts, m: it goes back over its whole height, not only at its top */
+const BEAM_TEAR = 0.62;
 /** Half the width of a dent, m */
 const WIDE = 0.85;
+/** ...and of one in a guardrail, whose steel beams carry the blow on to the posts beside it */
+const BEAM_WIDE = 1.75;
 
-/** One panel of iron railings: it folds inwards from its foot where it is pushed, stays that way, and at last comes off. */
+/** One panel of iron railings: it folds inwards from its foot where it is pushed, stays that way, and at last comes off. A guardrail bends as a beam does. */
 export class Rail extends Obstacle {
   override readonly yields = true;
   /** How far it is pushed in at bumper height, along its own x axis, m */
@@ -22,8 +26,8 @@ export class Rail extends Obstacle {
   private spot = 0;
   private readonly moved = new Vector3();
 
-  /** @param strength force that starts to fold it, N. @param weight kg. @param tears whether it comes off in the end, or only gets harder to push in */
-  constructor(foot: Vector3, readonly heading: number, long: number, tall: number, readonly strength: number, readonly weight: number, private readonly tears = true) {
+  /** @param strength force that starts to fold it, N. @param weight kg. @param tears whether it comes off in the end, or only gets harder to push in. @param beam whether stiff beams run along it: they give way in one long bow, as far at their top as at their foot */
+  constructor(foot: Vector3, readonly heading: number, long: number, tall: number, readonly strength: number, readonly weight: number, private readonly tears = true, readonly beam = false) {
     super({ kind: 'box', half: new Vector3(0.08, tall / 2, long / 2) }, new Vector3(foot.x, foot.y + tall / 2, foot.z), { heading, matter: 'metal' });
     this.nx = Math.cos(heading);
     this.nz = -Math.sin(heading);
@@ -32,6 +36,7 @@ export class Rail extends Obstacle {
   /** How far a point of it has moved: `u` along from its middle, `y` up from its foot */
   shift(u: number, y: number) {
     if (!this.dent) return 0;
+    if (this.beam) return (this.dent * Math.min(1, Math.max(0, y / 0.24))) / (1 + ((u - this.at) / BEAM_WIDE) ** 4);
     const up = Math.max(0, y / 0.5);
     const off = ((u - this.at) / WIDE) ** 2;
     return (this.dent * Math.min(1.5, up * Math.sqrt(Math.sqrt(up)))) / (1 + off * off);
@@ -77,7 +82,7 @@ export class Rail extends Obstacle {
     }
     if (!this.tears) return 0;
     // End on, it has little to hold it
-    if (Math.abs(this.dent) < TEAR && Math.abs(along) < this.strength * 2.5) return 0;
+    if (Math.abs(this.dent) < (this.beam ? BEAM_TEAR : TEAR) && Math.abs(along) < this.strength * 2.5) return 0;
     this.broken = by.clone();
     return this.weight;
   }

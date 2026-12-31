@@ -7,7 +7,8 @@ const FULL = 'varying vec2 vAt; void main() { vAt = uv; gl_Position = vec4( posi
 /** Side of the field on which clouds stand, dots; and of the block of noise they are carved with */
 const FIELD = 1024, BLOCK = 64;
 /** Fields of ice cloud between straight up and half way down. Times CLOUD_TILE / CLOUD_HIGH it is 2.5: see uCloudAt. */
-const ICE = 0.15625;
+const ICE = 0.140625;
+const ICE_PACE = ICE * CLOUD_TILE / CLOUD_HIGH;
 
 const once = (fragmentShader: string, uniforms = {}) => new Pass(new THREE.ShaderMaterial({ depthTest: false, depthWrite: false, blending: THREE.NoBlending, uniforms, vertexShader: FULL, fragmentShader }));
 
@@ -20,6 +21,13 @@ float soft( ivec3 i, vec3 f, ivec3 n, int s ) {
 	a.z += s * 512; b.z += s * 512;
 	return mix( mix( mix( luck( a ), luck( ivec3( b.x, a.yz ) ), f.x ), mix( luck( ivec3( a.x, b.y, a.z ) ), luck( ivec3( b.xy, a.z ) ), f.x ), f.y ),
 		mix( mix( luck( ivec3( a.xy, b.z ) ), luck( ivec3( b.x, a.y, b.z ) ), f.x ), mix( luck( ivec3( a.x, b.yz ) ), luck( b ), f.x ), f.y ), f.z );
+}
+/** The bottom layer of the same, which is all that a flat field asks for: half the work, to the last digit */
+float softFlat( ivec2 i, vec2 f, ivec2 n, int s ) {
+	f = f * f * f * ( f * ( f * 6.0 - 15.0 ) + 10.0 );
+	ivec2 a = ( i % n + n ) % n, b = ( a + 1 ) % n;
+	s *= 512;
+	return mix( mix( luck( ivec3( a, s ) ), luck( ivec3( b.x, a.y, s ) ), f.x ), mix( luck( ivec3( a.x, b.y, s ) ), luck( ivec3( b, s ) ), f.x ), f.y );
 }
 /** 1 in the middle of a cell, 0 far from all */
 float cells( vec3 p, ivec3 n, int s ) {
@@ -35,27 +43,44 @@ float cells( vec3 p, ivec3 n, int s ) {
 }
 float fbm( vec2 p, ivec2 n, int s, int octaves ) {
 	float v = 0.0, a = 0.5;
-	for ( int o = 0; o < octaves; o ++ ) { vec2 q = p * vec2( n ); v += a * soft( ivec3( floor( q ), 0 ), vec3( fract( q ), 0.0 ), ivec3( n, 1 ), s + o ); n *= 2; a *= 0.5; }
+	for ( int o = 0; o < octaves; o ++ ) { vec2 q = p * vec2( n ); v += a * softFlat( ivec2( floor( q ) ), fract( q ), n, s + o ); n *= 2; a *= 0.5; }
 	return v / ( 1.0 - exp2( - float( octaves ) ) );
 }
 `;
 
 /**
- * Where clouds may stand, seen from above. Red: low clouds, where it exceeds one minus their share of the sky; shadows on
- * the ground read the same. Green: how high they tower. Blue and alpha: two kinds of ice cloud, far above.
+ * Where clouds may stand, seen from above. Red: low clouds, where it exceeds one minus their share of the sky. Green:
+ * the same without small things, and with its towers: how tall they grow, and how solid. Shadows read both, see cloudOver().
+ * Blue and alpha: two kinds of ice cloud, far above.
  */
 const FIELD_GLSL = /* glsl */ `
 varying vec2 vAt;
 ${NOISE}
+/** Heaps of every size, few large and many small ones. x: 1 in the middle of the greatest, y: the same with steeper sides */
+vec2 heaps( vec2 p, int n, int s ) {
+	p *= float( n );
+	ivec2 i = ivec2( floor( p ) );
+	vec2 f = fract( p ), most = vec2( 0.0 );
+	for ( int y = - 1; y <= 1; y ++ ) for ( int x = - 1; x <= 1; x ++ ) {
+		ivec2 o = ivec2( x, y );
+		ivec3 c = ivec3( ( i + o + n ) % n, s * 512 );
+		float size = luck( c + ivec3( 0, 4096, 0 ) );
+		size = 0.3 + 0.7 * size * size;
+		float near = max( 1.0 - length( vec2( o ) + vec2( luck( c ), luck( c + ivec3( 4096, 0, 0 ) ) ) - f ) / size, 0.0 );
+		most = max( most, vec2( near, near * ( 2.0 - near ) ) * size );
+	}
+	return most;
+}
 void main() {
 	vec2 warp = vec2( fbm( vAt, ivec2( 6 ), 41, 4 ), fbm( vAt, ivec2( 6 ), 47, 4 ) ) - 0.5;
-	vec2 p = vAt + warp * 0.05;
-	// Whole regions with more and with less, then heaps of a kilometre or two, then their humps
-	float region = fbm( p, ivec2( 3 ), 1, 3 );
-	float heaps = cells( vec3( p * 13.0, 0.0 ), ivec3( 13, 13, 1 ), 2 ) * 0.62 + cells( vec3( p * 31.0, 0.0 ), ivec3( 31, 31, 1 ), 5 ) * 0.38;
-	float humps = fbm( p, ivec2( 48 ), 7, 4 );
-	float stand = 0.46 + ( region - 0.5 ) * 1.15 + ( heaps - 0.42 ) * 0.95 + ( humps - 0.5 ) * 0.36;
-	float tall = smoothstep( 0.3, 0.7, fbm( p + 0.37, ivec2( 7 ), 11, 3 ) );
+	vec2 p = vAt + warp * 0.045;
+	// Whole regions with more and with less, and streets along the wind, some three kilometres apart
+	float region = fbm( p, ivec2( 3 ), 1, 3 ), street = fbm( vec2( p.x, 2.0 * p.y - p.x ), ivec2( 2, 5 ), 3, 2 );
+	vec2 large = heaps( p, 12, 2 ), some = heaps( p + 0.41, 23, 5 ), small = heaps( p + warp * 0.02, 57, 8 );
+	float humps = fbm( p, ivec2( 40 ), 7, 5 );
+	float broad = 0.27 + ( region - 0.5 ) * 0.5 + ( street - 0.5 ) * 0.85 + large.y * 0.42 + some.y * 0.2;
+	float stand = broad + some.x * 0.2 + small.x * 0.2 + ( humps - 0.5 ) * 0.62;
+	float tall = broad + ( some.y - 0.3 ) * 0.2 + ( small.y - 0.25 ) * 0.13 + ( humps - 0.5 ) * 0.12;
 	// Mares' tails: threads drawn out along the wind, with curls
 	vec2 bent = vAt + 0.07 * ( vec2( fbm( vAt, ivec2( 3 ), 21, 4 ), fbm( vAt, ivec2( 3 ), 22, 4 ) ) - 0.5 );
 	float threads = fbm( bent, ivec2( 5, 40 ), 31, 6 );
@@ -95,32 +120,40 @@ uniform vec4 uFrom;
 uniform vec4 uKind;
 uniform vec3 uSun;
 uniform float uTime, uClosed;
+/** Of low clouds over a spot: how much of one there is, and how far it has grown up: from a wisp to a tower */
 vec2 stands( vec2 p, float lod ) {
-	vec2 at = p * ${(1 / CLOUD_TILE).toExponential(6)} + uFrom.xy;
-	float here = smoothstep( 1.0 - uFrom.z, ${(1 + CLOUD_EDGE).toFixed(3)} - uFrom.z, textureLod( uField, at, lod ).r );
-	if ( here <= 0.0 ) return vec2( 0.0 );
-	// Only what is broad grows tall
-	vec2 around = textureLod( uField, at, 4.6 ).rg;
-	return vec2( here, smoothstep( 0.94 - uFrom.z, 1.42 - uFrom.z, around.r ) * mix( 0.5, 1.0, around.g ) );
+	vec2 k = textureLod( uField, p * ${(1 / CLOUD_TILE).toExponential(6)} + uFrom.xy, lod ).rg;
+	return smoothstep( vec2( 1.0, 0.97 ) - uFrom.z, vec2( ${(1 + CLOUD_EDGE).toFixed(3)}, 1.45 ) - uFrom.z, k );
 }
 /** Before the carving: flat below, a dome above, as high as there is much of it */
 float shape( vec2 s, float h ) {
-	float top = mix( 0.07 + 0.93 * s.y * ( 0.4 + 0.6 * s.x ), 0.75 + 0.25 * s.y, uClosed );
+	float top = mix( 0.1 + 0.9 * s.y * ( 1.5 - 0.5 * s.y ), 0.75 + 0.25 * s.y, uClosed );
 	float up = clamp( h / top, 0.0, 1.0 );
-	return s.x * smoothstep( 0.0, 0.06, h ) * ( 1.0 - up * up );
+	return s.x * mix( 0.62, 1.0, max( s.y, uClosed ) ) * smoothstep( 0.0, 0.05, h ) * ( 1.0 - up * up );
 }
-float thick( vec3 p, float h, float body, bool fine ) {
+/** How deep in a fold between two bulges the last look was: there it is darker */
+float fold = 0.0;
+/** How much of the finest noise is smaller than a dot of the picture so far away, and would only be speckle */
+float blur = 0.0;
+float thick( vec3 p, float h, float body, vec2 s, bool fine ) {
+	float grown = s.y;
 	vec3 q = p * ${(9 / CLOUD_TILE).toExponential(6)} + vec3( uFrom.x, 0.0, uFrom.y ) * 9.0 + vec3( 0.0, - uTime, 0.0 );
 	vec3 n = textureLod( uBlock, q, 0.0 ).rgb;
 	// Heaps on heaps on heaps
-	float d = body - ( 1.0 - n.r ) * 0.6 - ( 1.0 - n.g ) * 0.28 - ( 1.0 - n.b ) * 0.11 + 0.1 + 0.16 * smoothstep( 0.16, 0.03, h );
-	if ( d <= 0.0 || ! fine ) return max( d, 0.0 ) * 1.6;
-	vec2 m = textureLod( uBlock, q * 5.0 + 0.31, 0.0 ).rg;
-	// Torn to shreds at the foot, bulging above
-	float k = mix( 1.0 - m.x, m.x, smoothstep( 0.02, 0.2, h ) );
-	d = max( d - ( 1.0 - k ) * 0.2 - ( 1.0 - m.y ) * 0.11 + 0.03, 0.0 );
-	// Its skin is thin mist
-	return d * 1.7 * min( 1.0, 0.25 + d * 4.0 );
+	float d = body - dot( 1.0 - n, mix( vec3( 0.4, 0.44, 0.36 ), vec3( 0.6, 0.28, 0.11 ), uClosed ) ) + mix( 0.17, 0.1, uClosed ) * smoothstep( 0.0, 0.3, body ) + 0.16 * smoothstep( 0.16, 0.03, h );
+	// Wisps are mostly clear air, and so are the foot and the outskirts of the rest
+	float full = max( uClosed, mix( 0.05, 1.0, smoothstep( 0.05, 0.8, grown ) ) * mix( 0.3, 1.0, smoothstep( 0.02, 0.2, h ) ) * mix( 0.12, 1.0, smoothstep( 0.15, 0.85, s.x ) ) );
+	if ( d <= 0.0 || ! fine ) return max( d, 0.0 ) * 1.6 * full;
+	// Curled by the coarse heaps, or its cells would show as beads along the edge
+	vec2 m = textureLod( uBlock, q * 5.0 + 0.31 + ( n.gbr - 0.5 ) * 0.35 * ( 1.0 - uClosed ), 0.0 ).rg;
+	m = mix( m, vec2( 0.5 ), blur );
+	// Torn to shreds at the foot and the outskirts, bulging above
+	float k = mix( 1.0 - m.x, m.x, smoothstep( 0.02, 0.2, h ) * smoothstep( 0.0, 0.2, grown + uClosed ) );
+	fold = ( 1.0 - k ) * 0.65 + ( 1.0 - m.y ) * 0.35;
+	d = max( d - ( 1.0 - k ) * mix( 0.75, 0.26, max( uClosed, smoothstep( 0.05, 0.25, h ) * smoothstep( 0.1, 0.8, grown ) * smoothstep( 0.2, 0.9, s.x ) ) ) - ( 1.0 - m.y ) * 0.11 + 0.03, 0.0 );
+	// Its skin is thin mist, but on towers that still grow it is sharp
+	float crisp = smoothstep( 0.3, 0.8, s.x ) * smoothstep( 0.2, 0.7, grown ) * smoothstep( - 0.05, 0.22, h ) * ( 1.0 - uClosed );
+	return mix( d * 1.7 * min( 1.0, 0.25 + d * 4.0 ), min( d * 9.0, 1.3 ), crisp ) * full;
 }
 void main() {
 	vec2 at = ( gl_FragCoord.xy - vec2( uKind.x * uFrom.w, 0.0 ) ) / uFrom.w * 2.0 - 1.0;
@@ -142,7 +175,8 @@ void main() {
 		// Long steps through the clear, short ones where there may be cloud
 		step1 = body > 0.02 ? max( 18.0 + t * 0.004, wide * 0.55 ) : wide;
 		if ( body <= 0.02 ) { clear = t; continue; }
-		float d = thick( p, h, body, true );
+		blur = ( 1.0 - uClosed ) * smoothstep( 14.0, 75.0, t * 2.6 / uFrom.w );
+		float d = thick( p, h, body, s, true );
 		if ( d <= 0.0 ) { clear = t; continue; }
 		if ( left == 1.0 && t - clear < 2.0 * wide ) {
 			// Just inside: find the skin itself, or the steps would show as grain
@@ -150,14 +184,15 @@ void main() {
 			for ( int j = 0; j < 4; j ++ ) {
 				float m = 0.5 * ( a + b ), hm = ( m * way.y - uKind.y ) / uKind.z;
 				vec3 q = way * m;
-				if ( thick( q, hm, shape( stands( q.xz, 1.0 ), hm ), true ) > 0.0 ) b = m; else a = m;
+				vec2 sm = stands( q.xz, 1.0 );
+				if ( thick( q, hm, shape( sm, hm ), sm, true ) > 0.0 ) b = m; else a = m;
 			}
 			t = b + 0.5 * min( step1, 30.0 );
 			clear = - 1e9;
 			p = way * t;
 			h = ( t * way.y - uKind.y ) / uKind.z;
 			s = stands( p.xz, 1.0 );
-			d = thick( p, h, shape( s, h ), true );
+			d = thick( p, h, shape( s, h ), s, true );
 		}
 		// How much cloud lies towards the sun, in ever longer steps
 		float before = 0.0, last = 0.0;
@@ -166,23 +201,29 @@ void main() {
 			vec3 q = p + uSun * far;
 			float hq = h + uSun.y * far / uKind.z;
 			if ( hq > 1.0 || hq < 0.0 ) break;
-			before += thick( q, hq, shape( stands( q.xz, 1.0 ), hq ), false ) * ( far - last );
+			vec2 sq = stands( q.xz, 1.0 );
+			before += thick( q, hq, shape( sq, hq ), sq, false ) * ( far - last );
 			last = far;
 		}
 		before *= uKind.w;
+		float bright = 1.0 - mix( 0.45, 0.75, smoothstep( 0.0, 0.3, h ) ) * fold * ( 1.0 - uClosed );
 		float gone = exp( - d * uKind.w * step1 ), share = left * ( 1.0 - gone );
 		float powder = mix( 1.0, 1.0 - exp( - before * 2.0 - d * 6.0 ), back * 0.75 );
-		straight += share * exp( - before ) * powder;
-		round1 += share * ( 0.55 * exp( - before * 0.22 ) + 0.28 * exp( - before * 0.045 ) ) * mix( 1.0, powder, 0.5 );
+		straight += share * exp( - before ) * powder * bright;
+		round1 += share * ( 0.55 * exp( - before * 0.22 ) + 0.28 * exp( - before * 0.045 ) ) * mix( 1.0, powder, 0.5 ) * bright;
 		// Heaps are darkest below. A closed sky lets through more or less, as it is thick or thin above this spot.
 		float dim = mix( mix( 0.45, 1.0, smoothstep( 0.0, 0.7, h ) ) * ( 1.0 - 0.35 * min( d, 1.0 ) ), 0.16 + 0.66 * smoothstep( 1.0, 0.3, textureLod( uField, p.xz * ${(1 / CLOUD_TILE).toExponential(6)} + uFrom.xy, 1.0 ).r ) + 0.5 * ( textureLod( uBlock, ( p * ${(9 / CLOUD_TILE).toExponential(6)} + vec3( uFrom.x, 0.0, uFrom.y ) * 9.0 ) * vec3( 1.0, 0.5, 1.0 ), 0.0 ).r - 0.35 ) + 0.25 * h - 0.2 * min( d, 1.0 ), uClosed );
-		sky += share * dim;
+		sky += share * dim * bright;
 		left *= gone;
 		if ( left < 0.015 ) { left = 0.0; break; }
 	}
 	// Ice, far up: thin, white, and most brilliant towards the sun. It passes as fast as the low clouds do, since both are
 	// shifted together until the next picture; at its own pace it would slide along and jump back each time.
-	vec2 ice = textureLod( uField, ( way.xz / ( way.y + 0.04 ) + uFrom.xy * ${(CLOUD_TILE / CLOUD_HIGH).toFixed(1)} ) * ${ICE}, 0.0 ).ba;
+	vec2 far = way.xz / ( way.y + 0.04 ) * ${ICE} + uFrom.xy * ${ICE_PACE};
+	vec2 ice = textureLod( uField, far, 0.0 ).ba;
+	// Its threads are finer than the field can tell
+	vec2 comb = textureLod( uBlock, vec3( far * vec2( 6.0, 26.0 ) + ice * 0.15, 0.3 ), 0.0 ).rg;
+	ice *= vec2( 0.35 + 1.1 * comb.x, 0.2 + 1.5 * comb.y * comb.y );
 	float veil = clamp( ice.x * 0.36 + ice.y * 0.1, 0.0, 0.5 ) * ( 1.0 - smoothstep( 0.55, 0.9, uFrom.z ) );
 	straight += left * veil * 0.55;
 	round1 += left * veil * 0.5;
@@ -200,8 +241,8 @@ const FADE = 1.4, HURRIED = 0.3;
 /**
  * All clouds, looked through from the ground into one picture of the sky, a small square at a time, again and again as
  * they drift and swell. While a new one is made the last is shifted along with the wind, so nothing seems to stand still.
- * Cost: 30 squares a second of 64 dots a side (32 on phones and with Low graphics), some 200 looks a dot at most. Where
- * the sky itself is drawn, all clouds are a single look.
+ * Cost: 30 squares a second of 64 dots a side (32 on phones and with Low graphics), some 85 looks a dot under a fair sky,
+ * 110 in mist and 400 at most. Where the sky itself is drawn, all clouds are a single look.
  */
 export class Clouds {
   readonly field: THREE.WebGLRenderTarget;
@@ -295,16 +336,16 @@ export class Clouds {
     const cover = c.uCloudCover.value, closed = THREE.MathUtils.smoothstep(cover, 0.6, 1.05);
     this.done = 0;
     this.taken[1 - this.newer].copy(this.at);
-    this.high[1 - this.newer] = CLOUD_HIGH - 550 * closed;
+    this.high[1 - this.newer] = CLOUD_HIGH - 400 * closed;
     u.uFrom.value.set(x / CLOUD_TILE + z, y / CLOUD_TILE + w, cover, this.side);
     // Rain clouds hang low and tower high
-    u.uKind.value.set(1 - this.newer, 1150 - 450 * closed, 1500 + 1700 * closed, 0.05 - 0.02 * closed);
+    u.uKind.value.set(1 - this.newer, 1150 - 450 * closed, 1000 + 2200 * closed, 0.05 - 0.02 * closed);
     // A sun just below still lights them, along the clouds rather than through the ground
     u.uSun.value.copy(c.uCloudLamp.value);
     u.uSun.value.y = Math.max(u.uSun.value.y, 0.02);
     u.uSun.value.normalize();
     u.uClosed.value = closed;
-    u.uTime.value = this.time * 0.0007;
+    u.uTime.value = this.time * 0.0003;
   }
 
   private step() {

@@ -74,6 +74,11 @@ export function digSea(map: Pick<CityMap, 'relief' | 'horizon'>): WaterBody | un
     const sand = r.palette.reduce((best, c, i) => (sandy(c) > sandy(r.palette[best]) ? i : best), 0);
     const rock = r.palette.reduce((best, c, i) => (grey(c) > grey(r.palette[best]) ? i : best), 0);
     const tints = Array.from(r.tints);
+    /** Whether there is water within two cells */
+    const washed = (k: number) => {
+      for (let v = -2; v <= 2; v++) for (let u = -2; u <= 2; u++) if (water[k + u + v * r.columns]) return true;
+      return false;
+    };
     for (let k = 0; k < n; k++) {
       if (water[k]) {
         dug[k] = level - Math.max(0.05, seabed(far[k] * r.step));
@@ -84,6 +89,8 @@ export function digSea(map: Pick<CityMap, 'relief' | 'horizon'>): WaterBody | un
         dug[k] = Math.max(dug[k], level + 0.02);
         // A coast coarser than the data must not stay painted as water
         if (r !== map.relief && is[r.tints[k]]) tints[k] = rock;
+        // Nothing grows where the waves run up
+        else if (r === map.relief && dug[k] < level + 1.2 && washed(k)) tints[k] = sand;
       }
     }
     // Shape both sides of the waterline into one even slope

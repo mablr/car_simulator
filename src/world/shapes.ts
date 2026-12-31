@@ -35,6 +35,16 @@ export function openBox(w: number, h: number, d: number, x: number, y: number, z
   return g.toNonIndexed();
 }
 
+/** The box around a ring of x and z in turn: x and z of the least corner, then of the greatest */
+export function ringBounds(ring: readonly number[]): [x0: number, z0: number, x1: number, z1: number] {
+  const box: [number, number, number, number] = [Infinity, Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < ring.length; i += 2) {
+    box[0] = Math.min(box[0], ring[i]); box[1] = Math.min(box[1], ring[i + 1]);
+    box[2] = Math.max(box[2], ring[i]); box[3] = Math.max(box[3], ring[i + 1]);
+  }
+  return box;
+}
+
 /** Whether a point lies in a ring of x and z in turn */
 export function insideRing(ring: readonly number[], x: number, z: number) {
   let within = false;

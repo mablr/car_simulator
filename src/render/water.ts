@@ -349,6 +349,8 @@ uniform mat4 uPlanarMatrix;
 uniform float uPlanarOn;
 /** Share of the dot that is foam, how deep the water is here with its waves, and how long ago it left the sand, 1 just now to 0 */
 float waterFoam, waterDeep, waterFilm;
+/** 1 while the last wave runs back, and leaves wet sand at its edge */
+float waterEbbs = 0.0;
 vec3 waterFroth;
 vec3 waterN;
 /** How much the slopes scatter around that, along x and along z */
@@ -444,13 +446,15 @@ vec2 inMirror( vec3 at ) {
 		spread *= 0.2 + 0.8 * calm;
 		vec3 run = swash( p );
 		float edge = run.x + run.y * sin( run.z );
+		waterEbbs = smoothstep( 0.2, - 0.2, cos( run.z ) );
 		// The film on the sand has no waves of its own
 		waterDeep = ground.x + mix( vWater.y, edge, smoothstep( 0.25, 0.0, ground.x ) );
 		if ( waterDeep < 0.0 ) {
 			// Sand the water has just run off: a mirror until it has soaked in
 			float up = ( - ground.x - run.x ) / run.y;
 			if ( up > 1.0 ) discard;
-			float since = mod( run.z - 3.14159 + asin( clamp( up, - 1.0, 1.0 ) ), 6.2832 );
+			// The waves shift the edge a little against this reckoning: what they have only just left would count as dry for a whole turn, a dark line
+			float since = up <= sin( run.z ) ? 0.0 : mod( run.z - 3.14159 + asin( clamp( up, - 1.0, 1.0 ) ), 6.2832 );
 			waterFilm = exp( - since * 0.62 ) * smoothstep( 1.0, 0.9, up );
 			// and a thin line of froth where it turned back
 			waterFoam = smoothstep( 0.86, 0.93, up ) * smoothstep( 1.0, 0.96, up ) * 0.5 + 0.3 * waterFilm * smoothstep( 1.6, 0.0, since );
@@ -463,7 +467,9 @@ vec2 inMirror( vec3 at ) {
 			slope += clamp( ( vec2( ex, ez ) - here.x ) / 0.3, -0.9, 0.9 );
 			waterFoam = here.y * 0.8 + here.z * 0.52;
 			// The white seam at the edge of the water, and what it leaves floating
-			waterFoam += smoothstep( 0.035, 0.008, waterDeep ) * 0.9 + smoothstep( 0.3, 0.02, waterDeep ) * 0.4;
+			// Narrower than a dot of the picture it would be a string of dark dashes in the bright mirror on both sides of it
+			float seam = smoothstep( 0.5, 2.0, 0.035 / ( length( ground.yz ) + 0.01 ) / exp2( waterDot ) );
+			waterFoam += ( smoothstep( 0.035, 0.008, waterDeep ) * 0.9 + smoothstep( 0.3, 0.02, waterDeep ) * 0.4 ) * seam;
 		}
 		// White caps, where the crests have folded over, thinner where the wind lets up
 		float caps = texture( uMoved, inTile( p, 0 ) ).a + 0.6 * texture( uMoved, inTile( p, 1 ) ).a;
@@ -652,7 +658,8 @@ vec2 inMirror( vec3 at ) {
 	glint = min( glint, vec3( 60.0 ) ) * ( 1.0 - waterFoam );
 	float shine = fresnel * ( 1.0 - 0.9 * waterFoam );
 	#ifdef SEA
-		float thin = smoothstep( 0.0, 0.03, waterDeep );
+		// On dry sand it begins softly; next to sand that is still wet the mirror goes on
+		float thin = max( smoothstep( 0.0, 0.03, waterDeep ), waterEbbs );
 		if ( waterFilm > 0.0 || waterDeep < 0.0 ) { thin = 0.0; cover = max( max( shine, 0.42 * waterFilm ) * waterFilm, waterFoam ); }
 		// Written down as it is, and laid over the ground as much as it hides of it
 		outgoingLight = ( ( thin > 0.0 ? body * ( 1.0 - shine ) * max( thin, waterFoam ) : lit * waterFroth * waterFoam ) + mirrored * shine * max( thin, waterFilm ) + glint * max( thin, waterFilm ) );

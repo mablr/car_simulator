@@ -49,10 +49,8 @@ uniform vec4 uBounce[ 6 ];
 /** Twice the mean direction in which there is sky, and its share of all directions. Light from all else, and twice the direction of that. */
 vec4 bounceSky = vec4( 0.0, 0.5, 0.0, 0.5 );
 vec3 bounceGlow = vec3( 0.0 ), bounceWay = vec3( 0.0, -1.0, 0.0 );
-void bounceRead( int grid, vec3 at, float much ) {
-	vec4 box = uBounce[ 2 + grid ], tall = uBounce[ 4 + grid ];
+void bounceRead( vec4 box, vec4 tall, float from, vec3 at, float much ) {
 	vec2 on = at.xz * box.z;
-	float from = grid == 0 ? 0.5 : ${SHEETS}.5;
 	float high = at.y - textureLod( uBounceField, vec3( on, from * ${(1 / DEPTH).toFixed(8)} ), 0.0 ).r - tall.x;
 	float layer = from + ( high < 0.0 ? 2.0 + max( high * tall.w, - 1.0 ) : min( 2.0 + log2( 1.0 + high * tall.y ) * tall.z, ${LAYERS}.0 ) );
 	bounceSky += much * textureLod( uBounceField, vec3( on, layer * ${(1 / DEPTH).toFixed(8)} ), 0.0 );
@@ -78,8 +76,11 @@ void bounceFind( vec3 at, vec3 face ) {
 #ifndef BOUNCE_LIGHT
 	bounceWay *= rest;
 #endif
-	if ( a > 0.0 ) bounceRead( 0, at, a );
-	if ( b > 0.0 ) bounceRead( 1, at, b );
+	// Read at one spot of the shader only: whatever is written twice is built twice, in every material
+	for ( int grid = 0; grid < 2; grid ++ ) {
+		float much = grid == 0 ? a : b;
+		if ( much > 0.0 ) bounceRead( grid == 0 ? uBounce[ 2 ] : uBounce[ 3 ], grid == 0 ? uBounce[ 4 ] : uBounce[ 5 ], grid == 0 ? 0.5 : ${SHEETS}.5, at, much );
+	}
 	// It is a multiple of what open ground throws back. At dawn that is twenty times as much as at night, and until the worker has been there the lamps would be as well.
 	bounceGlow = min( bounceGlow, uBounce[ 0 ].w ) * uBounce[ 1 ].rgb;
 #ifdef BOUNCE_LIGHT
@@ -241,6 +242,8 @@ export class Bounce {
   private readonly part = new THREE.Data3DTexture(neutral, 1, 1, 1);
   private readonly region = new THREE.Box3();
   private readonly spot = new THREE.Vector3();
+  /** The numbers of the field, two in one */
+  private kept: Uint32Array = new Uint32Array(0);
   private readonly arrived: Patch[] = [];
   /** Where the grids have been sent, in blocks of the fine one, and whether they have got there */
   private readonly asked = { x: NaN, z: NaN, trip: 0 };
@@ -390,10 +393,12 @@ export class Bounce {
       return;
     }
     const { part, region, spot } = this, { data, width: n } = field.image as unknown as { data: Uint16Array; width: number }, from = p.level * SHEETS;
-    // Kept here as well, for the day the graphics chip forgets everything
-    for (let k = 0; k < SHEETS; k++) for (let j = 0; j < p.d; j++) {
-      const at = (k * p.d + j) * p.w * 4, to = ((from + k) * n * n + (p.z + j) * n + p.x) * 4;
-      for (let c = 0; c < p.w * 4; c++) data[to + c] = p.data[at + c];
+    // Kept here as well, for the day the graphics chip forgets everything. Two numbers at a time.
+    if (this.kept.buffer !== data.buffer) this.kept = new Uint32Array(data.buffer, data.byteOffset, data.length / 2);
+    const { kept } = this, fresh = new Uint32Array(p.data.buffer, p.data.byteOffset, p.data.length / 2), row = p.w * 2;
+    for (let k = 0, at = 0; k < SHEETS; k++) for (let j = 0; j < p.d; j++) {
+      const to = ((from + k) * n * n + (p.z + j) * n + p.x) * 2;
+      for (let c = 0; c < row; c++) kept[to + c] = fresh[at++];
     }
     part.image = { data: p.data, width: p.w, height: p.d, depth: SHEETS } as typeof part.image;
     region.min.set(0, 0, 0);

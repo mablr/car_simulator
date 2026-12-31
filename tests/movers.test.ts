@@ -33,8 +33,16 @@ function setUp() {
     camera.updateMatrixWorld();
     return movers.follow(camera, DT, jumped);
   };
-  const inside = movers as unknown as { table: Float32Array; rows: number; used: number; twins: (THREE.Mesh & { row: number })[] };
-  const rowOf = (mesh: THREE.Mesh) => inside.twins.slice(0, inside.used).find((t) => t.geometry === mesh.geometry)?.row;
+  type Worn = { parts: Map<THREE.Mesh, { shown: boolean; place: { row: number } }>; mesh: THREE.Mesh };
+  const inside = movers as unknown as { table: Float32Array; rows: number; used: number; twins: (THREE.Mesh & { row: number })[]; suits: Map<THREE.Object3D, Worn> };
+  /** In the one draw of its car, or by itself */
+  const rowOf = (mesh: THREE.Mesh) => {
+    for (const suit of inside.suits.values()) {
+      const part = suit.parts.get(mesh);
+      if (part?.shown && suit.mesh.visible) return part.place.row;
+    }
+    return inside.twins.slice(0, inside.used).find((t) => t.geometry === mesh.geometry)?.row;
+  };
   /** Where the point of a thing seen at `p` now was in the picture before, worked out as the shader does it */
   const before = (row: number, p: THREE.Vector3) => {
     const m = row ? new THREE.Matrix4().fromArray(inside.table, row * 64) : movers.uniforms.uBack.value;
@@ -145,7 +153,7 @@ it('covers the spokes of a fast wheel with one sheet, and those of no other', ()
   expect(gaps.map((g) => g.visible)).toEqual([true]);
   const [sheet] = gaps, row = rowOf(wheel)!;
   expect(sheet.row).toBe(row);
-  expect(sheet.renderOrder).toBeGreaterThan(Math.max(...inside.twins.map((t) => t.renderOrder)));
+  expect(sheet.renderOrder).toBeGreaterThan(Math.max(...[...inside.twins, ...[...inside.suits.values()].map((x) => x.mesh)].map((t) => t.renderOrder)));
   expect(inside.table[row * 64 + 18]).toBeCloseTo(0.09, 6);
   // As wide as the gaps reach, upright on the axle
   const corner = new THREE.Vector3(), { position } = sheet.geometry.attributes;
@@ -214,6 +222,28 @@ it('knows of no movement after a cut', () => {
   const p = car.position.clone();
   expect(before(rowOf(body)!, p).distanceTo(p.clone().project(camera))).toBeLessThan(1e-5);
   expect(before(0, p).distanceTo(p.clone().project(camera))).toBeLessThan(1e-5);
+});
+
+it('draws a car at once, however many parts it has, and lets go of one that has left', () => {
+  const { others, look, inside, rowOf } = setUp();
+  const rival = new THREE.Group(), panels = Array.from({ length: 40 }, () => solid());
+  rival.add(...panels);
+  rival.position.z = 5;
+  others.add(rival);
+  look(true);
+  look();
+  expect(inside.used).toBe(0);
+  expect(inside.suits.size).toBe(2);
+  expect(new Set(panels.map(rowOf))).toEqual(new Set([3]));
+  // The one with the higher number comes later, with all its wheels
+  expect([...inside.suits.values()].map((s) => s.mesh.renderOrder)).toEqual([4, 12]);
+  const { mesh } = [...inside.suits.values()][1], gone = vi.fn();
+  mesh.geometry.addEventListener('dispose', gone);
+  others.remove(rival);
+  look();
+  expect(inside.suits.size).toBe(1);
+  expect(gone).toHaveBeenCalledTimes(1);
+  expect(mesh.parent).toBeNull();
 });
 
 it('draws nothing where nothing can move, and gives the depth back to its owner', () => {
@@ -286,4 +316,21 @@ it('begins a new take with each view, and wherever the camera is put behind the 
   expect(new Set(seen).size).toBe(5);
   rig.drag(5, 0);
   expect(rig.take).toBe(seen[4]);
+});
+
+it('has the shaders for what comes off a car made beforehand: whole, it needs none of them', () => {
+  const { movers, camera, look, inside } = setUp(), sides = new Set<THREE.Side>();
+  let alone = 0;
+  const renderer = {
+    shadowMap: { autoUpdate: false, needsUpdate: false }, autoClearDepth: true, setRenderTarget() {},
+    render(scene: THREE.Scene) { scene.traverseVisible((o) => { const m = (o as THREE.Mesh).material as THREE.Material; if (m?.name === 'Who' && !o.frustumCulled) { sides.add(m.side); alone++; expect((o as THREE.Mesh).geometry.attributes.normal).toBeDefined(); } }); },
+  } as unknown as THREE.WebGLRenderer;
+  look(true);
+  expect(inside.used).toBe(0);
+  movers.warm(renderer, camera);
+  expect(sides).toEqual(new Set([THREE.FrontSide, THREE.BackSide, THREE.DoubleSide]));
+  // They are gone again when one drives
+  alone = 0;
+  movers.draw(renderer, camera, look());
+  expect(alone).toBe(0);
 });

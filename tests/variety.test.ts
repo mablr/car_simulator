@@ -4,7 +4,7 @@ import { bend, FIXED, formOf, SHAPELY } from '../src/render/treeForm';
 import { halfSize, KINDS, parkedCarFar, parkedCarOutline } from '../src/world/parkedCar';
 import { Mesher } from '../src/world/city';
 import { Terrain } from '../src/world/relief';
-import { Thin } from '../src/world/thin';
+import { callThinner, Thin } from '../src/world/thin';
 
 describe('the form of a tree', () => {
   const spots = Array.from({ length: 400 }, (_, i): [number, number] => [(i % 20) * 7.3 - 60, Math.floor(i / 20) * 6.1 - 40]);
@@ -118,6 +118,21 @@ it('tells the thinning of hills where one kind of ground ends, even where nothin
     expect(sent.length).toBe(1);
     // Far more than any step towards fewer triangles may be off
     expect(sent[0].color![3] - sent[0].color![0]).toBeGreaterThan(10);
+  } finally {
+    (globalThis as { Worker?: unknown }).Worker = was;
+  }
+});
+
+it('sends the thinning worker home when a map has nothing to thin', () => {
+  let working = 0;
+  const was = (globalThis as { Worker?: unknown }).Worker;
+  (globalThis as { Worker?: unknown }).Worker = class { constructor() { working++; } terminate() { working--; } };
+  try {
+    callThinner();
+    callThinner();
+    expect(working).toBe(1);
+    new Thin().start(0, 0);
+    expect(working).toBe(0);
   } finally {
     (globalThis as { Worker?: unknown }).Worker = was;
   }

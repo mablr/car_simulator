@@ -225,6 +225,23 @@ describe('railings', () => {
     expect(crashed.dent).toBe(0);
     expect(crashed.broken).toBeFalsy();
   });
+
+  it('give way in one long bow where stiff beams run along them, and stop a car no harder for it', () => {
+    const [iron, armco] = [false, true].map((beam) => {
+      const r = new Rail(new Vector3(), Math.PI / 2, 5.4, 0.88, 95000, 196, true, beam);
+      const car = crash([r], 30);
+      return { r, back: car.velocity.z, harm: car.damage.glass[0] };
+    });
+    const { r } = armco;
+    expect(Math.abs(r.dent)).toBeGreaterThan(0.1);
+    // Both beams go as far, and what is a metre away comes along
+    expect(r.shift(0, 0.36)).toBeCloseTo(r.shift(0, 0.7), 5);
+    expect(r.shift(1, 0.7) / r.shift(0, 0.7)).toBeGreaterThan(0.85);
+    expect(r.shift(2.7, 0.7) / r.shift(0, 0.7)).toBeLessThan(0.2);
+    expect(r.shift(0, 0)).toBeCloseTo(0, 5);
+    expect(Math.abs(armco.back - iron.back)).toBeLessThan(1.5);
+    expect(Math.abs(armco.r.dent)).toBeLessThan(Math.abs(iron.r.dent) * 1.5);
+  });
 });
 
 describe('blows', () => {

@@ -1,7 +1,7 @@
 import { Matrix4, Quaternion, Vector3, Vector4 } from 'three';
 import type { Vehicle } from '../physics/vehicle';
 import { BLOCKS, CAR_ARCHES, CAR_BLOCKS, CAR_GLASS, PLANES } from './carShapeData';
-import { flownAt, flownTo, landing, LANDED } from './flight';
+import { flownAt, flownTo, landing, LANDED, put, taken } from './flight';
 
 /**
  * The car as small flying things meet it: solid blocks for the body with the wheel arches cut out, and four turning
@@ -504,8 +504,8 @@ export class CarShape {
     pose[3] = 2 * (x * y - w * z); pose[4] = 1 - 2 * (x * x + z * z); pose[5] = 2 * (y * z + w * x);
     pose[6] = 2 * (x * z + w * y); pose[7] = 2 * (y * z - w * x); pose[8] = 1 - 2 * (x * x + y * y);
     pose[9] = car.position.x; pose[10] = car.position.y - sink; pose[11] = car.position.z;
-    car.velocity.toArray(pose, 12);
-    car.angularVelocity.toArray(pose, 15);
+    put(car.velocity, pose, 12);
+    put(car.angularVelocity, pose, 15);
     const jumped = place.distanceToSquared(car.position) > (car.speed * dt * 1.5 + 0.5) ** 2;
     if (jumped) this.fresh = true;
     if (dt > 0 && !jumped) {
@@ -834,17 +834,17 @@ export class CarShape {
     }
   }
 
-  /** Distance of a point in car axes from the surface, less than 0 inside, and the normal there or the nearest way out */
-  private measure(x: number, y: number, z: number, grow: number, skip = 0) {
+  /**
+   * Distance of a point in car axes from the surface, less than 0 inside, and the normal there or the nearest way out.
+   * @param most nobody cares for anything further away than this from the surface, not counting `grow`: that much is the answer then
+   */
+  private measure(x: number, y: number, z: number, grow: number, skip = 0, most = Infinity) {
     const { blocks, planes, wheels, arches } = this;
-    let best = Infinity, room = -1, hollow = -Infinity;
+    let best = most, room = -1, hollow = -Infinity;
     this.wheel = -1;
     this.part = NOTHING;
-    if (this.hasArches) for (let i = 0; i < 4; i++) {
-      const o = i * 5, up = Math.max(0, y - arches[o]), along = z - arches[o + 1];
-      const h = Math.min(arches[o + 2] - Math.sqrt(up * up + along * along), x * arches[o + 4] - arches[o + 3]);
-      if (h > hollow) { hollow = h; room = i; }
-    }
+    // Most of what is asked about is nowhere near a block, and then its arches do not matter either
+    let looked = !this.hasArches;
     let nearest = -1, side1 = 1, within = 0, beyond = false, bx = 0, by = 0, bz = 0;
     for (let b = 0; b < this.count; b++) {
       const o = b * 7;
@@ -853,6 +853,14 @@ export class CarShape {
       const ex = Math.max(0, u - blocks[o + 2]), ey = Math.max(0, blocks[o + 3] - y, y - blocks[o + 4]), ez = Math.max(0, blocks[o + 5] - z, z - blocks[o + 6]);
       const past = Math.sqrt(ex * ex + ey * ey + ez * ez);
       if (past > best) continue;
+      if (!looked) {
+        looked = true;
+        for (let i = 0; i < 4; i++) {
+          const a = i * 5, up = Math.max(0, y - arches[a]), along = z - arches[a + 1];
+          const h = Math.min(arches[a + 2] - Math.sqrt(up * up + along * along), x * arches[a + 4] - arches[a + 3]);
+          if (h > hollow) { hollow = h; room = i; }
+        }
+      }
       let d = Math.max(blocks[o + 5] - z, z - blocks[o + 6]);
       for (let i = b * ROW, end = i + ROW; i < end; i += 4) d = Math.max(d, planes[i] * u + planes[i + 1] * y + planes[i + 2] * z - planes[i + 3]);
       // Beyond a sharp edge the planes alone say far too little
@@ -1026,7 +1034,10 @@ export class CarShape {
   free(at: Vector3, size = 0, t = 0, skip = 0) {
     const p = this.at(this.since + t, this.pose, 12), x = at.x - p[9], y = at.y - p[10], z = at.z - p[11];
     if (x * x + y * y + z * z > (this.reach + size) ** 2) return 0;
-    const d = this.measure(x * p[0] + y * p[1] + z * p[2], x * p[3] + y * p[4] + z * p[5], x * p[6] + y * p[7] + z * p[8], size, skip);
+    // Nearly all that is asked about trails behind the car. The box knows nothing of steered wheels, so it gets some room.
+    const { box } = this, w = x * p[6] + y * p[7] + z * p[8], v = x * p[3] + y * p[4] + z * p[5], u = x * p[0] + y * p[1] + z * p[2];
+    if (w < box[4] - size - 0.15 || w > box[5] + size + 0.15 || v > box[3] + size + 0.1 || u < box[0] - size - 0.4 || u > box[1] + size + 0.4) return 0;
+    const d = this.measure(u, v, w, size, skip, size);
     if (d >= 0) return 0;
     const { nx, ny, nz } = this, more = 1e-4 - d;
     at.set(at.x + (p[0] * nx + p[3] * ny + p[6] * nz) * more, at.y + (p[1] * nx + p[4] * ny + p[7] * nz) * more, at.z + (p[2] * nx + p[5] * ny + p[8] * nz) * more);
@@ -1201,8 +1212,8 @@ export class Flights {
     n[o + 9] = close ? clock + t : 0;
     if (!close) return;
     n[o] = clock + after;
-    from.toArray(n as unknown as number[], o + 1);
-    v.toArray(n as unknown as number[], o + 4);
+    put(from, n, o + 1);
+    put(v, n, o + 4);
     n[o + 7] = air; n[o + 8] = size; n[o + 10] = this.shape.epoch; n[o + 11] = part;
     n[o + 12] = wind?.x ?? 0; n[o + 13] = wind?.y ?? 0; n[o + 14] = wind?.z ?? 0;
     this.until = Math.max(this.until, clock + t);
@@ -1220,9 +1231,9 @@ export class Flights {
       if (n[o + 9] <= clock || n[o + 10] === shape.epoch || n[o] > clock) continue;
       left--;
       const age = clock - n[o], air = n[o + 7], size = n[o + 8], due = n[o + 9];
-      at.fromArray(n as unknown as number[], o + 1);
-      v.fromArray(n as unknown as number[], o + 4);
-      wind.fromArray(n as unknown as number[], o + 12);
+      taken(at, n, o + 1);
+      taken(v, n, o + 4);
+      taken(wind, n, o + 12);
       flownTo(at, v, air, age, _p, wind);
       flownAt(v, air, age, v, wind);
       at.copy(_p);

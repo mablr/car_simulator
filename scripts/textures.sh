@@ -1,6 +1,6 @@
 #!/bin/sh
 # Packs CC0 photo materials from ambientCG into the two small files each surface needs.
-# The leaves of the trees have a script of their own, leaves.mjs.
+# The leaves of the trees have a script of their own, leaves.py.
 # Usage: scripts/textures.sh <folder of unpacked 1K-JPG downloads>   (needs ImageMagick and avifenc)
 #   <name>.avif     colour, with the shade in the crevices
 #   <name>.nr.avif  red, green: slope of the surface; blue: roughness

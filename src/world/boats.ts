@@ -146,9 +146,20 @@ export class Boats {
   }
 }
 
-/** Places along walls where a long boat fits. @param bounds x0, z0, x1, z1 */
-export function berthsAlong(covers: (x: number, z: number) => boolean, bounds: readonly number[], most: number, seed = 7): Berth[] {
-  const found: Berth[] = [];
+/** What stands in the river on a map is no house but a boat. @param ring its outline, x and z in turn */
+export function mooring(ring: readonly number[]): Berth {
+  let [x0, x1, z0, z1, long, heading] = [Infinity, -Infinity, Infinity, -Infinity, 0, 0];
+  for (let i = 0; i < ring.length; i += 2) {
+    const [x, z] = [ring[i], ring[i + 1]], j = (i + 2) % ring.length, [dx, dz] = [ring[j] - x, ring[j + 1] - z], l = Math.hypot(dx, dz);
+    [x0, x1, z0, z1] = [Math.min(x0, x), Math.max(x1, x), Math.min(z0, z), Math.max(z1, z)];
+    if (l > long) [long, heading] = [l, Math.atan2(dx, dz)];
+  }
+  return { x: (x0 + x1) / 2, z: (z0 + z1) / 2, heading };
+}
+
+/** Places along walls where a long boat fits. @param bounds x0, z0, x1, z1. @param taken where boats lie already */
+export function berthsAlong(covers: (x: number, z: number) => boolean, bounds: readonly number[], most: number, taken: readonly Berth[] = [], seed = 7): Berth[] {
+  const found = [...taken];
   let s = seed;
   const random = () => ((s = (s * 16807) % 2147483647) - 1) / 2147483646;
   for (let t = 0; t < 9000 && found.length < most; t++) {

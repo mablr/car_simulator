@@ -10,11 +10,11 @@ import {
   paintedKerbPbr,
 } from '../render/pbrTextures';
 import { drawn, lettering } from '../render/texture';
+import { place } from '../render/place';
 import { isHandheld } from '../render/quality';
-import { Crowd } from './crowd';
 import type { Fixture } from './fixtures';
 import { KERB_PROFILE, kerbWidth } from './kerbs';
-import { spectator, spectatorMaterial } from './spectators';
+import { Audience, type Seat } from './spectators';
 import { awningPosts, booths, brakingBoards, flags, guardrails, lightPanels, type Stand, type Stretch, tecpro, tyreWalls } from './trackside';
 import {
   SPA_SCENERY_DATA,
@@ -26,6 +26,7 @@ import {
   type SpaSceneryData,
   type SpaSpot,
 } from './spaSceneryData';
+import { still } from './scatter';
 
 /**
  * Dedicated 3D daylight Formula 1 Belgian Grand Prix (Circuit de Spa-Francorchamps)
@@ -190,6 +191,18 @@ class MeshBuilder {
     this.vert(cx, cy, cz, nx, ny, nz, u1, v1, r, g, b);
     this.vert(dx, dy, dz, nx, ny, nz, u0, v1, r, g, b);
     this.idx.push(o, o + 1, o + 2, o, o + 2, o + 3);
+  }
+
+  /** A level piece of floor between two rows of corners, front and back, each corner as light as it says (0 to 1) */
+  floor(front: readonly [number, number, number][], back: readonly [number, number, number][], uv: (row: 0 | 1, i: number) => [number, number], light: (row: 0 | 1, i: number) => number, colorHex: number): void {
+    _tmpColor.setHex(colorHex);
+    const o = this.pos.length / 3;
+    ([front, back] as const).forEach((row, k) => row.forEach((p, i) => {
+      const [u, v] = uv(k as 0 | 1, i), l = light(k as 0 | 1, i) * 255;
+      this.vert(p[0], p[1], p[2], 0, 1, 0, u, v, Math.round(_tmpColor.r * l), Math.round(_tmpColor.g * l), Math.round(_tmpColor.b * l));
+    }));
+    const n = front.length;
+    for (let i = 0; i < n - 1; i++) this.idx.push(o + i, o + i + 1, o + n + i + 1, o + i, o + n + i + 1, o + n + i);
   }
 
   /** Push a single triangle (a, b, c in CCW order). */
@@ -850,7 +863,7 @@ const CELL = 240;
 const KERBS_SEEN = 520;
 
 export class SpaScenery {
-  readonly group = new THREE.Group();
+  readonly group = still(new THREE.Group());
   /** Where spruces grow. The map plants them among its other trees. */
   readonly spruces: { x: number; y: number; z: number; height: number }[] = [];
   /** What gives way to a car. The map puts it up among everything else that does. */
@@ -858,7 +871,7 @@ export class SpaScenery {
   /** What stands still, square by square, with where it is, whether it throws a shadow, and how far off it shows, m */
   readonly pieces: { mesh: THREE.Mesh; x0: number; x1: number; z0: number; z1: number; casts: boolean; seen: number }[] = [];
   /** People in the stands */
-  audience?: Crowd;
+  audience?: Audience;
 
   private readonly geometries: THREE.BufferGeometry[] = [];
   private readonly materials: THREE.Material[] = [];
@@ -931,7 +944,7 @@ export class SpaScenery {
     // 3. Overhead Motorsport Sponsor Bridges (shared steel + concrete + banners)
     this.buildBridges(host, track, data.bridges, steelBuilder, concreteBuilder, bannerBuilder, bannerBands.length, exclusions);
 
-    // 4. Tiered Covered & Open Grandstands + Colorful Instanced Crowds (3 draw calls)
+    // 4. Tiered Covered & Open Grandstands, and the people in them (a draw call for each stand in view)
     this.buildGrandstands(host, track, data.grandstands, exclusions);
 
     // 5. Iconic Spa Fan-Zone Ferris Wheel (2 animated draw calls + shared steel A-frame + concrete feet + emissive hub lights)
@@ -999,6 +1012,10 @@ export class SpaScenery {
           roughnessMap: metalPbr.roughnessMap,
           roughness: 1.0,
           metalness: 0.22,
+          // 4 cm in front of the girder: from the far end of a straight the depth buffer cannot tell them apart
+          polygonOffset: true,
+          polygonOffsetFactor: -1,
+          polygonOffsetUnits: -4,
         }),
       );
       this.put('spa-bridge-banners', bannerBuilder.cells(CELL * 2), mat, true);
@@ -1578,7 +1595,7 @@ export class SpaScenery {
     }
   }
 
-  // ---- 4. Tiered Covered & Open Spectator Grandstands + Instanced Crowds (3 draw calls) ----
+  // ---- 4. Tiered Covered & Open Spectator Grandstands ----
 
   private buildGrandstands(
     host: SpaSceneryHost,
@@ -1590,27 +1607,19 @@ export class SpaScenery {
     const struct = new MeshBuilder(true);
     const rng = makeRng(0x5ba7f123);
 
-    // Collect instanced spectators across all grandstands
-    const crowd: { x: number; y: number; z: number; yaw: number; sc: number; jacketHex: number }[] = [];
-    const jacketPalette = [
-      0x142246, // Red Bull midnight navy
-      0xf5c818, // Belgian / Red Bull yellow
-      0xd42020, // Ferrari / Belgian crimson
-      0xf47a1f, // McLaren / Dutch Orange Army papaya!
-      0x1ca89e, // Mercedes Petronas teal
-      0xe8eaee, // Crisp white F1 polo
-      0x2052a4, // Alpine / royal motorsport blue
-      0x2a2f38, // Anthracite paddock jacket
-      0x1c6b42, // Aston Martin racing green
-      0xbe2332, // Classic Belgian scarlet
-    ];
+    const stands: Seat[][] = [];
+    let party = 0;
 
     const concreteLight = 0xa8acb0;
     const concreteDark = 0x74787d;
     const railSteel = 0xc6ccd2;
     const roofSoffit = 0xebedf0;
     const roofTop = 0x3f4650;
-    const seatRowCols = [0xc82226, 0xe6b818, 0x1e2e4a, 0xd8dadc];
+    // The rows themselves lie in the shade of those who sit there
+    const tread = [0x7c8085, 0x74787c];
+    const benches = [0x33475f, 0x5e2628, 0x565b61, 0x2f4a4c];
+    /** The straight, La Source and Raidillon are sold out; elsewhere there is room */
+    const sold = [0.96, 0.95, 0.9, 0.93, 0.8, 0.84, 0.97, 0.88, 0.7, 0.8, 0.9];
 
     for (let gi = 0; gi < grandstands.length; gi++) {
       const gs = grandstands[gi];
@@ -1686,34 +1695,67 @@ export class SpaScenery {
         struct.box(gx, gy, gz, cosY, sinY, sx, (topDeckY * 0.55), 0, 0.32, topDeckY * 1.05, totalD, concreteDark, 0.45);
       }
 
-      // Stepped concrete seating tiers + continuous colorful stadium bucket seat rows
+      // Stepped concrete, a bench on each step, and people on the benches
+      const seats: Seat[] = [];
+      stands.push(seats);
+      const full = sold[gi % sold.length];
+      const pitch = 0.55, bay = 9.6, aisle = 1.15;
+      const at = (x: number, y: number, z: number): [number, number, number] => [gx + x * cosY + z * sinY, gy + y, gz - x * sinY + z * cosY];
+      /** Where people sit in the row before */
+      let before: number[] = [];
       for (let t = 0; t < tiers; t++) {
         const ty = 0.92 + t * tierH;
         const tz = frontZ - 0.85 - t * tierD;
-        struct.box(gx, gy, gz, cosY, sinY, 0, ty - 0.15, tz, length - 0.5, tierH + 0.1, tierD + 0.04, t % 2 === 0 ? concreteLight : 0x9ca0a5, 0.45);
-        // Bucket seat row rail
-        const seatCol = seatRowCols[(gi + Math.floor(t / 2)) % seatRowCols.length];
-        struct.box(gx, gy, gz, cosY, sinY, 0, ty + 0.22, tz - 0.14, length - 1.0, 0.24, 0.34, seatCol);
+        // Between the blocks a stair leads up, two steps a row, the upper one over the bench
+        for (let x1 = -length * 0.5 + bay - 0.1; x1 < length * 0.5 - 2; x1 += bay) {
+          const x0 = x1 - aisle + 0.3;
+          for (const [z, y0, y1] of [[tz + 0.4, ty + 0.12, ty + 0.36], [tz - 0.04, ty + 0.36, ty + 0.64]]) {
+            struct.quad(...at(x0, y0, z), ...at(x1, y0, z), ...at(x1, y1, z), ...at(x0, y1, z), 0, 0, 0.4, 0.12, 30, 32, 34);
+            struct.quad(...at(x0, y1, z), ...at(x1, y1, z), ...at(x1, y1, z - 0.44), ...at(x0, y1, z - 0.44), 0, 0, 0.4, 0.2, 48, 50, 52);
+          }
+        }
+        struct.box(gx, gy, gz, cosY, sinY, 0, ty - 0.15, tz, length - 0.5, tierH + 0.1, tierD + 0.04, tread[t % 2], 0.45);
+        struct.box(gx, gy, gz, cosY, sinY, 0, ty + 0.38, tz - 0.24, length - 1.0, 0.44, 0.36, benches[gi % benches.length]);
 
-        // Populate colorful instanced spectators along this tier
-        const seatStep = 1.48;
-        const seatsInRow = Math.floor((length - 2.2) / seatStep);
-        for (let s = 0; s < seatsInRow; s++) {
-          // Leave realistic access aisles every ~9 seats + ~34% natural empty seats
-          if (s > 1 && s % 9 === 0) continue;
-          if (rng() < 0.34) continue;
-          const lx = -length * 0.5 + 1.1 + s * seatStep + (rng() - 0.5) * 0.18;
-          const lz = tz + 0.02;
-          const wx = gx + lx * cosY + lz * sinY;
-          const wz = gz - lx * sinY + lz * cosY;
-          crowd.push({
-            x: wx,
-            y: gy + ty + 0.12,
-            z: wz,
-            yaw: gs.heading + (rng() - 0.5) * 0.26,
-            sc: 0.92 + rng() * 0.18,
-            jacketHex: jacketPalette[Math.floor(rng() * jacketPalette.length)],
+        // Friends sit side by side, then there may be a gap; the far ends and the back fill up last
+        let left = 0;
+        const here: number[] = [];
+        for (let lx = -length * 0.5 + 0.95; lx < length * 0.5 - 0.95; lx += pitch) {
+          const along = (lx + length * 0.5) % bay;
+          if (along > bay - aisle) { left = 0; continue; }
+          if (left <= 0) {
+            left = 1 + Math.floor(rng() ** 1.6 * 7);
+            party++;
+            const edge = Math.max(0, Math.abs(lx) / (length * 0.5) - 0.7) * 0.5 + (t / tiers) * 0.12;
+            // Whole patches stay thinner than others
+            const patch = 0.5 + 0.5 * Math.sin(lx * 0.31 + gi * 2.1) * Math.sin(t * 0.9 + lx * 0.13 + gi);
+            let empty = 0;
+            while (empty < 7 && rng() > full - edge * (1 - full) * 6 - patch * (1 - full) * 1.6) empty++;
+            if (empty) { lx += (empty - 1) * pitch; continue; }
+          }
+          left--;
+          const px = lx + (rng() - 0.5) * 0.12, pz = tz - 0.07 + (rng() - 0.5) * 0.05;
+          seats.push({
+            x: gx + px * cosY + pz * sinY, y: gy + ty + 0.16, z: gz - px * sinY + pz * cosY,
+            yaw: gs.heading + (rng() - 0.5) * 0.5, dry: gs.roofed && t > 1, party,
+            // The wall hides the legs of the first row, and whoever sits before them those of the others
+            clear: t > 0 && before.filter((x) => Math.abs(x - px) < 1.05).length < 3,
           });
+          here.push(px);
+        }
+        before = here;
+
+        // Little light gets to the floor between their feet
+        for (let i = 0, j = 0; i < here.length; i = j) {
+          for (j = i + 1; j < here.length && here[j] - here[j - 1] < 0.8; j++);
+          const xs = [here[i] - 0.45, here[i] - 0.15, here[j - 1] + 0.15, here[j - 1] + 0.45];
+          const zs = [tz + 0.455, tz + 0.3, tz - 0.06];
+          for (const k of [0, 1]) {
+            const row = (z: number) => xs.map((x) => at(x, ty + 0.172, z));
+            struct.floor(row(zs[k]), row(zs[k + 1]),
+              (r, c) => [(xs[c] + (length - 0.5) * 0.5) * 0.45, (tz + (tierD + 0.04) * 0.5 - zs[k + r]) * 0.45],
+              (r, c) => (c === 0 || c === 3 ? 1 : k + r === 0 ? 0.7 : 0.3), tread[t % 2]);
+          }
         }
       }
 
@@ -1769,21 +1811,8 @@ export class SpaScenery {
       this.put('spa-grandstands', struct.cells(CELL), mat, true);
     }
 
-    if (crowd.length) {
-      const mat = this.trackMat(spectatorMaterial());
-      const members = crowd.map((fan) => ({
-        at: new THREE.Matrix4().compose(this._pos.set(fan.x, fan.y, fan.z), this._qYaw.setFromAxisAngle(this._axisY, fan.yaw), this._scale.setScalar(fan.sc)),
-        color: new THREE.Color(fan.jacketHex),
-      }));
-      const level = (geometry: THREE.BufferGeometry, upTo: number, name: string) => ({ upTo, pieces: [{ geometry, material: mat, tinted: true, name }] });
-      const far = isHandheld() ? 0.6 : 1;
-      this.audience = new Crowd([
-        level(spectator(2), 26 * far, 'spa-crowd-near'),
-        level(spectator(1), 80 * far, 'spa-crowd'),
-        level(spectator(0), 1100 * far, 'spa-crowd-far'),
-      ], members);
-      this.group.add(this.audience.group);
-    }
+    this.audience = new Audience(stands, 1100 * (isHandheld() ? 0.6 : 1));
+    this.group.add(this.audience.group);
   }
 
   // ---- 5. Iconic Spa Fan-Zone Ferris Wheel (2 animated draw calls + shared A-frame) ----
@@ -1935,7 +1964,7 @@ export class SpaScenery {
       this._qTilt.setFromAxisAngle(this._axisZ, sway);
       this._qComb.copy(this._qYaw).multiply(this._qTilt);
       this._mat.compose(this._pos, this._qComb, this._scale);
-      gondolas.setMatrixAt(i, this._mat);
+      place(gondolas.instanceMatrix, i, this._mat);
     }
     gondolas.instanceMatrix.needsUpdate = true;
   }
