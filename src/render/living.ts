@@ -70,8 +70,8 @@ export class Living {
   /** Dust, mud and water on the car */
   readonly grime: Grime;
   private readonly weather: Surroundings;
-  /** For each wheel: how deep it stood in water a moment ago, m, and how brown what it throws up is, 0..1 */
-  private readonly stood = [0, 0, 0, 0];
+  /** For each wheel: whether it stands in water, and how brown what it throws up is, 0..1 */
+  private readonly inPuddle = [false, false, false, false];
   private readonly brown = [0, 0, 0, 0];
   /** Water under each wheel, that of a puddle or of a river, m */
   private readonly deep = [0, 0, 0, 0];
@@ -245,7 +245,7 @@ export class Living {
 
   /** Water on the road and in puddles, and what the tyres do with it. What it does to the car is worked out in physics/standing.ts. */
   private wade(dt: number, audio: CarAudio, wet: number) {
-    const { car, puddles, stood, brown, shower, afloat, deep } = this;
+    const { car, puddles, inPuddle, brown, shower, afloat, deep } = this;
     puddles.feel(car);
     const wades = afloat !== undefined && afloat.depth > 0, level = wades ? this.water!.body.level : -Infinity;
     this.sinceSlap += dt;
@@ -254,15 +254,16 @@ export class Living {
       const depth = puddles.depth[i], w = car.wheels[i];
       car.puddle[i] = depth;
       deep[i] = wades && !afloat!.floating ? Math.max(depth, level - w.contact.y) : depth;
-      const entered = depth > 0.006 && stood[i] <= 0.006;
-      stood[i] = depth;
+      const entered = depth > 0.008 && !inPuddle[i];
+      if (depth > 0.008) inPuddle[i] = true;
+      else if (depth < 0.003) inPuddle[i] = false;
       // It carries the earth of the road it has come over for a while
       const dirt = w.surface === 'dirt' ? 1 : w.surface === 'grass' ? 0.55 : 0;
       if (w.onGround) brown[i] += (dirt - brown[i]) * Math.min(1, dt * (dirt > brown[i] ? 8 : 1.2) * Math.min(1, flat / 4));
-      if (entered && this.sinceSlap > 0.16 && flat > 3) {
+      if (entered && this.sinceSlap > 0.24 && flat > 3) {
         const much = Math.min(1, depth / 0.03), pace = Math.min(1, flat / 17);
         this.sinceSlap = 0;
-        audio.play('splash', Math.min(0.75, 0.1 + 0.6 * pace * (0.5 + 0.5 * much)), { pitch: 1.75 - 0.6 * pace + 0.2 * Math.random() });
+        audio.play('puddle', Math.min(0.7, 0.12 + 0.55 * pace * (0.4 + 0.6 * much)), { pitch: 0.92 + 0.22 * pace + 0.1 * Math.random() });
       }
     }
     // Where a puddle is deeper than the car is high its body ploughs as well; in a river physics/afloat.ts sees to that
@@ -301,6 +302,7 @@ export class Living {
     this.shower.clear();
     this.mud?.clear();
     this.grime.clean();
+    this.inPuddle.fill(false);
   }
 
   update(dt: number, brake: number, camera: THREE.Vector3, tall: number) {

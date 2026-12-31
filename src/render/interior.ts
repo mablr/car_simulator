@@ -28,7 +28,7 @@ export interface WheelSpring {
   vel: number;
 }
 
-const WHEEL_SPRING_OMEGA = 52;
+const WHEEL_SPRING_OMEGA = 95;
 
 /**
  * Critically damped spring step (C1 velocity-continuous, zero overshoot, unconditionally stable).

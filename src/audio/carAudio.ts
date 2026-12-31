@@ -1,7 +1,7 @@
 import type { Vehicle } from '../physics/vehicle';
 import { clamp } from '../physics/util';
 import type { Matter } from '../physics/obstacles';
-import { Ambience, splash, type Surroundings, thunder, wings } from './ambience';
+import { Ambience, puddle, splash, type Surroundings, thunder, wings } from './ambience';
 import * as shots from './shots';
 import type { SoundState } from './voice';
 import workletUrl from './worklet?worker&url';
@@ -27,6 +27,7 @@ const SHOTS = {
   rip: [shots.rip, 0.4, 0.08],
   burst: [shots.burst, 0.85, 0.05],
   splash: [splash, 0.95, 0.4],
+  puddle: [puddle, 0.68, 0.28],
   thunder: [thunder, 0.85, 0.5],
   wings: [wings, 0.35, 0.6],
 } satisfies Record<string, [make: (rate: number) => Float32Array<ArrayBuffer>, loud: number, gap: number]>;
@@ -34,11 +35,11 @@ export type Shot = keyof typeof SHOTS;
 
 /** What a blow against each stuff sounds like, over the sheet metal of the car itself, and how much of that it swallows */
 const STRUCK: Record<Matter, { shot?: Shot; dull: [least: number, most: number] }> = {
-  stone: { dull: [500, 3500] },
-  wood: { shot: 'knock', dull: [500, 4500] },
-  metal: { shot: 'metal', dull: [900, 13900] },
-  soft: { dull: [250, 900] },
-  leaf: { shot: 'leaves', dull: [250, 1600] },
+  stone: { dull: [380, 3600] },
+  wood: { shot: 'knock', dull: [380, 3400] },
+  metal: { shot: 'metal', dull: [550, 5200] },
+  soft: { dull: [220, 1200] },
+  leaf: { shot: 'leaves', dull: [220, 1500] },
 };
 
 /** Plays the car. Browsers allow sound only after a key press or click, so nothing exists until `start`. */
@@ -56,7 +57,7 @@ export class CarAudio {
   private shifting = false;
   private prevGear = 0;
   private readonly msg: SoundState = {
-    rpm: 0, load: 0, boost: 0, shifts: 0, speed: 0, skid: 0, slide: 0, rough: 0, dirtIntensity: 0, gravelSpray: 0, scrape: 0, engineProfile: 0,
+    rpm: 0, load: 0, boost: 0, shifts: 0, speed: 0, skid: 0, slide: 0, rough: 0, dirtIntensity: 0, gravelSpray: 0, wetSpray: 0, puddleDepth: 0, scrape: 0, engineProfile: 0,
   };
   muted = false;
 
@@ -130,15 +131,16 @@ export class CarAudio {
   impact(strength: number, on: Matter = 'metal') {
     const { ctx } = this;
     const buffer = this.crashes[Math.floor(Math.random() * this.crashes.length)];
-    if (!ctx || !buffer || !this.due('impact', strength, 0.09)) return;
+    if (!ctx || !buffer || !this.due('impact', strength, 0.14)) return;
     const source = ctx.createBufferSource();
     source.buffer = buffer;
-    source.playbackRate.value = 1.25 - 0.35 * strength + Math.random() * 0.12; // heavier hits sound deeper
+    source.playbackRate.value = 1.08 - 0.24 * strength + (Math.random() - 0.5) * 0.08; // heavier hits sound deeper
     const dull = ctx.createBiquadFilter();
     const [least, most] = STRUCK[on].dull;
     dull.frequency.value = least + (most - least) * strength;
+    dull.Q.value = 0.65;
     const level = ctx.createGain();
-    level.gain.value = 0.12 + 0.9 * strength;
+    level.gain.value = 0.10 + 0.85 * strength ** 0.85;
     source.connect(dull).connect(level).connect(this.master);
     source.start();
   }
@@ -209,10 +211,14 @@ export class CarAudio {
     let skid = 0;
     let slide = 0;
     let rough = 0;
+    let grounded = 0;
+    let puddleSum = 0;
     const wheels = car.wheels;
     for (let i = 0; i < wheels.length; i++) {
       const w = wheels[i];
       if (!w.onGround) continue;
+      grounded++;
+      puddleSum += Math.min(1, (car.puddle[i] ?? 0) / 0.025);
       const onDirt = w.groundKind === 'dirt';
       if (w.surface !== 'asphalt' && !onDirt) rough += 0.25;
       rough += 0.6 * w.tire.flat; // thumping along on the rim
@@ -223,6 +229,10 @@ export class CarAudio {
       skid += clamp((w.tire.rho - 0.85) * 0.6, 0, 1) * clamp(w.tire.slideSpeed / 3, 0, 1) * clamp(w.load / 4000, 0, 1.5);
       if (w.tire.slideSpeed > slide) slide = w.tire.slideSpeed;
     }
+    const groundFrac = grounded * 0.25;
+    const puddleNorm = puddleSum * 0.25;
+    const wetSpeed = clamp((car.speed - 2.5) / 28, 0, 1);
+    const puddleSpeed = clamp((car.speed - 1.5) / 14, 0, 1);
     const m = this.msg;
     m.rpm = engine.rpm;
     m.load = engine.limiting ? 0 : engine.charge * engine.health;
@@ -234,6 +244,8 @@ export class CarAudio {
     m.rough = rough;
     m.dirtIntensity = clamp(car.dirtIntensity, 0, 1);
     m.gravelSpray = clamp(car.gravelSpray, 0, 1);
+    m.wetSpray = clamp(Math.max(car.wet * wetSpeed * groundFrac, puddleNorm * puddleSpeed), 0, 1);
+    m.puddleDepth = clamp(puddleNorm * puddleSpeed, 0, 1);
     m.scrape = this.rubbing > 0.03 ? this.rubbing : 0;
     this.rubbing *= 0.8;
     m.engineProfile = car.spec.engineSound === 'f1-v6' ? 2 : car.spec.engineSound === 'i5-turbo' ? 1 : 0;

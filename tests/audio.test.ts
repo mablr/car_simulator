@@ -142,6 +142,102 @@ describe('sound', () => {
     expect(Math.max(...crash(RATE).map(Math.abs))).toBeCloseTo(1, 5);
   });
 
+  it('shapes crash as a broadband structural thump and crumple without synthetic sine beeps', () => {
+    const rand = seededRandom(77);
+    try {
+      const hit = crash(RATE);
+      const jar = shatter(RATE);
+      expect(hit.every((v) => Number.isFinite(v) && Math.abs(v) <= 1.0001)).toBe(true);
+      expect(Math.max(...hit.map(Math.abs))).toBeCloseTo(1, 5);
+      // Clean fade-out at tail
+      expect(loudness(hit.subarray(hit.length - 300))).toBeLessThan(0.02);
+
+      // Strong structural low-end thump right at impact
+      const impactWin = hit.subarray(0, Math.round(RATE * 0.1));
+      expect(bandEnergy(impactWin, [45, 65, 90, 125])).toBeGreaterThan(bandEnergy(impactWin, [3500, 4800, 6200]) * 2.5);
+
+      // Post-impact crumple/debris tail is broadband in mid/high frequencies (no synthetic sine-wave beeps like glass shards)
+      const ringing = (x: Float32Array) => {
+        let best = 0;
+        const from = Math.floor(0.12 * RATE);
+        const diff = new Float32Array(240);
+        for (let n = 0; n < 45; n++) {
+          const base = from + n * 240;
+          let own = 0;
+          for (let i = 0; i < 240; i++) {
+            const d = x[base + i] - x[base + i - 1];
+            diff[i] = d;
+            own += d * d;
+          }
+          if (own < 1e-5) continue;
+          let most = 0;
+          for (let lag = 18; lag < 60; lag++) {
+            let s = 0;
+            for (let i = 0; i + lag < diff.length; i++) s += diff[i] * diff[i + lag];
+            most = Math.max(most, s / own);
+          }
+          best += most / 45;
+        }
+        return best;
+      };
+      expect(ringing(hit)).toBeLessThan(ringing(jar) * 0.7);
+    } finally {
+      rand.mockRestore();
+    }
+  });
+
+  it('adds continuous wet-road and puddle tyre spray in CarVoice, early-outs when dry, and forwards from CarAudio', () => {
+    const rand = seededRandom(2026);
+    try {
+      // Early-out below threshold costs zero and stays silent
+      expect(loudness(listen({ wetSpray: 0.002, puddleDepth: 0.002 }))).toBeLessThan(1e-6);
+
+      const dry = listen({ speed: 24, wetSpray: 0, puddleDepth: 0 });
+      const wet = listen({ speed: 24, wetSpray: 0.85, puddleDepth: 0 });
+      const inPuddle = listen({ speed: 24, wetSpray: 0.85, puddleDepth: 0.9 });
+      const sprayBand = [1200, 2100, 3200, 4400];
+
+      expect(bandEnergy(wet, sprayBand)).toBeGreaterThan(bandEnergy(dry, sprayBand) * 2.5);
+      expect(bandEnergy(inPuddle, sprayBand)).toBeGreaterThan(bandEnergy(wet, sprayBand) * 1.4);
+
+      // Bounded and decays cleanly back to silence when leaving water
+      const voice = new CarVoice(RATE);
+      const block = new Float32Array(128);
+      let peak = 0;
+      for (let i = 0; i < 160; i++) {
+        voice.render(block, { ...SILENT, speed: 35, wetSpray: 1, puddleDepth: 1 });
+        for (const v of block) {
+          expect(Number.isFinite(v)).toBe(true);
+          peak = Math.max(peak, Math.abs(v));
+        }
+      }
+      expect(peak).toBeLessThanOrEqual(1.5);
+      for (let i = 0; i < 320; i++) voice.render(block, SILENT);
+      expect(loudness(block)).toBeLessThan(1e-4);
+
+      // CarAudio forwards wetSpray and puddleDepth from Vehicle state
+      const car = new Vehicle(ALPINE_A110, FLAT);
+      car.reset(0, 0, 0);
+      car.velocity.set(0, 0, 18);
+      for (let s = 0; s < 5; s++) car.step({ throttle: 0, brake: 0, steer: 0, handbrake: 0 }, 0.001);
+      car.wet = 0.8;
+      car.puddle[0] = 0.02;
+      car.puddle[1] = 0.02;
+      car.puddle[2] = 0.015;
+      car.puddle[3] = 0.015;
+      const audio = new CarAudio();
+      let sent: SoundState = { ...SILENT };
+      (audio as unknown as { car: { port: { postMessage(m: SoundState): void } } }).car = {
+        port: { postMessage(m: SoundState) { sent = { ...m }; } },
+      };
+      audio.update(car);
+      expect(sent.wetSpray ?? 0).toBeGreaterThan(0.4);
+      expect(sent.puddleDepth ?? 0).toBeGreaterThan(0.4);
+    } finally {
+      rand.mockRestore();
+    }
+  });
+
   it('early-outs gravel DSP cleanly below threshold and adds crunch on loose dirt', () => {
     const rand = seededRandom(42);
     try {

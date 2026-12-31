@@ -18,6 +18,10 @@ export interface SoundState {
   dirtIntensity?: number;
   /** Sharp gravel stone-spray intensity off driven/sliding wheels, 0..1 */
   gravelSpray?: number;
+  /** Continuous wet-road tyre spray intensity, 0..1 */
+  wetSpray?: number;
+  /** Standing puddle immersion intensity under moving wheels, 0..1 */
+  puddleDepth?: number;
   /** Bodywork dragged along stone, 0..1 */
   scrape?: number;
   /** Engine acoustic profile: 0 = Alpine A110 inline-4 (default), 1 = Audi Sport Quattro S1 inline-5 turbo, 2 = Red Bull RB19 1.6L V6 Turbo-Hybrid F1 */
@@ -25,7 +29,7 @@ export interface SoundState {
 }
 
 export const SILENT: SoundState = {
-  rpm: 0, load: 0, boost: 0, shifts: 0, speed: 0, skid: 0, slide: 0, rough: 0, dirtIntensity: 0, gravelSpray: 0, scrape: 0, engineProfile: 0,
+  rpm: 0, load: 0, boost: 0, shifts: 0, speed: 0, skid: 0, slide: 0, rough: 0, dirtIntensity: 0, gravelSpray: 0, wetSpray: 0, puddleDepth: 0, scrape: 0, engineProfile: 0,
 };
 
 export const noise = () => Math.random() * 2 - 1;
@@ -1392,6 +1396,99 @@ class GravelVoice {
   }
 }
 
+/**
+ * Continuous wet-road tyre hiss and puddle hydro-spray (zero-GC, early-outs on dry roads).
+ * Shapes broadband noise through 3 speed-tuned water-curtain bands with organic 14-28 Hz hydro-turbulence.
+ */
+class WetSprayVoice {
+  private wet = 0;
+  private puddle = 0;
+  private speed = 0;
+  private turbPhase = 0;
+  private turbRand = 0;
+  private readonly invRate: number;
+  private readonly wetAtk: number;
+  private readonly wetRel: number;
+  private readonly puddleAtk: number;
+  private readonly puddleRel: number;
+  private readonly body: Filter;
+  private readonly spray: Filter;
+  private readonly mist: Filter;
+
+  constructor(rate: number) {
+    this.invRate = 1 / rate;
+    this.wetAtk = 1 - Math.exp(-1 / (0.035 * rate));
+    this.wetRel = 1 - Math.exp(-1 / (0.095 * rate));
+    this.puddleAtk = 1 - Math.exp(-1 / (0.022 * rate));
+    this.puddleRel = 1 - Math.exp(-1 / (0.085 * rate));
+    this.body = new Filter(rate, 850, 0.75);
+    this.spray = new Filter(rate, 2200, 0.65);
+    this.mist = new Filter(rate, 4400, 0.6);
+  }
+
+  private quiet(wet: number, puddle: number) {
+    return wet < 0.005 && puddle < 0.005 && this.wet < 1e-4 && this.puddle < 1e-4;
+  }
+
+  prepare(s: SoundState, dt: number) {
+    const toWet = limit(s.wetSpray ?? 0);
+    const toPuddle = limit(s.puddleDepth ?? 0);
+    if (this.quiet(toWet, toPuddle)) {
+      this.wet = 0;
+      this.puddle = 0;
+      return;
+    }
+    const ease = 1 - Math.exp(-dt / 0.045);
+    this.speed += (s.speed - this.speed) * ease;
+    const fast = limit(this.speed / 45);
+    this.body.tune(650 + 700 * fast);
+    this.spray.tune(1700 + 1700 * fast);
+    this.mist.tune(3800 + 2000 * fast);
+  }
+
+  add(out: Float32Array, s: SoundState) {
+    const toWet = limit(s.wetSpray ?? 0);
+    const toPuddle = limit(s.puddleDepth ?? 0);
+    if (this.quiet(toWet, toPuddle)) return;
+
+    const { invRate, wetAtk, wetRel, puddleAtk, puddleRel, body, spray, mist } = this;
+    const fast = limit(this.speed / 45);
+    const turbStep = (14 + 14 * fast) * invRate;
+    const turbRandAlpha = 18 * invRate;
+
+    let wet = this.wet;
+    let puddle = this.puddle;
+    let turbPhase = this.turbPhase;
+    let turbRand = this.turbRand;
+
+    for (let k = 0; k < out.length; k++) {
+      wet += (toWet - wet) * (toWet > wet ? wetAtk : wetRel);
+      puddle += (toPuddle - puddle) * (toPuddle > puddle ? puddleAtk : puddleRel);
+      if (wet < 1e-5 && puddle < 1e-5) continue;
+
+      const white = noise();
+      turbPhase += turbStep;
+      if (turbPhase >= 1) turbPhase -= Math.floor(turbPhase);
+      turbRand += (noise() - turbRand) * turbRandAlpha;
+      const mod = 0.82 + 0.18 * (Math.sin(turbPhase * TWO_PI) * 0.65 + turbRand * 0.9);
+
+      const film = wet * (0.14 + 0.24 * fast);
+      const surge = puddle * (0.28 + 0.34 * fast);
+      const sample = (
+        body.run(white) * (film * 0.65 + surge * 1.15) +
+        spray.run(white) * (film * 1.15 + surge * 1.35) +
+        mist.run(white) * (film * 0.62 + surge * 0.55)
+      ) * mod;
+      out[k] += Math.tanh(sample * 1.6) * 0.62;
+    }
+
+    this.wet = wet < 1e-5 ? 0 : wet;
+    this.puddle = puddle < 1e-5 ? 0 : puddle;
+    this.turbPhase = turbPhase;
+    this.turbRand = turbRand;
+  }
+}
+
 /** Everything that sounds without a break, one sample at a time. Runs in the audio thread. */
 export class CarVoice {
   private readonly engine: EngineVoice;
@@ -1399,6 +1496,7 @@ export class CarVoice {
   private readonly f1v6: F1V6Voice;
   private readonly road: RoadVoice;
   private readonly gravel: GravelVoice;
+  private readonly wet: WetSprayVoice;
   private activeProfile = 0;
 
   constructor(private readonly rate: number) {
@@ -1407,6 +1505,7 @@ export class CarVoice {
     this.f1v6 = new F1V6Voice(rate);
     this.road = new RoadVoice(rate);
     this.gravel = new GravelVoice(rate);
+    this.wet = new WetSprayVoice(rate);
   }
 
   render(out: Float32Array, state: SoundState) {
@@ -1426,6 +1525,7 @@ export class CarVoice {
     }
     this.road.prepare(state, dt);
     this.gravel.prepare(state, dt);
+    this.wet.prepare(state, dt);
     if (profile === 2) {
       this.f1v6.fill(out, state);
     } else if (profile === 1) {
@@ -1435,6 +1535,7 @@ export class CarVoice {
     }
     this.road.add(out);
     this.gravel.add(out, state);
+    this.wet.add(out, state);
     // Transparent soft ceiling above unity so extreme road+engine+gravel mixes stay finite and <= 1.45
     for (let k = 0; k < out.length; k++) {
       const v = out[k];

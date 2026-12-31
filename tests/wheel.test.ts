@@ -1,4 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
+import { Driver } from '../src/input';
+import { ALPINE_A110 } from '../src/physics/carSpec';
+import { FLAT } from '../src/physics/ground';
+import { Vehicle } from '../src/physics/vehicle';
+import type { Touch } from '../src/ui/touch';
 import {
   buildWheelUrl,
   clearWheelSession,
@@ -558,5 +563,59 @@ describe('Phone wheel persistence & seamless reconnect across map/car/quality re
 
     phone.close();
     host.close();
+  });
+
+  it('snaps direct-mode WheelHost steering and Driver remote controls with 0 ms delay', () => {
+    const host = new WheelHost();
+    const pkt = (q: number, s: number, g = 0, b = 0, h: 0 | 1 = 0): ControlMsg => ({
+      t: 'c', s, g, b, h, u: 0, d: 0, c: 0, r: 0, q,
+    });
+
+    // Direct WebRTC UDP packets must snap steer immediately on arrival and across poll()
+    host.handleControl(pkt(1, 0, 0, 0, 0), 'direct', 1000);
+    host.handleControl(pkt(2, 0.82, 0.95, 0, 0), 'direct', 1008);
+    expect(host.input.steer).toBeCloseTo(0.82, 6);
+    host.poll(1012);
+    expect(host.input.steer).toBeCloseTo(0.82, 6);
+
+    host.handleControl(pkt(3, -0.65, 0, 0.88, 1), 'direct', 1016);
+    expect(host.input.steer).toBeCloseTo(-0.65, 6);
+    expect(host.input.brake).toBeCloseTo(0.88, 6);
+    expect(host.input.handbrake).toBe(1);
+
+    // Driver applies remote wheel pedals & steering immediately on the very next frame (0 ms ramp)
+    const origAdd = globalThis.addEventListener;
+    const origNav = globalThis.navigator;
+    Object.defineProperty(globalThis, 'addEventListener', { configurable: true, value: () => {} });
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { getGamepads: () => [] } });
+    try {
+      const car = new Vehicle(ALPINE_A110, FLAT);
+      car.reset(0, 0, 0);
+      const fakeTouch = {
+        shown: false,
+        state: { steer: 0, gas: 0, brake: 0, handbrake: 0, analog: false },
+        onShift: () => {},
+      } as unknown as Touch;
+      const driver = new Driver(car, fakeTouch, () => {});
+      driver.automatic = false;
+      driver.remote = host.input;
+
+      driver.update(0.004);
+      expect(driver.controls.throttle).toBe(0);
+      expect(driver.controls.brake).toBeCloseTo(0.88, 5);
+      expect(driver.controls.handbrake).toBe(1);
+      expect(driver.controls.steer).toBeCloseTo(-0.65, 3);
+
+      // Flip back to full throttle + opposite lock -> reflected immediately in a single 4 ms tick
+      host.handleControl(pkt(4, 0.75, 1, 0, 0), 'direct', 1020);
+      driver.update(0.004);
+      expect(driver.controls.throttle).toBe(1);
+      expect(driver.controls.brake).toBe(0);
+      expect(driver.controls.handbrake).toBe(0);
+      expect(driver.controls.steer).toBeCloseTo(0.75, 3);
+    } finally {
+      Object.defineProperty(globalThis, 'addEventListener', { configurable: true, value: origAdd });
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: origNav });
+    }
   });
 });

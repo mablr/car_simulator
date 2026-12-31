@@ -1,4 +1,4 @@
-import { noise, TWO_PI } from './voice';
+import { Filter, noise, TWO_PI } from './voice';
 
 type Take = Float32Array<ArrayBuffer>;
 
@@ -126,20 +126,122 @@ export function thunder(rate: number): Take {
   return level(out);
 }
 
-/** A tonne of car on water: a slap, then what it threw up coming down again */
+/** A tonne of car plunging into deep water: surface slap, cavity plunge, rising spray curtain and falling droplets */
 export function splash(rate: number): Take {
-  const out = new Float32Array(Math.round(rate * 1.9));
-  let [low, slow, body] = [0, 0, 0];
+  const dur = 1.5;
+  const out = new Float32Array(Math.round(rate * dur));
+  const slapLo = new Filter(rate, 680, 0.8);
+  const slapHi = new Filter(rate, 1650, 0.7);
+  const plunge = new Filter(rate, 185, 0.95);
+  const dcBlock = new Filter(rate, 45, 0.7);
+  const sprayLo = new Filter(rate, 1400, 0.65);
+  const sprayHi = new Filter(rate, 2800, 0.6);
+
+  let turb = 0;
   for (let i = 0; i < out.length; i++) {
     const t = i / rate;
     const n = noise();
-    const open = 0.05 + 0.4 * Math.exp(-t / 0.3);
-    low += (n - low) * open;
-    slow += (low - slow) * 0.01;
-    body += (n - body) * 0.012;
-    out[i] = (low - slow) * (Math.min(1, t * 300) * Math.exp(-t / 0.22) + 0.5 * Math.min(1, t * 3) * Math.exp(-t / 0.5)) + body * 7 * Math.exp(-t / 0.09);
+    turb += (noise() - turb) * (90 / rate);
+    const mod = 0.78 + 0.22 * Math.tanh(turb * 4);
+
+    // Sharp surface impact slap (first ~70 ms)
+    const slapEnv = Math.min(1, t / 0.005) * Math.exp(-t / 0.065);
+    const slap = (slapLo.run(n) * 1.15 + slapHi.run(n) * 0.7) * slapEnv;
+
+    // Warm displaced water cavity plunge (no DC / sub-45 Hz rumble)
+    const plungeEnv = Math.min(1, t / 0.014) * Math.exp(-t / 0.17);
+    const cavity = plunge.run(n) * plungeEnv * 1.35;
+
+    // Rushing sheet of thrown water opening and draining away
+    const curtainEnv = Math.min(1, t / 0.09) * Math.exp(-t / 0.44);
+    const curtain = (sprayLo.run(n) * 0.85 + sprayHi.run(n) * 0.42) * curtainEnv * mod;
+
+    let sample = slap + cavity + curtain;
+    dcBlock.run(sample);
+    sample -= dcBlock.low;
+    out[i] = sample;
+  }
+
+  // Water droplets & small bubbles falling back onto the surface (subtle Minnaert rising chirps)
+  for (let d = 0; d < 45; d++) {
+    const start = 0.16 + Math.random() ** 1.25 * 1.15;
+    const from = Math.floor(start * rate);
+    const ring = 0.007 + 0.011 * Math.random();
+    const len = Math.min(Math.floor(ring * 5 * rate), out.length - from);
+    if (len <= 0) continue;
+    const f0 = 480 + 720 * Math.random();
+    const rise = 0.45 + 0.25 * Math.random();
+    const loud = (0.04 + 0.1 * Math.random() ** 2) * Math.exp(-(start - 0.16) / 0.65);
+    let phase = 0;
+    for (let i = 0; i < len; i++) {
+      const lt = i / rate;
+      const freq = f0 * (1 + rise * (1 - Math.exp(-lt / ring)));
+      phase += (TWO_PI * freq) / rate;
+      out[from + i] += loud * Math.min(1, lt / 0.0015) * Math.exp(-lt / ring) * Math.sin(phase);
+    }
+  }
+
+  // Clean 40 ms fade-out at tail
+  const fade = Math.min(out.length, Math.round(rate * 0.04));
+  for (let i = 0; i < fade; i++) {
+    const k = out.length - fade + i;
+    out[k] *= (fade - 1 - i) / fade;
   }
   return level(out);
+}
+
+/** A tyre hitting a shallow road puddle: brisk hydro-whoosh and arch slap, with no deep-water boom */
+export function puddle(rate: number): Take {
+  const dur = 0.48;
+  const out = new Float32Array(Math.round(rate * dur));
+  const whooshMid = new Filter(rate, 1450, 0.75);
+  const whooshHi = new Filter(rate, 3600, 0.65);
+  const arch = new Filter(rate, 340, 1.1);
+  const hpCut = new Filter(rate, 115, 0.7);
+
+  let turb = 0;
+  for (let i = 0; i < out.length; i++) {
+    const t = i / rate;
+    const n = noise();
+    turb += (noise() - turb) * (140 / rate);
+    const mod = 0.8 + 0.2 * Math.sin(TWO_PI * 22 * t) * Math.tanh(turb * 5);
+
+    // Smooth 18 ms tyre hydro-whoosh entry & ~130 ms spray tail
+    const whooshEnv = Math.min(1, t / 0.018) * Math.exp(-t / 0.13);
+    const whoosh = (whooshMid.run(n) * 1.1 + whooshHi.run(n) * 0.82) * whooshEnv * mod;
+
+    // Gentle wheel-arch splash slap (tight mid-low, zero sub-115 Hz cannonball boom)
+    const archEnv = Math.min(1, t / 0.008) * Math.exp(-t / 0.048);
+    const slap = arch.run(n) * archEnv * 0.72;
+
+    let sample = whoosh + slap;
+    hpCut.run(sample);
+    sample -= hpCut.low;
+    out[i] = sample;
+  }
+
+  // Fine bright micro-droplet ticks striking the wheel arch & sill
+  for (let d = 0; d < 35; d++) {
+    const start = 0.01 + Math.random() ** 1.3 * 0.36;
+    const from = Math.floor(start * rate);
+    const decay = 0.0012 + 0.0024 * Math.random();
+    const len = Math.min(Math.floor(decay * 6 * rate), out.length - from);
+    if (len <= 0) continue;
+    const drop = new Filter(rate, 2200 + 3000 * Math.random(), 1.1);
+    const loud = (0.14 + 0.32 * Math.random() ** 2) * Math.exp(-start / 0.18);
+    for (let i = 0; i < len; i++) {
+      const lt = i / rate;
+      out[from + i] += loud * Math.exp(-lt / decay) * drop.run(noise());
+    }
+  }
+
+  // Clean 35 ms fade-out at tail
+  const fade = Math.min(out.length, Math.round(rate * 0.035));
+  for (let i = 0; i < fade; i++) {
+    const k = out.length - fade + i;
+    out[k] *= (fade - 1 - i) / fade;
+  }
+  return level(out, 0.92);
 }
 
 /** A flock taking off */

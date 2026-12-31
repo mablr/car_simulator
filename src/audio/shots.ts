@@ -2,33 +2,74 @@ import { Filter, noise, TWO_PI } from './voice';
 
 /** Sounds that happen once and are drawn up before the drive begins. Each returns one take, at most 1 loud. */
 
-/** One crash: a heavy thud, then sheet metal buckling and small parts rattling */
+/** One crash: a heavy structural thump, crisp contact crack, buckling sheet-metal/carbon crunch and dry debris scatter */
 export function crash(rate: number) {
-  const out = new Float32Array(Math.round(rate * 1.2));
-  const burst = (start: number, level: number, frequency: number, decay: number, dirt: number) => {
-    const from = Math.floor(start * rate);
-    const n = Math.min(Math.floor(decay * 6 * rate), out.length - from);
-    for (let i = 0; i < n; i++) {
-      const t = i / rate;
-      out[from + i] += level * Math.exp(-t / decay) * Math.min(1, t * 2500) * (Math.sin(TWO_PI * frequency * t) * (1 - dirt) + noise() * dirt);
-    }
-  };
-  burst(0, 0.9, 58, 0.09, 0.05);
-  burst(0, 0.5, 135, 0.05, 0.35);
-  burst(0, 0.4, 900, 0.035, 0.95);
-  for (let i = 0; i < 60; i++) {
-    const start = -Math.log(1 - Math.random() * 0.97) * 0.14;
-    const pitch = 260 * 2 ** (Math.random() * 4.3);
-    burst(start, (0.3 * Math.random() * Math.exp(-start / 0.3)) / (1 + pitch / 2500), pitch, 0.006 + 0.03 * Math.random(), 0.3 + 0.5 * Math.random());
-  }
-  let peak = 0;
+  const dur = 0.85;
+  const out = new Float32Array(Math.round(rate * dur));
+  const thumpLp = new Filter(rate, 135, 0.7);
+  const dcBlock = new Filter(rate, 30, 0.7);
+  const crackLo = new Filter(rate, 1150, 0.8);
+  const crackHi = new Filter(rate, 2500, 0.7);
+
+  let phase = 0;
   for (let i = 0; i < out.length; i++) {
-    const a = Math.abs(out[i]);
-    if (a > peak) peak = a;
+    const t = i / rate;
+    const n = noise();
+    const rise = Math.min(1, t * 2200);
+
+    // Pitch-dropping structural body thump (88 -> 34 Hz) + heavy low-passed impact punch
+    const freq = 34 + 54 * Math.exp(-t / 0.042);
+    phase += (TWO_PI * freq) / rate;
+    const thumpBody = Math.sin(phase) * Math.exp(-t / 0.075) * 0.78;
+    thumpLp.run(n);
+    const thumpNoise = thumpLp.low * Math.exp(-t / 0.095) * 2.1;
+
+    // Sharp broadband contact crack transient
+    const crackEnv = Math.exp(-t / 0.0085);
+    const crack = (crackLo.run(n) * 0.95 + crackHi.run(n) * 0.65) * crackEnv;
+
+    let sample = rise * (thumpBody + thumpNoise + crack);
+    dcBlock.run(sample);
+    sample -= dcBlock.low;
+    out[i] = sample;
   }
-  const inv = 1 / peak;
-  for (let i = 0; i < out.length; i++) out[i] *= inv;
-  return out;
+
+  // Waveshaped broadband sheet-metal / carbon-fibre crumple bursts (zero pure sine beeps)
+  const crumples = 5;
+  for (let c = 0; c < crumples; c++) {
+    const start = c === 0 ? 0.004 : 0.012 + (c - 1) * 0.042 + Math.random() * 0.028;
+    const decay = 0.024 + 0.036 * Math.random();
+    const from = Math.floor(start * rate);
+    const len = Math.min(Math.floor(decay * 6 * rate), out.length - from);
+    if (len <= 0) continue;
+    const mid = new Filter(rate, 360 + 180 * Math.random(), 1.05);
+    const bite = new Filter(rate, 1180 + 520 * Math.random(), 0.9);
+    const amp = (0.55 + 0.35 * Math.random()) * Math.exp(-start / 0.14);
+    for (let i = 0; i < len; i++) {
+      const lt = i / rate;
+      const n = noise();
+      const env = Math.min(1, lt * 900) * Math.exp(-lt / decay);
+      const crunch = Math.tanh((mid.run(n) * 1.3 + bite.run(n) * 0.95) * (1.8 + 1.4 * env));
+      out[from + i] += amp * env * crunch;
+    }
+  }
+
+  // Dry pitchless debris clatter (plastic trim, gravel, loosened parts settling on asphalt)
+  ticks(
+    out,
+    rate,
+    80,
+    () => 0.018 + Math.random() ** 1.7 * 0.66,
+    (t) => 0.55 * Math.exp(-t / 0.24),
+  );
+
+  // Clean 45 ms fade-out at tail so nothing clicks
+  const fade = Math.min(out.length, Math.round(rate * 0.045));
+  for (let i = 0; i < fade; i++) {
+    const k = out.length - fade + i;
+    out[k] *= (fade - 1 - i) / fade;
+  }
+  return loudest(out);
 }
 
 /** Glass going to pieces: a hard crack, then hundreds of crumbs ringing as they land */

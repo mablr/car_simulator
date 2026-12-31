@@ -293,7 +293,7 @@ export function runPhoneWheel(room: string, brokerIdx?: number): void {
   let zeroDeg = 0;
   let lastRawDeg = 0;
   let smoothTiltSteer = 0;
-  const steerFilter = new OneEuroFilter(4.2, 12.0, 1.0);
+  const steerFilter = new OneEuroFilter(8.5, 35.0, 1.0);
   let lastGyroAt = 0;
   let sliderSteer = 0;
   let gyroSeen = false;

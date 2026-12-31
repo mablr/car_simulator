@@ -127,15 +127,21 @@ export class Driver {
     }
 
     // A foot takes a moment to travel; releasing is quicker.
-    // Remote wheel and progressive touch pedals are analog inputs, so track them crisply.
+    // Remote wheel inputs are already analog and filtered on the phone/link, so apply them with 0 ms delay.
     const remotePedals = !!remote?.active;
-    const touchPedals = !remotePedals && (!!this.touch.shown || finger.gas > 0 || finger.brake > 0) && !keys.has('ArrowUp') && !keys.has('ArrowDown');
-    const throttleRate = remotePedals ? (gas > c.throttle ? 50 : 68) : touchPedals ? (gas > c.throttle ? 16 : 26) : (gas > c.throttle ? 4 : 8);
-    const brakeRate = remotePedals ? (brake > c.brake ? 55 : 72) : touchPedals ? (brake > c.brake ? 18 : 28) : (brake > c.brake ? 5 : 10);
-    const hbRate = remotePedals ? 65 : touchPedals ? 24 : 10;
-    c.throttle = approach(c.throttle, gas, throttleRate * dt);
-    c.brake = approach(c.brake, brake, brakeRate * dt);
-    c.handbrake = approach(c.handbrake, handbrake, hbRate * dt);
+    if (remotePedals) {
+      c.throttle = gas;
+      c.brake = brake;
+      c.handbrake = handbrake;
+    } else {
+      const touchPedals = (!!this.touch.shown || finger.gas > 0 || finger.brake > 0) && !keys.has('ArrowUp') && !keys.has('ArrowDown');
+      const throttleRate = touchPedals ? (gas > c.throttle ? 16 : 26) : (gas > c.throttle ? 4 : 8);
+      const brakeRate = touchPedals ? (brake > c.brake ? 18 : 28) : (brake > c.brake ? 5 : 10);
+      const hbRate = touchPedals ? 24 : 10;
+      c.throttle = approach(c.throttle, gas, throttleRate * dt);
+      c.brake = approach(c.brake, brake, brakeRate * dt);
+      c.handbrake = approach(c.handbrake, handbrake, hbRate * dt);
+    }
     this.steer(steer, analog, remoteSteer, dt);
     if (this.automatic) this.auto.update(car, c.throttle, c.brake, dt);
   }
@@ -175,9 +181,7 @@ export class Driver {
     const counterGain = awdDirt ? 0.92 : offRoad ? 0.75 + 0.12 : 0.75;
     const target = clamp((input * limit + slide * counterGain) / steering.maxAngle, -1, 1);
     if (remoteSteer) {
-      const rate = 60 / (1 + v * 0.0015);
-      controls.steer += (target - controls.steer) * (1 - Math.exp(-rate * dt));
-      if (Math.abs(target - controls.steer) < 1e-4) controls.steer = target;
+      controls.steer = target;
     } else {
       const returning = Math.abs(target) < Math.abs(controls.steer) || target * controls.steer < 0;
       const baseRate = highAero
