@@ -121,6 +121,14 @@ export class PlanarReflection {
     }
   }
 
+  /** Have the shader made that `tilt` is drawn with, long before any water comes into view */
+  warm(scene: THREE.Scene) {
+    const { renderer } = this, was = renderer.getRenderTarget();
+    renderer.setRenderTarget(this.target);
+    renderer.compile(this.tilt, this.mirrorCam, scene);
+    renderer.setRenderTarget(was);
+  }
+
   /**
    * Renders the mirrored scene into `this.target` and updates `PLANAR_UNIFORMS`.
    * Pass `skip = true` on throttled frames to reuse the previous valid reflection at zero GPU cost: it hangs on the

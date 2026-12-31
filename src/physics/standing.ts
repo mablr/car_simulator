@@ -41,6 +41,15 @@ export function floatSpeed(depth: number, pressure: number, tread: number, textu
   return 10 ** 0.04 * (pressure / 6895) ** 0.3 * (tread / 0.794 + 1) ** 0.06 * a * 0.44704;
 }
 
+/** Fluid drag of the underside of a body that skims through water, next to a wall across the way */
+const SKIMS = 0.25;
+/**
+ * Share of its speed a car keeps in `dt` s whose body dips into the water, with the square of the speed.
+ * @param dips how far, m @param width of the body, m
+ */
+export const ploughs = (dips: number, width: number, mass: number, speed: number, dt: number) =>
+  1 / (1 + (dt * 0.5 * WATER * SKIMS * width * Math.max(0, dips) * speed) / mass);
+
 /** What `soak` works out for one wheel */
 export interface Soaked {
   /** Grip left, as a share of the dry one, before sliding */

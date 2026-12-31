@@ -37,24 +37,31 @@ export function takeLate() {
 }
 
 /**
- * Every kind of thing that throws a plain shadow, for the sun to see once while the map loads.
- *
- * three.js draws all of them with one material and gives it the sides and the picture of each in turn, but only looks for the
- * program that goes with these when a single thing follows a flock, or the other way round. So which programs there are depends
- * on what happens to follow what: a wheel that came off had one built in the middle of the crash. Here each kind follows its opposite.
+ * One of every kind of solid thing that throws a shadow, for the shadow maps only. three.js draws them all with one material,
+ * and looks for its shader again when copies or tints come in, but not when another side or a texture is: which ones the loading
+ * screen would make by itself depends on what happens to stand next to what. To be added after the scene was compiled.
  */
-export function shadowKinds(): THREE.Group {
-  const group = new THREE.Group(), picture = new THREE.Texture();
-  for (const map of [null, picture]) for (const side of [THREE.FrontSide, THREE.DoubleSide]) {
-    const material = new THREE.MeshBasicMaterial({ map, side });
-    const [flock, dyed] = [0, 1].map(() => new THREE.InstancedMesh(shape, material, 1));
-    dyed.setColorAt(0, new THREE.Color());
-    group.add(new THREE.Mesh(shape, material), flock, new THREE.Mesh(shape, material), dyed);
+export function shadowKinds() {
+  const kinds = new THREE.Group();
+  const add = (material: THREE.Material, copies: boolean, tinted: boolean) => {
+    const mesh = copies ? new THREE.InstancedMesh(shape, material, 1) : new THREE.Mesh(shape, material);
+    if (tinted) (mesh as THREE.InstancedMesh).setColorAt(0, new THREE.Color());
+    mesh.castShadow = true;
+    mesh.frustumCulled = false;
+    // One that the lamp sees, but no camera
+    mesh.layers.set(SPARE_LAYER);
+    kinds.add(mesh);
+  };
+  // What is painted has a shader of its own there too, whatever the picture
+  const paint = new THREE.DataTexture(new Uint8Array(4), 1, 1);
+  paint.needsUpdate = true;
+  const sides = [null, paint].flatMap((map) => [THREE.FrontSide, THREE.BackSide, THREE.DoubleSide].map((side) => new THREE.MeshBasicMaterial({ side, map })));
+  // From each to the next something changes that it looks for
+  add(sides[0], false, false);
+  for (const side of sides) {
+    add(side, true, true);
+    add(side, true, false);
+    add(side, false, false);
   }
-  for (const o of group.children) {
-    o.castShadow = true;
-    o.frustumCulled = false;
-    o.layers.set(SPARE_LAYER);
-  }
-  return group;
+  return kinds;
 }

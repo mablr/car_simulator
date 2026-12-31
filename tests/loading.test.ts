@@ -205,7 +205,7 @@ describe('shadowKinds', () => {
         if (now !== last) made.add(`${now} ${!!map} ${side}`);
         last = now;
       }
-      expect(made.size, before).toBe(3 * 2 * 2);
+      expect(made.size, before).toBe(3 * 2 * 3);
     }
   });
 

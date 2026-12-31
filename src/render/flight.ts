@@ -16,7 +16,7 @@ export const taken = (out: Vector3, row: Float64Array, at: number) => out.set(ro
 type HeightAt = (x: number, z: number) => number;
 
 /** Air that stands still */
-const CALM = { x: 0, y: 0, z: 0 };
+export const CALM = { x: 0, y: 0, z: 0 };
 type Way = Readonly<typeof CALM>;
 
 /** Where it is after `t` s. @param air how fast the air slows it, 1/s, more than 0 @param wind where that air goes itself, m/s */
@@ -37,13 +37,15 @@ export const LANDED = { t: 0, x: 0, z: 0, ground: 0, slopeX: 0, slopeZ: 0 };
 /**
  * When and where it comes down. How high the ground is there depends on where that is.
  * @param lift height of its middle as it lies there, m
+ * @param about whether two centimetres are near enough, and nobody asks for the slope
+ * @param under the ground where it starts, if somebody has looked already
  * @returns the s it takes, and `LANDED`; `Infinity` if rising air carries it off
  */
-export function landing(at: Vector3, v: Vector3, air: number, lift: number, heightAt: HeightAt, wind: Way = CALM) {
+export function landing(at: Vector3, v: Vector3, air: number, lift: number, heightAt: HeightAt, wind: Way = CALM, about = false, under = heightAt(at.x, at.z)) {
   const fall = wind.y - G / air;
-  let floor = heightAt(at.x, at.z) + lift;
+  let floor = under + lift;
   const y = Math.max(at.y, floor);
-  let t = 0, x = at.x, z = at.z;
+  let t = 0, x = at.x, z = at.z, landsX = x, landsZ = z;
   if (fall > -0.05) {
     // Rising air bears it: it only comes down if it is flung there before that has caught it
     const turns = v.y < 0 ? Math.log((v.y - fall) / Math.min(-fall, -1e-3)) / air : 0;
@@ -51,11 +53,6 @@ export function landing(at: Vector3, v: Vector3, air: number, lift: number, heig
   }
   // From one try to the next the ground is taken to go on rising or falling as it did so far: on an even slope the second try is right already
   let tried = 0, rises = 0, best = Infinity, lands = 0, ground = floor;
-  const reach = () => {
-    const out = (1 - Math.exp(-air * t)) / air;
-    x = at.x + wind.x * t + (v.x - wind.x) * out;
-    z = at.z + wind.z * t + (v.z - wind.z) * out;
-  };
   for (let round = 0; round < 5; round++) {
     // Ground under it at the start, were it even all the way
     const from = floor - rises * tried, off = v.y - rises;
@@ -63,56 +60,67 @@ export function landing(at: Vector3, v: Vector3, air: number, lift: number, heig
     for (let k = 0; k < 4; k++) {
       const left = Math.exp(-air * t), speed = fall + (v.y - fall) * left - rises;
       if (speed > -0.05) break;
-      t = Math.max(0, t - (y + fall * t + ((v.y - fall) * (1 - left)) / air - from - rises * t) / speed);
+      const more = (y + fall * t + ((v.y - fall) * (1 - left)) / air - from - rises * t) / speed;
+      t = Math.max(0, t - more);
+      // Each try squares what the last one missed by
+      if (Math.abs(more) < 1e-4) break;
     }
-    reach();
+    const out = (1 - Math.exp(-air * t)) / air;
+    x = at.x + wind.x * t + (v.x - wind.x) * out;
+    z = at.z + wind.z * t + (v.z - wind.z) * out;
     const there = heightAt(x, z) + lift, missed = Math.abs(there - from - rises * t);
     rises = Math.abs(t - tried) > 1e-3 ? (there - floor) / (t - tried) : 0;
     floor = there;
     tried = t;
-    if (missed < best) { best = missed; lands = t; ground = there; }
-    if (missed < 0.004) break;
+    if (missed < best) { best = missed; lands = t; landsX = x; landsZ = z; ground = there; }
+    if (missed < (about ? 0.02 : 0.004)) break;
   }
   // Rough ground may have led it astray in the end
-  if (lands !== t) { t = lands; reach(); }
-  LANDED.t = t;
-  LANDED.x = x;
-  LANDED.z = z;
+  LANDED.x = landsX;
+  LANDED.z = landsZ;
   LANDED.ground = ground - lift;
-  const steep = (h: number) => Math.min(1.5, Math.max(-1.5, (h - LANDED.ground) * 5));
-  LANDED.slopeX = steep(heightAt(x + 0.2, z));
-  LANDED.slopeZ = steep(heightAt(x, z + 0.2));
-  return t;
+  return about ? (LANDED.t = lands) : hillside(lands, heightAt);
 }
+
+/** How high it is over the ground after `t` s, and `LANDED` below it */
+function over(at: Vector3, v: Vector3, air: number, lift: number, heightAt: HeightAt, t: number) {
+  const out = (1 - Math.exp(-air * t)) / air, fall = -G / air;
+  LANDED.x = at.x + v.x * out;
+  LANDED.z = at.z + v.z * out;
+  return at.y + fall * t + (v.y - fall) * out - lift - (LANDED.ground = heightAt(LANDED.x, LANDED.z));
+}
+/** Ground may rise as much as it goes on, and by a kerb: what is higher than that over the last place it was looked at cannot be in it, m */
+const STEP = 0.15;
 
 /**
  * As `landing`, but over crests that stand in the way: whatever flies flat would go through the top of them.
  * @param within s, if it is known to end before
+ * @param about see there, and `under` as well. It looks half as often then, too
  */
-export function landingOver(at: Vector3, v: Vector3, air: number, lift: number, heightAt: HeightAt, within = Infinity) {
-  const t = landing(at, v, air, lift, heightAt), end = Math.min(t, within);
-  const looks = Math.min(14, Math.ceil(((Math.abs(v.x) + Math.abs(v.z)) * end) / 0.5));
-  const fall = -G / air;
-  const over = (s: number) => {
-    const out = (1 - Math.exp(-air * s)) / air;
-    LANDED.x = at.x + v.x * out;
-    LANDED.z = at.z + v.z * out;
-    return at.y + fall * s + (v.y - fall) * out - lift - (LANDED.ground = heightAt(LANDED.x, LANDED.z));
-  };
-  const { x, z, ground } = LANDED;
+export function landingOver(at: Vector3, v: Vector3, air: number, lift: number, heightAt: HeightAt, within = Infinity, about = false, under?: number) {
+  const t = landing(at, v, air, lift, heightAt, CALM, about, under), end = Math.min(t, within);
+  const fast = Math.sqrt(v.x * v.x + v.z * v.z), looks = Math.min(about ? 7 : 14, Math.ceil(((Math.abs(v.x) + Math.abs(v.z)) * end) / (about ? 1 : 0.5)));
+  const fall = -G / air, { x, z, ground } = LANDED;
   // It may start a little too low, but not go on down
-  let was = 0, above = false;
+  let was = 0, above = false, seen = 0, known = NaN;
   for (let k = 1; k <= looks; k++) {
-    const s = (end * k) / looks, high = over(s);
+    const s = (end * k) / looks, out = (1 - Math.exp(-air * s)) / air;
+    // On its way it is never lower than at one end or the other. Not worth a look at the ground
+    if (above && at.y + fall * s + (v.y - fall) * out - lift - known > STEP + fast * out - seen) { was = s; continue; }
+    // Where it lands has been looked at already
+    const high = s === t ? at.y + fall * s + (v.y - fall) * out - lift - ground : over(at, v, air, lift, heightAt, s);
+    seen = fast * out;
+    known = s === t ? ground : LANDED.ground;
     if (high >= -0.004) { was = s; above = true; continue; }
-    if (!above && was === 0 && over(0) < 0) return hillside(was, heightAt);
-    let into = s;
-    for (let n = 0; n < 7; n++) {
-      const mid = (was + into) / 2;
-      if (over(mid) < 0) into = mid; else was = mid;
+    if (above || was !== 0 || over(at, v, air, lift, heightAt, 0) >= 0) {
+      let into = s;
+      for (let n = about ? 3 : 0; n < 7; n++) {
+        const mid = (was + into) / 2;
+        if (over(at, v, air, lift, heightAt, mid) < 0) into = mid; else was = mid;
+      }
+      over(at, v, air, lift, heightAt, was);
     }
-    over(was);
-    return hillside(was, heightAt);
+    return about ? (LANDED.t = was) : hillside(was, heightAt);
   }
   LANDED.x = x; LANDED.z = z; LANDED.ground = ground;
   return t;

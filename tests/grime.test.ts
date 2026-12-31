@@ -139,4 +139,23 @@ describe('dirt on the car', () => {
     }
     expect(new Set([paint, rubber, pane].map((m) => m.customProgramCacheKey())).size).toBe(3);
   });
+
+  it('takes a splash wherever one reaches, and looks at nothing else', () => {
+    const grime = new Grime(model().parts, 64), { coat, spot } = grime as unknown as { coat: Float32Array; spot: Float32Array }, other = new Float32Array(coat.length);
+    let n = 1;
+    const luck = () => (n = (n * 48271) % 2147483647) / 2147483647;
+    for (let k = 0; k < 300; k++) {
+      const x = 2.4 * luck() - 1.2, y = 1.8 * luck() - 0.9, z = 5 * luck() - 2.5, wide = 0.03 + 0.5 * luck() ** 2, mud = k % 3 ? luck() : 0, drawn = k % 2 ? 1 + 2 * luck() : 1;
+      grime.splash(x, y, z, wide, mud, drawn);
+      for (let i = 0; i < other.length; i += 4) {
+        const d = ((spot[i] - x) ** 2 + (spot[i + 1] - y) ** 2 + ((spot[i + 2] - z) / drawn) ** 2) / wide ** 2;
+        if (d >= 1) continue;
+        const share = (1 - d) ** 2;
+        if (mud > 0) { other[i + 1] = Math.min(1, other[i + 1] + share * mud); other[i + 3] = Math.max(other[i + 3], Math.min(1, share * 2)); }
+        else { other[i + 2] = Math.min(1, other[i + 2] + share); other[i] *= 1 - 0.4 * share; other[i + 1] *= 1 - 0.12 * share; }
+      }
+    }
+    expect(other.reduce((a, b) => a + b, 0)).toBeGreaterThan(20);
+    coat.forEach((c, i) => { if (Math.abs(c - other[i]) > 1e-5) expect(c, `spot ${i}`).toBeCloseTo(other[i], 5); });
+  });
 });

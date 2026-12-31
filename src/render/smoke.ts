@@ -4,9 +4,11 @@ import { clamp, smoothstep } from '../physics/util';
 import { fades } from './fades';
 import { disc, Haze, plumeMaterial } from './plume';
 import { createSoil, type Soil } from './soil';
-import { type CarShape, Contact } from './carShape';
-import { covers, dropOf, FILM, shareOut, terminal, TREAD, upwash, WAYS } from './tyreWater';
-import { type Draught, wakeAt } from './wake';
+import type { CarShape } from './carShape';
+import { brownOf } from './aerosol';
+import { Cloud } from './cloud';
+import { rainLight } from './car/motion';
+import { isF1Car } from '../physics/carSpec';
 
 const SIZE = 128;
 
@@ -99,15 +101,6 @@ interface Puff {
   look: number;
   /** Made by this car just now: it is behind the body, not in its way, s */
   own: number;
-  /** Water: the area its drops hide, m², spread ever thinner; 0 for anything else. And how fast they sink, m/s */
-  cover: number;
-  sinks: number;
-  /** How fast the car that threw it up lifts the air behind it, m/s */
-  rises: number;
-  /** and how fast it went, m/s */
-  rush: number;
-  /** Thrown up by another car */
-  theirs: boolean;
   r: number;
   g: number;
   b: number;
@@ -128,9 +121,6 @@ export const CHAFF: Tint = [0.72, 0.6, 0.36];
 /** Warm sunlit Portuguese golden-ochre gravel dust (#c9a675 / #b48d59 sunlit linear range) */
 export const GRAVEL_DUST: Tint = [0.66, 0.49, 0.28];
 const GRAVEL_DUST_DEEP: Tint = [0.53, 0.34, 0.16];
-/** Crisp silvery-white fine water mist thrown by tires on wet asphalt */
-const MIST: Tint = [0.75, 0.80, 0.86];
-const MUDDY_MIST: Tint = [0.6, 0.52, 0.43];
 const about = (spread: number) => (Math.random() - 0.5) * spread;
 
 /**
@@ -160,22 +150,18 @@ export class Smoke {
   /** What the ground is made of, for the colour of its dust */
   soil?: (x: number, z: number, kind: string, out: Soil) => Soil;
   private readonly haze: Haze;
+  /** Fine water behind the cars */
+  readonly cloud: Cloud;
   private readonly under = createSoil();
   /** m driven since a veil of dust was last left behind, and how thick the plume has been since */
   private since = 0;
   private plume = 0;
   private readonly plumeTint = new THREE.Color();
-  /** Light that the water thrown up since the last veil keeps back, m², and m since then */
-  private veil = 0;
-  private sinceVeil = 0;
-  private readonly draught: Draught = { along: 0, much: 0, up: 0, across: 0 };
   /** How much of what other cars throw up hits the windscreen, 0..1 */
   drench = 0;
   /** Other cars that leave mist in this picture, and in the last */
   private others = 0;
   private before = 1;
-  private readonly flow = new Float64Array(WAYS);
-  private readonly near = new Contact();
   /** The body it has to go round */
   shape?: CarShape;
   private next = 0;
@@ -187,11 +173,10 @@ export class Smoke {
   private readonly probe = new THREE.Vector3(0, 0.3, 1.9);
   private readonly dustTint: [number, number, number] = [GRAVEL_DUST[0], GRAVEL_DUST[1], GRAVEL_DUST[2]];
   private readonly turfTint: [number, number, number] = [TURF_DUST[0], TURF_DUST[1], TURF_DUST[2]];
-  private readonly mistTint: [number, number, number] = [MIST[0], MIST[1], MIST[2]];
 
   /** @param shadows whether the smoke lies in the shade of things */
   constructor(private readonly heightAt: (x: number, z: number) => number, private readonly max: number, shadows: boolean) {
-    this.puffs = Array.from({ length: max }, () => ({ p: new THREE.Vector3(), v: new THREE.Vector3(), age: 1, life: 0, from: 0, to: 0, size: 0, alpha: 0, heat: 0, seed: 0, spinBase: 0, spinRate: 0, quad: 0, floor: 0, slopeX: 0, slopeZ: 0, look: 0, own: 0, cover: 0, sinks: 0, rises: 0, rush: 0, theirs: false, r: 1, g: 1, b: 1, far: 0 }));
+    this.puffs = Array.from({ length: max }, () => ({ p: new THREE.Vector3(), v: new THREE.Vector3(), age: 1, life: 0, from: 0, to: 0, size: 0, alpha: 0, heat: 0, seed: 0, spinBase: 0, spinRate: 0, quad: 0, floor: 0, slopeX: 0, slopeZ: 0, look: 0, own: 0, r: 1, g: 1, b: 1, far: 0 }));
     const geo = disc();
     const attribute = (name: string, size = 4) => {
       const a = new THREE.InstancedBufferAttribute(new Float32Array(max * size), size).setUsage(THREE.DynamicDrawUsage);
@@ -209,7 +194,9 @@ export class Smoke {
     const map = { value: puffs() };
     this.mesh = new THREE.Mesh(geo, plumeMaterial(map, shadows));
     this.haze = new Haze(max >= 420 ? 384 : Math.round(max * 0.45), map, shadows, heightAt);
-    this.mesh.add(this.haze.mesh);
+    const lasting = max >= 420 ? { step: 0.036, life: 9, max: 640 } : max > 100 ? { step: 0.06, life: 5, max: 160 } : { step: 0.075, life: 4, max: 96 };
+    this.cloud = new Cloud(lasting, map, shadows, heightAt);
+    this.mesh.add(this.haze.mesh, this.cloud.mesh);
     this.mesh.frustumCulled = false;
     this.mesh.matrixAutoUpdate = false;
     this.mesh.renderOrder = 5;
@@ -236,7 +223,8 @@ export class Smoke {
     this.tint.clearUpdateRanges();
     this.foot.clearUpdateRanges();
     this.haze.clear();
-    this.since = this.plume = this.veil = this.sinceVeil = this.drench = this.others = 0;
+    this.cloud.clear();
+    this.since = this.plume = this.drench = this.others = 0;
     this.mesh.visible = false;
   }
 
@@ -263,8 +251,6 @@ export class Smoke {
     p.spinRate = (seed - 0.5) * 1.15;
     p.quad = Math.floor(seed * 3.999);
     p.own = own;
-    p.cover = p.sinks = p.rises = p.rush = 0;
-    p.theirs = false;
     p.r = r;
     p.g = g;
     p.b = b;
@@ -469,41 +455,6 @@ export class Smoke {
       0.85 + 0.4 * Math.random() + 0.4 * plume, life, (0.16 + 0.44 * plume) * dry, c.r, c.g, c.b, this.wind);
   }
 
-  /** Puffs there are to have, next to the most any device has */
-  get plenty() { return this.max / 420; }
-
-  /**
-   * Water torn so fine that it stays in the air for a while: `v` is how that goes where it is made.
-   * @param cover area that its drops hide together, m² @param size of the drops, m @param wide the puff at first, m @param mud how brown, 0..1 @param rises see `wakeAt`, m/s @param rush how fast the car goes, m/s
-   */
-  fog(at: THREE.Vector3, v: THREE.Vector3, cover: number, size: number, wide: number, mud: number, rises: number, rush: number) {
-    const sinks = terminal(size), tint = this.mistTint;
-    for (let c = 0; c < 3; c++) tint[c] = MIST[c] + (MUDDY_MIST[c] - MIST[c]) * mud;
-    // Until it has rained out, or is too thin to see. The coarser, the sooner
-    const life = Math.min(0.55 + 0.75 / sinks, 3.4) * (0.75 + 0.5 * Math.random());
-    const p = this.emit(at, v, tint, wide, wide + 0.75 + 0.6 * Math.random() + 0.075 * rises, life, 0, 0.02, 0.3);
-    p.cover = cover;
-    p.sinks = sinks;
-    p.rises = rises;
-    p.rush = rush;
-    return p;
-  }
-
-  /** The veil that hangs over the road behind a fast car in the wet, every few metres */
-  private hang(car: Vehicle, dt: number) {
-    this.sinceVeil += car.speed * dt;
-    const step = this.haze.max >= 384 ? 4.5 : 9;
-    if (this.sinceVeil < step) return;
-    // Seen from the side it is about as high as the car
-    const thick = 1 - Math.exp((-0.3 * this.veil) / (this.sinceVeil * 1.6));
-    this.sinceVeil = this.veil = 0;
-    if (thick < 0.06 || car.speed < 14) return;
-    this.ahead.copy(car.velocity).setY(0).normalize();
-    const back = 3.5 + 2 * Math.random();
-    this.haze.leave(car.position.x - this.ahead.x * back + about(1), car.position.z - this.ahead.z * back + about(1),
-      1.15 + 0.5 * Math.random(), 2.2 + 2.4 * Math.random(), 0.42 * thick, MIST[0], MIST[1], MIST[2], this.wind);
-  }
-
   /** Pads too hot for their resin smoke, and it comes out through the wheel */
   private pads(car: Vehicle, dt: number) {
     const smoke = car.brakes?.smoke;
@@ -538,88 +489,27 @@ export class Smoke {
     }
   }
 
-  /** Where the air takes a puff of water, in `vel`: with the wind, with the wake behind the car, along its flanks, and down as fast as its drops sink */
-  private drift(p: Puff, dx: number, dz: number, car: Vehicle, road: number, fast: number, size: number, dt: number) {
-    const { ahead, right, vel, draught: d } = this;
-    vel.set(this.wind.x, -p.sinks, this.wind.y);
-    p.size = size;
-    if (dx * dx + dz * dz > 2300 || fast < 1) return;
-    const way = car.velocity.dot(ahead) < 0 ? -1 : 1;
-    const x = dx * right.x + dz * right.z, y = p.p.y - road, z = (dx * ahead.x + dz * ahead.z) * way;
-    let along = 0, across = 0, much = 0;
-    if (z > -2) {
-      // Beside and under it the air is dragged along next to the skin, and pushed out by what is under the car
-      const beside = Math.max(0, Math.abs(x) - 0.8);
-      much = Math.exp(-beside * 1.6) * (z < 2.6 && y < 1.5 ? 1 : 0);
-      along = 0.42;
-      across = Math.sign(x) * 0.07 * Math.min(fast, 30);
-    } else {
-      wakeAt(x, y, z, fast, p.rises, d);
-      ({ along, much, across } = d);
-      vel.y += d.up * much;
-      // Eddies as large as the car, turning with its speed
-      const turn = p.age * (2.2 + 0.05 * fast) + p.seed * 40, eddy = 0.075 * Math.min(fast, 45) * much * Math.exp((z + 2) / 14);
-      across += Math.sin(turn) * eddy;
-      vel.y += Math.cos(turn * 0.83 + 1.3) * eddy * 0.75;
-      // and they tear it apart
-      const more = 1 + 0.55 * eddy * dt / Math.max(size, 0.3);
-      p.to *= more;
-      p.from *= more;
-      p.size = size * more;
-    }
-    vel.x += (car.velocity.x * along - vel.x * 0.5) * much + right.x * across;
-    vel.z += (car.velocity.z * along - vel.z * 0.5) * much + right.z * across;
+  /**
+   * Fine water in the air behind this car: see `aerosol.ts`. @param depth of the puddle under each wheel, m @param wet 0..1
+   * @param mud how brown the water of each wheel is, 0..1
+   */
+  spray(car: Vehicle, dt: number, depth: ArrayLike<number>, wet: number, mud: ArrayLike<number>) {
+    this.cloud.trail.follow(car, dt, depth, wet, brownOf(mud));
   }
 
-  /** Fast air makes a long trail of it, that hides the road for whoever follows. @param cover see `fog` */
-  leaves(cover: number) { this.veil += cover; }
-
   /**
-   * The mist behind another car. Of that one it is only known where it is and how it goes, so its mist is left
-   * where the air behind it has already carried it: see `wakeAt`.
+   * The same behind another car, by the same laws: what is known of it is what they ask for.
    * @param camera nobody sees it from further away than its light comes through the rain
    */
   behind(other: Vehicle, dt: number, camera: THREE.Vector3) {
-    const { flow, draught: d, pos, vel, right, ahead } = this;
-    const fast = other.speed;
-    if (this.wet < 0.12 || fast < 9 || other.position.distanceToSquared(camera) > 150 * 150) return;
+    // Its red light at the back is lit too
+    other.wet = this.wet;
+    if (this.wet < 0.12 || other.speed < 6 || other.position.distanceToSquared(camera) > 300 * 300) return;
     this.others++;
-    const { tire } = other.spec.rear, lift = other.spec.aero.liftAreaFront + other.spec.aero.liftAreaRear;
-    shareOut(0.0012 * this.wet * this.wet, tire.width, other.wheels[2].tire.grooves, fast, fast, flow);
-    const size = dropOf(FILM, fast, fast, tire.radius, 0.4), cover = 4 * (covers(flow[FILM], size) + 0.5 * covers(flow[TREAD], size)) * Math.min(1, (0.0006 / size) ** 2);
-    if (cover < 0.05) return;
-    // All of them together leave room for that of this car
-    const often = (this.plenty * 75 * (1 - Math.exp(-cover / 1.6))) / Math.max(1, this.before * 0.5);
-    const rises = upwash(fast, lift);
-    ahead.copy(other.velocity).divideScalar(fast);
-    right.set(ahead.z, 0, -ahead.x);
-    for (let n = Math.floor(often * dt + Math.random()); n > 0; n--) {
-      const back = 2.3 + 3.5 * Math.random(), beside = about(2 * other.spec.rear.halfTrack + 0.5), high = 0.3 + (0.35 + 0.16 * rises) * Math.random();
-      wakeAt(beside, high, -back, fast, rises, d);
-      pos.copy(other.position).addScaledVector(ahead, -back - fast * dt * Math.random()).addScaledVector(right, beside);
-      pos.y += high - other.spec.cgHeight;
-      vel.copy(other.velocity).multiplyScalar(d.along * d.much).addScaledVector(right, d.across);
-      vel.y += d.up;
-      const p = this.fog(pos, vel, cover / often, size, 0.35 + 0.35 * Math.random() + 0.04 * rises, 0, 0, fast);
-      p.theirs = true;
-    }
-  }
-
-  /** No puff of water in the bodywork: it goes round it, with the skin of the car as it slides along */
-  private aside(p: Puff, size: number) {
-    const { shape, near } = this;
-    if (!shape || shape.aboard(p.p, this.pos).lengthSq() > (shape.reach + size) ** 2) return;
-    const room = Math.min(0.3 * size, 0.3), { normal: n, velocity: s } = near;
-    // Out of one part of it may be into the next
-    for (let k = 0; k < 3; k++) {
-      const gap = shape.near(p.p, near);
-      if (gap >= (k ? 0 : room)) { if (k) break; return; }
-      p.p.addScaledVector(n, room - gap);
-      // Between the floor of the car and the road it lies as flat as it has to
-      p.p.y = Math.max(p.p.y, p.floor + 0.04);
-    }
-    const into = (p.v.x - s.x) * n.x + (p.v.y - s.y) * n.y + (p.v.z - s.z) * n.z;
-    if (into < 0) p.v.addScaledVector(n, -into);
+    const { tail } = this.cloud, red = isF1Car(other.spec) ? 0.8 * rainLight(other) : 0, at = this.pos.set(0, 0.3 - other.spec.cgHeight, other.spec.rear.z - 0.7).applyQuaternion(other.orientation).add(other.position);
+    // One of them is near enough to be seen through all that
+    if (red > 0 && (!tail.value.w || at.distanceToSquared(camera) < camera.distanceToSquared(this.vel.copy(tail.value as unknown as THREE.Vector3)))) tail.value.set(at.x, at.y, at.z, red);
+    this.cloud.trail.follow(other, dt, undefined, this.wet, 0, this.before);
   }
 
   update(car: Vehicle, camera: THREE.Vector3, dt: number) {
@@ -627,15 +517,17 @@ export class Smoke {
     this.radiator(car, dt);
     this.pads(car, dt);
     this.linger(car, dt);
-    this.hang(car, dt);
     this.haze.update(dt, this.wind);
+    const { cloud } = this;
+    cloud.update(dt, this.wind);
+    // The faster one drives into what others leave behind, the more of it lands on the glass
+    this.drench = this.others || this.before > 1 || this.drench > 0 ? (1 - Math.exp(-3 * cloud.trail.thick(this.pos.copy(car.position), true))) * Math.min(1, car.speed / 25) : 0;
+    this.mesh.visible = this.haze.lively || cloud.mesh.visible;
     const { live, ahead, right } = this;
     this.before = Math.max(1, this.others);
     this.others = 0;
     if (!live.length) {
-      this.drench = 0;
       this.geo.instanceCount = 0;
-      this.mesh.visible = this.haze.lively;
       return;
     }
     const { x: windX, y: windZ } = this.wind;
@@ -644,15 +536,15 @@ export class Smoke {
     const road = car.position.y - car.spec.cgHeight;
     const speed = car.velocity.dot(ahead);
     const fast = Math.abs(speed);
-    // The same for each of them: how soon the air takes drops along, and dust where no car stirs it
-    const drops = 1 - Math.exp(-9 * dt), calm = 1 - Math.exp(-2.6 * dt);
-    let kept = 0, hits = 0;
+    // The same for each of them: dust where no car stirs it
+    const calm = 1 - Math.exp(-2.6 * dt);
+    let kept = 0;
     const liveLen = live.length;
     for (let i = 0; i < liveLen; i++) {
       const p = live[i];
       p.age += dt;
       if (p.age >= p.life) continue;
-      let size = p.from + (p.to - p.from) * (1 - fades(p.age * (p.cover > 0 ? 1.4 + 0.07 * p.rush : 1.45)));
+      let size = p.from + (p.to - p.from) * (1 - fades(p.age * 1.45));
       // Where the air around this puff is going: a light breeze, buoyant thermal rise + gentle turbulent curl for hot tire smoke
       const thermalCurl = p.heat > 0.35 ? Math.min(1, p.heat * 0.65) * (1 - fades(p.age * 1.8)) * 0.34 : 0;
       // Close to the ground there is hardly any wind
@@ -668,15 +560,7 @@ export class Smoke {
       let grip = 2.6;
       const dx = p.p.x - car.position.x;
       const dz = p.p.z - car.position.z;
-      if (p.cover > 0) {
-        this.drift(p, dx, dz, car, road, fast, size, dt);
-        size = p.size;
-        ax = this.vel.x;
-        ay = this.vel.y;
-        az = this.vel.z;
-        // Drops this fine have the speed of the air at once
-        grip = 9;
-      } else if (dx * dx + dz * dz < 64) {
+      if (dx * dx + dz * dz < 64) {
         // ...and what the car does to it
         const x = dx * right.x + dz * right.z;
         const z = (dx * ahead.x + dz * ahead.z) * (speed < 0 ? -1 : 1);
@@ -711,7 +595,7 @@ export class Smoke {
         ax += car.velocity.x * along + right.x * across;
         az += car.velocity.z * along + right.z * across;
       }
-      const k = grip === 2.6 ? calm : grip === 9 ? drops : 1 - fades(grip * dt);
+      const k = grip === 2.6 ? calm : 1 - fades(grip * dt);
       p.v.x += (ax - p.v.x) * k;
       p.v.y += (ay - p.v.y) * k;
       p.v.z += (az - p.v.z) * k;
@@ -735,18 +619,13 @@ export class Smoke {
         p.p.y = minY;
         if (p.v.y < 0) p.v.y *= -0.15;
       }
-      if (p.cover > 0) this.aside(p, size);
-      if (p.theirs && dx * ahead.x + dz * ahead.z > 0 && dx * dx + dz * dz < (size + 1) ** 2) hits += p.cover / (3 * size * size + 1);
       p.size = size;
       p.far = p.p.distanceToSquared(camera);
       live[kept++] = p;
     }
     live.length = kept;
-    // The faster it is driven into, the more of it lands on the glass
-    this.drench = (1 - Math.exp(-3 * hits)) * Math.min(1, fast / 25);
     if (kept === 0) {
       this.geo.instanceCount = 0;
-      this.mesh.visible = this.haze.lively;
       return;
     }
     live.sort(byFar);
@@ -761,10 +640,7 @@ export class Smoke {
       at[j + 3] = p.size;
       look[j] = p.spinBase + p.age * p.spinRate;
       look[j + 1] = 0.02 + 0.42 * t * t;
-      look[j + 2] = p.cover > 0
-        // The picture of a puff covers some 0.45 of its disc: all of it together hides as much as its drops do
-        ? 0.72 * (1 - fades(p.cover / (1.1 * p.size * p.size))) * Math.min(1, p.age * 14) * (1 - t * t)
-        : p.alpha * Math.min(1, p.age * 9) * (1 - t) * Math.sqrt(Math.sqrt(1 - t));
+      look[j + 2] = p.alpha * Math.min(1, p.age * 9) * (1 - t) * Math.sqrt(Math.sqrt(1 - t));
       look[j + 3] = p.quad;
       tint[j] = p.r;
       tint[j + 1] = p.g;

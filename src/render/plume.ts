@@ -5,6 +5,7 @@ import { CAR, FINE, PLAN, SUN_LOOK, WIDE } from './softShadows';
 import { HEADLIGHT, HEADLIGHT_GLSL } from './headlight';
 import { CAR_SHADE } from './photo';
 import { AERIAL_UNIFORM } from './aerial';
+import { TRAIL_GLSL } from './aerosol';
 
 /** A disc rather than a square, whose corners would be empty: light and shade are worked out at its 17 points */
 export function disc() {
@@ -49,7 +50,11 @@ uniform vec3 uSkySun, uSkyGlow, uSunLight, uSkyHorizon, uCloudAt, uBeamAt, uBeam
 uniform mat3 uBeamTurn;
 uniform float uNight, uWet, uFlash, uCloudCover;
 uniform sampler2D uCloudMap, uLampMap;
-#ifdef PLUME_HAZE
+#ifdef PLUME_CLOUD
+	${TRAIL_GLSL}
+	varying vec3 vDisc;
+	uniform vec4 uTail;
+#elif defined( PLUME_HAZE )
 	// Where and when it rose; size, s it lasts, how dense, chance; colour; the wind so far, the ground there, and how it slopes along the wind
 	attribute vec4 hazeFrom, hazeLook, hazeTint, hazeFoot;
 	uniform float uNow;
@@ -57,6 +62,8 @@ uniform sampler2D uCloudMap, uLampMap;
 #else
 	attribute vec4 puffAt, puffLook, puffTint;
 	attribute vec2 puffFoot;
+#endif
+#if ! defined( PLUME_HAZE ) || defined( PLUME_CLOUD )
 	${CAR_SHAPE_GLSL}
 #endif
 ${HEADLIGHT_GLSL}
@@ -85,7 +92,14 @@ float plumeSun( vec3 p ) {
 }
 
 void main() {
-	#ifdef PLUME_HAZE
+	#ifdef PLUME_CLOUD
+		vec3 bell;
+		vec4 stretch1 = trailAt( bell );
+		vec4 tint = vec4( mix( vec3( 0.94, 0.95, 0.97 ), vec3( 0.6, 0.52, 0.43 ), trailWind.w ), 0.0 );
+		vec3 middle = stretch1.xyz;
+		float size = 0.5 * ( bell.y + bell.z ) * 1.6, luck = fract( trailFrom.w * 7.31 + trailFrom.x * 0.37 ), turn = luck * 6.283, foot = trailFrom.y, erode = 0.0, quad = floor( luck * 3.999 ), thick = stretch1.w;
+		vec2 slope = vec2( 0.0 );
+	#elif defined( PLUME_HAZE )
 		float age = uNow - hazeFrom.w, t = age / hazeLook.y;
 		vec4 tint = vec4( hazeTint.rgb, 0.0 );
 		// Turbulence spreads it as the root of time; what it gains in size it loses in thickness
@@ -108,15 +122,36 @@ void main() {
 	float c = cos( turn ), s = sin( turn );
 	vec2 turned = vec2( c * position.x - s * position.y, s * position.x + c * position.y ) * size;
 	vec3 camRight = vec3( viewMatrix[ 0 ][ 0 ], viewMatrix[ 1 ][ 0 ], viewMatrix[ 2 ][ 0 ] ), camUp = vec3( viewMatrix[ 0 ][ 1 ], viewMatrix[ 1 ][ 1 ], viewMatrix[ 2 ][ 1 ] );
+	#ifdef PLUME_CLOUD
+		// The bell as the eye sees it: where neighbours overlap they add up to one even body
+		vec3 way = vec3( trailWay.x, 0.0, trailWay.y ), side = vec3( trailWay.y, 0.0, - trailWay.x );
+		vec2 seenAs = vec2( length( vec3( dot( camRight, way ) * bell.x, dot( camRight, side ) * bell.y, camRight.y * bell.z ) ), length( vec3( dot( camUp, way ) * bell.x, dot( camUp, side ) * bell.y, camUp.y * bell.z ) ) );
+		thick /= 6.2832 * seenAs.x * seenAs.y;
+		// An eye that stands in it sees what of it lies ahead: that part is drawn a little way off. All of them share out the whole, so that nothing blinks as they pass
+		vec3 ahead = - vec3( viewMatrix[ 0 ][ 2 ], viewMatrix[ 1 ][ 2 ], viewMatrix[ 2 ][ 2 ] );
+		float off1 = dot( middle - cameraPosition, ahead ), least = 1.3 + 0.75 * size, deep1 = length( vec3( dot( ahead, way ) * bell.x, dot( ahead, side ) * bell.y, ahead.y * bell.z ) );
+		if ( off1 < least ) {
+			float share = 0.5 + 0.5 * tanh( clamp( 0.8 * off1 / deep1, - 9.0, 9.0 ) );
+			middle += ahead * ( least - off1 );
+			thick *= share * smoothstep( 0.1, 0.25, share );
+		}
+		vDisc = vec3( position.xy * 2.5, 30.0 );
+		turned = vDisc.xy * seenAs;
+	#endif
 	vec3 p = middle + camRight * turned.x + camUp * turned.y;
 	float camDist = distance( p, cameraPosition );
 	// Too thin to see, or all of it in the lens: not drawn at all. That is settled for the whole puff: single corners taken away would tear it up
 	vec3 toMiddle = middle - cameraPosition;
-	float lens = 0.5 + 0.35 * size;
-	bool seen = thick > 0.003 && dot( toMiddle, toMiddle ) + 1.18 * size * size > lens * lens;
+	#ifdef PLUME_CLOUD
+		// The camera behind a fast car stands in it: what is left out must be little, or there would be none to see
+		vec2 lens = vec2( 0.3 + 0.2 * size, 1.0 + 0.75 * size );
+	#else
+		vec2 lens = vec2( 0.5 + 0.35 * size, 1.9 + 1.25 * size );
+	#endif
+	bool seen = thick > 0.003 && dot( toMiddle, toMiddle ) + 1.18 * size * size > lens.x * lens.x;
 	// Nothing in the lens. A large one would fill the whole picture sooner
-	thick *= smoothstep( 0.5 + 0.35 * size, 1.9 + 1.25 * size, camDist );
-	#ifndef PLUME_HAZE
+	thick *= smoothstep( lens.x, lens.y, camDist );
+	#if ! defined( PLUME_HAZE ) || defined( PLUME_CLOUD )
 	{
 		// None in the car itself, and thin against it: it never shows where a flat puff cuts through the bodywork
 		vec3 off;
@@ -130,13 +165,24 @@ void main() {
 		if ( far2 > 4.0 && far2 < 144.0 ) {
 			float along = dot( p - cameraPosition, toCar ) / far2;
 			float beside = distance( p, cameraPosition + toCar * along );
-			thick *= mix( 1.0, mix( 0.24, 1.0, smoothstep( 0.32, 1.5, beside ) ), smoothstep( 0.04, 0.22, along ) * smoothstep( 0.98, 0.8, along ) );
+			#ifdef PLUME_CLOUD
+				// All of them together hide no more than so much of it, shared out by how long a piece of the way each fills. Settled for each dot: beside the car even the rim of a thick one is dense
+				float most = mix( 0.18, 1.2, smoothstep( 0.6, 3.4, beside ) ) * min( 1.0, 3.6 * bell.x / sqrt( far2 ) );
+				vDisc.z = mix( most, 30.0, smoothstep( 1.0, 1.25, along ) );
+			#else
+				thick *= mix( 1.0, mix( 0.24, 1.0, smoothstep( 0.32, 1.5, beside ) ), smoothstep( 0.04, 0.22, along ) * smoothstep( 0.98, 0.8, along ) );
+			#endif
 		}
 	}
 	vec4 mvPosition = viewMatrix * vec4( p, 1.0 );
 	gl_Position = seen ? projectionMatrix * mvPosition : vec4( 2.0, 2.0, 2.0, 1.0 );
 	#include <fog_vertex>
-	vPuff = vec4( ( quad + 0.01 + 0.98 * ( position.x * 0.5 + 0.5 ) ) * 0.25, position.y * 0.5 + 0.5, thick, ( p.y - foot - dot( slope, p.xz - middle.xz ) ) / ( 0.1 + 0.34 * size ) );
+	vec2 at1 = position.xy;
+	#ifdef PLUME_CLOUD
+		// Each its own way round, or the same tatters would stand one behind the other like ribs
+		at1 = vec2( c * at1.x + s * at1.y, c * at1.y - s * at1.x );
+	#endif
+	vPuff = vec4( ( quad + 0.01 + 0.98 * ( at1.x * 0.5 + 0.5 ) ) * 0.25, at1.y * 0.5 + 0.5, thick, ( p.y - foot - dot( slope, p.xz - middle.xz ) ) / ( 0.1 + 0.34 * size ) );
 
 	float sun = plumeSun( p );
 	vec3 sunward = vec3( 0.0, 1.0, 0.0 );
@@ -173,7 +219,11 @@ void main() {
 	// Light goes on forwards through dust and mist: a broad lobe and a sharp one
 	float broad = 1.3364 - 1.16 * toSun, sharp = 1.6724 - 1.64 * toSun;
 	float phase = min( 0.0190 / ( broad * sqrt( broad ) ) + 0.0085 / ( sharp * sqrt( sharp ) ), 1.65 );
-	float mist = smoothstep( 0.01, 0.09, tint.b - tint.r ) * smoothstep( 0.56, 0.74, tint.b );
+	#ifdef PLUME_CLOUD
+		float mist = 1.0 - trailWind.w;
+	#else
+		float mist = smoothstep( 0.01, 0.09, tint.b - tint.r ) * smoothstep( 0.56, 0.74, tint.b );
+	#endif
 	float warm = smoothstep( 0.08, 0.28, tint.r - tint.b );
 	float lowSun = smoothstep( 0.55, 0.03, uSkySun.y );
 	vec3 sunCol = uSunLight * ( 0.58 + 0.32 * lowSun ) + uSkyGlow * ( 0.22 + 0.24 * lowSun );
@@ -196,6 +246,19 @@ void main() {
 			glow += ( headLight( own ) + 0.25 * headLight( own - vec3( 0.0, 0.09 * own.z, 0.0 ) ) ) * uBeam.x * uNight * 0.007 * ( 0.4 + 0.6 * tint.rgb );
 		}
 	}
+	#ifdef PLUME_CLOUD
+		if ( uTail.w > 0.02 ) {
+			vec3 off = p - uTail.xyz;
+			glow += vec3( 0.42, 0.03, 0.01 ) * uTail.w * 0.8 / ( 0.52 + dot( off, off ) * 0.72 );
+		}
+		// Most of it stands in the shade of the rest, the lower over the road the more: a measure of its own for each veil would show as rings
+		float deep = mix( 0.48, 0.85, smoothstep( 0.0, 4.5, p.y - foot ) );
+		// What stands upright is lit by the ring of sky around it as much as from above
+		sky = mix( sky, uSkyHorizon * min( PI, 1.4 * dot( sky, vec3( 0.2126, 0.7152, 0.0722 ) ) / max( dot( uSkyHorizon, vec3( 0.2126, 0.7152, 0.0722 ) ), 1e-6 ) ), 0.6 );
+		ground = mix( ground, sky, 0.6 );
+		direct *= deep;
+		glow *= 0.72 * deep;
+	#endif
 	vSun = vec4( direct * tint.rgb * RECIPROCAL_PI, erode );
 	vSky = sky * tint.rgb * RECIPROCAL_PI;
 	vGround = ground * tint.rgb * RECIPROCAL_PI;
@@ -210,6 +273,9 @@ varying vec4 vPuff;
 varying vec4 vSun;
 varying vec3 vSky, vGround, vGlow, vToSun;
 varying vec2 vUp;
+#ifdef PLUME_CLOUD
+	varying vec3 vDisc;
+#endif
 void main() {
 	vec4 puff = texture2D( uPuffs, vPuff.xy );
 	// Its rim dissolves into strands as it ages
@@ -217,8 +283,20 @@ void main() {
 	float cover = smoothstep( vSun.w, vSun.w + 0.54, wisp );
 	float foot = clamp( vPuff.w, 0.0, 1.0 );
 	float alpha = cover * vPuff.z * foot * foot * ( 3.0 - 2.0 * foot );
+	#ifdef PLUME_CLOUD
+		cover = max( exp( - 0.5 * dot( vDisc.xy, vDisc.xy ) ) - 0.044, 0.0 ) * 1.046;
+		alpha = 1.0 - exp( - vDisc.z * ( 1.0 - exp( - vPuff.z * cover * ( 0.72 + 0.56 * puff.b ) / vDisc.z ) ) );
+		// However thick, it thins out towards the rim, in tatters: or it would be a white disc with an edge
+		alpha *= smoothstep( 0.0, 0.3, cover * ( 0.45 + 1.1 * puff.b ) );
+		alpha *= foot * foot * ( 3.0 - 2.0 * foot );
+	#endif
 	if ( alpha < 0.004 ) discard;
 	vec3 bulge = vec3( puff.rg * 2.0 - 1.0, 0.45 );
+	#ifdef PLUME_CLOUD
+		// One body: were each veil rounded for itself, their rims would show as rings one inside the other
+		bulge.xy *= 0.12;
+		cover = 0.5;
+	#endif
 	bulge *= inversesqrt( dot( bulge, bulge ) );
 	// Light seeps round and through it: no side is quite dark, thick parts are darker away from the sun
 	float facing = dot( bulge, vToSun );
@@ -231,12 +309,12 @@ void main() {
 	#include <fog_fragment>
 }`;
 
-/** Smoke, dust and mist: lit at the corners, so that each dot costs one look at a picture */
-export function plumeMaterial(puffs: { value: THREE.Texture }, shade: boolean, own: Record<string, THREE.IUniform> = {}, haze = false) {
+/** Smoke, dust and mist: lit at the corners, so that each dot costs one look at a picture. @param haze veils that are written down once, and 'cloud' those of `cloud.ts` */
+export function plumeMaterial(puffs: { value: THREE.Texture }, shade: boolean, own: Record<string, THREE.IUniform> = {}, haze: boolean | 'cloud' = false) {
   const u = CLIMATE;
   const material = new THREE.ShaderMaterial({
-    name: haze ? 'Haze' : 'Smoke', transparent: true, depthWrite: false, lights: true, fog: true,
-    defines: { ...(shade && { PLUME_SHADE: '' }), ...(haze && { PLUME_HAZE: '' }) },
+    name: haze === 'cloud' ? 'Veils' : haze ? 'Haze' : 'Smoke', transparent: true, depthWrite: false, lights: true, fog: true,
+    defines: { ...(shade && { PLUME_SHADE: '' }), ...(haze && { PLUME_HAZE: '' }), ...(haze === 'cloud' && { PLUME_CLOUD: '' }) },
     uniforms: {
       uAerial: AERIAL_UNIFORM,
       ...THREE.UniformsUtils.clone(THREE.UniformsLib.lights), ...THREE.UniformsUtils.clone(THREE.UniformsLib.fog),

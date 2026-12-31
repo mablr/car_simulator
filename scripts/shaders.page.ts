@@ -46,7 +46,7 @@ export async function run(fine: boolean) {
   scene.add(floor, box, water.mesh, rain.mesh, shower.spray.mesh, shower.sheets.mesh, smoke.mesh, debris.group, sparks.mesh);
   lens?.movers.others.push(box);
   debris.shape = sparks.shape = smoke.shape = shape;
-  if (lens) { debris.tell(lens.movers); sparks.tell(lens.movers); }
+  if (lens) { debris.tell(lens.movers); sparks.tell(lens.movers); lens.cloud = smoke.cloud; }
   const at = new THREE.Vector3(1, 0.5, 1), up = new THREE.Vector3(0, 3, 0);
   for (const [moment, weather] of [['morning', 'clear'], ['night', 'storm']] as const) {
     lighting.climate.setMoment(moment);

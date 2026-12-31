@@ -169,6 +169,9 @@ const looseWay = (uniforms: Record<string, THREE.IUniform>) => ownWay('EarthWay'
 ${LOOSE_GLSL}${EARTH_AT}${RUTS}
 vec4 vLoose, vGrain;
 void main() {
+	// Nearly all of them lie: nothing to work out
+	gl_Position = vec4( 2.0, 2.0, 2.0, 1.0 );
+	if ( aLand.y >= 0.0 && uNow - aFrom.w > aLand.x ) return;
 ${LOOSE}
 	vIs = uIs * vec4( transformed, 1.0 );
 	vWas = uWas * vec4( transformed - looseV * uStep, 1.0 );
@@ -469,8 +472,9 @@ export class Earth {
     this.busy[this.moving++] = i;
     d[o + At.phase] = FLIES;
     this.flying++;
-    at.y = Math.max(at.y, this.heightAt(at.x, at.z) + size * THICK);
-    this.send(i, at, v, after);
+    const under = this.heightAt(at.x, at.z);
+    at.y = Math.max(at.y, under + size * THICK);
+    this.send(i, at, v, after, under);
     return i;
   }
 
@@ -483,14 +487,14 @@ export class Earth {
     this.filling = n;
   }
 
-  /** Off it goes from here: find out what it meets */
-  private send(i: number, at: THREE.Vector3, v: THREE.Vector3, after: number) {
+  /** Off it goes from here: find out what it meets. @param under the ground there, if somebody has looked already */
+  private send(i: number, at: THREE.Vector3, v: THREE.Vector3, after: number, under = this.heightAt(at.x, at.z)) {
     const { data: d, meets, shape, heightAt, walls } = this, o = i * At.slots, now = this.uNow.value;
     const size = d[o + At.size] * THICK, speed = v.length(), air = airOf(kindOf(d[o + At.shape]), d[o + At.size], speed, v.y / (speed + 1e-6));
-    let slopeX = 0, slopeZ = 0, ground = heightAt(at.x, at.z);
+    let slopeX = 0, slopeZ = 0, ground = under;
     // Getting it out of the car may have pushed it into a slope
     if (at.y < ground + size * 0.4) { at.y = ground + size; v.y = Math.max(v.y, 0.1); }
-    const lands = landingOver(at, v, air, size, heightAt);
+    const lands = landingOver(at, v, air, size, heightAt, Infinity, false, ground);
     if (shape) shape.fly(at, v, air, size, meets, after, 0, undefined, lands);
     else {
       meets.part = NOTHING;
@@ -689,10 +693,10 @@ export class Earth {
       _n.copy(g.normal);
       _s.set(0, 0, 0);
       const hard = -_go.dot(_n);
-      const high = at.y - this.heightAt(at.x, at.z) - size * THICK;
+      const under = this.heightAt(at.x, at.z), high = at.y - under - size * THICK;
       if (high > 0.02 && hits < TIRED) {
         // Not there yet: the ground falls away
-        this.send(i, _p.copy(at), _go, after);
+        this.send(i, _p.copy(at), _go, after, under);
         return;
       }
       at.y -= Math.min(high, 0);
@@ -700,7 +704,7 @@ export class Earth {
       if (kind === CLOD && hard > 2.5 && size > 0.0035) {
         this.crumble(i, at, _go, _n, after);
         size = d[o + At.size];
-        at.y = this.heightAt(at.x, at.z) + size * THICK;
+        at.y = under + size * THICK;
       }
       // No two spots of it face quite the same way
       const uneven = soft === SOFT.hard ? 0.12 : 0.4;
@@ -713,7 +717,7 @@ export class Earth {
         this.roll(i, at, _go.addScaledVector(_n, -up), after);
         return;
       }
-      this.send(i, _p.copy(at), _go, after);
+      this.send(i, _p.copy(at), _go, after, under);
       return;
     }
     const { meets } = this;
@@ -774,7 +778,7 @@ export class Earth {
     const pace = Math.hypot(v.x, v.z);
     const dx = pace > 1e-4 ? v.x / pace : 1, dz = pace > 1e-4 ? v.z / pace : 0;
     // Down a slope it goes on for longer
-    const down = -(heightAt(at.x + dx * 0.2, at.z + dz * 0.2) - heightAt(at.x, at.z)) * 5;
+    const here = heightAt(at.x, at.z), down = -(heightAt(at.x + dx * 0.2, at.z + dz * 0.2) - here) * 5;
     const holds = Math.max(9.81 * ((kind === STONE ? soft.holds : 1.4) - down), 1.2);
     let way = (pace * pace) / (2 * holds);
     const tired = d[o + At.hits] > TIRED + 6;
@@ -789,7 +793,7 @@ export class Earth {
     if (stops) { d[o + At.fast] = 2 / lasts; d[o + At.ease] = 1 / (lasts * lasts); }
     else { d[o + At.fast] = pace / way; d[o + At.ease] = holds / (2 * way); }
     d[o + At.hits]++;
-    const x = at.x + dx * way, z = at.z + dz * way, there = heightAt(x, z), here = heightAt(at.x, at.z);
+    const x = at.x + dx * way, z = at.z + dz * way, there = heightAt(x, z);
     const mid = heightAt((x + at.x) / 2, (z + at.z) / 2) - (here + there) / 2;
     let high = size * THICK;
     // Rolling over, axis across its way
@@ -829,19 +833,20 @@ export class Earth {
     if (angle > 1e-6) _r.setFromAxisAngle(_a.copy(roll).divideScalar(angle), angle);
     const end = _r.multiply(q);
     let best = Infinity, high = size;
-    let nx = 0, ny = -1, nz = 0;
+    // Rather than turn each side into the world, turn what is up there into the stone
+    _u.copy(up).applyQuaternion(TIP.copy(end).conjugate());
+    let nx = -_u.x, ny = -_u.y, nz = -_u.z;
     for (const { n, d } of SIDES[shape]) {
-      _b.set(n.x / _k.x, n.y / _k.y, n.z / _k.z);
-      const l = _b.length(), far = d / l;
-      _b.divideScalar(l).applyQuaternion(end);
-      const turn = Math.acos(Math.min(1, Math.max(-1, -_b.dot(up)))), cost = turn + 1.6 * far;
+      const x = n.x / _k.x, y = n.y / _k.y, z = n.z / _k.z, l = Math.sqrt(x * x + y * y + z * z), far = d / l;
+      if (1.6 * far >= best) continue;
+      const cost = Math.acos(Math.min(1, Math.max(-1, -(x * _u.x + y * _u.y + z * _u.z) / l))) + 1.6 * far;
       if (cost >= best) continue;
       best = cost;
       high = far * size;
-      nx = _b.x; ny = _b.y; nz = _b.z;
+      nx = x / l; ny = y / l; nz = z / l;
     }
     // The last bit over onto that side, put together with the rolling into one turn
-    end.premultiply(TIP.setFromUnitVectors(_b.set(nx, ny, nz), _a.copy(up).negate()));
+    end.premultiply(TIP.setFromUnitVectors(_b.set(nx, ny, nz).applyQuaternion(end), _a.copy(up).negate()));
     const whole = end.multiply(TIP.copy(q).conjugate());
     if (whole.w < 0) whole.set(-whole.x, -whole.y, -whole.z, -whole.w);
     const half = Math.sqrt(whole.x ** 2 + whole.y ** 2 + whole.z ** 2);
@@ -1120,18 +1125,26 @@ export function through(o: Obstacle, a: THREE.Vector3, b: THREE.Vector3, grow: n
 
 /** What the last `blocked` found, or nothing, and which way that faces */
 export const BLOCKED = { by: undefined as Obstacle | undefined, normal: new THREE.Vector3() };
+const INWAY: Obstacle[] = [];
 /** What stands about in the way of something that flies. @param end s it would last. @returns s until it is there, or `end` */
 export function blocked(walls: readonly Obstacle[], at: THREE.Vector3, v: THREE.Vector3, air: number, size: number, end: number) {
   const PARTS = 5;
   BLOCKED.by = undefined;
-  if (!walls.length) return end;
+  // Seen from above its way is straight: one box holds all of it, and hardly ever anything else
+  const out = walls.length ? (1 - Math.exp(-air * end)) / air : 0, x = at.x + v.x * out, z = at.z + v.z * out;
+  let some = 0;
+  for (let w = 0; w < walls.length; w++) {
+    const { position: p, reach } = walls[w], far = reach + size + 1e-6;
+    if (Math.min(at.x, x) <= p.x + far && Math.max(at.x, x) >= p.x - far && Math.min(at.z, z) <= p.z + far && Math.max(at.z, z) >= p.z - far) INWAY[some++] = walls[w];
+  }
+  if (!some) return end;
   _a.copy(at);
   for (let k = 0; k < PARTS; k++) {
     flownTo(at, v, air, (end * (k + 1)) / PARTS, _b);
     let first = 1;
-    for (let w = 0; w < walls.length; w++) {
-      const s = through(walls[w], _a, _b, size, _n);
-      if (s < first) { first = s; BLOCKED.by = walls[w]; BLOCKED.normal.copy(_n); }
+    for (let w = 0; w < some; w++) {
+      const s = through(INWAY[w], _a, _b, size, _n);
+      if (s < first) { first = s; BLOCKED.by = INWAY[w]; BLOCKED.normal.copy(_n); }
     }
     if (BLOCKED.by) return (end * (k + first)) / PARTS;
     _a.copy(_b);

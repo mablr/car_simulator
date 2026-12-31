@@ -8,7 +8,8 @@ import { stream } from '../src/random';
 import { CarShape, Contact } from '../src/render/carShape';
 import { Churn, leaves, nearest } from '../src/render/churn';
 import { Curtain, Ribbon } from '../src/render/curtain';
-import { airOf, Earth, kindOf, Thrown, through } from '../src/render/earth';
+import { airOf, blocked, Earth, kindOf, Thrown, through } from '../src/render/earth';
+import { flownTo, LANDED, landingOver } from '../src/render/flight';
 import { BLADE, CLOD, cornersOf, LUMP, SIDES, SOD, STONE, stretch } from '../src/render/looseShapes';
 import { CLIMATE } from '../src/render/climate';
 import { makeupOf } from '../src/render/soil';
@@ -608,6 +609,78 @@ describe('masses of mud', () => {
     for (let n = 0; n < 3000; n++) { leaves(car, shape, 0, 0, 0, 0.006, 0, it1); most = Math.max(most, it1.v.length()); high = Math.max(high, it1.v.y); }
     expect(most).toBeLessThan(14 * 1.75);
     expect(high * high / 19.6).toBeLessThan(9);
+  });
+
+  it('comes down on the first crest in its way, and asks for the ground no more often than it must', () => {
+    let asked = 0;
+    const ground = (x: number, z: number) => { asked++; return waves(x, z) + (Math.abs(z - 6) < 0.6 ? 0.5 : 0); }, at = new Vector3(), v = new Vector3(), p = new Vector3();
+    for (const about of [false, true]) {
+      asked = 0;
+      let crests = 0, astray = 0;
+      const many = 1500;
+      for (let n = 0; n < many; n++) {
+        at.set(Math.random() * 20, 0, Math.random() * 4); at.y = ground(at.x, at.z) + 0.03 + 1.2 * Math.random() ** 2;
+        v.set(Math.random() * 6 - 3, Math.random() * 9 - 1, 3 + 17 * Math.random());
+        const air = 0.5 + 2 * Math.random(), t = landingOver(at, v, air, 0.01, ground, Infinity, about), { x, z } = LANDED;
+        flownTo(at, v, air, t, p);
+        expect(Math.hypot(p.x - x, p.z - z)).toBeLessThan(1e-9);
+        // Nowhere before has it been in the ground, but for an edge that it cuts between two looks
+        const kept = asked;
+        for (let k = 1; k < 24; k++) { flownTo(at, v, air, (t * k) / 24, p); expect(p.y - ground(p.x, p.z), `${n}, ${k}`).toBeGreaterThan(-0.51); }
+        flownTo(at, v, air, t, p);
+        const high = p.y - 0.01 - ground(p.x, p.z);
+        // On the ground, or right before a wall of earth. Upright as that is, a few of the tries to hit it end short of it
+        if (high > 0.03) { crests++; if (Math.abs(p.z - 6) > 0.75) astray++; }
+        asked = kept;
+      }
+      expect(crests).toBeGreaterThan(20);
+      // Ribbons go on into the ground for a while: for them a few centimetres are near enough
+      expect(astray / many).toBeLessThan(about ? 0.12 : 0.02);
+      expect(asked / many).toBeLessThan(about ? 12 : 16);
+    }
+  });
+
+  it('leaves out only those walls that it cannot meet', () => {
+    const at = new Vector3(), v = new Vector3(), n = new Vector3(), a = new Vector3(), b = new Vector3(), walls: Obstacle[] = [];
+    for (let k = 0; k < 8; k++) walls.push(new Obstacle(k % 2 ? { kind: 'box', half: new Vector3(0.7, 0.6, 0.3) } : { kind: 'cylinder', radius: 0.4, half: 0.7 }, new Vector3(Math.random() * 14 - 7, 0.6, Math.random() * 14 - 7)));
+    let met = 0;
+    for (let k = 0; k < 4000; k++) {
+      at.set(Math.random() * 18 - 9, Math.random(), Math.random() * 18 - 9); v.set(Math.random() * 30 - 15, Math.random() * 8 - 4, Math.random() * 30 - 15);
+      const air = 0.2 + 3 * Math.random(), end = Math.random();
+      let first = end;
+      for (let s = 0; s < 5 && first === end; s++) for (const w of walls) {
+        const share = through(w, flownTo(at, v, air, (end * s) / 5, a), flownTo(at, v, air, (end * (s + 1)) / 5, b), 0.01, n);
+        if (share < 1) first = Math.min(first, (end * (s + share)) / 5);
+      }
+      if (first < end) met++;
+      expect(blocked(walls, at, v, air, 0.01, end)).toBeCloseTo(first, 9);
+    }
+    expect(met).toBeGreaterThan(150);
+  });
+
+  it('draws and sends no more ribbons than there are', () => {
+    const hills = GROUNDS.track, car = rolling('quattro', hills, 24), churn = new Churn(4096, hills, hills.heightAt, false), shape = new CarShape(car), { curtain } = churn;
+    churn.meet(shape);
+    const buffer = (curtain.mesh.geometry.attributes.aFrom as unknown as { data: { updateRanges: { start: number; count: number }[]; clearUpdateRanges(): void; array: Float32Array } }).data;
+    let drawn = 0, there = 0, sent = 0, looks = 0, thrown = 0;
+    const inner = curtain as unknown as { heightAt: (x: number, z: number) => number }, original = curtain.throw.bind(curtain);
+    inner.heightAt = (x, z) => { looks++; return hills.heightAt(x, z); };
+    vi.spyOn(curtain, 'throw').mockImplementation((...all: Parameters<typeof original>) => { thrown++; return original(...all); });
+    for (let k = 0; k < 150; k++) {
+      car.wet = 1;
+      for (let n = 0; n < 16; n++) car.step({ ...idle, throttle: 0.3 }, 1 / 960);
+      shape.follow(car, 1 / 60); churn.update(car, 1 / 60); churn.throw(car, 1 / 60); churn.flush();
+      if (k < 60) { buffer.clearUpdateRanges(); looks = thrown = 0; continue; }
+      drawn += curtain.mesh.geometry.instanceCount; there += curtain.count;
+      for (const r of buffer.updateRanges) sent += r.count / 40;
+      buffer.clearUpdateRanges();
+    }
+    expect(there / 90).toBeGreaterThan(100);
+    // Places that come free are taken first: next to none of those drawn are long gone
+    expect(drawn / there).toBeLessThan(1.4);
+    expect(sent).toBeLessThan(drawn);
+    // Three ways for each, over hills, and once more when the car goes another way than foretold. It was some 60.
+    expect(looks / thrown).toBeLessThan(36);
   });
 
   it('shows as much of its pattern as it is cut for', () => {

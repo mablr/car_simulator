@@ -161,8 +161,9 @@ export class CrackSheet {
     this.sent = 0;
   }
 
-  /** Make the room for them */
+  /** Make the room for them, also after the graphics card has lost everything: bands sent before that are gone */
   warm(renderer: THREE.WebGLRenderer) {
+    this.sent = 0;
     renderer.initTexture(this.front);
     renderer.initTexture(this.back);
   }
@@ -218,8 +219,9 @@ interface Pane {
   sheet?: CrackSheet;
   /** Where the dice sit that it falls apart into */
   tiles?: Tiles;
-  /** Which hits have been drawn, and how long ago, s */
+  /** Which hits have been seen to; the cracks of them that are yet to be drawn, and how long ago the last were, s */
   drawn: number;
+  stars?: Star[];
   since: number;
 }
 
@@ -357,9 +359,8 @@ export class Glazing {
       if (!damage.glass[i]) { if (p.uniforms.uBroken.value) this.mend(p); continue; }
       let news = 0;
       for (let k = 0; k < hits.length; k++) if (hits[k].pane === i) news += hits[k].version;
-      p.since += dt;
-      const fresh = news !== p.drawn && (p.tempered || p.since > SPREADS);
-      if (fresh) { p.drawn = news; p.since = 0; }
+      const fresh = news !== p.drawn;
+      p.drawn = news;
       if (!p.uniforms.uBroken.value) {
         p.uniforms.uBroken.value = 1;
         p.mesh.visible = true;
@@ -382,6 +383,12 @@ export class Glazing {
         heard.crack = Math.max(heard.crack, Math.min(1, 0.35 + 0.07 * hits.reduce((f, h) => (h.pane ? f : h.force), 0)));
         this.crack(p, hits, share, shed);
       }
+      p.since += dt;
+      if (p.stars && p.since > SPREADS) {
+        this.sheet(p).draw(p.stars);
+        p.stars = undefined;
+        p.since = 0;
+      }
     }
     return heard;
   }
@@ -398,6 +405,7 @@ export class Glazing {
     p.uniforms.uBroken.value = 0;
     p.drawn = 0;
     p.since = Infinity;
+    p.stars = undefined;
     for (const d of p.uniforms.uDents.value) d.w = 0;
     p.tempered?.reset();
     p.sheet?.mend();
@@ -427,7 +435,7 @@ export class Glazing {
       const hard = clamp((s.force - 1) / 9, 0, 1);
       if (k < DENTS) p.uniforms.uDents.value[k].set(s.u, s.v, s.frame ? 0.42 : 0.15 + 0.15 * hard, (s.frame ? 0.05 : 0.085) * hard);
     });
-    this.sheet(p).draw(stars);
+    p.stars = stars;
     // The film keeps nearly everything; a little comes off where it was struck
     const last = stars[stars.length - 1];
     if (!last) return;

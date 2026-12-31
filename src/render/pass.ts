@@ -70,6 +70,36 @@ void main() {
 	gl_FragColor = vec4( sum / all, c.a );
 }`;
 
+/** Whoever has several passes under way */
+let rowing: THREE.WebGLRenderer | undefined;
+const EMPTY = new THREE.Scene(), NOWHERE = new THREE.Camera();
+for (const o of [EMPTY, NOWHERE]) o.matrixAutoUpdate = o.matrixWorldAutoUpdate = false;
+
+/**
+ * Many passes one after another. three.js gets ready for a whole scene each time it is asked to draw, with lights, lists
+ * and clipping, which for one rectangle takes longer than all the rest: here it does that once, for all of them together.
+ */
+export function inARow(renderer: THREE.WebGLRenderer, passes: () => void) {
+  if (rowing) return passes();
+  const { shadowMap, autoClear } = renderer, { autoUpdate, needsUpdate } = shadowMap, before = renderer.getRenderTarget();
+  shadowMap.autoUpdate = shadowMap.needsUpdate = renderer.autoClear = false;
+  renderer.setRenderTarget(null);
+  const back = () => {
+    renderer.autoClear = autoClear;
+    shadowMap.autoUpdate = autoUpdate;
+    shadowMap.needsUpdate = needsUpdate;
+  };
+  // Still within the drawing of that scene, in which there is nothing
+  EMPTY.onAfterRender = () => {
+    back();
+    rowing = renderer;
+    try { passes(); } finally { rowing = undefined; }
+  };
+  // Without a graphics chip, for the moment, nothing is called
+  try { renderer.render(EMPTY, NOWHERE); } finally { back(); }
+  renderer.setRenderTarget(before);
+}
+
 /** One pass over a texture */
 export class Pass {
   private readonly scene = new THREE.Scene();
@@ -87,6 +117,7 @@ export class Pass {
   /** @param layer of a target that has several */
   run(renderer: THREE.WebGLRenderer, target: THREE.WebGLRenderTarget | null, layer = 0) {
     const before = renderer.getRenderTarget();
+    if (rowing === renderer && !layer && this.short(renderer, target)) { renderer.setRenderTarget(before); return; }
     const { autoUpdate, needsUpdate } = renderer.shadowMap;
     renderer.shadowMap.autoUpdate = renderer.shadowMap.needsUpdate = false;
     // What is laid over something must find it still there
@@ -98,6 +129,28 @@ export class Pass {
     renderer.setRenderTarget(before);
     renderer.shadowMap.autoUpdate = autoUpdate;
     renderer.shadowMap.needsUpdate = needsUpdate;
+    if (rowing) this.known(renderer).drawn = true;
+  }
+
+  /** What three.js keeps about the material. It forgets it when the graphics chip has forgotten everything, and so whether the rectangle has been sent. */
+  private known(renderer: THREE.WebGLRenderer) { return renderer.properties.get(this.material) as { drawn?: boolean }; }
+
+  /** In a row, once all of it has been drawn before: nothing but the rectangle. @returns whether that was possible */
+  private short(renderer: THREE.WebGLRenderer, target: THREE.WebGLRenderTarget | null) {
+    // Smaller copies are only made after a whole scene
+    if (!this.known(renderer).drawn || target?.samples || target?.texture.generateMipmaps) return false;
+    const { material, quad } = this, { buffers } = renderer.state;
+    renderer.setRenderTarget(target);
+    if (!material.transparent) {
+      buffers.depth.setTest(true);
+      buffers.depth.setMask(true);
+      buffers.color.setMask(true);
+      renderer.clear();
+    }
+    // The same one may come twice running, with other numbers
+    material.uniformsNeedUpdate = true;
+    renderer.renderBufferDirect(this.camera, this.scene, quad.geometry, material, quad, null as unknown as THREE.GeometryGroup);
+    return true;
   }
 
   /** Has its shader made for this target now, so that no frame has to wait for it later */

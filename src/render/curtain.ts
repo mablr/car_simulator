@@ -24,6 +24,10 @@ const CLEAR = 0.03;
 const JOINS = 0.15;
 /** Thinner than this nobody sees it, and it need not be drawn */
 const THINNEST = 0.04;
+/** and with so little left above that it is let go, too: many a large dot of the picture went to ribbons as thin, and together they hid a thousandth of what is behind */
+const FAINT = 0.015;
+/** Share of its width that is drawn: further out next to none of its fingers reaches */
+const REACHES = 0.93;
 /** How thick a fan is, seen from its edge, as a share of how far it has opened: no two drops of it leave quite the same way */
 const THICK = 0.2;
 /** How soon it is spread too thin to be seen, 1/s: it rains out of itself */
@@ -47,33 +51,60 @@ uniform vec3 uSkySun;
 varying vec3 vGrit;
 varying vec4 vSpot;
 varying vec3 vLit;
+// One corner of it: how long ago the oldest left; where it is, how fast it goes, and the way from there to the lens; how far along; half its thickness, and half its width
+float gritAge;
+struct Grit { vec3 at, v, eye; float along, size, wide; };
+/** @param x across it, from -1 to 1. @param y from the oldest of it to the youngest. @returns how dense it is there, 0 where nothing is left to be seen */
+float gritAt( float x, float y, out Grit g ) {
+	// This much later than the oldest of it, but not before it leaves. One that others go on from reaches a little into both.
+	float more = ${JOINS.toFixed(2)} * ( 1.0 - aLast.w );
+	g.along = mix( - more, min( 1.0 + more, gritAge / aRide.w ), y );
+	float later = g.along * aRide.w, age = gritAge - later, left = exp( - aGo.w * age ), flows = mix( aBand.x, aBand.y, g.along ), come = ( 1.0 - left ) / aGo.w;
+	// It does not leave evenly: here a lump runs ahead, there it hangs back
+	float gust = 0.45 * sin( flows * 1.9 + aShift.w * 5.0 + x * 1.3 ) + 0.35 * sin( flows * 4.3 - x * 2.9 + aShift.w * 3.0 ) + 0.2 * sin( flows * 10.7 + x * 4.1 );
+	vec3 fan = mix( aFan.xyz, aFanLast.xyz, g.along ), sinks = vec3( 0.0, - 9.81 / aGo.w, 0.0 );
+	vec3 go = mix( aGo.xyz, aLast.xyz, g.along ) + fan * ( x + 0.22 * gust * ( 0.4 + 0.6 * x * x ) ) - sinks;
+	g.v = sinks + go * left;
+	g.at = aFrom.xyz + aRide.xyz * later + aShift.xyz * g.along + sinks * age + go * come;
+	g.eye = cameraPosition - g.at;
+	float far = length( g.eye ), opens = length( fan ) * come;
+	g.eye /= far;
+	g.size = aLook.y + aBand.z * age + ${THICK.toFixed(2)} * opens;
+	g.wide = g.size + opens;
+	// Spread out it is thinner
+	float dense = aLook.z * pow( aLook.y / g.wide, ${(1 - BREAKS[0]).toFixed(2)} - ${BREAKS[1].toFixed(2)} * aTint.w ) * exp( - ${FADES.toFixed(2)} * age ) - ${THINNEST.toFixed(3)};
+	// None may fill the picture as it flies past the lens: costly, and there is nothing to see but brown
+	dense *= smoothstep( 0.9 + 0.6 * g.size, 2.2 + 1.2 * g.size, far );
+	// Until it strikes the car or a wall, each part of it by itself
+	float hit = x < 0.0 ? mix( aTint.z, aFanLast.w, - x ) : mix( aTint.z, aFan.w, x );
+	dense *= 1.0 - smoothstep( hit - 0.03, hit, age );
+	return dense * smoothstep( ${FAINT.toFixed(3)}, ${(2 * FAINT).toFixed(3)}, dense );
+}
 `;
 const GRIT = /* glsl */ `
 	vec3 transformed = vec3( 0.0, - 1e4, 0.0 ), gritEye = vec3( 0.0, 0.0, 1.0 ), gritV = vec3( 0.0 );
-	float gritAge = uNow - aFrom.w;
+	bool gritGone = false;
+	gritAge = uNow - aFrom.w;
 	vGrit = vec3( 0.0 );
-	vSpot = vec4( position.xy, 0.0, aTint.w );
+	vSpot = vec4( position.x * ${REACHES.toFixed(2)}, position.y, 0.0, aTint.w );
 	vLit = vec3( 0.0 );
 	if ( gritAge >= 0.0 && gritAge < aLook.x ) {
-		// This much later than the oldest of it, but not before it leaves. One that others go on from reaches a little into both.
-		float more = ${JOINS.toFixed(2)} * ( 1.0 - aLast.w ), along = mix( - more, min( 1.0 + more, gritAge / aRide.w ), position.y ), later = along * aRide.w, age = gritAge - later, left = exp( - aGo.w * age );
-		float x = position.x, flows = mix( aBand.x, aBand.y, along ), come = ( 1.0 - left ) / aGo.w;
-		// It does not leave evenly: here a lump runs ahead, there it hangs back
-		float gust = 0.45 * sin( flows * 1.9 + aShift.w * 5.0 + x * 1.3 ) + 0.35 * sin( flows * 4.3 - x * 2.9 + aShift.w * 3.0 ) + 0.2 * sin( flows * 10.7 + x * 4.1 );
-		vec3 fan = mix( aFan.xyz, aFanLast.xyz, along ), sinks = vec3( 0.0, - 9.81 / aGo.w, 0.0 );
-		vec3 go = mix( aGo.xyz, aLast.xyz, along ) + fan * ( x + 0.22 * gust * ( 0.4 + 0.6 * x * x ) ) - sinks;
-		gritV = sinks + go * left;
-		transformed = aFrom.xyz + aRide.xyz * later + aShift.xyz * along + sinks * age + go * come;
-		gritEye = cameraPosition - transformed;
-		float far = length( gritEye ), opens = length( fan ) * come, size = aLook.y + aBand.z * age + ${THICK.toFixed(2)} * opens, wide = size + opens;
-		gritEye /= far;
-		// Spread out it is thinner
-		float dense = aLook.z * pow( aLook.y / wide, ${(1 - BREAKS[0]).toFixed(2)} - ${BREAKS[1].toFixed(2)} * aTint.w ) * exp( - ${FADES.toFixed(2)} * age ) - ${THINNEST.toFixed(3)};
-		// None may fill the picture as it flies past the lens: costly, and there is nothing to see but brown
-		dense *= smoothstep( 0.9 + 0.6 * size, 2.2 + 1.2 * size, far );
-		// Until it strikes the car or a wall, each part of it by itself
-		float hit = x < 0.0 ? mix( aTint.z, aFanLast.w, - x ) : mix( aTint.z, aFan.w, x );
-		dense *= 1.0 - smoothstep( hit - 0.03, hit, age );
+		float x = vSpot.x;
+		Grit g;
+		float dense = gritAt( x, position.y, g );
+		if ( dense == 0.0 ) {
+			// So are all corners that it has a triangle with? Then those would only cost: struck, landed or close to the lens, there may be a lot of them
+			gritGone = true;
+			for ( int i = 0; i < 6 && gritGone; i ++ ) {
+				vec2 to = position.xy + ( i < 2 ? vec2( ${(2 / ACROSS).toFixed(3)}, 0.0 ) : i < 4 ? vec2( 0.0, ${(1 / BENDS).toFixed(3)} ) : vec2( ${(2 / ACROSS).toFixed(3)}, - ${(1 / BENDS).toFixed(3)} ) ) * ( ( i & 1 ) == 0 ? 1.0 : - 1.0 );
+				Grit other;
+				if ( abs( to.x ) < 1.01 && abs( to.y - 0.5 ) < 0.51 && gritAt( to.x * ${REACHES.toFixed(2)}, to.y, other ) > 0.0 ) gritGone = false;
+			}
+		}
+		if ( ! gritGone ) {
+		transformed = g.at;
+		gritV = g.v;
+		gritEye = g.eye;
 		// Along the ribbon, seen from here: where it goes as seen from the wheel
 		vec3 way = gritV - aRide.xyz;
 		way -= gritEye * dot( way, gritEye );
@@ -83,20 +114,23 @@ const GRIT = /* glsl */ `
 		vec3 wing = cameraPosition - aFrom.xyz;
 		float round = dot( cross( aGo.xyz - aRide.xyz, wing ), aFan.xyz ) < 0.0 ? - 1.0 : 1.0;
 		// Drawn to a point rather than left out: its other end may still be seen
-		if ( dense <= 0.004 ) { size = 0.0; dense = 0.0; }
-		transformed += side * x * size * round;
+		if ( dense > 0.0 ) transformed += side * x * g.size * round;
 		vec3 away;
 		float room = carDistance( transformed, away );
 		transformed += away * max( ${CLEAR.toFixed(3)} - room, 0.0 );
 		dense *= smoothstep( - 0.3, 0.0, room );
 		// Blobs drift apart and break up more than they are drawn out
-		vGrit = vec3( x * pow( wide, 0.8 ) * 1.6 + aShift.w, flows, dense );
-		vSpot.y = ( along + more ) / ( 1.0 + 2.0 * more );
+		vGrit = vec3( x * pow( g.wide, 0.8 ) * 1.6 + aShift.w, mix( aBand.x, aBand.y, g.along ), dense );
+		float more = ${JOINS.toFixed(2)} * ( 1.0 - aLast.w );
+		vSpot.y = ( g.along + more ) / ( 1.0 + 2.0 * more );
 		vec3 sun = vec3( uSkySun.x * 0.6, 1.0, uSkySun.z * 0.6 );
 		vLit = vec3( dot( sun, side ) * round * 0.02, - dot( sun, up ) * 0.02, aLast.w );
 		vSpot.z = transformed.y - mix( aTint.y, aLook.w, clamp( gritAge / aLook.x, 0.0, 1.0 ) );
+		}
 	}
 `;
+/** Its place in the picture: three corners of which one is nowhere have no area */
+const PLACED = '\n	if ( gritGone ) gl_Position = vec4( 0.0 );';
 
 /** What there is of it at a dot: `gritCovers`, the share of it that is hidden, and `gritHigh`, how high the pattern is there */
 const SEEN = /* glsl */ `
@@ -121,7 +155,7 @@ float gritSeen() {
 	gritFades = mix( min( ends * ${((1 + 2 * JOINS) / (2 * JOINS)).toFixed(3)}, 1.0 ), 1.0, vLit.z );
 	rim *= mix( 1.0, smoothstep( 0.0, 0.6, ends * 7.0 - torn * 0.8 ), vLit.z );
 	// Between and around all of it hangs what is too fine to be told apart: dust, or a mist of slurry
-	float soft = 1.0 - vSpot.x * vSpot.x;
+	float soft = 1.0 - vSpot.x * vSpot.x * ${(REACHES ** -2).toFixed(3)};
 	gritVeil = ( 1.0 - exp( - dense * mix( 0.6, 0.9, vSpot.w ) * ( 0.35 + 0.9 * gritUneven ) ) ) * soft * mix( 0.45, 0.75, vSpot.w ) * mix( 1.0, smoothstep( 0.0, 0.3, ends ), vLit.z ) * gritFades;
 	gritCovers = ( 1.0 - exp( - dense * ( 0.25 + 2.1 * gritUneven * gritUneven ) ) ) * rim;
 	gritAt = vGrit.xy * mix( 2.4, 2.5, vSpot.w ) * vec2( 1.0, 0.85 );
@@ -148,15 +182,16 @@ ${shader.vertexShader}`
 	vTint *= vTint;
 	// Lit like a loose heap: from above, and a low sun shines right into it
 	vec3 objectNormal = normalize( vec3( 0.0, 0.75, 0.0 ) + gritEye * 0.15 + 0.5 * vec3( uSkySun.x, max( uSkySun.y, 0.0 ), uSkySun.z ) );`)
-      .replace('#include <begin_vertex>', '');
-    shader.fragmentShader = `${SEEN}varying vec3 vTint;
+      .replace('#include <begin_vertex>', '')
+      .replace('#include <project_vertex>', `#include <project_vertex>${PLACED}`);
+    shader.fragmentShader = `#define SUN_PLAIN
+${SEEN}varying vec3 vTint;
 ${shader.fragmentShader}`
       // It has no back: seen from either side the light falls on it from above
       .replace('#include <normal_fragment_begin>', 'vec3 normal = normalize( vNormal ), nonPerturbedNormal = normal;')
       .replace('#include <color_fragment>', /* glsl */ `#include <color_fragment>
 	{
 		float seen = gritSeen(), wet = vSpot.w, cut = 1.0 - gritCovers;
-		if ( max( gritCovers, gritVeil ) < 0.006 ) discard;
 		// Between the large ones very many small ones, and between those the finest
 		vec4 lit = texture2D( uSlurry, gritAt + vLit.xy ), small = texture2D( uSlurry, gritAt * 2.7 + 0.31 ), least = texture2D( uSlurry, gritAt * 6.1 + 0.57 );
 		float relief = gritHigh - mix( lit.g, lit.r, wet ), tiny = mix( small.g, small.r, wet ), dots = mix( least.g, least.r, wet );
@@ -170,7 +205,8 @@ ${shader.fragmentShader}`
 		lump = mix( lump, vec3( 0.42 ), wet * 0.2 * smoothstep( 0.1, 0.4, relief ) );
 		diffuseColor.rgb = mix( mix( vTint * 1.45, vTint * 2.1 + 0.11, wet ), lump, min( seen / max( all, 0.01 ), 1.0 ) );
 		diffuseColor.a = min( all, 0.97 );
-		if ( diffuseColor.a < 0.01 ) discard;
+		// Too thin to be seen: a chip works on after a discard, but not after this. Nothing below compares a dot with those beside it.
+		if ( max( gritCovers, gritVeil ) < 0.006 || diffuseColor.a < 0.01 ) { gl_FragColor = vec4( 0.0 ); return; }
 	}`);
   });
 }
@@ -183,7 +219,7 @@ ${GRIT}
 	vIs = uIs * vec4( transformed, 1.0 );
 	vWas = uWas * vec4( transformed - gritV * uStep, 1.0 );
 	vec4 mvPosition = modelViewMatrix * vec4( transformed, 1.0 );
-	gl_Position = projectionMatrix * mvPosition;
+	gl_Position = projectionMatrix * mvPosition;${PLACED}
 }`);
   way.fragmentShader = SEEN + way.fragmentShader.replace('void main() {', 'void main() {\n	// Finer drops than those it looks at go the same way: wherever a good part of the ground is hidden\n	if ( gritSeen() < 0.5 && max( gritCovers * gritFades, gritVeil ) < 0.25 ) discard;');
   return way;
@@ -233,9 +269,12 @@ export class Curtain {
   private readonly how: Uint8Array;
   private readonly uNow = { value: 0 };
   private readonly uniforms: Record<string, THREE.IUniform> = { ...CAR_SHAPE, uNow: this.uNow, uSkySun: CLIMATE.uSkySun, uSlurry: { value: slurryTexture() } };
+  /** No place before this one is free */
   private next = 0;
   private until = 0;
-  private fresh = false;
+  /** What has to be sent to the graphics card */
+  private from = Infinity;
+  private to = -1;
   private readonly meets = new Contact();
   private readonly bits = new Ribbon();
   private readonly tint = new THREE.Color();
@@ -279,6 +318,8 @@ export class Curtain {
     this.notes.fill(0);
     this.how.fill(0);
     this.next = this.until = this.uNow.value = 0;
+    this.from = Infinity;
+    this.to = -1;
     this.mesh.geometry.instanceCount = 0;
     this.mesh.visible = false;
     this.buffer.clearUpdateRanges();
@@ -290,10 +331,10 @@ export class Curtain {
    */
   throw(at: THREE.Vector3, v: THREE.Vector3, size: number, dense: number, r: number, g: number, b: number, after = 0, ribbon = LONE) {
     const { notes: n, ends, how, heightAt } = this, now = this.uNow.value;
-    for (let tries = 0; tries < 8 && n[this.next * NOTES + 7] > now; tries++) this.next = (this.next + 1) % this.max;
+    // The first place that is free: so all of them are close together, and few have to be drawn that are long gone
+    while (this.next < this.max && n[this.next * NOTES + 7] > now) this.next++;
     const i = this.next, o = i * NOTES, f = i * FLOATS, a = this.buffer.array as Float32Array;
-    if (n[o + 7] > now || !Number.isFinite(at.x + at.y + at.z + v.x + v.y + v.z + ribbon.fan.lengthSq())) return false;
-    this.next = (i + 1) % this.max;
+    if (i === this.max || !Number.isFinite(at.x + at.y + at.z + v.x + v.y + v.z + ribbon.fan.lengthSq())) return false;
     const { wet, during, ride, fan } = ribbon, fast = v.length();
     // Dust would come to a halt within half a metre and a stone of a centimetre after thirty, but they fly in each other's lee: a fast bunch gets some 7 m far, and slurry twice that
     const air = (0.9 + 0.09 * fast) * (1 - 0.55 * wet);
@@ -305,15 +346,16 @@ export class Curtain {
     put(fan, n, o + 14);
     // Where that of it lands that goes in between
     let low = 0;
+    const under = heightAt(at.x, at.z);
     for (let k = 0; k < FEELERS; k++) {
       if (k !== 1 && fan.lengthSq() < 1e-6) { how[i * FEELERS + k] = 0; continue; }
-      this.foresee(i, k, at, this.goes(i, k, _w), 0, after);
+      this.foresee(i, k, at, this.goes(i, k, _w), 0, after, under);
       if (k === 1) low = this.low;
     }
     const pack = (c: number) => Math.round(Math.sqrt(Math.min(1, Math.max(0, c))) * 255);
     for (let c = 0; c < 3; c++) { a[f + c] = n[o + c]; a[f + 4 + c] = n[o + 3 + c]; }
     a[f + 3] = n[o + 6]; a[f + 7] = air; a[f + 9] = size; a[f + 10] = dense; a[f + 11] = low;
-    a[f + 12] = pack(r) * 65536 + pack(g) * 256 + pack(b); a[f + 13] = heightAt(at.x, at.z); a[f + 15] = wet;
+    a[f + 12] = pack(r) * 65536 + pack(g) * 256 + pack(b); a[f + 13] = under; a[f + 15] = wet;
     ride.toArray(a, f + 16); a[f + 19] = during;
     a[f + 20] = ribbon.from; a[f + 21] = ribbon.to; a[f + 22] = n[o + 13];
     (ribbon === LONE ? v : ribbon.last).toArray(a, f + 24); a[f + 27] = ribbon.lone ? 1 : 0;
@@ -341,11 +383,11 @@ export class Curtain {
 
   /**
    * How long place `k` across it flies on
-   * @param flown s that it has flown so far, to be at `at` with the speed `v` @param after s from now that it is there
+   * @param flown s that it has flown so far, to be at `at` with the speed `v` @param after s from now that it is there @param under the ground there, if known
    */
-  private foresee(i: number, k: number, at: THREE.Vector3, v: THREE.Vector3, flown: number, after: number) {
+  private foresee(i: number, k: number, at: THREE.Vector3, v: THREE.Vector3, flown: number, after: number, under?: number) {
     const { meets, shape, ends, how, notes: n } = this, air = n[i * NOTES + 8], e = i * FEELERS + k;
-    let lasts = landingOver(at, v, air, THIN, this.heightAt), what = 2;
+    let lasts = landingOver(at, v, air, THIN, this.heightAt, Infinity, true, under), what = 2;
     this.low = LANDED.ground;
     meets.close = false;
     if (shape) {
@@ -377,7 +419,8 @@ export class Curtain {
     a[f + 8] = last;
     n[o + 7] = n[o + 6] + last;
     this.until = Math.max(this.until, n[o + 7]);
-    this.fresh = true;
+    this.from = Math.min(this.from, i);
+    this.to = Math.max(this.to, i);
   }
 
   /** Half the width and half the length of one as it is seen, m: for a reckoning of what it costs to draw */
@@ -391,13 +434,13 @@ export class Curtain {
   /** Half its width t after it left, as in the shader */
   private wide(i: number, t: number) {
     const n = this.notes, o = i * NOTES;
-    return n[o + 9] + n[o + 13] * t + ((1 + THICK) * Math.hypot(n[o + 14], n[o + 15], n[o + 16]) * (1 - Math.exp(-n[o + 8] * t))) / n[o + 8];
+    return n[o + 9] + n[o + 13] * t + ((1 + THICK) * Math.sqrt(n[o + 14] ** 2 + n[o + 15] ** 2 + n[o + 16] ** 2) * (1 - Math.exp(-n[o + 8] * t))) / n[o + 8];
   }
 
   /** and whether there is nothing left to be seen of it by then */
   private thin(i: number, t: number) {
     const n = this.notes, o = i * NOTES, wet = (this.buffer.array as Float32Array)[i * FLOATS + 15];
-    return n[o + 10] * (n[o + 9] / this.wide(i, t)) ** (1 - BREAKS[0] - BREAKS[1] * wet) * Math.exp(-FADES * t) <= THINNEST;
+    return n[o + 10] * (n[o + 9] / this.wide(i, t)) ** (1 - BREAKS[0] - BREAKS[1] * wet) * Math.exp(-FADES * t) <= THINNEST + FAINT;
   }
 
   /** Where the first of one of them is now. @param k which edge: 0 or 2, or 1 for its middle. @returns nothing if it is not in the air there */
@@ -411,10 +454,13 @@ export class Curtain {
     if (!this.until) return;
     const was = this.uNow.value, now = (this.uNow.value += dt), { notes: n, ends, how, shape, max } = this;
     if (now >= this.until) { this.clear(); return; }
+    this.next = 0;
     if (!shape) return;
+    let many = 0;
     for (let i = 0; i < max; i++) {
       const o = i * NOTES;
       if (n[o + 7] <= was) continue;
+      many = i + 1;
       const t = now - n[o + 6], old = n[o + 11] !== shape.epoch;
       if (t < 0) continue;
       let news = false;
@@ -441,6 +487,7 @@ export class Curtain {
       if (news) this.tell1(i);
       n[o + 11] = shape.epoch;
     }
+    this.mesh.geometry.instanceCount = many;
   }
 
   /** Against the car it bursts, and what is left runs down in front of it */
@@ -460,11 +507,14 @@ export class Curtain {
 
   flush() {
     this.mesh.visible = this.until > this.uNow.value;
-    if (!this.fresh) return;
+    if (this.to < this.from) return;
+    // What is out of the picture is not sent before it is seen again, and must not pile up until then
+    const [waits] = this.buffer.updateRanges, end = Math.max(waits ? waits.start + waits.count : 0, (this.to + 1) * FLOATS), start = Math.min(waits ? waits.start : Infinity, this.from * FLOATS);
     this.buffer.clearUpdateRanges();
-    this.buffer.addUpdateRange(0, this.mesh.geometry.instanceCount * FLOATS);
+    this.buffer.addUpdateRange(start, end - start);
     this.buffer.needsUpdate = true;
-    this.fresh = false;
+    this.from = Infinity;
+    this.to = -1;
   }
 
   dispose() {

@@ -51,10 +51,50 @@ export function shareOut(film: number, width: number, grooves: number, speed: nu
   out[TREAD] = taken * Math.min(0.85, LIFTS + 0.006 * Math.max(0, tread - 12)) * Math.min(1, tread / Math.max(ground, 0.1)) * Math.min(1, tread / 4);
   // What finds no room is pressed out. The slower, the more of it runs ahead of the tyre
   left -= taken;
+  // One that spins paddles as well: its shoulders and blocks throw up behind them what comes back under it
+  const churns = tread > ground ? 0.6 * (1 - ground / tread) * left * Math.min(1, tread / 8) : 0;
+  out[TREAD] += churns;
+  left -= churns;
   const ahead = 0.3 / (1 + ground / 9);
   out[BOW] = left * ahead;
   out[SIDE] = left * (1 - ahead);
   return out;
+}
+
+/** Where the water goes that something pushes aside, seen from the road; `jet` fills it in */
+export const JET = { fast: 0, steep: 0, on: 0, out: 0 };
+
+/**
+ * Water that something runs into turns aside along it and keeps most of its speed as seen from there: turned by an angle, it
+ * leaves over the road at twice the sine of half of that angle times the speed. So a splash is as fast as what makes it, and a deep
+ * one next to its width is turned further, because it finds no way out below. It goes up at 40 degrees slowly and at 20 where a tyre
+ * floats (Maltby and Slatter, in Gooden, NLR-TP-2001-204), and past that speed the tyre rides on the water and shoves it aside less.
+ * @param deep of the water next to how wide the thing is @param blunt 0 for a rolling tyre, 1 for a wall across the way
+ * @param speed m/s @param floats speed at which it would, m/s
+ */
+export function jet(deep: number, blunt: number, speed: number, floats: number) {
+  const full = 1 - Math.exp(-deep / 0.3), turned = 0.36 + 0.46 * full + 1.05 * blunt, half = Math.sin(turned / 2);
+  const fast = (2 * half * speed * (1 - 0.32 * blunt)) / (1 + (speed / (1.25 * floats)) ** 2) ** 0.25;
+  const steep = 0.35 + 0.35 * Math.exp(-speed / (0.5 * floats)) + 0.21 * (1 - Math.exp(-deep / 0.35)) + 0.08 * blunt;
+  JET.fast = fast;
+  JET.steep = steep;
+  // It leaves at right angles to the front along which it is turned
+  JET.on = half;
+  JET.out = Math.sqrt(1 - half * half);
+  return JET;
+}
+
+/** Speed at which a tyre floats, m/s (AMJ 25X1591). @param pressure Pa */
+export const floats = (pressure: number) => 17.6 * Math.sqrt(pressure / 1e5);
+
+/**
+ * How fast air slows many drops that fly together, 1/s: the first of them set it going, and the rest fly in their lee (Gooden, ICAS
+ * 2012). But as a whole they push against
+ * the air as well, with the square of their speed. @param alone what a single drop of them would feel @param kg thrown out over every metre of the way @param speed m/s
+ */
+export function together(alone: number, kg: number, speed: number) {
+  const whole = 0.5 + 0.05 * speed;
+  return Math.min(alone, whole + Math.max(0, alone - whole) / (1 + kg / 0.5));
 }
 
 /** Drag coefficient of a drop: a sphere (Schiller and Naumann) that air presses flat once it is large */

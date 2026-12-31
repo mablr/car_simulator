@@ -41,7 +41,10 @@ export class ContactShade {
   }
 }
 
-/** Rain light and side lights of a Formula 1 car: they flash while it recovers energy without braking */
+/** Whether the red light at the back of a racing car is lit in this moment, 0..1: four times a second for as long as it rains */
+export const rainLight = (car: Vehicle) => (car.wet > 0.3 ? (performance.now() % 250 < 140 ? 1 : 0.15) : 0);
+
+/** Rain light and side lights of a Formula 1 car: they flash in the wet, and while it recovers energy without braking */
 export function f1Lights(car: Vehicle, brake: number, lampsOn: boolean): [rain: number, sides: number] {
   const braking = smoothstep(0, 0.1, brake);
   if (braking > 0.05) return [0.8 + 2.8 * braking, 0.6 + 2.4 * braking];
@@ -49,6 +52,8 @@ export function f1Lights(car: Vehicle, brake: number, lampsOn: boolean): [rain: 
     const blink = Math.sin(performance.now() * 0.025) > 0 ? 1 : 0.2;
     return [0.35 + 2.2 * blink, 0.25 + 1.8 * blink];
   }
+  const wet = rainLight(car);
+  if (wet > 0) return [0.4 + 2.6 * wet, lampsOn ? 1.1 : 0.35];
   return lampsOn ? [1.4, 1.1] : [0.45, 0.35];
 }
 

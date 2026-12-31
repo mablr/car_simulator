@@ -3,13 +3,15 @@
  * and milliseconds of drawing. Without a graphics card the browser draws in software: those last numbers then say
  * nothing about a real card in themselves, but two versions of the game can be compared with them.
  *
- *   npm run bench -- [maps=cite,spa] [size=960x540] [frames=40] [pairs=6] [out=before.json] [against=before.json] [shots=folder] [pack=always]
+ *   npm run bench -- [maps=cite,spa] [size=960x540] [frames=40] [pairs=6] [weather=clear,rain] [time=morning] [out=before.json] [against=before.json] [shots=folder] [pack=always]
  *
  * The software that draws works beside the script and slows it down, and one version more than the other. So the milliseconds
  * on the processor are taken without it: every call is made, but with nothing in it to draw. The car follows a road at six places.
  *
  * With `against=folder`, another copy of the game with its node_modules, both are open at once and take turns, `pairs` times:
  * a machine that gets slower for a while slows down both. That says far more than numbers out of a file from an hour ago.
+ *
+ * `weather` is clear, mist, rain or storm, and `time` morning, golden, dusk or night. Several of them share a page, one after the other.
  */
 import { createRequire } from 'node:module';
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -21,6 +23,7 @@ const maps = (arg.maps ?? 'cite,copacabana,portugal,spa,test').split(',');
 const [width, height] = (arg.size ?? '960x540').split('x').map(Number);
 const frames = Number(arg.frames ?? 40);
 const quality = arg.quality ?? 'high';
+const skies = (arg.weather ?? 'clear').split(',').flatMap((weather) => (arg.time ?? 'morning').split(',').map((time) => ({ weather, time })));
 const pairs = Math.max(1, Number(arg.pairs ?? 6));
 /** Another version of the game to take turns with, or what was measured before */
 const rival = arg.against && statSync(arg.against).isDirectory() ? resolve(arg.against) : undefined;
@@ -92,12 +95,13 @@ function spy() {
 
 /** Runs in the page: drives, frame by frame, and measures what is drawn */
 async function drive({ frames, warm }) {
+  window.game.restart();
   const { game, __tally: tally } = window;
   const { renderer, car, driver, lens, living, world } = game;
   const gl = renderer.getContext();
   const ctx = window.__step;
   const wrap = (object, name, tag) => {
-    if (!object?.[name]) return;
+    if (!object?.[name] || tally.wrapped) return;
     const was = object[name];
     object[name] = function (...a) {
       tally.stack.push(typeof tag === 'function' ? tag(a) : tag);
@@ -109,6 +113,8 @@ async function drive({ frames, warm }) {
   wrap(game.mirror, 'update', 'cube mirror');
   wrap(living, 'updateReflections', 'water mirror');
   if (lens) for (const p of ['gather', 'smooth', 'occlude', 'occludeSmooth', 'shrinkFirst', 'shrink', 'spread', 'meter', 'show', 'enlarge', 'bloomExtract', 'bloomDown', 'bloomBlur']) if (lens[p]) wrap(lens[p], 'run', 'lens');
+  tally.wrapped = true;
+  Object.assign(tally, { passes: {}, uploads: 0, uniforms: 0, programs: 0 });
   const px = new Uint8Array(4);
   const finish = () => gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
   driver.automatic = true;
@@ -136,9 +142,22 @@ async function drive({ frames, warm }) {
   };
 }
 
+/** Runs in the page: another weather and hour, and all that takes its time to follow, such as roads that get wet */
+async function sky({ weather, time }) {
+  const { game: { lighting: { climate } }, __tally: tally } = window;
+  climate.setWeather(weather);
+  climate.setMoment(time);
+  tally.dry = true;
+  for (let i = 0; i < 600; i++) {
+    window.__step();
+    if (i % 8 === 7) await new Promise((r) => setTimeout(r));
+  }
+  tally.dry = false;
+}
+
 /**
  * Runs in the page: finds six places with a road ahead, unless it is given those another version has found, and makes
- * `window.__round`, which drives past them all with nothing to draw. @returns the places
+ * `window.__round`, which drives past them all with nothing to draw, and `window.__look`, which draws them. @returns the places
  */
 async function route(given) {
   const { game, __tally: tally } = window;
@@ -200,8 +219,21 @@ async function route(given) {
     car.velocity.set(0, 0, p.speed).applyQuaternion(car.orientation);
     car.wheels.forEach((w, i) => { car.wheelSpeeds[i] = p.speed / w.tire.radius; });
   }
-  driver.automatic = true;
-  driver.update = steer;
+  const take = () => { driver.automatic = true; driver.update = steer; };
+  const wait = () => gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  /**
+   * After a leap all the light that houses throw about is worked out anew, beside the game, and hung up piece by piece. Nobody leaps
+   * while driving, so that is waited for.
+   */
+  const settle = async () => {
+    const { bounce } = game;
+    for (let i = 0; i < 600 && bounce && !bounce.broken && (i < 3 || !bounce.settled || bounce.arrived.length); i++) {
+      window.__step(0);
+      wait();
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  };
+  take();
   /** Whether one gets through: something may stand in the road, or the drawing of it be off by a metre or two */
   const passable = (p) => {
     put(p);
@@ -227,17 +259,19 @@ async function route(given) {
   }
   window.__round = async (pictures = 100) => {
     const out = {};
+    take();
     tally.dry = true;
     try {
       for (const p of places) {
         put(p);
+        await settle();
         let cpu = 0;
         for (let i = -20; i < pictures; i++) {
           const t = performance.now();
           window.__step();
           if (i >= 0) cpu += performance.now() - t;
           // Whatever is left for the other side to do is not to run into the next picture
-          gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+          wait();
           if (i % 4 === 3) await new Promise((r) => setTimeout(r));
         }
         const t = performance.now();
@@ -246,6 +280,28 @@ async function route(given) {
       }
     } finally { tally.dry = false; }
     return { places: out };
+  };
+  /** Milliseconds of drawing at each place, the best of a few pictures */
+  window.__look = async (pictures = 3) => {
+    const out = {};
+    take();
+    for (const p of places) {
+      put(p);
+      tally.dry = true;
+      await settle();
+      // Until the clouds, which hurry after such a jump, go at their usual pace
+      for (let i = 0; i < 130; i++) { window.__step(); wait(); }
+      tally.dry = false;
+      out[p.name] = Infinity;
+      for (let i = -1; i < pictures; i++) {
+        window.__step();
+        const t = performance.now();
+        wait();
+        if (i >= 0) out[p.name] = Math.min(out[p.name], performance.now() - t);
+        await new Promise((r) => setTimeout(r));
+      }
+    }
+    return out;
   };
   return places;
 }
@@ -269,7 +325,7 @@ async function open({ browser, address }, map) {
     let next = [], clock = 0, held = false;
     window.requestAnimationFrame = (f) => { if (held) return next.push(f); return ask(f); };
     window.__hold = () => { held = true; clock = performance.now(); };
-    window.__step = () => { const now = next; next = []; clock += 1000 / 60; for (const f of now) f(clock); return now.length; };
+    window.__step = (ms = 1000 / 60) => { const now = next; next = []; clock += ms; for (const f of now) f(clock); return now.length; };
   });
   const began = Date.now();
   await page.goto(`${address}?map=${map}${arg.car ? `&car=${arg.car}` : ''}`, { waitUntil: 'commit' });
@@ -288,31 +344,34 @@ try {
   // They may share their node_modules: each keeps what it prepares out of them to itself
   if (rival) hosts.push({ ...(await host(rival, 'node_modules/.vite-rival')), results: others });
   for (const map of maps) {
-    const pages = [];
+    const pages = await Promise.all(hosts.map(async (h) => ({ h, ...(await open(h, map)) })));
     let places;
-    for (const h of hosts) {
-      const { page, problems, loaded } = await open(h, map);
-      const r = await page.evaluate(drive, { frames, warm: 12 });
-      if (arg.shots && h === hosts[0]) {
-        mkdirSync(arg.shots, { recursive: true });
-        await page.screenshot({ path: `${arg.shots}/${map}.png` });
+    for (const [n, state] of skies.entries()) {
+      const name = [map, state.weather === 'clear' ? '' : state.weather, state.time === 'morning' ? '' : state.time].filter(Boolean).join(' ');
+      for (const p of pages) {
+        const { page, h, problems, loaded } = p;
+        await page.evaluate(sky, state);
+        const r = await page.evaluate(drive, { frames, warm: n ? 4 : 12 });
+        if (arg.shots && h === hosts[0]) {
+          mkdirSync(arg.shots, { recursive: true });
+          await page.screenshot({ path: `${arg.shots}/${name.replaceAll(' ', '-')}.png` });
+        }
+        if (!n) places = await page.evaluate(route, places);
+        p.result = h.results[name] = { ...r, loaded, problems, looks: await page.evaluate(() => window.__look()), rounds: [] };
       }
-      places = await page.evaluate(route, places);
-      h.results[map] = { ...r, loaded, problems, rounds: [] };
-      pages.push({ page, result: h.results[map] });
-    }
-    // The browser takes its time to make fast code of what is called often: the first rounds say nothing
-    for (let i = 0; i < 3; i++) for (const { page } of pages) await page.evaluate(() => window.__round());
-    for (let i = 0; i < pairs; i++) for (const p of i % 2 ? [...pages].reverse() : pages) p.result.rounds.push(await p.page.evaluate(() => window.__round()));
-    for (const { page, result } of pages) {
-      result.cpu = middle(result.rounds.map((r) => whole(r, 'cpu')));
-      result.tick = middle(result.rounds.map((r) => whole(r, 'tick')));
-      for (const k of Object.keys(result.rounds[0].places)) {
-        const off = Math.max(...result.rounds.map((r) => r.places[k].off));
-        if (off > 4) result.problems.push(`${k}: the car went ${off.toFixed(0)} m off the road, and what it hits falsifies the milliseconds on the processor`);
+      // The browser takes its time to make fast code of what is called often: the first rounds say nothing
+      for (let i = 0; i < (n ? 1 : 3); i++) for (const { page } of pages) await page.evaluate(() => window.__round());
+      for (let i = 0; i < pairs; i++) for (const p of i % 2 ? [...pages].reverse() : pages) p.result.rounds.push(await p.page.evaluate(() => window.__round()));
+      for (const { result } of pages) {
+        result.cpu = middle(result.rounds.map((r) => whole(r, 'cpu')));
+        result.tick = middle(result.rounds.map((r) => whole(r, 'tick')));
+        for (const k of Object.keys(result.rounds[0].places)) {
+          const off = Math.max(...result.rounds.map((r) => r.places[k].off));
+          if (off > 4) result.problems.push(`${k}: the car went ${off.toFixed(0)} m off the road, and what it hits falsifies the milliseconds on the processor`);
+        }
       }
-      await page.close();
     }
+    for (const { page } of pages) await page.close();
   }
 } finally {
   for (const h of hosts) await h.close();
@@ -334,6 +393,7 @@ for (const [map, r] of Object.entries(results)) {
   }
   for (const k of Object.keys(r.rounds[0].places)) line(`    ${k.slice(0, 15)}`, middle(r.rounds.map((x) => x.places[k].cpu)), like?.rounds[0].places[k] && middle(like.rounds.map((x) => x.places[k].cpu)), 2);
   line('drawing, ms', r.draw, b?.draw, 1);
+  line('  at the places, ms', mean(Object.values(r.looks)), b?.looks && mean(Object.values(b.looks)), 1);
   line('draw calls', sum(r, 'calls'), b && sum(b, 'calls'));
   line('triangles', sum(r, 'triangles'), b && sum(b, 'triangles'), 0);
   line('uniforms set', r.uniforms, b?.uniforms, 0);
@@ -343,3 +403,4 @@ for (const [map, r] of Object.entries(results)) {
   if (rival) for (const p of new Set(b.problems)) console.log(`  ! the other one: ${p}`);
 }
 if (arg.out) writeFileSync(arg.out, JSON.stringify(results, null, 1));
+if (arg.out && rival) writeFileSync(arg.out.replace(/(\.json)?$/, '.rival.json'), JSON.stringify(others, null, 1));

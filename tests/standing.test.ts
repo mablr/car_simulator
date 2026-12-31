@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { ALPINE_A110, RED_BULL_RB19 } from '../src/physics/carSpec';
 import { FLAT } from '../src/physics/ground';
-import { floatSpeed, soak, type Soaked } from '../src/physics/standing';
+import { floatSpeed, ploughs, soak, type Soaked } from '../src/physics/standing';
 import { Vehicle } from '../src/physics/vehicle';
 import { braking, drive, rolling, uniform } from './runs';
 
@@ -39,6 +39,15 @@ describe('water on the road', () => {
     expect(drag).toBeGreaterThan(0.15 * all);
     expect(drag).toBeLessThan(0.5 * all);
     expect(splash).toBeCloseTo(0.205 * 0.02 * 20, 6);
+  });
+
+  it('holds back a body that dips into it, more so the faster and the deeper, and not one that clears it', () => {
+    const lost = (dips: number, speed: number) => speed * (1 - ploughs(dips, 1.8, 1200, speed, 0.1));
+    expect(lost(-0.05, 25)).toBe(0);
+    expect(lost(0.05, 25)).toBeGreaterThan(0.3);
+    expect(lost(0.05, 25)).toBeLessThan(1);
+    expect(lost(0.05, 25)).toBeGreaterThan(3 * lost(0.05, 12));
+    expect(lost(0.1, 25)).toBeGreaterThan(1.8 * lost(0.05, 25));
   });
 
   it('pulls the car towards the side whose wheels run through a puddle', () => {

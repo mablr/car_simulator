@@ -175,6 +175,44 @@ describe('a car on the move', () => {
     expect(c.t).toBeLessThan(0.07);
   });
 
+  it('does not follow what has left it for good, and misses nothing by that', () => {
+    let hits = 0;
+    for (const how of ['rolls', 'brakes', 'turns'] as const) for (const id of IDS) {
+      const { car, shape } = rolling(id, how === 'turns' ? 22 : 45), luck = stream(`${id} ${how}`);
+      for (let i = 1; i < 20; i++) {
+        if (how === 'brakes') car.velocity.z -= 38 / 60;
+        if (how === 'turns') car.angularVelocity.y = 0.9;
+        car.position.addScaledVector(car.velocity, 1 / 60);
+        shape.follow(car, 1 / 60);
+      }
+      const inner = shape as unknown as { beside(x: number, y: number, z: number): number; leaves(...a: unknown[]): boolean };
+      const { beside, leaves } = inner;
+      let steps = 0, all = 0, looks = 0;
+      inner.beside = (x, y, z) => { looks++; return beside.call(shape, x, y, z); };
+      const a = new Contact(), b = new Contact(), from = new Vector3(), v = new Vector3(), wind = new Vector3(1.5, 0, -2);
+      const few = (much: number) => (luck() - 0.5) * 2 * much;
+      for (let n = 0; n < 500; n++) {
+        const air = 0.6 + (n % 7), wheel = n & 3;
+        // Off a tyre, now and then flung on ahead of the car, which then comes after it
+        shape.tread(wheel, 0.1 + 1.4 * luck(), few(1), from, v);
+        v.x += few(3); v.y += few(2); v.z += few(6) + (n % 5 === 0 ? 30 : 0);
+        looks = 0;
+        shape.fly(from, v, air, 0.012, a, 0, 1 << wheel, undefined, 0.9, wind);
+        steps += looks;
+        looks = 0;
+        inner.leaves = () => false;
+        shape.fly(from, v, air, 0.012, b, 0, 1 << wheel, undefined, 0.9, wind);
+        inner.leaves = leaves;
+        all += looks;
+        expect([a.part, a.wheel, a.close], `${id} ${how} ${n}`).toEqual([b.part, b.wheel, b.close]);
+        expect(a.t).toBe(b.t);
+        hits += +(a.part !== NOTHING);
+      }
+      if (id === 'rb19' && how !== 'turns') expect(steps / all, `${id} ${how}: of the looks it would take`).toBeLessThan(0.75);
+    }
+    expect(hits).toBeGreaterThan(500);
+  });
+
   it('foresees where it will be: braking to a halt it does not roll back', () => {
     const { car, shape } = rolling('a110', 10);
     const at = new Vector3();

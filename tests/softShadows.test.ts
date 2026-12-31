@@ -114,7 +114,12 @@ describe('installSoftShadows', () => {
   it('looks once where nothing is in the way and twice in full shade, and works out only the edges', () => {
     for (const level of ['full', 'light'] as const) {
       installSoftShadows(level === 'light');
-      const glsl = stripComments(added());
+      const every = stripComments(added()), plain = /#ifdef SUN_PLAIN[^#]*#endif/g;
+      // Torn stuff in the air makes do with one more look. No other material has that in its shader at all
+      const short = (every.match(plain) ?? []).join('');
+      expect(short.match(/textureLod/g)?.length).toBe(1);
+      expect(short).toContain('return');
+      const glsl = every.replace(plain, '');
       const loop = glsl.indexOf('for ( int i = 0; i < taps');
       const looks = (part: string) => part.match(/textureLod\( directionalShadowMap/g)?.length ?? 0;
       expect(looks(glsl.slice(0, glsl.indexOf('return 1.0;')))).toBe(1);

@@ -2,10 +2,11 @@
  * Looks for hitches while the car crashes: drives it into whatever stands there, picture by picture, and tells how long
  * the processor takes for each, what is sent to the graphics chip and which shaders are built only then.
  *
- *   npm run crash -- [map=spa] [car=rb19] [kmh=220] [turns=0.35,-0.6] [frames=110] [quality=high] [profile] [who] [out=result.json]
+ *   npm run crash -- [map=spa] [car=rb19] [kmh=220] [turns=0.35,-0.6] [frames=110] [quality=high] [profile] [who] [late] [out=result.json]
  *
  * who: tells what the uploads of the worst pictures belong to. profile: where the time goes, over all pictures and, on its
- * own, in those right after the first hit.
+ * own, in those right after the first hit. late: as after minutes of driving, when the browser has thrown away the code that
+ * has not been run for a while.
  *
  * The first crash after loading counts most: whatever is made only once is made then. A shared machine makes single
  * numbers jump; what is counted (shaders, KB, draws) does not.
@@ -104,6 +105,7 @@ try {
   console.log(`${arg.map ?? 'spa'} ready after ${(performance.now() / 1000).toFixed(0)} s`);
   await page.evaluate(() => window.game.texturesSettled?.());
   const cdp = await page.context().newCDPSession(page), all = [];
+  if ('late' in arg) for (let i = 0; i < 12; i++) await cdp.send('HeapProfiler.collectGarbage');
   let zero = 0;
   if ('profile' in arg) { await cdp.send('Profiler.enable'); await cdp.send('Profiler.setSamplingInterval', { interval: 500 }); await cdp.send('Profiler.start'); zero = await page.evaluate(() => { const t = performance.now(); (function __mark() { while (performance.now() < t + 12); })(); return t; }); }
   for (const turn of (arg.turns ?? '0.35,-0.6').split(',').map(Number)) {

@@ -34,10 +34,10 @@ function girth(at: ArrayLike<number>, ring: number[]) {
   return ring.reduce((sum, v) => sum + Math.hypot(...middle.map((m, c) => at[v * 3 + c] - m)), 0) / ring.length;
 }
 
-/** Counts what a renderer would have to send to the graphics card for what is visible, and what of it is new to that */
+/** Does what a renderer has to: counts what is sent to the graphics card for what is visible, and what of it is new to that */
 function counter(scene: THREE.Object3D) {
-  const known = new Map<THREE.BufferAttribute, number>();
-  return () => {
+  const known = new Map<THREE.BufferAttribute, number>(), card = new Map<THREE.BufferAttribute, THREE.TypedArray>();
+  const count = () => {
     let fresh = 0, bytes = 0;
     const look = (a: THREE.BufferAttribute | THREE.InterleavedBufferAttribute | null | undefined) => {
       if (!a) return;
@@ -45,7 +45,14 @@ function counter(scene: THREE.Object3D) {
       const was = known.get(buffer), { array, updateRanges } = buffer;
       if (was === buffer.version) return;
       if (was === undefined) fresh++;
-      bytes += was === undefined || !updateRanges.length ? array.byteLength : updateRanges.reduce((sum, r) => sum + r.count, 0) * array.BYTES_PER_ELEMENT;
+      const there = card.get(buffer);
+      if (!there || !updateRanges.length) {
+        bytes += array.byteLength;
+        card.set(buffer, array.slice());
+      } else for (const { start, count: many } of updateRanges) {
+        bytes += many * array.BYTES_PER_ELEMENT;
+        there.set(array.subarray(start, start + many), start);
+      }
       buffer.clearUpdateRanges();
       known.set(buffer, buffer.version);
     };
@@ -57,6 +64,23 @@ function counter(scene: THREE.Object3D) {
     });
     return { fresh, bytes };
   };
+  /** How many corners of what is drawn are not on the card as they are here */
+  const stale = () => {
+    let wrong = 0;
+    scene.traverseVisible((o) => {
+      const { geometry } = o as THREE.Mesh;
+      if (!geometry) return;
+      const { index, attributes, drawRange: { start, count: many } } = geometry, all = Object.values(attributes).filter((a) => card.has(a as THREE.BufferAttribute)) as THREE.BufferAttribute[];
+      for (let k = start; k < Math.min(index?.count ?? attributes.position.count, start + many); k++) {
+        const v = index ? index.array[k] : k;
+        let ok = !index || card.get(index)![k] === v;
+        for (const a of all) for (let c = v * a.itemSize; c < (v + 1) * a.itemSize && ok; c++) ok = card.get(a)![c] === a.array[c];
+        wrong += +!ok;
+      }
+    });
+    return wrong;
+  };
+  return { count, stale };
 }
 
 /** As game.ts does it: everything that can break is made, drawn once out of sight, and then the car is let go at what stands in its way */
@@ -80,7 +104,7 @@ async function crashes(id: 'a110' | 'quattro' | 'rb19', speeds: number[]) {
   debris.shape = sparks.shape = shape;
   rehearse(car, model, height, 30, 300, 25);
   model.prepare(300);
-  const scene = new THREE.Scene().add(model.root, model.loose, debris.group, sparks.mesh, breakage.group), count = counter(scene);
+  const scene = new THREE.Scene().add(model.root, model.loose, debris.group, sparks.mesh, breakage.group), { count, stale } = counter(scene);
   model.update(0);
   const hidden: THREE.Object3D[] = [], backstage = takeLate();
   scene.add(backstage);
@@ -99,7 +123,7 @@ async function crashes(id: 'a110' | 'quattro' | 'rb19', speeds: number[]) {
     count();
     car.velocity.set(0.5, 0, speed);
     car.wheelSpeeds.fill(speed / 0.33);
-    let fresh = 0, most = 0, calm = Infinity, behind = 0;
+    let fresh = 0, most = 0, calm = Infinity, behind = 0, wrong = 0;
     for (let i = 0; i < 120; i++) {
       car.update({ throttle: 0, brake: 0, steer: 0, handbrake: 0 }, 1 / 60);
       shape.follow(car, 1 / 60);
@@ -117,11 +141,12 @@ async function crashes(id: 'a110' | 'quattro' | 'rb19', speeds: number[]) {
       behind = Math.max(behind, car.parts.loose.length - (model as unknown as { shown: Map<unknown, unknown> }).shown.size);
       const sent = count();
       fresh += sent.fresh;
+      if (i % 20 === 19) wrong += stale();
       most = Math.max(most, sent.bytes);
       // Some of the bodywork may still swing by then, but not in every picture
       if (i >= 90) calm = Math.min(calm, sent.bytes);
     }
-    return { fresh, most, calm, behind, loose: car.parts.loose.length, broken: things.filter((p) => p.broken).length, crumbled: wall.version, folded: rail.version };
+    return { fresh, most, calm, behind, wrong, loose: car.parts.loose.length, broken: things.filter((p) => p.broken).length, crumbled: wall.version, folded: rail.version };
   });
   return { all, told };
 }
@@ -135,10 +160,11 @@ describe('the pictures of a crash', () => {
     // Crashes worth the name: the car loses parts, and everything in its way gives
     expect(Math.min(...told.slice(0, 2).map((t) => t.loose))).toBeGreaterThan(0);
     for (const what of ['broken', 'crumbled', 'folded'] as const) expect(Math.max(...told.map((t) => t[what]))).toBeGreaterThan(0);
-    for (const { fresh, most, calm, behind } of told) {
+    for (const { fresh, most, calm, behind, wrong } of told) {
       // A part is cut out as it is at that moment: a picture later it would have another shape
       expect(behind).toBe(0);
       expect(fresh).toBe(0);
+      expect(wrong).toBe(0);
       // Only what moves is sent, not all that might
       expect(most).toBeLessThan(limit);
       expect(most).toBeLessThan(all / 5);
@@ -256,6 +282,68 @@ describe('the pictures of a crash', () => {
     const used = [...kinds(breakage.group)].filter((k) => looks.some((l) => k.startsWith(l.skin.uuid) || k.startsWith(l.cap.uuid)));
     expect(used.length).toBeGreaterThanOrEqual(4);
     for (const k of used) expect(ready).toContain(k);
+  });
+
+  it('leave no trace when they are only rehearsed', { timeout: 60000 }, async () => {
+    await loadCarKit('rb19');
+    const car = new Vehicle(CAR_SPECS.rb19, FLAT, new ObstacleSet([])), model = new CarModel(car);
+    model.update(0);
+    const shape = () => {
+      const all: THREE.TypedArray[] = [];
+      model.root.traverse((o) => { const g = (o as THREE.Mesh).geometry; if (g) all.push(...[g.attributes.position, g.attributes.normal, g.index].flatMap((a) => (a ? [a.array.slice()] : []))); });
+      return all;
+    };
+    const was = shape();
+    rehearse(car, model, () => 0, 30, 300);
+    model.update(0);
+    shape().forEach((a, i) => expect(a.every((x, k) => x === was[i][k])).toBe(true));
+    expect(model.loose.children).toHaveLength(0);
+  });
+
+  it('leave no holes in carbon after a repair, whether or not a panel has come off', { timeout: 60000 }, async () => {
+    await loadCarKit('rb19');
+    const car = new Vehicle(CAR_SPECS.rb19, FLAT, new ObstacleSet([new Obstacle({ kind: 'box', half: new THREE.Vector3(6, 2, 0.5) }, new THREE.Vector3(2, 1, 12))])), model = new CarModel(car);
+    const holes = () => {
+      let n = 0;
+      model.root.traverse((o) => { const i = (o as THREE.Mesh).geometry?.index?.array; if (i) for (let t = 0; t < i.length; t += 3) n += +(i[t] === i[t + 1]); });
+      return n;
+    };
+    const sound = holes();
+    // Backwards at a moderate speed everything holds but the skin itself
+    for (const [speed, lost] of [[9, 0], [25, 1]]) {
+      car.reset(0, 4, Math.PI);
+      car.velocity.set(0, 0, speed);
+      for (let i = 0; i < 60; i++) { car.update({ throttle: 0, brake: 0, steer: 0, handbrake: 0 }, 1 / 60); model.update(0); }
+      expect(Math.min(car.parts.loose.length, 1)).toBe(lost);
+      expect(holes()).toBeGreaterThan(sound + 100);
+      car.repair();
+      model.update(0);
+      expect(holes()).toBe(sound);
+    }
+  });
+
+  it('dent the windscreen and throw crumbs with every blow, however soon after the last', { timeout: 60000 }, async () => {
+    await loadCarKit('a110');
+    const car = new Vehicle(CAR_SPECS.a110, FLAT), model = new CarModel(car), { damage } = car, { panes } = model.glazing;
+    let crumbs = 0;
+    const debris = { crumb: () => crumbs++ } as unknown as Debris;
+    damage.glass[0] = 1;
+    for (let k = 0; k < 4; k++) {
+      damage.hits.push({ pane: 0, at: new THREE.Vector3(0.2 * k, 0.5, 0.5), force: 6, frame: false, version: 1, time: 0 });
+      const was = crumbs;
+      model.glaze(1 / 120, 300, debris);
+      expect(crumbs).toBeGreaterThan(was);
+      expect(panes[0].uniforms.uDents.value[k].w).toBeGreaterThan(0);
+    }
+  });
+
+  it('have the shaders of every paint a post may come in', () => {
+    const breakage = new Breakage(new ObstacleSet([])), shape = new THREE.BoxGeometry(0.1, 5, 0.1), paints = [new THREE.MeshStandardMaterial(), new THREE.MeshStandardMaterial()];
+    takeLate();
+    for (const material of paints) breakage.post(new Post(0.1, 5, new THREE.Vector3(), 40000, 95), [{ geometry: shape, material }], new THREE.Matrix4(), () => {});
+    const seen = new Set<unknown>();
+    takeLate().traverse((o) => seen.add((o as THREE.Mesh).material));
+    for (const material of paints) expect(seen).toContain(material);
   });
 
   it('send the few parts of a buffer that have changed', () => {

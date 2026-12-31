@@ -7,7 +7,7 @@ import { NOISE_PARS, RELIEF, SURFACE, useNoise } from './noise';
 import { STREET, STREET_RADIANCE, STREET_UNIFORMS } from './reflections';
 import { HASH_GLSL } from '../random';
 import { type Front, FRONT_DEEP, FRONT_NORMAL, FRONT_PANE, FRONT_PARS, FRONT_RAIL, FRONT_ROOM, FRONT_ROOM_PARS, FRONT_SHADE, FRONT_WEAR, frontUniforms } from './facade';
-import { condense, Doorman, heft, nextFrame, prominence, sendRest, TextureStream } from './textureStream';
+import { candidates, condense, Doorman, heft, nearFirst, nextFrame, prominence, sendAhead, sendRest, TextureStream } from './textureStream';
 
 /**
  * Photographed surfaces (CC0, from ambientCG) laid over the materials drawn in code.
@@ -702,6 +702,8 @@ const PRIORITY: Partial<Record<Photo, number>> = {
 
 /** Max per-frame GPU texture upload budget (ms). */
 const UPLOAD_BUDGET_MS = 2.5;
+/** From how many bytes on a drawn texture is felt when it goes to the card at first sight: 2048 x 1024 and more */
+const HEAVY = 8 << 20;
 const loadedShots = new Set<Photo>();
 const fading: { shot: Shot; began: number }[] = [];
 let fadeLoop: Promise<void> | null = null;
@@ -849,7 +851,11 @@ async function stream(renderer: THREE.WebGLRenderer, scene?: THREE.Object3D, eye
     }
   };
 
+  const drawn = () => { const finds = scene ? candidates([scene]) : []; return scene && eye ? nearFirst(finds, scene, eye) : finds; };
+
   try {
+    // Not after the photos, nor after being packed
+    if (!handheld) await sendAhead(renderer, drawn(), doorman, HEAVY);
     // One pair ahead: while one goes to the card, the next is fetched and decoded
     let nextDecoded = pending.length ? decodePair(pending[0][0]) : null;
     for (let i = 0; i < pending.length; i++) {
@@ -882,7 +888,7 @@ async function stream(renderer: THREE.WebGLRenderer, scene?: THREE.Object3D, eye
       fading.push({ shot: s, began: performance.now() });
       void driveFades();
     }
-    if (worker && scene) await condense(renderer, [scene], worker, doorman);
+    if (worker) await condense(renderer, drawn(), worker, doorman);
     // A phone has no room for what may never come into sight
     if (scene && !handheld) await sendRest(renderer, [scene], doorman);
   } finally {

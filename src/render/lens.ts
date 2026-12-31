@@ -1,10 +1,11 @@
 import * as THREE from 'three';
 import type { Vehicle } from '../physics/vehicle';
 import { CLIMATE, type Daylight } from './climate';
+import { Cloud, CLOUD_OVER } from './cloud';
 import { asSheet, SHEET } from './grade';
 import { Corners } from './corners';
 import { FOLLOWED, MOVED, Movers } from './movers';
-import { EVEN, FULL, overwrite, Pass, type Sight, SIGHT, sightUniforms, smallTarget } from './pass';
+import { EVEN, FULL, inARow, overwrite, Pass, type Sight, SIGHT, sightUniforms, smallTarget } from './pass';
 import { isHandheld } from './quality';
 import { PLAN, SUN_LOOK, WIDE } from './softShadows';
 import { Steady } from './steady';
@@ -47,6 +48,7 @@ vec4 around( sampler2D small, float deep, float most, float slack ) {
 	}
 	return sum / all;
 }
+${CLOUD_OVER}
 vec3 finished( vec3 light, float deep ) {
 	if ( uShaded && deep < 120.0 ) {
 		vec2 corner = around( uCorners, deep, 1000.0, 0.06 ).rg;
@@ -65,6 +67,7 @@ vec3 finished( vec3 light, float deep ) {
 		// What was mirrored before is taken away, but never more than there was
 		light = max( light * 0.3, light + m );
 	}
+	if ( uClouded ) light = throughCloud( light, deep );
 	if ( uGlow ) {
 		vec4 air = around( uAir, deep, 110.0, 0.12 );
 		float here = min( deep, 110.0 ), there = min( air.a, 110.0 ), slack = 0.12 * here + 0.3;
@@ -186,6 +189,8 @@ export class Lens {
   set lamps(street: Lamps | undefined) { if (this.mirror) this.mirror.street = street; }
   /** Height of open water, which has a mirror of its own, m */
   waterLevel?: number;
+  /** Fine water behind the cars, which is walked through as the air is */
+  cloud?: Cloud;
 
   /**
    * @param coarse how many dots of the screen share one of the air, a side.
@@ -200,7 +205,7 @@ export class Lens {
     private readonly renderer: THREE.WebGLRenderer,
     private readonly sun: THREE.DirectionalLight,
     private readonly coarse: number,
-    steps: number,
+    private readonly steps: number,
     taps: number,
     bloom = false,
     shade = false,
@@ -384,7 +389,7 @@ void main() {
     }));
     const finish = {
       uAir: { value: this.soft.texture }, uCorners: { value: this.corners?.soft.texture ?? null }, uMirror: { value: this.mirror?.soft.texture ?? null },
-      uGlow: { value: false }, uShaded: { value: false }, uMirrored: { value: false }, uSunShare: { value: 0 },
+      uGlow: { value: false }, uShaded: { value: false }, uMirrored: { value: false }, uSunShare: { value: 0 }, uCloud: { value: null }, uClouded: { value: false },
     };
     this.finish = finish;
     if (steady) {
@@ -560,7 +565,7 @@ ${steady ? /* glsl */ `
 	gl_FragColor = vec4( clamp( c, 0.0, 1.0 ), 1.0 );
 }`);
   }
-  private readonly finish: Record<'uAir' | 'uCorners' | 'uMirror' | 'uGlow' | 'uShaded' | 'uMirrored' | 'uSunShare', THREE.IUniform>;
+  private readonly finish: Record<'uAir' | 'uCorners' | 'uMirror' | 'uGlow' | 'uShaded' | 'uMirrored' | 'uSunShare' | 'uCloud' | 'uClouded', THREE.IUniform>;
 
   /**
    * Draws the picture larger, along edges and not across them: the first half of AMD's FidelityFX Super Resolution 1
@@ -667,6 +672,7 @@ void main() {
     this.smooth.warm(renderer, this.soft);
     this.corners?.warm(renderer);
     this.mirror?.warm(renderer);
+    this.cloud?.warm(renderer, this.sight, this.gather.material.uniforms, this.steps > 8 ? 14 : 9);
     if (this.star) this.rays?.warm(renderer, this.star);
     this.show.warm(renderer, null);
     if (this.steady) return;
@@ -680,8 +686,10 @@ void main() {
 
   /** @param view name or number of the take: a cut from one to another is no movement */
   render(scene: THREE.Scene, camera: THREE.PerspectiveCamera, car: Vehicle, light: Daylight, view: string | number, dt: number) {
-    const { renderer, sun, pyramid, steady, sight, finish } = this;
+    const { renderer, steady, sight } = this;
     const sheet = this.prepare();
+    // Too slow for that: veils, as on Low
+    if (this.cloud) this.cloud.marched = this.airy && Cloud.able(renderer);
     const tan = Math.tan((camera.fov * Math.PI) / 360) / camera.zoom;
     sight.uRange.value.set(camera.near, camera.far);
     sight.uWide.value.set(tan * camera.aspect, tan);
@@ -705,6 +713,12 @@ void main() {
     this.movers.draw(renderer, camera, any);
     lens[8] = right;
     lens[9] = up;
+    inARow(renderer, () => this.develop(scene, camera, car, light, jumped, dt));
+  }
+
+  /** From the light of the scene to the dots of the screen */
+  private develop(scene: THREE.Scene, camera: THREE.PerspectiveCamera, car: Vehicle, light: Daylight, jumped: boolean, dt: number) {
+    const { renderer, sun, pyramid, steady, sheet, finish } = this, show = this.show.material.uniforms;
     show.uAspect.value = this.size.x / this.size.y;
     show.uTall.value = steady ? this.size.y : sheet.height;
     show.uSpeed.value = car.speed;
@@ -725,6 +739,9 @@ void main() {
       this.gather.run(renderer, this.air);
       this.smooth.run(renderer, this.soft);
     }
+    const cloud = this.cloud?.marched && this.cloud.draw(renderer, this.sight, u, light, Math.ceil(sheet.width / 4), Math.ceil(sheet.height / 4), this.steps > 8 ? 14 : 9, dt, car);
+    finish.uClouded.value = !!cloud;
+    finish.uCloud.value = cloud || this.air.texture;
     finish.uShaded.value = this.airy && !!this.corners;
     if (finish.uShaded.value) {
       this.corners!.run(renderer, camera, light, car.position);
@@ -735,7 +752,7 @@ void main() {
     let picture = sheet;
     if (steady) {
       if (jumped) steady.forget();
-      const plain = !finish.uGlow.value && !finish.uShaded.value && !finish.uMirrored.value;
+      const plain = !finish.uGlow.value && !finish.uClouded.value && !finish.uShaded.value && !finish.uMirrored.value;
       if (!plain) this.lay!.run(renderer, this.whole!);
       picture = steady.run(renderer, (plain ? sheet : this.whole!).texture);
     }

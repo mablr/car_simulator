@@ -82,6 +82,8 @@ const FRENCH = {
   'Leaking, {heat}': 'Fuite, {heat}', '{n} burst': '{n} crevé(s)', Good: 'Bon état', '{n}% worn': 'Usés à {n} %',
   Straight: 'Droite', Bent: 'Tordue', 'Badly bent': 'Très tordue', '{n} wheel off': '{n} roue en moins', '{n} wheels off': '{n} roues en moins',
   'Last impact: {speed} km/h, {g} g': 'Dernier choc : {speed} km/h, {g} g', 'No impact yet': 'Aucun choc pour le moment',
+  // While the map loads
+  Loading: 'Chargement', 'Building the streets': 'Construction des rues', 'Starting the engine': 'Démarrage du moteur', 'The map could not be loaded.': "La carte n'a pas pu être chargée.",
   // What the game says while driving
   'Car repaired': 'Voiture réparée',
   'Car repaired and back on the track': 'Voiture réparée et remise en piste',

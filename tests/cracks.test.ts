@@ -80,6 +80,19 @@ describe('Cracks in the windscreen', () => {
     expect(jobs.map((j) => j.stars[0].seed)).toEqual([1, 4]);
   });
 
+  it('are sent from the start again when the graphics card has lost half of them', () => {
+    const glass = { value: null as THREE.Texture | null }, sheet = new CrackSheet([0, 0, 1, 3], 1024, glass), { sent, renderer } = card();
+    renderer.initTexture = () => {};
+    sheet.draw(hit(1));
+    Drawer.last.answer(1);
+    sheet.send(renderer);
+    sheet.warm(renderer);
+    sent.length = 0;
+    const plain = glass.value;
+    while (glass.value === plain) sheet.send(renderer);
+    expect(sent.reduce((n, s) => n + s.bytes, 0)).toBe(1024 * 3072 * 4);
+  });
+
   it('are gone with a new windscreen, also those still being drawn', () => {
     const glass = { value: null as THREE.Texture | null }, sheet = new CrackSheet([0, 0, 1, 1], 64, glass), { sent, renderer } = card();
     const plain = glass.value;

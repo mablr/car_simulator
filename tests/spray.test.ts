@@ -6,9 +6,10 @@ import { type Controls, Vehicle } from '../src/physics/vehicle';
 import { CarShape, Contact } from '../src/render/carShape';
 import { flownAt, flownTo, landing, LANDED } from '../src/render/flight';
 import { fanned, FEELERS } from '../src/render/sheets';
+import type { Known } from '../src/render/known';
 import { Shower } from '../src/render/shower';
 import { Smoke } from '../src/render/smoke';
-import { BOW, eased, evenly, FILM, largest, shareOut, SIDE, slowing, terminal, threads, TREAD } from '../src/render/tyreWater';
+import { BOW, eased, evenly, FILM, floats, jet, largest, shareOut, SIDE, slowing, terminal, threads, together, TREAD } from '../src/render/tyreWater';
 
 const IDS: readonly CarId[] = ['a110', 'quattro', 'rb19'];
 const idle: Controls = { throttle: 0, brake: 0, steer: 0, handbrake: 0 };
@@ -99,6 +100,42 @@ describe('water at a tyre', () => {
   });
 });
 
+describe('a splash', () => {
+  it('leaves at a good share of the speed of what makes it, ever faster with speed and depth, flatter the faster', () => {
+    const at = floats(215e3), of = (deep: number, blunt: number, kmh: number) => ({ ...jet(deep, blunt, kmh / 3.6, at) });
+    for (const blunt of [0, 1]) for (const deep of [0.05, 0.2, 0.8]) for (let kmh = 20, was = of(deep, blunt, 10); kmh < 300; kmh += 20) {
+      const now = of(deep, blunt, kmh);
+      expect(now.fast).toBeGreaterThan(was.fast);
+      expect(now.fast * Math.sin(now.steep)).toBeGreaterThan(was.fast * Math.sin(was.steep));
+      expect(now.steep).toBeLessThan(was.steep);
+      expect(of(deep * 1.5, blunt, kmh).fast).toBeGreaterThan(now.fast);
+      expect(of(deep, 1, kmh).fast).toBeGreaterThanOrEqual(now.fast);
+      was = now;
+    }
+    // A road car in 3 cm at 100 km/h: some 40 degrees in the shallows of speed, near 20 where it floats (Maltby and Slatter)
+    expect(of(0.15, 0, 100).fast / (100 / 3.6)).toBeGreaterThan(0.35);
+    expect(of(0.15, 0, 100).fast / (100 / 3.6)).toBeLessThan(0.65);
+    expect((of(0.05, 0, 5).steep * 180) / Math.PI).toBeGreaterThan(36);
+    expect((of(0.05, 0, 95).steep * 180) / Math.PI).toBeLessThan(26);
+  });
+
+  it('keeps its speed the longer the more of it flies together, and never less long than a drop alone', () => {
+    for (const alone of [0.6, 2, 9]) for (let kg = 0.1, was = together(alone, 0, 12); kg < 50; kg *= 2) {
+      const now = together(alone, kg, 12);
+      expect(now).toBeLessThanOrEqual(was);
+      expect(now).toBeLessThanOrEqual(alone);
+      was = now;
+    }
+    expect(together(6, 10, 10)).toBeLessThan(1.5);
+  });
+
+  it('goes up behind a wheel that spins in it, instead of aside', () => {
+    const rolls = shareOut(0.05, 0.2, 5, 5, 5, new Float64Array(4)), spins = shareOut(0.05, 0.2, 5, 5, 20, new Float64Array(4));
+    expect(spins[TREAD]).toBeGreaterThan(5 * rolls[TREAD]);
+    expect(spins[SIDE]).toBeLessThan(rolls[SIDE]);
+  });
+});
+
 /** Driving through the wet: the car, its shape and its water, one picture after the other */
 function drive(id: CarId, kmh: number, { wet = 1, depth = 0, max = 2200, yaw = 0, spin = 1, high = 0 } = {}) {
   const car = new Vehicle(CAR_SPECS[id], FLAT);
@@ -142,6 +179,13 @@ function look({ shower: { spray } }: Pick<ReturnType<typeof drive>, 'shower'>, s
   return n;
 }
 
+/** Area that the fine water in the air takes out of the light, m² */
+function hanging({ smoke: { cloud: { trail } } }: Pick<ReturnType<typeof drive>, 'smoke'>) {
+  let sum = 0;
+  for (let i = 0; i < trail.used; i++) sum += trail.at(i).cover;
+  return sum;
+}
+
 describe('what a car throws up in the wet', () => {
   const STATES: readonly [string, number, Parameters<typeof drive>[2], (frame: number) => Partial<Controls>][] = [
     ['straight on', 100, {}, () => ({ throttle: 0.3 })],
@@ -170,9 +214,11 @@ describe('what a car throws up in the wet', () => {
           deepest = Math.min(deepest, gap);
           if (p.y < -0.02) under++;
         });
-        const puffs = run.smoke.mesh.geometry.attributes.puffAt;
-        for (let i = 0; i < run.smoke.count; i++) {
-          at.fromBufferAttribute(puffs as never, i);
+        const { trail } = run.smoke.cloud;
+        for (let i = 0; i < trail.used; i++) {
+          const s = trail.at(i);
+          if (s.cover <= 0) continue;
+          at.set(s.x, s.y, s.z);
           fog++;
           if (run.shape.near(at, near) < -0.05) inFog++;
           if (at.y < 0) under++;
@@ -208,6 +254,40 @@ describe('what a car throws up in the wet', () => {
       }
       expect(seen, `${kmh} km/h`).toBeGreaterThan(2000);
       expect(inside / seen, `${kmh} km/h`).toBeLessThan(0.01);
+    }
+  });
+
+  it('throws as if each handful were worked out by itself, but hardly has to', () => {
+    for (const [id, kmh, depth, yaw] of [['quattro', 60, 0, 0], ['quattro', 100, 0.012, 0], ['a110', 50, 0.01, 0.8], ['rb19', 60, 0, 0]] as const) {
+      const [knows, asks] = [true, false].map((known) => {
+        const run = drive(id, kmh, { depth }), { car, shape, shower } = run, inner = shower as unknown as { known: Known; held: Float64Array; onBody: number };
+        if (!known) { inner.known.recall = () => false; inner.known.again = () => 0; }
+        const fly = shape.fly.bind(shape), launch = shower.spray.launch.bind(shower.spray), v = kmh / 3.6;
+        const sum = { flies: 0, drops: 0, rings: 0, air: 0, high: 0, wide: 0, cover: 0, held: 0 }, frames = 420;
+        for (let f = 0; f < frames + 60; f++) {
+          if (f === 60) {
+            shape.fly = (...all) => { sum.flies++; return fly(...all); };
+            shower.spray.launch = (...all) => { sum[all[12] ? 'rings' : 'drops']++; return launch(...all); };
+          }
+          const { y } = car.velocity;
+          car.velocity.set(Math.sin(yaw) * v, 0, Math.cos(yaw) * v).applyQuaternion(car.orientation).setY(y);
+          car.angularVelocity.y = 0;
+          car.wheels.forEach((w, i) => { car.wheelSpeeds[i] = v / w.tire.radius; });
+          run.step({ throttle: 0.2 });
+          if (f < 60) continue;
+          sum.held += inner.held[0] + inner.held[2] + inner.onBody;
+          if (f % 4 === 0) sum.air += look(run, (p, d) => { sum.high += p.y; sum.wide += Math.abs(p.x - car.position.x); sum.cover += d[14]; });
+        }
+        sum.high /= sum.air; sum.wide /= sum.air;
+        for (const k of ['flies', 'drops', 'rings', 'held'] as const) sum[k] /= frames;
+        return sum;
+      });
+      const what = `${id} ${kmh} km/h ${JSON.stringify([knows, asks])}`;
+      // By chance they differ by some hundredths, and more in what a few heavy ones decide
+      for (const k of ['drops', 'air', 'high', 'cover', 'wide', 'held'] as const) expect(Math.abs(knows[k] / asks[k] - 1), `${k} ${what}`).toBeLessThan(k === 'wide' || k === 'held' ? 0.35 : 0.15);
+      expect(Math.abs(knows.rings - asks.rings), `rings ${what}`).toBeLessThan(0.15 * asks.rings + 0.5);
+      // Most of what an open wheel throws is not under a wing, and flies on
+      expect(knows.flies / asks.flies, what).toBeLessThan(id === 'rb19' ? 0.7 : 0.55);
     }
   });
 
@@ -253,7 +333,7 @@ describe('what a car throws up in the wet', () => {
     for (let f = 0; f < 30; f++) run.step({ throttle: 0.4 });
     expect(look(run, () => undefined)).toBe(0);
     expect(run.shower.sheets.mesh.visible).toBe(false);
-    expect(run.smoke.count).toBeGreaterThan(10);
+    expect(hanging(run)).toBeGreaterThan(10);
   });
 
   it.each(IDS)('%s: goes up all round a car that falls into the water, and not through it', (id) => {
@@ -276,44 +356,186 @@ describe('what a car throws up in the wet', () => {
     expect(ahead / seen).toBeGreaterThan(0.1);
   });
 
-  it('is pressed out of a puddle low and wide, as far as a throw goes', () => {
-    const run = drive('a110', 65, { depth: 0.03 });
-    const highs: number[] = [];
-    let far = 0, n = 0, wide = 0;
-    for (let f = 0; f < 60; f++) {
+  /** What a car at an even pace throws out of water: how high 97 in 100 parts of it stay and how far beyond its flank 95 in 100 come, m */
+  function wall(id: CarId, kmh: number, depth: number, { yaw = 0, max = 2200 } = {}) {
+    const run = drive(id, kmh, { depth, yaw, max }), { car, shower: { sheets } } = run, v = kmh / 3.6, turned = car.orientation.clone(), { y } = car.position;
+    const highs: number[] = [], outs: number[] = [], from = new Vector3(), foot = new Vector3(), rim = new Vector3(), go = new Vector3(), p = new Vector3();
+    const [sx, sz] = [Math.cos(yaw), -Math.sin(yaw)];
+    let ahead = 0;
+    for (let f = 0; f < 100; f++) {
+      car.velocity.set(Math.sin(yaw) * v, 0, Math.cos(yaw) * v);
+      car.angularVelocity.set(0, 0, 0);
+      car.orientation.copy(turned);
+      car.position.y = y;
       run.step({});
-      look(run, (p, d) => {
-        // Large drops only: what the tyres press out beside them
-        if (d[17] < 1) return;
-        highs.push(p.y);
-        const beside = Math.abs(p.x - run.car.position.x);
-        far = Math.max(far, beside);
-        if (p.y < 0.15) { n++; wide += beside; }
-      });
+      if (f < 80 || f % 5) continue;
+      for (let i = 0; i < sheets.wings * (sheets.columns + 1); i++) {
+        const d = sheets.read(i), age = sheets.now - d[3];
+        if (d[11] <= 0 || age < 0 || age > d[11] || d[18] <= 0) continue;
+        for (let k = 0; k <= 8; k++) {
+          fanned(foot.fromArray(d, 4), rim.fromArray(d, 8), k / 8, go);
+          flownTo(from.fromArray(d), go, d[7], age, p);
+          if (p.y < 0) continue;
+          highs.push(p.y);
+          p.sub(car.position);
+          outs.push(Math.abs(p.x * sx + p.z * sz) - 0.9 * Math.cos(yaw) - 2 * Math.sin(Math.abs(yaw)));
+          ahead = Math.max(ahead, p.x * -sz + p.z * sx);
+        }
+      }
     }
-    // All but the odd one that gets out between tyre and arch
-    const high = highs.sort((a, b) => a - b)[Math.floor(highs.length * 0.995)];
-    // At most 7.7 m/s upwards (a gust in the water, and luck) are 3 m without air; 8.5 m/s outwards for a second no more than 9
-    expect(high).toBeGreaterThan(0.6);
-    expect(high).toBeLessThan(3);
-    expect(far).toBeGreaterThan(2.2);
-    expect(far).toBeLessThan(9);
-    expect(wide / n).toBeGreaterThan(0.8);
+    const most = (a: number[], share: number) => (a.length ? a.sort((x, y) => x - y)[Math.floor(a.length * share)] : 0);
+    return { high: most(highs, 0.97), out: most(outs, 0.95), ahead };
+  }
+
+  it('stands beside a road car as a wall as high as its roof, and goes over that of a rally car in deep water', () => {
+    // 3 to 5 cm at 80 to 100 km/h, and 10 to 20 at 80 to 120, as photographs of both have it next to the height of the car
+    const road = wall('a110', 90, 0.04), rally = wall('quattro', 100, 0.15), slow = wall('a110', 20, 0.04);
+    expect(road.high).toBeGreaterThan(1.5);
+    expect(road.high).toBeLessThan(3.2);
+    expect(road.out).toBeGreaterThan(4);
+    expect(road.out).toBeLessThan(8);
+    expect(rally.high).toBeGreaterThan(3);
+    expect(rally.high).toBeLessThan(5);
+    expect(rally.out).toBeGreaterThan(5);
+    // At walking pace only a wave runs out
+    expect(slow.high).toBeLessThan(0.6);
+  });
+
+  it.each(IDS)('%s: goes on growing with the speed and the depth', (id) => {
+    const speeds = [40, 70, 110, 160, 220].map((kmh) => wall(id, kmh, 0.04)), depths = [0.01, 0.03, 0.07, 0.15].map((deep) => wall(id, 100, deep));
+    for (const [name, all] of [['speed', speeds], ['depth', depths]] as const) for (let i = 1; i < all.length; i++) {
+      expect(all[i].high, `${name} ${i}`).toBeGreaterThan(all[i - 1].high * 1.04);
+      expect(all[i].out, `${name} ${i}`).toBeGreaterThan(all[i - 1].out * 1.04);
+    }
+  });
+
+  it('is ploughed up ahead by a car that comes sideways', () => {
+    const straight = wall('quattro', 70, 0.08), sideways = wall('quattro', 70, 0.08, { yaw: 1.3 });
+    // Beyond its flank, which leads
+    expect(sideways.ahead).toBeGreaterThan(straight.ahead);
+    expect(sideways.ahead).toBeGreaterThan(1.2);
+    expect(sideways.high).toBeGreaterThan(1.8);
+  });
+
+  it('is pushed up at both ends of the foot of a tyre that comes sideways, and only at the outer one of one that rolls', () => {
+    const inner = (yaw: number) => {
+      const run = drive('quattro', 70, { depth: 0.08, yaw }), { sheets } = run.shower;
+      for (let f = 0; f < 6; f++) run.step({});
+      let on = 0;
+      for (let wing = 4; wing < 8; wing++) for (let k = 0; k < sheets.columns; k++) on += +(sheets.read(wing * (sheets.columns + 1) + k)[18] > 0);
+      return on;
+    };
+    expect(inner(1.3)).toBeGreaterThan(3);
+    expect(inner(0)).toBe(0);
+  });
+
+  it('thins out where a puddle ends, however short that was, and is cut off nowhere', () => {
+    for (const frames of [1, 2, 4, 12, 40]) {
+      const run = drive('a110', 100, { depth: 0.05 }), { sheets } = run.shower;
+      for (let f = 0; f < frames; f++) run.step({});
+      run.puddle.fill(0);
+      run.step({});
+      const all = Array.from({ length: sheets.columns }, (_, k) => [...sheets.read(k).subarray(16, 19)]).filter(([number]) => number >= 0).sort((p, q) => p[0] - q[0]).map(([, , thick]) => thick);
+      for (const thick of all) expect(Number.isFinite(thick)).toBe(true);
+      expect(all[all.length - 1], `${frames}`).toBe(0);
+      if (frames < 12) continue;
+      // The one before it has less than those in the middle, but still something
+      expect(all[all.length - 2]).toBeGreaterThan(0);
+      expect(all[all.length - 2]).toBeLessThan(0.85 * Math.max(...all));
+    }
+  });
+
+  it('is thrown up by the body too, once that is lower than the water, and by a river as by a puddle', () => {
+    const joined = (id: CarId, depth: number, level = -Infinity) => {
+      const run = drive(id, 60, { depth }), { sheets } = run.shower, body = (sheets.wings - 2) * (sheets.columns + 1);
+      for (let f = 0; f < 30; f++) {
+        run.step({});
+        if (level > -Infinity) run.shower.tick(1 / 60, run.puddle, 1, [0, 0, 0, 0], level);
+      }
+      let much = 0;
+      for (let i = body; i < body + 2 * (sheets.columns + 1); i++) if (sheets.read(i)[11] > 0) much = Math.max(much, sheets.read(i)[18]);
+      return much;
+    };
+    expect(joined('quattro', 0.04)).toBe(0);
+    expect(joined('rb19', 0.06)).toBeGreaterThan(5);
+    expect(joined('quattro', 0.2)).toBeGreaterThan(20);
+    expect(joined('quattro', 0.2, 0.2)).toBeGreaterThan(20);
+  });
+
+  it('comes down on the windscreen where the bow dips in, and not where it clears the water', () => {
+    // A few heavy handfuls do it, so one drive alone would ride on luck
+    const glass = (depth: number) => {
+      let most = 0;
+      for (let n = 0; n < 3; n++) {
+        const run = drive('quattro', 110, { depth });
+        for (let f = 0; f < 50; f++) { run.step({}); most = Math.max(most, run.shower.glass); }
+      }
+      return most;
+    };
+    expect(glass(0.22)).toBeGreaterThan(0.3);
+    expect(glass(0.03)).toBeLessThan(0.05);
+  });
+
+  it('flies on when the car brakes: no part of a wall is taken away for a new one while it is still seen, and none is drawn out long', () => {
+    const run = drive('quattro', 100, { depth: 0.15 }), sheets = run.shower.sheets as unknown as { add(...a: unknown[]): void; place(wing: number): number; read(column: number): Float32Array; now: number; step: Float64Array };
+    const add = sheets.add.bind(sheets);
+    let left = 0, long = 0, made = 0;
+    sheets.add = (...a) => {
+      if (!a[10]) {
+        const old = sheets.read(sheets.place(a[0] as number));
+        if (old[16] >= 0) left = Math.max(left, 1 - (sheets.now - old[3]) / old[11]);
+        long = Math.max(long, sheets.step[a[0] as number]);
+        made++;
+      }
+      add(...a);
+    };
+    for (let f = 0; f < 210; f++) {
+      const v = (f < 100 ? 100 : Math.max(20, 100 - (f - 100) * 0.9)) / 3.6;
+      run.car.velocity.set(0, run.car.velocity.y, v);
+      run.car.wheels.forEach((w, i) => { run.car.wheelSpeeds[i] = v / w.tire.radius; });
+      run.step({});
+    }
+    expect(made).toBeGreaterThan(300);
+    expect(left).toBeLessThan(0.1);
+    expect(long).toBeLessThan(1.6);
+  });
+
+  it('is thrown by wheels that skip over the bottom of a puddle too, not only while they press on it', () => {
+    const run = drive('quattro', 110, { wet: 0 }), { sheets } = run.shower;
+    run.step({});
+    run.car.position.y += 0.4;
+    for (let f = 0; f < 6; f++) run.step({});
+    expect(run.car.wheels.some((w) => w.onGround)).toBe(false);
+    expect(sheets.mesh.visible).toBe(false);
+    run.puddle.fill(0.1);
+    for (let f = 0; f < 4; f++) run.step({});
+    expect(run.car.wheels.some((w) => w.onGround)).toBe(false);
+    expect(sheets.mesh.visible).toBe(true);
+    expect(run.shower.thrown).toBeGreaterThan(50);
+  });
+
+  it('bursts where a wheel meets still water, and then is even', () => {
+    const run = drive('a110', 80, { depth: 0 }), { sheets } = run.shower, fast: number[] = [];
+    for (let f = 0; f < 50; f++) {
+      if (f === 10) run.puddle.fill(0.04);
+      run.step({});
+      for (let i = 0, last = -1; i < sheets.columns; i++) if (sheets.read(i)[3] > last) { last = sheets.read(i)[3]; fast[f] = Math.hypot(...sheets.read(i).subarray(4, 7)) / run.car.speed; }
+    }
+    expect(Math.max(...fast.slice(10, 20))).toBeGreaterThan(1.1 * fast[45]);
+    expect(fast[49] / fast[45]).toBeCloseTo(1, 1);
   });
 
   it('goes up behind a racing car, and stays low behind one with wheel arches', () => {
     const height = (id: CarId) => {
-      const run = drive(id, 200);
-      const at = new Vector3();
+      const run = drive(id, 200), { trail } = run.smoke.cloud;
       let sum = 0, all = 0;
       for (let f = 0; f < 60; f++) {
         run.step({ throttle: 0.7 });
         if (f < 40) continue;
-        const { puffAt, puffLook } = run.smoke.mesh.geometry.attributes;
-        for (let i = 0; i < run.smoke.count; i++) {
-          at.fromBufferAttribute(puffAt as never, i);
-          const much = puffLook.getZ(i);
-          sum += at.y * much; all += much;
+        for (let i = 0; i < trail.used; i++) {
+          const { y, z, cover } = trail.at(i);
+          if (run.car.position.z - z > 22) continue;
+          sum += y * cover; all += cover;
         }
       }
       return { high: sum / all, much: all };
@@ -325,14 +547,47 @@ describe('what a car throws up in the wet', () => {
     expect(racer.much).toBeGreaterThan(closed.much);
   });
 
+  it('is kept low behind the front wheels of a racing car, and goes outwards there', () => {
+    for (const kmh of [60, 120]) {
+      const run = drive('rb19', kmh), { car } = run, { front } = car.spec;
+      let seen = 0, high = 0, out = 0;
+      for (let f = 0; f < 70; f++) {
+        run.step({ throttle: 0.3 });
+        if (f < 30) continue;
+        look(run, (p) => {
+          const ahead = p.z - car.position.z;
+          if (ahead > front.z || ahead < 0) return;
+          seen++;
+          if (p.y > 1) high++;
+          out += Math.abs(p.x - car.position.x);
+        });
+      }
+      expect(seen, `${kmh} km/h`).toBeGreaterThan(100);
+      expect(high / seen, `${kmh} km/h`).toBeLessThan(0.02);
+      expect(out / seen, `${kmh} km/h`).toBeGreaterThan(front.halfTrack);
+    }
+  });
+
+  it('is drawn out by the speed at which it passes the eye, and not by a cut from one camera to another', () => {
+    const { shower: { spray } } = drive('rb19', 60), { uEyeGoes, uTall } = spray.mesh.material.uniforms, eye = new Vector3(5, 2, 0);
+    spray.watch(eye, 700, 1 / 60);
+    expect(uEyeGoes.value.length()).toBe(0);
+    expect(uTall.value).toBe(700);
+    for (let i = 0; i < 3; i++) { eye.z += 0.5; spray.watch(eye, 700, 1 / 60); }
+    expect(uEyeGoes.value.z).toBeCloseTo(30, 3);
+    eye.x += 40;
+    spray.watch(eye, 700, 1 / 60);
+    spray.watch(eye, 700, 0);
+    expect(uEyeGoes.value.z).toBeCloseTo(30, 3);
+    expect(uEyeGoes.value.x).toBeCloseTo(0, 3);
+  });
+
   it('hangs in the air the more the faster, not at all on a dry road, and is never more than lay there', () => {
     const run = (kmh: number, wet: number) => {
       const it = drive('a110', kmh, { wet });
       let way = 0, at = it.car.position.z;
       for (let f = 0; f < 30; f++) { it.step({ throttle: 0.2 }); way += it.car.position.z - at; at = it.car.position.z; }
-      let mist = 0;
-      const { puffLook, puffAt } = it.smoke.mesh.geometry.attributes;
-      for (let i = 0; i < it.smoke.count; i++) mist += puffLook.getZ(i) * puffAt.getW(i) ** 2;
+      const mist = hanging(it);
       return { kg: it.shower.thrown, way, mist };
     };
     expect(run(100, 0).kg).toBe(0);
@@ -394,7 +649,7 @@ describe('mist behind another car', () => {
       run.shape.follow(run.car, 1 / 60);
       run.smoke.update(run.car, eye, 1 / 60);
       if (f > 60) drench = Math.max(drench, run.smoke.drench);
-      own = Math.max(own, run.smoke.count);
+      own = Math.max(own, run.smoke.cloud.trail.used);
     }
     return { ...run, drench, most: own };
   }
@@ -402,14 +657,35 @@ describe('mist behind another car', () => {
   it('is there on a wet road only, over the road, and lands on the windscreen of whoever follows closely', () => {
     expect(follow(12, 0).drench).toBe(0);
     const close = follow(12, 1), far = follow(140, 1);
-    expect(close.most).toBeGreaterThan(30);
+    expect(close.most).toBeGreaterThan(10);
     expect(close.drench).toBeGreaterThan(0.3);
     expect(far.drench).toBeLessThan(close.drench);
-    const at = close.smoke.mesh.geometry.attributes.puffAt;
-    for (let i = 0; i < close.smoke.count; i++) expect(at.getY(i)).toBeGreaterThan(0);
+    const { trail } = close.smoke.cloud;
+    for (let i = 0; i < trail.used; i++) expect(trail.at(i).y).toBeGreaterThan(0);
+  });
+
+  it('glows with the rain light of the nearest car, and of none in the dry', () => {
+    const { smoke } = drive('a110', 180, { wet: 0 }), eye = new Vector3(), { tail } = smoke.cloud;
+    const at = (z: number) => {
+      const it = new Vehicle(CAR_SPECS.rb19, FLAT);
+      it.position.set(0, it.spec.cgHeight, z);
+      it.velocity.set(0, 0, 50);
+      smoke.behind(it, 1 / 60, eye);
+    };
+    smoke.wet = 1;
+    for (const z of [60, 20, 90]) at(z);
+    expect(tail.value.w).toBeGreaterThan(0);
+    // Behind its rear axle
+    expect(tail.value.z).toBeGreaterThan(20 - 3);
+    expect(tail.value.z).toBeLessThan(20 - 2);
+    smoke.update(new Vehicle(CAR_SPECS.a110, FLAT), eye, 1 / 60);
+    smoke.wet = 0;
+    at(20);
+    expect(tail.value.w).toBe(0);
   });
 
   it('leaves room for more than a single car', () => {
-    expect(follow(20, 1, 10).most).toBeLessThan(400);
+    const { smoke: { cloud: { trail } }, most } = follow(20, 1, 10);
+    expect(most).toBeLessThan(0.7 * trail.max);
   });
 });

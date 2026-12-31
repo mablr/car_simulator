@@ -32,5 +32,6 @@ describe('one language per screen', () => {
     expect(said('Motion blur off')).toBe('Flou de mouvement : non');
     expect(said('Véhicule réparé et remis en piste')).toBe('Voiture réparée et remise en piste');
     expect(said('Rue de Rivoli')).toBe('Rue de Rivoli');
+    expect(t('Building the streets')).toBe('Construction des rues');
   });
 });

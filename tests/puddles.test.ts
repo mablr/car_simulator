@@ -1,7 +1,11 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import { Sharpness } from '../src/render/quality';
-import { dips } from '../src/render/puddles';
+import { ALPINE_A110 } from '../src/physics/carSpec';
+import { FLAT } from '../src/physics/ground';
+import { Vehicle } from '../src/physics/vehicle';
+import { CLIMATE } from '../src/render/climate';
+import { deepOf, dips, Puddles } from '../src/render/puddles';
 import { Thin } from '../src/world/thin';
 
 describe('puddles', () => {
@@ -19,6 +23,47 @@ describe('puddles', () => {
       across += Math.abs(d[i * N + N - 1] - d[i * N]);
     }
     expect(across).toBeLessThan(inside * 2 + 0.5);
+  });
+});
+
+describe('the depth of puddles', () => {
+  // How far the ground lies under the brim, everywhere it does once it is soaked: three tenths of all ground, evenly spread
+  const under = dips(256, 5).filter((v) => v > 0.7).map((v) => v - 0.7), deep = (earth: number) => under.map((dip) => deepOf(dip, earth)).sort();
+
+  it('stays such that a racing car gets through on tarmac', () => {
+    const road = deep(0);
+    expect(road[road.length - 1]).toBeLessThan(0.075);
+    expect(road[road.length >> 1]).toBeGreaterThan(0.02);
+    expect(road[road.length >> 1]).toBeLessThan(0.045);
+  });
+
+  it('is mostly a few centimetres on earth, and to the sills in few of them', () => {
+    const earth = deep(1), at = (share: number) => earth[Math.floor(earth.length * share)];
+    expect(at(0.5)).toBeGreaterThan(0.03);
+    expect(at(0.5)).toBeLessThan(0.06);
+    expect(at(0.9)).toBeGreaterThan(0.1);
+    expect(at(0.999)).toBeGreaterThan(0.15);
+    expect(at(0.999)).toBeLessThan(0.2);
+  });
+});
+
+describe('a wheel in a puddle', () => {
+  it('is in the water as well while it skips over the ground under it, and out of it above that', () => {
+    const puddles = new Puddles(undefined as never, FLAT, 8), car = new Vehicle(ALPINE_A110, FLAT), wet = CLIMATE.uWet.value;
+    CLIMATE.uWet.value = 1;
+    let [x, z] = [0, 0];
+    for (let i = 0; i < 6400; i++) if (puddles.dipAt(i % 80, Math.floor(i / 80)) > puddles.dipAt(x, z)) [x, z] = [i % 80, Math.floor(i / 80)];
+    const feel = (high: number) => {
+      for (const w of car.wheels) { w.contact.set(x, high, z); w.onGround = high <= 0; w.surface = 'asphalt'; }
+      puddles.feel(car);
+      return puddles.depth[0];
+    };
+    const rests = feel(0);
+    expect(rests).toBeGreaterThan(0.05);
+    expect(feel(0.02)).toBeCloseTo(rests - 0.02, 5);
+    expect(feel(0.1)).toBe(0);
+    CLIMATE.uWet.value = wet;
+    puddles.dispose();
   });
 });
 

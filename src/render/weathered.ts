@@ -86,6 +86,10 @@ if ( weatherAt.y < uShore + 0.5 ) {
 	// Where it changes from dot to dot neither is right: in between, or puddles on sand with a little grass in it turn into static
 	float unsure = min( 1.5 * fwidth( greens ), 0.3 );
 	float growth = smoothstep( 0.06 - unsure, 0.2 + unsure, greens );
+	#ifdef WEATHER_PUDDLES
+	// Rings of rain a few centimetres wide would be single dark dots where one dot shows more ground than that
+	float ringBlur = smoothstep( 0.025, 0.09, max( length( dFdx( weatherAt.xz ) ), length( dFdy( weatherAt.xz ) ) ) );
+	#endif
 	float dampVar = 0.5;
 	#ifndef WEATHER_LEAF
 	{
@@ -133,9 +137,10 @@ ${RELIEF}
 			surfLost *= pow2( 1.0 - film * WEATHER_FILM );
 		#endif
 		#ifdef WEATHER_PUDDLES
-		float level = smoothstep( 0.962, 0.988, upDot ) * ( 1.0 - growth );
+		float level = smoothstep( 0.962, 0.988, upDot );
 		if ( level > 0.0 ) {
 			float dip = puddleDip( weatherAt.xz, uWet );
+			level *= puddleOver( dip, growth );
 			#ifdef WEATHER_MUD
 				// Ruts reach down to the water, ridges stand out of it
 				dip -= mudHigh * 4.2;
@@ -146,7 +151,11 @@ ${RELIEF}
 			float froth = level * stirred.z * smoothstep( - 0.02, 0.03, dip );
 			roughnessFactor = mix( roughnessFactor, 0.16, rimOnly * 0.55 );
 			roughnessFactor = mix( roughnessFactor, 0.035, pool );
+			// Stirred up earth hides the ground under it, the more the deeper, and froths brown
+			float earthy = smoothstep( 0.03, 0.12, ( diffuseColor.r - diffuseColor.b ) / ( diffuseColor.r + diffuseColor.g + diffuseColor.b + 1e-4 ) );
+			float murky = earthy * pool * ( 1.0 - exp( - 26.0 * puddleDeep( dip, 1.0 ) ) );
 			diffuseColor.rgb *= 1.0 - 0.22 * rimOnly - 0.42 * pool;
+			diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.125, 0.088, 0.054 ), 0.8 * murky );
 			float still = max( pool * 0.985, rimOnly * 0.35 );
 			normal = normalize( mix( normal, nonPerturbedNormal, still ) );
 			#ifdef PHOTO
@@ -156,11 +165,14 @@ ${RELIEF}
 			if ( froth > 0.01 ) {
 				// White only where bubbles crowd
 				float bubbles = froth * smoothstep( 0.3, 0.9, texture2D( uDips, weatherAt.xz * 0.23 ).r * 0.45 + texture2D( uDips, weatherAt.zx * 0.71 ).r * 0.55 );
-				diffuseColor.rgb = mix( diffuseColor.rgb, mix( vec3( 0.5, 0.53, 0.54 ), diffuseColor.rgb * 3.0, 0.45 ), bubbles * 0.62 );
+				diffuseColor.rgb = mix( diffuseColor.rgb, mix( vec3( 0.5, 0.53, 0.54 ) * mix( vec3( 1.0 ), vec3( 0.72, 0.56, 0.4 ), earthy ), diffuseColor.rgb * 3.0, 0.45 ), bubbles * 0.62 );
 				roughnessFactor = mix( roughnessFactor, 0.5, bubbles * 0.6 );
 			}
 			// On a mere film nothing is seen of them but close by
 			float ringed = uRain * ( 0.2 * pool * ( 1.0 - surfAway / 34.0 ) + 0.05 * max( 1.0 - surfAway / 12.0, 0.0 ) );
+			// All their slopes in one dot blur what is mirrored there
+			roughnessFactor = max( roughnessFactor, 0.16 * pool * uRain * ringBlur );
+			ringed *= 1.0 - ringBlur;
 			if ( ringed > 0.004 && surfAway < 34.0 ) {
 				vec2 rings = rainRings( weatherAt.xz, uWeatherClock ) * ringed * level;
 				normal = normalize( normal + ( viewMatrix * vec4( rings.x, 0.0, rings.y, 0.0 ) ).xyz );

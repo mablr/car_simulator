@@ -1,7 +1,7 @@
 import { Matrix4, Quaternion, Vector3, Vector4 } from 'three';
 import type { Vehicle } from '../physics/vehicle';
 import { BLOCKS, CAR_ARCHES, CAR_BLOCKS, CAR_GLASS, PLANES } from './carShapeData';
-import { flownAt, flownTo, landing, LANDED, put, taken } from './flight';
+import { CALM, flownAt, flownTo, G, landing, LANDED, put, taken } from './flight';
 
 /**
  * The car as small flying things meet it: solid blocks for the body with the wheel arches cut out, and four turning
@@ -25,6 +25,9 @@ export const BODY = 4;
 export const GLASS = 5;
 export const GROUND = 6;
 
+/** So long after something has left, s, the car has got hardly a finger's breadth off its way */
+const PARTS = 0.06;
+
 /** Filled in by every query, and used again by the next one with the same object. All in the world. */
 export class Contact {
   part = NOTHING;
@@ -44,6 +47,8 @@ export class Contact {
   readonly arrives = new Vector3();
   /** Whether it came near enough for a different way of the car to matter; only from `fly` */
   close = false;
+  /** and whether it still does after `PARTS` */
+  late = false;
 }
 
 /** The forecast: this often, s, and this many times */
@@ -71,6 +76,8 @@ const HOLDS = 0.14;
 const LATERAL = 0.2;
 /** What a tyre throws is clear of it after this, s */
 const LETS_GO = 0.05;
+/** What is further away from the box around the car, m, and goes on away from it, is done with */
+const CLEAR = 0.1;
 const TINY = 1e-9;
 
 /** Shared by the shaders of everything that must stay out of the player's car. `CarShape.publish` writes them. */
@@ -183,8 +190,6 @@ vec3 carGoes( vec3 world ) { return uCarGoes + cross( uCarTurns, world - uCarAt.
 
 const _p = new Vector3();
 const _q = new Vector3();
-const _was = new Vector3();
-const _now = new Vector3();
 
 /** Which nodes of the bodywork move a plane, and how much each has to say: on the left, then on the right */
 interface Held {
@@ -228,12 +233,17 @@ export class CarShape {
   /** Where the car is at some moment, as `path` has it */
   private readonly pose = new Float64Array(SLOTS);
   private readonly pose2 = new Float64Array(SLOTS);
+  /** Where the car is now: hundreds of things ask for that in each picture */
+  private readonly here = new Float64Array(SLOTS);
   /** What it is off its forecast by now */
   private readonly slip = new Float64Array(SLOTS);
   private since = Infinity;
   /** Faster than the car gets as long as this forecast lasts, m/s, and how hard it speeds up or turns, m/s² */
   private pace = 0;
   private jolt = 0;
+  /** How far off the forecast its speed is by now, m/s, and how much more it may come to turn than it does, rad/s */
+  private jar = 0;
+  private swings = 0;
   private seen = -1;
   private lost = -1;
   /** What crushing has left of its length */
@@ -451,6 +461,7 @@ export class CarShape {
     }
     this.reach = Math.hypot(Math.max(-box[0], box[1]), Math.max(-box[2], box[3]), Math.max(-box[4], box[5]));
     this.feel(car, dt, sink);
+    this.at(this.since, this.here);
   }
 
   private widen(x: number, y: number, z: number) {
@@ -533,6 +544,7 @@ export class CarShape {
     place.copy(car.position);
     this.since += dt;
     this.slip.fill(0);
+    this.jar = 0;
     if (!this.fresh && this.since < LASTS) {
       // How far the ends of the car are from where they should be by now
       const { pose2 } = this;
@@ -544,12 +556,14 @@ export class CarShape {
       const wild = (pose[12] - pose2[12]) ** 2 + (pose[13] - pose2[13]) ** 2 + (pose[14] - pose2[14]) ** 2;
       if (off < ASTRAY * ASTRAY && wild < JOLT * JOLT) {
         for (let c = 0; c < SLOTS; c++) this.slip[c] = pose[c] - pose2[c];
+        this.jar = Math.sqrt(wild);
         return;
       }
     }
     this.fresh = false;
     this.pace = car.speed + 10;
     this.jolt = push.length();
+    this.swings = Math.abs(turn.y) / 8;
     this.since = 0;
     this.epoch++;
     path.set(pose);
@@ -620,7 +634,16 @@ export class CarShape {
     const { path, slip } = this;
     const k = t / KNOT, i = k < 0 ? 0 : k > KNOTS - 2 ? KNOTS - 2 : Math.floor(k), f = k - i;
     const a = i * SLOTS, b = a + SLOTS;
-    for (let c = 0; c < slots; c++) out[c] = path[a + c] + (path[b + c] - path[a + c]) * f + slip[c];
+    const g = 1 - f;
+    // Asked for thousands of times in a picture: written out six at a time
+    for (let c = 0; c < slots; c += 6) {
+      out[c] = path[a + c] * g + path[b + c] * f + slip[c];
+      out[c + 1] = path[a + c + 1] * g + path[b + c + 1] * f + slip[c + 1];
+      out[c + 2] = path[a + c + 2] * g + path[b + c + 2] * f + slip[c + 2];
+      out[c + 3] = path[a + c + 3] * g + path[b + c + 3] * f + slip[c + 3];
+      out[c + 4] = path[a + c + 4] * g + path[b + c + 4] * f + slip[c + 4];
+      out[c + 5] = path[a + c + 5] * g + path[b + c + 5] * f + slip[c + 5];
+    }
     return out;
   }
 
@@ -713,10 +736,12 @@ export class CarShape {
     }
 
     const cut = this.front < 9 || this.back > -9;
+    // From where to where it goes, as thick as it is
+    const downs = Math.min(ay, by) - grow, ups = Math.max(ay, by) + grow, backs = Math.min(az, bz) - grow, fronts = Math.max(az, bz) + grow;
     for (let b = 0; b < this.count; b++) {
       if (!this.alive[b]) continue;
       const o = b * 7;
-      if (Math.min(az, bz) > blocks[o + 6] + grow || Math.max(az, bz) < blocks[o + 5] - grow || Math.min(ay, by) > blocks[o + 4] + grow || Math.max(ay, by) < blocks[o + 3] - grow) continue;
+      if (backs > blocks[o + 6] || fronts < blocks[o + 5] || downs > blocks[o + 4] || ups < blocks[o + 3]) continue;
       const x0 = ax - blocks[o], x1 = bx - blocks[o], wide = blocks[o + 2] + grow, only = blocks[o + 1];
       if (Math.min(x0, x1) > wide || Math.max(x0, x1) < -wide) continue;
       const across = x0 * x1 < 0 ? x0 / (x0 - x1) : 1;
@@ -849,8 +874,10 @@ export class CarShape {
     for (let b = 0; b < this.count; b++) {
       const o = b * 7;
       if (!this.alive[b]) continue;
-      const side = blocks[o + 1] || (x < blocks[o] ? -1 : 1), u = (x - blocks[o]) * side;
-      const ex = Math.max(0, u - blocks[o + 2]), ey = Math.max(0, blocks[o + 3] - y, y - blocks[o + 4]), ez = Math.max(0, blocks[o + 5] - z, z - blocks[o + 6]);
+      const ez = Math.max(0, blocks[o + 5] - z, z - blocks[o + 6]), ey = Math.max(0, blocks[o + 3] - y, y - blocks[o + 4]);
+      // Most of them are far in front of it or behind it
+      if (ez > best || ey > best) continue;
+      const side = blocks[o + 1] || (x < blocks[o] ? -1 : 1), u = (x - blocks[o]) * side, ex = Math.max(0, u - blocks[o + 2]);
       const past = Math.sqrt(ex * ex + ey * ey + ez * ez);
       if (past > best) continue;
       if (!looked) {
@@ -1006,18 +1033,43 @@ export class CarShape {
     const ax = x * p[0] + y * p[1] + z * p[2], ay = x * p[3] + y * p[4] + z * p[5], az = x * p[6] + y * p[7] + z * p[8];
     const bx = u * q[0] + v * q[1] + w * q[2], by = u * q[3] + v * q[4] + w * q[5], bz = u * q[6] + v * q[7] + w * q[8];
     if (!this.cast(ax, ay, az, bx, by, bz, size, skip)) return false;
+    this.pierced(ax, ay, az, bx, by, bz, t0, t1, out);
+    return true;
+  }
+
+  /** Writes down where `cast` found that it goes in, on its way from a to b between two moments */
+  private pierced(ax: number, ay: number, az: number, bx: number, by: number, bz: number, t0: number, t1: number, out: Contact) {
     const { share: s, deep } = this;
     out.t = t0 + (t1 - t0) * s;
     out.gap = -deep;
     // From the middle of the thing to the surface, and out of it if it was inside
-    this.at(this.since + out.t, p);
+    const p = this.at(this.since + out.t, this.pose);
     this.tell(p, ax + (bx - ax) * s + this.nx * deep, ay + (by - ay) * s + this.ny * deep, az + (bz - az) * s + this.nz * deep, out);
-    return true;
+  }
+
+  /**
+   * Whether something beside, behind or ahead of the car gets away from it for good, as most of what it throws up does: no need
+   * to follow it any further. Only yes if neither the car's braking and turning nor the air can bring them together again.
+   * @param x and z where it is in car axes @param v how fast it goes @param wind and what the air makes of that in the end @param t s that count @param clear m it has to stay away
+   */
+  private leaves(p: Float64Array, x: number, z: number, v: Vector3, wind: { x: number; y: number; z: number }, t: number, clear: number) {
+    const { box } = this;
+    // What the car can do in that time: turn its ends towards it, and come after it
+    const comes = this.reach * (Math.abs(p[15]) + Math.abs(p[16]) + Math.abs(p[17]) + this.swings) + this.jar + 0.5 * (20 + this.jolt) * t;
+    for (let c = 0; c < 7; c += 6) {
+      const at = c ? z : x, k = c ? 4 : 0, side = at > 0 ? 1 : -1;
+      const far = at > 0 ? at - box[k + 1] : box[k] - at;
+      if (far < CLEAR) continue;
+      const nx = p[c] * side, ny = p[c + 1] * side, nz = p[c + 2] * side;
+      const goes = Math.min(v.x * nx + v.z * nz, wind.x * nx + wind.z * nz) + Math.min(v.y * ny, wind.y * ny) - (p[12] * nx + p[13] * ny + p[14] * nz);
+      if (far + (goes - comes) * t > clear) return true;
+    }
+    return false;
   }
 
   /** How far a point is from the car, less than 0 inside, and where the nearest surface is: `normal` is the way out. @param t s from now */
   near(at: Vector3, out: Contact, t = 0, skip = 0) {
-    const p = this.at(this.since + t, this.pose);
+    const p = t ? this.at(this.since + t, this.pose) : this.here;
     const x = at.x - p[9], y = at.y - p[10], z = at.z - p[11];
     const u = x * p[0] + y * p[1] + z * p[2], v = x * p[3] + y * p[4] + z * p[5], w = x * p[6] + y * p[7] + z * p[8];
     const d = this.measure(u, v, w, 0, skip);
@@ -1032,7 +1084,7 @@ export class CarShape {
    * @returns how far, m
    */
   free(at: Vector3, size = 0, t = 0, skip = 0) {
-    const p = this.at(this.since + t, this.pose, 12), x = at.x - p[9], y = at.y - p[10], z = at.z - p[11];
+    const p = t ? this.at(this.since + t, this.pose, 12) : this.here, x = at.x - p[9], y = at.y - p[10], z = at.z - p[11];
     if (x * x + y * y + z * z > (this.reach + size) ** 2) return 0;
     // Nearly all that is asked about trails behind the car. The box knows nothing of steered wheels, so it gets some room.
     const { box } = this, w = x * p[6] + y * p[7] + z * p[8], v = x * p[3] + y * p[4] + z * p[5], u = x * p[0] + y * p[1] + z * p[2];
@@ -1062,30 +1114,39 @@ export class CarShape {
       const down = landing(at, v, air, size, heightAt, wind);
       if (down <= until) { end = down; lands = true; }
     }
-    const { pose } = this;
-    out.close = false;
-    const last = Math.min(end, FORESEEN - this.since - after);
-    let t = 0;
-    _was.copy(at);
+    // Where the car is at the beginning of a step, and at its end: that is the beginning of the next one
+    let p = this.pose, q = this.pose2;
+    out.close = out.late = false;
+    const last = Math.min(end, FORESEEN - this.since - after), wx = wind ? wind.x : 0, wy = (wind ? wind.y : 0) - G / air, wz = wind ? wind.z : 0;
+    const ends = wind ?? CALM;
+    let t = 0, left = 1;
+    if (t < last - 1e-4) this.at(this.since + after, p);
+    let x = at.x - p[9], y = at.y - p[10], z = at.z - p[11];
+    let ax = x * p[0] + y * p[1] + z * p[2], ay = x * p[3] + y * p[4] + z * p[5], az = x * p[6] + y * p[7] + z * p[8];
     while (t < last - 1e-4) {
       // Far away the steps are as long as it takes at least to get here, close to the car short enough for a bent way
-      const p = this.at(this.since + after + t, pose);
-      const x = _was.x - p[9], y = _was.y - p[10], z = _was.z - p[11];
-      const gap = this.beside(x * p[0] + y * p[1] + z * p[2], x * p[3] + y * p[4] + z * p[5], x * p[6] + y * p[7] + z * p[8]);
-      flownAt(v, air, t, _q, wind);
+      const gap = this.beside(ax, ay, az);
+      _q.set(wx + (v.x - wx) * left, wy + (v.y - wy) * left, wz + (v.z - wz) * left);
+      if (gap < 0.6) { out.close = true; if (t >= PARTS) out.late = true; }
+      if (gap > CLEAR && this.leaves(p, ax, az, _q, ends, last - t, out.close ? CLEAR : 0.6)) break;
       const pace = Math.sqrt((_q.x - p[12]) ** 2 + (_q.y - p[13]) ** 2 + (_q.z - p[14]) ** 2);
-      if (gap < 0.6) out.close = true;
       // Seen from the car its way is bent by weight, air and the car's turning: straight pieces that miss it by 4 mm at most
       const bent = Math.sqrt(0.032 / (10 + pace * (air + 2 * Math.abs(p[16])) + this.jolt));
-      const step = Math.min(last - t, Math.max(bent, Math.min(gap / (pace + 8), 0.25)));
-      flownTo(at, v, air, t + step, _now, wind);
-      if (gap < 0.3 + pace * step && this.hit(_was, _now, after + t, after + t + step, out, size, t < LETS_GO ? skip : 0)) {
+      const step = Math.min(last - t, Math.max(bent, Math.min(gap / (pace + 8), 0.25))), then = t + step;
+      left = Math.exp(-air * then);
+      const share = (1 - left) / air;
+      this.at(this.since + after + then, q);
+      x = at.x + wx * then + (v.x - wx) * share - q[9]; y = at.y + wy * then + (v.y - wy) * share - q[10]; z = at.z + wz * then + (v.z - wz) * share - q[11];
+      const bx = x * q[0] + y * q[1] + z * q[2], by = x * q[3] + y * q[4] + z * q[5], bz = x * q[6] + y * q[7] + z * q[8];
+      if (gap < 0.3 + pace * step && this.cast(ax, ay, az, bx, by, bz, size, t < LETS_GO ? skip : 0)) {
+        this.pierced(ax, ay, az, bx, by, bz, after + t, after + then, out);
         flownAt(v, air, out.t - after, out.arrives, wind);
-        out.close = true;
+        out.close = out.late = true;
         return out.part;
       }
-      _was.copy(_now);
-      t += step;
+      const w = p; p = q; q = w;
+      ax = bx; ay = by; az = bz;
+      t = then;
     }
     out.part = lands ? GROUND : NOTHING;
     out.wheel = -1;
@@ -1193,12 +1254,16 @@ export class Flights {
   private clock = 0;
   private next = 0;
   private until = 0;
+  /** The forecast that all of them are good for */
+  private settled = -1;
   private readonly at = new Vector3();
   private readonly v = new Vector3();
   private readonly wind = new Vector3();
   private readonly contact = new Contact();
   /** s after which nobody cares any more */
   ends = 6;
+  /** Whether those are left alone, too, that have been near the car only as they left */
+  parts = false;
 
   /** @param each how many it looks at again in one picture at most: about 1 us each */
   constructor(private readonly shape: CarShape, private readonly max: number, private readonly heightAt?: (x: number, z: number) => number, private readonly each = 256) {
@@ -1206,8 +1271,8 @@ export class Flights {
   }
 
   /** Keep an eye on what `fly` has just been asked about, under the number the caller knows it by. Only what comes close to the car is worth it. */
-  note(slot: number, from: Vector3, v: Vector3, air: number, size: number, { t, close, part }: Contact, after = 0, wind?: Vector3) {
-    const { notes: n, clock } = this;
+  note(slot: number, from: Vector3, v: Vector3, air: number, size: number, { t, close: once, late, part }: Contact, after = 0, wind?: Vector3) {
+    const { notes: n, clock } = this, close = this.parts ? late : once;
     const o = slot * NOTES;
     n[o + 9] = close ? clock + t : 0;
     if (!close) return;
@@ -1223,12 +1288,13 @@ export class Flights {
   update(dt: number, again: (slot: number, at: Vector3, v: Vector3, meets: Contact) => void) {
     this.clock += dt;
     const { notes: n, shape, clock, max, at, v, contact, wind } = this;
-    if (clock >= this.until) return;
-    let left = this.each;
+    if (clock >= this.until || this.settled === shape.epoch) return;
+    let left = this.each, all = true;
     for (let k = 0; k < max && left > 0; k++) {
       const slot = this.next, o = slot * NOTES;
       this.next = (this.next + 1) % max;
-      if (n[o + 9] <= clock || n[o + 10] === shape.epoch || n[o] > clock) continue;
+      if (n[o + 9] <= clock || n[o + 10] === shape.epoch) continue;
+      if (n[o] > clock) { all = false; continue; }
       left--;
       const age = clock - n[o], air = n[o + 7], size = n[o + 8], due = n[o + 9];
       taken(at, n, o + 1);
@@ -1237,18 +1303,28 @@ export class Flights {
       flownTo(at, v, air, age, _p, wind);
       flownAt(v, air, age, v, wind);
       at.copy(_p);
-      shape.free(at, size);
-      const was = n[o + 11];
+      const was = n[o + 11], moved = shape.free(at, size) > 0;
+      // Where it comes down has nothing to do with the car: only whether that is in its way before
+      if ((was === NOTHING || was === GROUND) && !moved && shape.fly(at, v, air, size, contact, 0, 0, undefined, due - clock, wind) === NOTHING) {
+        n[o + 10] = shape.epoch;
+        if (!contact.close) n[o + 9] = 0;
+        continue;
+      }
       shape.fly(at, v, air, size, contact, 0, 0, this.heightAt, this.ends, wind);
       this.note(slot, at, v, air, size, contact, 0, wind);
       // The same as before, within a few milliseconds: leave it alone
       if (was === contact.part && Math.abs(clock + contact.t - due) < 0.004) continue;
       again(slot, at, v, contact);
     }
+    if (all && left > 0) this.settled = shape.epoch;
   }
+
+  /** Something else goes by this number now, that nobody need keep an eye on */
+  forget(slot: number) { this.notes[slot * NOTES + 9] = 0; }
 
   clear() {
     this.notes.fill(0);
+    this.settled = -1;
     this.clock = this.until = 0;
   }
 }

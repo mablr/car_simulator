@@ -12,6 +12,8 @@ const HALF = new THREE.Vector3(0.95, 0.66, 2.15);
 /** A step of the whole coat is spread over this many ticks */
 const SLICES = 8;
 const PARTS = 4;
+/** Spots on each side of a tile */
+const TILE = 8;
 /** m to one repeat of the pattern of the dirt */
 const REPEAT = 1.15;
 
@@ -205,6 +207,8 @@ export class Grime {
   readonly treads = [0, 1, 2, 3].map(() => new THREE.Vector4(0, 0, 0, 0));
   /** Where each spot is from the middle of the car, m, and how far it faces up */
   private readonly spot: Float32Array;
+  /** Around the spots of each tile of the map, from where to where: most splashes reach but a few of them */
+  private readonly tiles: Float32Array;
   /** What dust in the wake settles on, and what falls from above */
   private readonly wake: Float32Array;
   private readonly bytes: Uint8Array;
@@ -242,6 +246,13 @@ export class Grime {
       const low = smoothstep(0.75, -0.8, qy);
       // The air behind the car turns and lays it on the tail; along the sides there is more the further back
       this.wake[k] = 0.09 + 0.95 * smoothstep(-0.75, -1, qz) + smoothstep(0.7, 1, Math.abs(qx)) * low * (0.3 + 0.4 * smoothstep(1, -1, qz)) + 0.12 * smoothstep(0.8, 1, qy);
+    }
+    const across = Math.ceil(size / TILE);
+    this.tiles = new Float32Array(across * across * 6);
+    for (let c = 0; c < this.tiles.length; c++) this.tiles[c] = c % 6 < 3 ? Infinity : -Infinity;
+    for (let k = 0; k < n; k++) for (let c = 0, o = 6 * (Math.floor(Math.floor(k / size) / TILE) * across + Math.floor((k % size) / TILE)); c < 3; c++, o++) {
+      this.tiles[o] = Math.min(this.tiles[o], this.spot[k * PARTS + c]);
+      this.tiles[o + 3] = Math.max(this.tiles[o + 3], this.spot[k * PARTS + c]);
     }
     this.map = new THREE.DataTexture(this.bytes, size, size);
     this.map.magFilter = this.map.minFilter = THREE.LinearFilter;
@@ -306,19 +317,24 @@ export class Grime {
 
   /** Something wet lands on it. All in m from the middle of the car. @param mud 0: clear water, which washes @param drawn how much further the wind takes it along the car than across */
   splash(x: number, y: number, z: number, wide: number, mud: number, drawn = 1) {
-    const { coat, spot } = this;
+    const { coat, spot, tiles, size } = this, across = Math.ceil(size / TILE);
     this.struck = true;
-    for (let k = 0; k < coat.length; k += PARTS) {
-      const d = ((spot[k] - x) ** 2 + (spot[k + 1] - y) ** 2 + ((spot[k + 2] - z) / drawn) ** 2) / (wide * wide);
-      if (d >= 1) continue;
-      const share = (1 - d) * (1 - d);
-      if (mud > 0) {
-        coat[k + 1] = Math.min(1, coat[k + 1] + share * mud);
-        coat[k + 3] = Math.max(coat[k + 3], Math.min(1, share * 2));
-      } else {
-        coat[k + 2] = Math.min(1, coat[k + 2] + share);
-        coat[k] *= 1 - 0.4 * share;
-        coat[k + 1] *= 1 - 0.12 * share;
+    for (let o = 0, t = 0; o < tiles.length; o += 6, t++) {
+      const a = Math.max(tiles[o] - x, x - tiles[o + 3], 0), b = Math.max(tiles[o + 1] - y, y - tiles[o + 4], 0), c = Math.max(tiles[o + 2] - z, z - tiles[o + 5], 0) / drawn;
+      if (a * a + b * b + c * c >= wide * wide) continue;
+      const left = (t % across) * TILE, top = Math.floor(t / across) * TILE;
+      for (let j = top, down = Math.min(top + TILE, size); j < down; j++) for (let k = (j * size + left) * PARTS, end = (j * size + Math.min(left + TILE, size)) * PARTS; k < end; k += PARTS) {
+        const d = ((spot[k] - x) ** 2 + (spot[k + 1] - y) ** 2 + ((spot[k + 2] - z) / drawn) ** 2) / (wide * wide);
+        if (d >= 1) continue;
+        const share = (1 - d) * (1 - d);
+        if (mud > 0) {
+          coat[k + 1] = Math.min(1, coat[k + 1] + share * mud);
+          coat[k + 3] = Math.max(coat[k + 3], Math.min(1, share * 2));
+        } else {
+          coat[k + 2] = Math.min(1, coat[k + 2] + share);
+          coat[k] *= 1 - 0.4 * share;
+          coat[k + 1] *= 1 - 0.12 * share;
+        }
       }
     }
   }

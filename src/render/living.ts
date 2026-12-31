@@ -5,6 +5,7 @@ import { Afloat } from '../physics/afloat';
 import { isF1Car } from '../physics/carSpec';
 import type { Vehicle } from '../physics/vehicle';
 import { createGroundSample } from '../physics/ground';
+import { ploughs } from '../physics/standing';
 import type { World } from '../world/kit';
 import type { CarModel } from './carModel';
 import { CLIMATE, type Climate } from './climate';
@@ -28,7 +29,6 @@ import { Water } from './water';
 import { HEADLIGHT } from './headlight';
 import { type Exposed, exposeAll, LampGlow, LampMap, SHINING } from './weathered';
 
-const NONE = [0, 0, 0, 0];
 /** Things in the world that water runs off without leaving a trace */
 const DRY = new Set(['MeshBasicMaterial', 'ShaderMaterial']);
 
@@ -75,6 +75,8 @@ export class Living {
   /** For each wheel: how deep it stood in water a moment ago, m, and how brown what it throws up is, 0..1 */
   private readonly stood = [0, 0, 0, 0];
   private readonly brown = [0, 0, 0, 0];
+  /** Water under each wheel, that of a puddle or of a river, m */
+  private readonly deep = [0, 0, 0, 0];
   private sinceSlap = 0;
   private readonly rain: Rain;
   /** All water in the air but the rain itself */
@@ -209,11 +211,12 @@ export class Living {
         const push = afloat.floating ? -Math.max(-0.05, Math.min(0.05, car.velocity.y * 0.02)) + 0.004 * Math.min(flat, 6) : 0.006 * Math.min(flat, 9) * Math.min(1, afloat.depth * 2.5);
         const way = Math.sign(car.forwardSpeed || 1) * 1.7;
         water.push(0, x + this.ahead.x * way, z + this.ahead.z * way, push, 1.7);
-        this.bubbles += dt * (afloat.floating ? 26 * Math.max(0, 1 - afloat.time / 9) : 9 * flat * Math.min(1, afloat.depth * 3));
+        // While its wheels still find ground it throws the water up as in any puddle: see `wade`. After that air comes out of it
+        this.bubbles += afloat.floating ? dt * 26 * Math.max(0, 1 - afloat.time / 9) : 0;
         for (; this.bubbles >= 1; this.bubbles--) {
-          const side = Math.random() < 0.5 ? -1 : 1, up = afloat.floating ? 0.5 + Math.random() : 0.12 * flat + Math.random();
+          const side = Math.random() < 0.5 ? -1 : 1, up = 0.5 + Math.random();
           this.side.set(1, 0, 0).applyQuaternion(car.orientation).multiplyScalar(side);
-          const along = 1.9 * (afloat.floating ? Math.random() * 2 - 1 : Math.sign(way));
+          const along = 1.9 * (Math.random() * 2 - 1);
           this.spot.set(x + this.side.x * 0.95 + this.ahead.x * along, level + 0.05, z + this.side.z * 0.95 + this.ahead.z * along);
           this.goes.set(this.side.x * (0.6 + 0.25 * flat) + car.velocity.x * 0.5, up, this.side.z * (0.6 + 0.25 * flat) + car.velocity.z * 0.5);
           shower.gush(this.spot, this.goes, 0.02 + 0.03 * Math.random());
@@ -244,13 +247,15 @@ export class Living {
 
   /** Water on the road and in puddles, and what the tyres do with it. What it does to the car is worked out in physics/standing.ts. */
   private wade(dt: number, audio: CarAudio, wet: number) {
-    const { car, puddles, stood, brown, shower } = this;
+    const { car, puddles, stood, brown, shower, afloat, deep } = this;
     puddles.feel(car);
+    const wades = afloat !== undefined && afloat.depth > 0, level = wades ? this.water!.body.level : -Infinity;
     this.sinceSlap += dt;
     const flat = Math.hypot(car.velocity.x, car.velocity.z);
     for (let i = 0; i < 4; i++) {
       const depth = puddles.depth[i], w = car.wheels[i];
       car.puddle[i] = depth;
+      deep[i] = wades && !afloat!.floating ? Math.max(depth, level - w.contact.y) : depth;
       const entered = depth > 0.006 && stood[i] <= 0.006;
       stood[i] = depth;
       // It carries the earth of the road it has come over for a while
@@ -262,10 +267,14 @@ export class Living {
         audio.play('splash', Math.min(0.75, 0.1 + 0.6 * pace * (0.5 + 0.5 * much)), { pitch: 1.75 - 0.6 * pace + 0.2 * Math.random() });
       }
     }
+    // Where a puddle is deeper than the car is high its body ploughs as well; in a river physics/afloat.ts sees to that
+    if (!wades) {
+      const { depth } = puddles, dips = (depth[0] + depth[1] + depth[2] + depth[3]) / 4 - shower.outline.low;
+      if (dips > 0) car.velocity.multiplyScalar(ploughs(dips, 2 * shower.outline.half, car.spec.mass, flat, dt));
+    }
     shower.wind.copy(this.smoke.wind);
-    // On the bed of a river there is no road to throw water off: see `gush`
-    const under = this.afloat !== undefined && this.afloat.depth > 0.12;
-    shower.tick(dt, under ? NONE : puddles.depth, under ? 0 : wet, brown);
+    // A river or a ford is a puddle that goes on: wheels and body throw it up in the same way, however deep, until the car floats
+    shower.tick(dt, deep, wades && afloat!.depth > 0.12 ? 0 : wet, brown, level);
   }
 
   private listen(dt: number, audio: CarAudio) {
@@ -323,9 +332,9 @@ export class Living {
     if (Math.abs(kind.w - high) < 0.01) kind.w = high;
     if (car.spec.id === 'quattro') kind.set(1, 0.86, 0.66, kind.w);
     else kind.set(0.97, 0.97, 1, kind.w);
-    this.screen.update(dt, Math.max(this.climate.rain, this.smoke.drench), this.car.speed);
+    this.screen.update(dt, Math.max(this.climate.rain, this.smoke.drench, this.shower.glass), this.car.speed);
     this.rain.update(dt, this.climate.rain, this.climate.wind, camera);
-    this.shower.spray.mesh.material.uniforms.uTall.value = tall;
+    this.shower.spray.watch(camera, tall, dt);
     if (!this.trimmed) this.grass?.update(car, camera, this.climate.wind);
     this.boats?.update(dt, Math.min(1, this.climate.wind / 2));
     this.puddles.update(dt, car);
@@ -367,6 +376,9 @@ export class Living {
   }
 
   /** Releases GPU resources owned by Living and resets shared planar reflection uniforms. */
+  /** The graphics chip has lost everything, and with it the question whether the water is in sight */
+  forget() { this.waterSeen?.reset(); }
+
   dispose() {
     this.planarReflection?.dispose();
     PLANAR_UNIFORMS.uPlanarMap.value = null;

@@ -9,11 +9,14 @@ import { Debris, Sparks } from './debris';
 
 const FOOT = { throttle: 1, brake: 0, steer: 0.1, handbrake: 0 };
 
+/** Kept from being cleared away: the browser drops what it has compiled along with the things it was compiled for */
+const troupe: unknown[] = [];
+
 /**
  * A whole crash that nobody sees, while the map loads. The browser only compiles what has run hot for a while, and until then it
  * runs many times slower: without this, that would be the case in the very pictures of the first real crash.
- * It is a car of its own that goes into a wall, on the ground of the map but with nothing else around, and everything it breaks is
- * thrown away afterwards. Only the bodywork is that of the model, and is as before when this returns.
+ * It is a car of its own that goes into a wall, on the ground of the map but with nothing else around, and nothing it breaks is
+ * ever shown. Only the bodywork is that of the model, and is as before when this returns.
  */
 export function rehearse(car: Vehicle, model: CarModel, heightAt: (x: number, z: number) => number, most: number, dice: number, pictures = 40) {
   const ahead = new Vector3(0, 0, 1).applyQuaternion(car.orientation).setY(0).normalize(), aside = new Vector3(ahead.z, 0, -ahead.x);
@@ -34,6 +37,7 @@ export function rehearse(car: Vehicle, model: CarModel, heightAt: (x: number, z:
   stunt.wheelSpeeds.fill(48 / car.spec.front.tire.radius);
   const shape = new CarShape(stunt), debris = new Debris(car.ground, set, most, false, dice), sparks = new Sparks(heightAt, most * 5);
   debris.shape = sparks.shape = shape;
+  troupe.splice(0, troupe.length, stunt, set, shape, debris, sparks);
   const dt = 1 / 60;
   model.rehearse(stunt, (bend) => {
     for (let i = 0; i < pictures; i++) {

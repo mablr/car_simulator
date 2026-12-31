@@ -139,12 +139,15 @@ class Spares {
   }
 
   private readonly heaps = new Map<THREE.BufferGeometry, THREE.BufferGeometry[]>();
+  private readonly paints = new Set<THREE.Material>();
 
   ready(shape: THREE.BufferGeometry, material: THREE.Material, many: number) {
-    if (this.heaps.has(shape)) return;
-    const heap = Array.from({ length: many }, () => this.copy(shape));
+    const known = this.heaps.get(shape), heap = known ?? Array.from({ length: many }, () => this.copy(shape));
     this.heaps.set(shape, heap);
-    for (const g of heap) {
+    // The same shape may come in another paint, which has a shader of its own
+    const shown = known ? (this.paints.has(material) ? [] : known.slice(0, 1)) : heap;
+    this.paints.add(material);
+    for (const g of shown) {
       const mesh = this.mesh(g, material);
       mesh.castShadow = mesh.receiveShadow = true;
       lateThing(mesh);
@@ -170,6 +173,7 @@ class Spares {
   dispose() {
     for (const heap of this.heaps.values()) for (const g of heap) g.dispose();
     this.heaps.clear();
+    this.paints.clear();
   }
 }
 

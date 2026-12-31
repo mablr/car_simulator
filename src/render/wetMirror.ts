@@ -155,11 +155,12 @@ void main() {
 	vec3 world = ( uUnlook * vec4( p, 1.0 ) ).xyz;
 	// Open water has a mirror of its own
 	if ( abs( world.y - uWater ) < 0.6 ) return;
-	// Blades of grass hold no film
+	// Blades of grass hold no film, but stand in the water where that is deep
 	vec3 seen = texelFetch( uPicture, at, 0 ).rgb;
-	level *= 1.0 - smoothstep( 0.06, 0.2, ( 2.0 * seen.g - seen.r - seen.b ) / ( seen.r + seen.g + seen.b + 1e-4 ) );
+	float growth = smoothstep( 0.06, 0.2, ( 2.0 * seen.g - seen.r - seen.b ) / ( seen.r + seen.g + seen.b + 1e-4 ) );
 	// As in the ground's own shader
 	float dip = puddleDip( world.xz, uWet );
+	level *= puddleOver( dip, growth );
 	vec4 stirred = puddleStir( world.xz );
 	float pool = level * smoothstep( 0.0, 0.035, dip + stirred.x * 0.02 ) * ( 1.0 - 0.75 * stirred.w );
 	float damp = level * uWet * smoothstep( - 0.085, 0.005, dip ) * ( 1.0 - 0.75 * stirred.w ) * ( 1.0 - pool );

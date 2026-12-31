@@ -172,7 +172,9 @@ void main() {
 	// Dipped: the air above the edge of the light stays dark, as on the road, see headlight.ts
 	vec3 own = ( vWorldPos - uBeamAt ) * uBeamTurn;
 	float line = - 0.011 + clamp( - own.x / max( own.z, 0.5 ) * 0.268, 0.0, 0.05 );
-	nearFade *= smoothstep( 0.05, - 0.02, own.y - line * own.z - 0.02 );
+	nearFade *= smoothstep( 0.07, - 0.24, own.y - line * own.z );
+	// Its skin dips into the road and would be cut off there along a straight edge, so it thins out above it. The lamps hang some 0.6 m high
+	nearFade *= smoothstep( - 0.56, - 0.1, own.y );
 	float shape = nearFade * farFade * ( edgeSoft * 0.56 * invDist + innerCore * ( 0.48 * invDist + emitterHot ) );
 	float alpha = shape * camFade * scatterBoost * shimmer * uIntensity;
 

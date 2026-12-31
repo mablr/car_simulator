@@ -79,14 +79,16 @@ export class Seen {
     };
   }
 
+  /** After the context was lost what was asked before will never be answered, and the question itself is gone */
+  reset() {
+    this.query = null;
+    this.waiting = this.drawing = false;
+    this.value = true;
+  }
+
   update() {
     if (!this.waiting) return this.value;
     const gl = this.renderer.getContext() as WebGL2RenderingContext;
-    if (gl.isContextLost()) {
-      this.query = null;
-      this.waiting = this.drawing = false;
-      return (this.value = true);
-    }
     if (gl.getQueryParameter(this.query!, gl.QUERY_RESULT_AVAILABLE)) {
       this.value = !!gl.getQueryParameter(this.query!, gl.QUERY_RESULT);
       this.waiting = false;

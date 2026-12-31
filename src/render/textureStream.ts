@@ -269,8 +269,8 @@ export function candidates(roots: readonly THREE.Object3D[]): Find[] {
 }
 
 /** Pack the textures the game drew itself, one after the other while it runs */
-export async function condense(renderer: THREE.WebGLRenderer, roots: readonly THREE.Object3D[], stream: TextureStream, doorman: Doorman) {
-  for (const { textures, holds } of candidates(roots)) {
+export async function condense(renderer: THREE.WebGLRenderer, finds: readonly Find[], stream: TextureStream, doorman: Doorman) {
+  for (const { textures, holds } of finds) {
     const [first] = textures;
     const version = first.source.version;
     await nextFrame();
@@ -283,6 +283,80 @@ export async function condense(renderer: THREE.WebGLRenderer, roots: readonly TH
         for (const t of textures) renderer.initTexture(t);
       });
     } catch { /* stays as it is */ }
+  }
+}
+
+/** What is seen most of from a point comes first, by how much of the view the materials take up that wear it */
+export function nearFirst(finds: Find[], scene: THREE.Object3D, eye: THREE.Vector3) {
+  const weight = new Map<THREE.Texture['source'], number>();
+  for (const [m, w] of prominence(scene, eye)) for (const slot of SLOTS) {
+    const source = (m as unknown as Record<string, THREE.Texture | null | undefined>)[slot]?.source;
+    if (source) weight.set(source, (weight.get(source) ?? 0) + w);
+  }
+  const of = ({ textures: [t] }: Find) => weight.get(t.source) ?? 0;
+  return finds.sort((a, b) => of(b) - of(a));
+}
+
+/** Bytes of a texture that may go to the card in one piece: more is felt */
+const PIECE = 4 << 20;
+
+/**
+ * Send what would hold up the picture in which it is first seen, before anything else goes: some seconds pass until the
+ * photos are there and all is packed, and by then a cathedral may have come round the corner.
+ * @param from leave out what is smaller, bytes
+ */
+export async function sendAhead(renderer: THREE.WebGLRenderer, finds: readonly Find[], doorman: Doorman, from: number) {
+  for (const { textures, bytes } of finds) {
+    if (bytes < from) continue;
+    const { source } = [...textures][0];
+    try {
+      if (bytes > PIECE) await inPieces(renderer, textures, bytes, doorman);
+      // Those with a tiling of their own, and all if they had been drawn on meanwhile
+      for (const t of textures) await doorman.admit(t.source === source ? bytes : 0, () => renderer.initTexture(t));
+    } catch { /* when it is seen, then */ }
+  }
+}
+
+/** One that is seen while it is on its way would be black. So a twin is filled out of sight, and what the card holds of it is then handed over. */
+async function inPieces(renderer: THREE.WebGLRenderer, textures: ReadonlySet<THREE.Texture>, bytes: number, doorman: Doorman) {
+  const [first] = textures, { source } = first;
+  const onCard = () => [...textures].some((t) => (renderer.properties.get(t) as { __webglTexture?: unknown }).__webglTexture);
+  const image = first.image as (HTMLCanvasElement | HTMLImageElement) & { data?: Uint8Array<ArrayBuffer> }, { width, height } = image;
+  if (onCard() || (image.data && first.flipY)) return;
+  // Making the twin counts as a change of the source: what it stands at afterwards is what matters
+  const twin = first.clone(), { generateMipmaps } = twin, { version } = source;
+  twin.source = new THREE.TextureSource(image);
+  twin.source.dataReady = false;
+  twin.needsUpdate = true;
+  const rows = Math.ceil(height / Math.ceil(bytes / PIECE)), part = new THREE.Box2(), to = new THREE.Vector2();
+  try {
+    await doorman.admit(0, () => renderer.initTexture(twin));
+    for (let y = 0; y < height; y += rows) {
+      const high = Math.min(rows, height - y);
+      // A strip of a canvas is cut out first: the browser would read back the whole of it for each
+      const piece = image.data ? new THREE.DataTexture(image.data, width, height) : new THREE.Texture(await createImageBitmap(image, 0, first.flipY ? height - y - high : y, width, high,
+        { imageOrientation: first.flipY ? 'flipY' : 'from-image', premultiplyAlpha: 'none', colorSpaceConversion: 'none' }));
+      await doorman.admit(width * high * 4, () => {
+        to.set(0, y);
+        part.min.set(0, image.data ? y : 0);
+        part.max.set(width, part.min.y + high);
+        // The smaller copies are made once it is complete
+        twin.generateMipmaps = generateMipmaps && y + high === height;
+        renderer.copyTextureToTexture(piece, twin, part, to);
+        twin.generateMipmaps = generateMipmaps;
+      });
+      if (!image.data) (piece.image as ImageBitmap).close();
+      if (onCard() || source.version !== version) return;
+    }
+    twin.source.dataReady = true;
+    for (const t of textures) {
+      t.source = twin.source;
+      (t as { version: number }).version++;
+    }
+    // From now on it holds what the twin held
+    renderer.initTexture(first);
+  } finally {
+    twin.dispose();
   }
 }
 

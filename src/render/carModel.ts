@@ -1740,7 +1740,7 @@ export class CarModel {
 
   /** Bend the bodywork with that of another car of the same kind for as long as `play` lasts. It is as before after that. */
   rehearse(stunt: Vehicle, play: (bend: () => void) => void) {
-    this.deformer.rehearse(stunt.bodywork, () => play(() => this.deformer.update()));
+    this.deformer.rehearse(stunt.bodywork, panelsFor(stunt.spec.bodyProfile), () => play(() => this.deformer.update()));
   }
 
   /** Move torn-off parts from the car into the world, and back after a repair. */

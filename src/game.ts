@@ -36,6 +36,7 @@ import { Straw } from './render/straw';
 import { VolumetricBeams } from './render/volumetricBeams';
 import { Hud, NAMES, type Option } from './ui/hud';
 import { LandscapeGuard, tryLockLandscape } from './ui/landscapeGuard';
+import { t, type Text } from './ui/i18n';
 import { Touch } from './ui/touch';
 import type { WheelHost } from './wheel/link';
 import type { SpaRaceSession } from './multiplayer/spaMultiplayer';
@@ -161,9 +162,10 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
   const mapId = mpSession ? 'spa' : chosenMap();
   const loading = document.getElementById('loading')!;
   const status = loading.querySelector('p')!;
+  status.textContent = t('Loading');
   /** Say what is going on, and give the browser time to show it. No frames come while the page is hidden. */
-  const say = (text: string) => {
-    status.textContent = text;
+  const say = (text: Text) => {
+    status.textContent = t(text);
     return new Promise<void>((shown) => {
       requestAnimationFrame(() => setTimeout(shown));
       setTimeout(shown, 100);
@@ -186,9 +188,9 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     // Not before that, or the words would only be shown when the sky is done
     clouds = paintClouds(renderer, handheld);
   }).catch((e: unknown) => {
-    const back = Object.assign(document.createElement('a'), { href: './', textContent: 'Main menu' });
+    const back = Object.assign(document.createElement('a'), { href: './', textContent: t('Main menu') });
     loading.classList.add('stopped');
-    status.textContent = `The map could not be loaded. ${e instanceof Error ? e.message : ''}`;
+    status.textContent = `${t('The map could not be loaded.')} ${e instanceof Error ? e.message : ''}`;
     loading.append(back);
     throw e;
   });
@@ -271,6 +273,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     sparks.tell(lens.movers);
     world.breakage?.tell(lens.movers);
     lens.waterLevel = world.water?.level;
+    lens.cloud = smoke.cloud;
     if (world.lamps) lens.lamps = { ...world.lamps, heightAt, shine: world.breakage?.shine, clear: sightline(world.obstacles) };
   }
   const living = new Living(renderer, scene, world, car, model, lighting.climate, smoke, heightAt, cost, shape);
@@ -1098,7 +1101,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
   }
 
   /** What the car's own reflections leave out */
-  const unseen = [model.root, model.loose, arrows.group, smoke.mesh, sparks.mesh, arcs.mesh, ...living.unmirrored];
+  const unseen = [model.root, model.loose, arrows.group, smoke.mesh, sparks.mesh, arcs.mesh, ...debris.unmirrored, ...living.unmirrored];
   const facing = new THREE.Vector3();
   function shade() {
     facing.set(0, 0, 1).applyQuaternion(car.orientation);
@@ -1145,6 +1148,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     if (renderer.extensions.has('KHR_parallel_shader_compile')) await Promise.race([renderer.compileAsync(scene, rig.camera), new Promise((r) => setTimeout(r, 20000))]);
     else renderer.compile(scene, rig.camera);
     if (lens) renderer.setRenderTarget(lens.prepare());
+    living.planarReflection?.warm(scene);
     // Shadows have programs of their own, made at the first drawing. Not before this, or some would be made for looking at them as well
     backstage.add(shadowKinds());
     renderer.shadowMap.needsUpdate = true;
@@ -1212,6 +1216,8 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     resize();
     lighting.restore(rig.camera.position);
     mirror?.forget();
+    living.forget();
+    model.glazing.warm(renderer);
     lighting.markShadowDirty();
     renderer.shadowMap.needsUpdate = true;
     hud.toast('Graphics restored', 2.4);
@@ -1253,8 +1259,9 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
     const rawMs = Math.max(0, now - last);
     last = now;
     // Cap simulation step at 50 ms (50 substeps max) to prevent spiral-of-death lag spikes after hiccups
-    // One late picture is not to make the next one late: the longer the step, the more there is to compute. In a race the clock goes on.
-    const took = Math.min(rawMs * 0.001, 0.05), dt = mpRuntime ? took : Math.min(took, 2 * stride);
+    // One late picture is not to make the next one late: the longer the step, the more there is to compute. Where pictures come fast
+    // one or two left out are made up for, or the car would jerk. In a race the clock goes on.
+    const took = Math.min(rawMs * 0.001, 0.05), dt = mpRuntime ? took : Math.min(took, Math.max(2 * stride, 1 / 30));
     stride += (took - stride) * 0.1;
     if (sharpness.frame(rawMs, clock.read())) {
       if (lens) lens.scale = sharpness.ratio / maxDpr;

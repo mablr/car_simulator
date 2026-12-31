@@ -25,8 +25,11 @@ function createMockRenderer(width = 1280, height = 720) {
     setRenderTarget: vi.fn((t: THREE.WebGLRenderTarget | null) => {
       currentTarget = t;
     }),
-    render: vi.fn(() => {
-      targetsDrawn.push(currentTarget);
+    properties: { get: () => ({}) },
+    render: vi.fn((scene: THREE.Scene, camera: THREE.Camera) => {
+      // An empty one only holds a row of passes together
+      if (scene.onAfterRender === THREE.Object3D.prototype.onAfterRender) targetsDrawn.push(currentTarget);
+      else (scene.onAfterRender as (...a: unknown[]) => void)(renderer, scene, camera);
     }),
   };
   return {

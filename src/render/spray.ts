@@ -86,9 +86,9 @@ float waterAhead( float along ) {
 /** mud: 0 clear, 1 as brown as the ground */
 vec3 waterLight( vec3 p, float mud ) {
 	vec3 view = normalize( p - cameraPosition );
-	// From all round, once or many times through other drops: white, as the sky is
-	vec3 light = uSkyHorizon * 0.6 + uSunLight * 0.42 + uFlash + uNight * vec3( 0.012, 0.010, 0.009 );
-	light = mix( light, vec3( dot( light, vec3( 0.3, 0.5, 0.2 ) ) ), 0.25 );
+	// From all round, once or many times through other drops: white, as the sky is, and in the sun near as bright as white paint
+	vec3 light = uSkyHorizon * 0.72 + uSunLight * 0.8 + uFlash + uNight * vec3( 0.012, 0.010, 0.009 );
+	light = mix( light, vec3( dot( light, vec3( 0.3, 0.5, 0.2 ) ) ), 0.45 );
 	light += ( uSunLight + 0.5 * uSkyGlow ) * waterAhead( dot( view, uSkySun ) ) * 2.4 * smoothstep( - 0.05, 0.12, uSkySun.y );
 	light += vec3( 0.65, 0.80, 1.05 ) * waterAhead( dot( view, uSkyMoon ) ) * 0.8 * uNight;
 	if ( uBeam.x + uBeam.y > 0.02 ) {
@@ -104,7 +104,7 @@ vec3 waterLight( vec3 p, float mud ) {
 			light += headLight( own ) * uBeam.x * dim * 0.014 * ( 0.8 + 3.0 * waterAhead( - dot( view, uBeamTurn[ 2 ] ) ) );
 		}
 	}
-	return light * mix( vec3( 1.0 ), vec3( 0.62, 0.46, 0.31 ), mud );
+	return light * mix( vec3( 1.0 ), vec3( 0.79, 0.60, 0.41 ), mud );
 }
 `;
 
@@ -126,6 +126,9 @@ export class Spray {
   private until = 0;
   /** s since the start, or since the air was last clear */
   now = 0;
+  /** Where the eye goes, m/s, and where it was */
+  private readonly eyeGoes = new THREE.Vector3();
+  private readonly eyeWas = new THREE.Vector3(NaN);
 
   constructor(readonly max: number) {
     const geometry = new THREE.InstancedBufferGeometry();
@@ -138,12 +141,13 @@ export class Spray {
     ['aFrom', 'aGo', 'aWind', 'aLook', 'aKind'].forEach((name, i) => geometry.setAttribute(name, new THREE.InterleavedBufferAttribute(this.buffer, 4, i * 4)));
     this.mesh = new THREE.Mesh(geometry, new THREE.ShaderMaterial({
       name: 'Spray', transparent: true, depthWrite: false, side: THREE.DoubleSide, forceSinglePass: true,
-      uniforms: { uNow: { value: 0 }, uTall: { value: 500 }, ...waterUniforms(), ...CAR_SHAPE },
+      uniforms: { uNow: { value: 0 }, uTall: { value: 500 }, uEyeGoes: { value: this.eyeGoes }, ...waterUniforms(), ...CAR_SHAPE },
       vertexShader: /* glsl */ `
 // Where and when it left; how fast, and how fast the air slows it, 1/s; where that air goes itself, and s it lasts;
 // how wide it is, how fast it spreads, how much light it takes, m², and a number of its own; the ground where it comes down, size of its drops, mm, how brown, and what it is
 attribute vec4 aFrom, aGo, aWind, aLook, aKind;
 uniform float uNow, uTall;
+uniform vec3 uEyeGoes;
 ${CAR_SHAPE_GLSL}
 ${WATER_LIGHT}
 varying vec4 vAt, vHow;
@@ -182,26 +186,36 @@ void main() {
 	float room = carDistance( p, away );
 	if ( room < - 0.03 ) return;
 	wide = min( wide, max( room, 0.0 ) + 0.014 );
-	wide = min( wide, 0.22 * far );
+	wide = min( wide, 0.18 * far );
 	vec4 mv = viewMatrix * vec4( p, 1.0 );
-	vec3 go = mat3( viewMatrix ) * ( sinks + ( aGo.xyz - sinks ) * left );
+	// As it passes the eye, which mostly goes along with the car
+	vec3 slips = sinks + ( aGo.xyz - sinks ) * left - uEyeGoes, go = mat3( viewMatrix ) * slips;
 	vec2 over = go.xy - mv.xy / min( mv.z, - 0.3 ) * go.z;
 	float fast = length( over );
 	vec2 way = fast > 0.01 ? over / fast : vec2( 0.0, 1.0 );
-	// What the shutter sees of them in a ninetieth of a second, but no streak through the car either
-	float tall = wide + min( min( 0.0055 * fast, 2.5 * wide ), max( room, 0.0 ) + 0.03 );
+	// What the shutter sees of them in a sixtieth of a second, but no streak into the car either: along it there is room
+	float rush = max( length( slips ), 0.01 ), into = abs( dot( slips, away ) ) / rush;
+	float drawn = 1.0 + min( min( min( 0.0083 * fast, 0.4 * far ), 6.0 * wide ), ( max( room, 0.0 ) + 0.03 ) / max( into, 0.12 ) ) / wide;
+	// The longer the thinner, and the same water over more of an area lets more through
+	float tall = wide * drawn, slim = pow( drawn, - 0.35 );
+	tall *= slim;
+	wide *= slim;
+	cover /= drawn * slim * slim;
 	vec2 off = way * position.y * tall + vec2( way.y, - way.x ) * position.x * wide;
 	mv.xy += off;
 	gl_Position = projectionMatrix * mv;
 	// Dots of the picture as large as the drops, but never smaller than a dot of the screen
-	float dot1 = max( aKind.y * 0.0012, 1.1 * far / uTall );
-	float coarse = smoothstep( 0.22, 0.9, aKind.y );
-	float window = clamp( wide / dot1 * 4.2 / ${DOTS.toFixed(1)}, 0.02, 0.9 );
+	float dot1 = max( aKind.y * 0.0009, 1.1 * far / uTall );
+	// Large handfuls are more than their drops: the finest of them is a haze between those
+	float coarse = smoothstep( 0.22, 0.9, aKind.y ), lump = smoothstep( 0.12, 0.45, wide );
+	float window = clamp( wide / dot1 * 4.2 / ${DOTS.toFixed(1)}, 0.02, 1.7 );
 	// Too fine to see one by one they are a veil, torn by the eddies: about as many of those however wide it is
 	window = mix( 0.2 + 0.1 * aLook.w, window, coarse );
 	vAt.zw = position.xy * window + vec2( aLook.w * 7.13, aLook.w * 13.7 );
 	float foot = p.y + viewMatrix[ 1 ][ 0 ] * off.x + viewMatrix[ 1 ][ 1 ] * off.y - aKind.x;
-	vHow = vec4( cover, coarse, foot / ( 0.03 + 0.35 * wide ), 0.0 );
+	// Nor does it see single drops of what rushes past, least of all where they fly along the line of sight
+	float blurs = smoothstep( 4.0, 24.0, rush ) * mix( 0.85, 0.35, min( fast / rush, 1.0 ) );
+	vHow = vec4( cover, coarse * ( 1.0 - 0.42 * lump ) * ( 1.0 - blurs ), foot / ( 0.03 + 0.35 * wide ), 0.0 );
 	vLight = waterLight( p, aKind.z );
 }`,
       fragmentShader: /* glsl */ `
@@ -218,13 +232,13 @@ void main() {
 		a = vHow.x * ( exp( - one * one ) + 0.5 * exp( - two * two ) );
 	} else {
 		vec3 torn = texture2D( uWater, vAt.zw ).rgb;
-		// Thickest in the middle, on average as thick as it should be
-		float soft = 1.0 - r, much = min( vHow.x * soft * soft * 2.4, 0.97 );
-		float seen = smoothstep( 1.0 - much, 1.12 - much * 0.94, torn.r + 0.06 );
-		// Water is clear: even where it lies thick something shows through
+		// Thickest in the middle, ragged outside, on average as thick as it should be; single drops with a haze of finer ones between them
+		float soft = clamp( 1.0 - r * ( 0.6 + 1.2 * torn.b ), 0.0, 1.0 ) * smoothstep( 1.0, 0.75, r ), much = min( vHow.x * soft * soft * 2.6, 0.6 );
+		float seen = smoothstep( 1.0 - much, 1.16 - much * 0.7, torn.r + 0.06 );
 		// Thinner and thinner towards the rim, never a disc with an edge
 		float mist = 1.0 - exp( - vHow.x * soft * soft * ( 0.75 + 3.3 * torn.b ) * ( 1.0 - 0.6 * torn.g * r ) );
-		a = mix( mist, seen * 0.8, vHow.y ) * smoothstep( 0.0, 1.0, vHow.z ) * 0.85;
+		// Water is clear: even where it lies thick something shows through
+		a = mix( mist, 1.0 - ( 1.0 - 0.8 * seen ) * ( 1.0 - 0.7 * mist ), vHow.y ) * smoothstep( 0.0, 1.0, vHow.z ) * 0.85;
 		// Each drop is a lens that shows the sky or the road, whichever lies the other way
 		light *= mix( 1.0, 0.55 + 0.85 * torn.g, vHow.y );
 	}
@@ -301,6 +315,17 @@ void main() {
 
   /** Everything written down about one: see `aFrom` and the others */
   read(i: number) { return this.data.subarray(i * FLOATS, (i + 1) * FLOATS); }
+
+  /** From where it is looked at. @param tall dots of the picture for one metre a metre away */
+  watch(eye: THREE.Vector3, tall: number, dt: number) {
+    const { eyeGoes, eyeWas } = this;
+    this.mesh.material.uniforms.uTall.value = tall;
+    if (dt <= 0) return;
+    eyeWas.subVectors(eye, eyeWas).divideScalar(dt);
+    // From one camera to another it does not fly
+    if (eyeWas.lengthSq() < 130 ** 2) eyeGoes.copy(eyeWas);
+    eyeWas.copy(eye);
+  }
 
   /** @returns whether the clock has started again, as it does before it grows too coarse for a float */
   update(dt: number) {

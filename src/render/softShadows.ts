@@ -64,6 +64,10 @@ function shade(light: boolean) {
 		vec2 on = at.xy * small.xy + small.zw;
 		if ( textureLod( directionalShadowMap[ 0 ], vec3( on, z + around ), 0.0 ) > 0.999 ) return 1.0;
 		if ( textureLod( directionalShadowMap[ 0 ], vec3( on + vec2( deep.w, 0.0 ), z - around ), 0.0 ) < 0.001 ) return 0.0;
+	#ifdef SUN_PLAIN
+		// For what flies about and is torn anyway: nobody could say how soft the edge of a shadow on it is
+		return textureLod( directionalShadowMap[ 0 ], vec3( on, z ), 0.0 );
+	#endif
 ${light ? `
 		float wide = 1.5;` : `
 		// Twice as far away, twice as soft: from where the edge gets as wide as a dot
@@ -90,6 +94,9 @@ ${light ? `
 	float sunLight( vec3 at, vec3 face ) {
 		// Which way the surface leans; hardly any light falls on one that the sun only grazes
 		vec2 lean = - face.xy * sign( face.z ) / max( abs( face.z ), 0.05 * length( face ) + 1e-20 );
+	#ifdef SUN_PLAIN
+		lean = vec2( 0.0 );
+	#endif
 		float lit = 1.0, left = 1.0;
 		// The car lies on a map of its own, over whatever the others say, and comes last. All of them are read at this one
 		// spot of the shader, as every further one makes every material on the map dearer to build. What the plan says is

@@ -38,6 +38,19 @@ export const PUDDLES = {
 /** The same as `brim` below */
 const brim = (wet: number) => 1 - SHARE * smoothstep(0.3, 0.95, wet);
 
+/** How deep the hollow of a paved road is for every bit that the ground lies under the water, m; and how much deeper earth is washed out */
+const SHALLOW = 0.24;
+const WASHED = 13;
+/**
+ * Depth of a puddle, m, from how far the ground dips under its brim. On a road some 7 cm at the most. Wheels and water dig earth out where
+ * water stands anyway, so most puddles there are a hand deep at the most, and the middle of a few large ones reaches to the sills. As `puddleDeep` below.
+ * @param earth 0 paved, 1 bare
+ */
+export const deepOf = (dip: number, earth: number) => (dip > 0 ? SHALLOW * dip + earth * WASHED * dip ** 4 : 0);
+/** Turf drinks up what stands lower than this under the brim, and is seldom washed out */
+const TURF = 0.12;
+const deepOnTurf = (dip: number) => 0.8 * SHALLOW * Math.max(0, dip - TURF);
+
 /** `uDips` comes from NOISE_PARS (noise.ts), which has to stand in front */
 export const PUDDLE_PARS = /* glsl */ `
 uniform sampler2D uRipple;
@@ -49,6 +62,10 @@ float puddleDip( vec2 p, float wet ) {
 	float edge = ( texture2D( uDips, p / 13.7 + vec2( 0.37, 0.61 ) ).r - 0.5 ) * 0.036;
 	return macro + edge - 1.0 + ${SHARE.toFixed(2)} * smoothstep( 0.3, 0.95, wet );
 }
+/** Its depth, m: 'deepOf' */
+float puddleDeep( float dip, float earth ) { float d = max( dip, 0.0 ); return ${SHALLOW.toFixed(2)} * d + earth * ${WASHED.toFixed(1)} * d * d * d * d; }
+/** Share of the ground's face that standing water covers: blades of grass stick out of it until it is deep. growth: how green the ground is */
+float puddleOver( float dip, float growth ) { return 1.0 - growth * ( 1.0 - 0.7 * smoothstep( ${TURF.toFixed(2)}, ${(TURF + 0.06).toFixed(2)}, dip ) ); }
 /** xy: slopes of the water, z: froth, w: how much of it a tyre has just pressed away */
 vec4 puddleStir( vec2 p ) {
 	vec2 at = ( p - uRippleAt.xy ) / ${SQUARE.toFixed(1)} + 0.5;
@@ -142,51 +159,62 @@ void main() {
 	vec4 round = l + r + d + u;
 	float next = ( 2.0 * c.r - c.g + ${stiff.toFixed(5)} * ( round.r - 4.0 * c.r ) ) * 0.99;
 	// A strip pressed dry closes from its edges
-	float dry = mix( c.a, round.a * 0.25, 0.08 ) * 0.986;
-	float froth = mix( c.b, round.b * 0.25, 0.05 ) * 0.955;
+	float dry = mix( c.a, round.a * 0.25, 0.08 ) * 0.989;
+	float froth = mix( c.b, round.b * 0.25, 0.06 ) * 0.978;
 	vec2 p = ( vAt - 0.5 ) * ${SQUARE.toFixed(1)} + uMiddle;
 	for ( int i = 0; i < 4; i ++ ) {
 		float press = uPress[ i ];
 		if ( press <= 0.0 ) continue;
 		vec2 a = uPath[ i ].xy, way = uPath[ i ].zw - a, off = p - a;
 		float far = length( off - way * clamp( dot( off, way ) / max( dot( way, way ), 1e-5 ), 0.0, 1.0 ) );
+		// Deep water is pushed aside further than the tyre is wide
+		far /= max( press, 1.0 );
 		float under = smoothstep( ${(TREAD * 1.35).toFixed(3)}, ${(TREAD * 0.75).toFixed(3)}, far );
 		float wall = ( far - ${(TREAD * 1.9).toFixed(3)} ) / ${(TREAD * 0.65).toFixed(3)};
 		wall = exp( - wall * wall );
-		next = mix( next, - 0.024 * press, under * 0.8 ) + wall * 0.024 * press;
+		next = mix( next, - 0.022 * press, under * 0.8 ) + wall * 0.022 * press;
 		froth += ( wall * 0.3 + under * 0.1 ) * press;
-		dry = max( dry, under * ( 0.35 + 0.65 * press ) );
+		dry = max( dry, under * min( 0.35 + 0.65 * press, 1.0 ) );
 	}
 	// Ripples end where the water does
 	float held = smoothstep( - 0.004, 0.03, texture2D( uDips, p / ${TILE.toFixed(1)} ).r - 1.0 + ${SHARE.toFixed(2)} * smoothstep( 0.3, 0.95, uWet ) );
-	next = clamp( next, - 0.05, 0.05 ) * held;
+	next = clamp( next, - 0.08, 0.08 ) * held;
 	vec2 rim = smoothstep( 0.0, 0.08, vAt ) * smoothstep( 1.0, 0.92, vAt );
 	gl_FragColor = vec4( next, c.r * held, min( froth, 1.0 ) * ( 0.8 + 0.2 * held ), dry ) * rim.x * rim.y;
 }`,
     }));
   }
 
-  /** Depth of the water at a point of level ground, m */
-  deepAt(x: number, z: number) {
+  /** How far level ground at a point lies under the brim of the water that stands there; not more than 0 where none does */
+  dipAt(x: number, z: number) {
     const wet = CLIMATE.uWet.value;
-    if (wet < 0.3) return 0;
-    const wrap = (v: number) => { const t = (v / TILE) * DOTS - 0.5; return t - Math.floor(t / DOTS) * DOTS; };
-    const u = wrap(x), v = wrap(z), i = Math.floor(u), j = Math.floor(v), i1 = (i + 1) % DOTS, j1 = (j + 1) % DOTS, f = u - i, g = v - j;
-    const { field } = this;
-    const dip = (field[(j % DOTS) * DOTS + (i % DOTS)] * (1 - f) + field[(j % DOTS) * DOTS + i1] * f) * (1 - g) + (field[j1 * DOTS + (i % DOTS)] * (1 - f) + field[j1 * DOTS + i1] * f) * g;
-    return Math.max(0, dip - brim(wet)) * 0.24;
+    if (wet < 0.3) return -1;
+    // The fine warp of its rim as well, or the picture and the wheel would not agree where it begins
+    const dip = this.look(x / TILE, z / TILE) + (this.look(x / 13.7 + 0.37, z / 13.7 + 0.61) - 0.5) * 0.036;
+    return dip - brim(wet);
   }
 
-  /** Feel for water under each wheel */
+  /** The field as a texture that repeats every 1 would give it */
+  private look(s: number, t: number) {
+    const { field } = this, u = s * DOTS - 0.5, v = t * DOTS - 0.5, iu = Math.floor(u), iv = Math.floor(v), f = u - iu, g = v - iv;
+    const i = ((iu % DOTS) + DOTS) % DOTS, j = ((iv % DOTS) + DOTS) % DOTS, i1 = (i + 1) % DOTS, low = j * DOTS, high = ((j + 1) % DOTS) * DOTS;
+    return (field[low + i] * (1 - f) + field[low + i1] * f) * (1 - g) + (field[high + i] * (1 - f) + field[high + i1] * f) * g;
+  }
+
+  /** Feel for water at each wheel. One that skips over a bump under water, as they do all the time when it goes fast, still runs through what stands above that */
   feel(car: Vehicle) {
     const wet = CLIMATE.uWet.value;
     for (let i = 0; i < 4; i++) {
       const w = car.wheels[i];
       this.depth[i] = 0;
-      if (wet < 0.3 || !w.onGround || car.damage.wheels[i].lost || w.surface === 'grass') continue;
-      const d = this.deepAt(w.contact.x, w.contact.z);
+      if (wet < 0.3 || car.damage.wheels[i].lost) continue;
+      const dip = this.dipAt(w.contact.x, w.contact.z);
+      if (dip <= 0) continue;
+      const d = w.surface === 'grass' ? deepOnTurf(dip) : deepOf(dip, w.surface === 'dirt' ? 1 : 0);
       // On a slope it runs off
-      if (d > 0) this.depth[i] = d * smoothstep(0.962, 0.988, this.ground.sample(w.contact.x, w.contact.z, this.sample).normal.y);
+      if (d <= 0) continue;
+      const { normal, height } = this.ground.sample(w.contact.x, w.contact.z, this.sample), stands = d * smoothstep(0.962, 0.988, normal.y);
+      this.depth[i] = w.onGround ? stands : Math.min(stands, Math.max(0, height + stands - w.contact.y));
     }
   }
 
@@ -220,10 +248,10 @@ void main() {
       if (first) for (let i = 0; i < 4; i++) {
         const w = car.wheels[i], b = this.before[i];
         const { x: cx, z: cz } = w.contact;
-        if (w.onGround && !car.damage.wheels[i].lost && !Number.isNaN(b.x)) {
+        if ((w.onGround || this.depth[i] > 0) && !car.damage.wheels[i].lost && !Number.isNaN(b.x)) {
           (u.uPath.value as THREE.Vector4[])[i].set(b.x, b.y, cx, cz);
           const moved = Math.hypot(cx - b.x, cz - b.y);
-          if (moved > 0.004 && moved < 4) press.setComponent(i, 0.04 + 0.96 * smoothstep(0.002, 0.03, this.depth[i]) * smoothstep(0, 9, car.speed));
+          if (moved > 0.004 && moved < 4) press.setComponent(i, (0.04 + 0.96 * smoothstep(0.002, 0.03, this.depth[i]) * smoothstep(0, 9, car.speed)) * (1 + 1.4 * smoothstep(0.03, 0.14, this.depth[i])));
         }
         b.set(cx, cz);
       }

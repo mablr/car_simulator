@@ -3,7 +3,8 @@ import { expect, it } from 'vitest';
 import { Birds } from '../src/render/birds';
 
 it('turns birds where they fly, up or down and into the bend, and those on the ground where they look', () => {
-  const birds = new Birds(40, { heightAt: () => 0, square: () => true, sea: false, country: false });
+  // Many flocks: by chance a few might all sit, or all fly
+  const birds = new Birds(200, { heightAt: () => 0, square: () => true, sea: false, country: false });
   const car = new THREE.Vector3(), v = new THREE.Vector3(0, 0, 12);
   for (let i = 0; i < 300; i++) birds.update(1 / 60, car.addScaledVector(v, 1 / 60), v);
   const inside = birds as unknown as { birds: { x: number; y: number; z: number; vx: number; vy: number; vz: number; heading: number; air: number; flock: number }[]; flocks: { turn: number; high: number }[] };

@@ -4,6 +4,9 @@ import { late } from './late';
 import { Runs, whole } from './runs';
 
 const NEIGHBOURS = 8;
+/** How often the smallest parts are bent and cut out at loading: see `rehearse` */
+const BENDS = 2000;
+const CUTS = 1000;
 /** What has happened to a vertex: it has moved, or something next to it has moved or gone */
 const MOVED = 1, NEARBY = 2;
 /** The deepest fold in sheet metal, m */
@@ -311,14 +314,27 @@ function outward(at: Float32Array, normal: Float32Array, index: ArrayLike<number
  * `computeVertexNormals` of three.js, without its detour through objects, and only around what has moved: this runs in every
  * picture of a crash. Whatever has not moved keeps the normals it was made with, and nothing is turned inside out.
  */
-function smooth(at: Float32Array, normal: Float32Array, index: ArrayLike<number>, { rest, normals, marks }: Skin) {
+function smooth(at: Float32Array, normal: Float32Array, index: ArrayLike<number>, skin: Skin) {
+  spread(index, skin.marks);
+  blank(normal, skin.marks);
+  gather(at, normal, index, index.length, skin.marks);
+  settle(at, normal, skin);
+}
+
+/** What moves turns the triangles it is part of, and those count for their other corners as well */
+function spread(index: ArrayLike<number>, marks: Uint8Array) {
   for (let t = 0; t < index.length; t += 3) {
     const a = index[t], b = index[t + 1], c = index[t + 2];
     if (a === b || !((marks[a] | marks[b] | marks[c]) & MOVED)) continue;
     marks[a] |= NEARBY; marks[b] |= NEARBY; marks[c] |= NEARBY;
   }
+}
+
+function blank(normal: Float32Array, marks: Uint8Array) {
   for (let v = 0; v < marks.length; v++) if (marks[v]) normal[v * 3] = normal[v * 3 + 1] = normal[v * 3 + 2] = 0;
-  gather(at, normal, index, index.length, marks);
+}
+
+function settle(at: Float32Array, normal: Float32Array, { rest, normals, marks }: Skin) {
   for (let v = 0; v < marks.length; v++) {
     if (!marks[v]) continue;
     const i = v * 3, x = normals[i], y = normals[i + 1], z = normals[i + 2];
@@ -509,9 +525,7 @@ export class Deformer {
         whole(normal);
         continue;
       }
-      if (!this.press(s, position.array as Float32Array)) continue;
-      if (this.brittle) this.shatter(s, position.array as Float32Array);
-      smooth(position.array as Float32Array, normal.array as Float32Array, s.geometry.index!.array, s);
+      if (!this.fold(s)) continue;
       runs.begin();
       for (let i = 0; i < marks.length; i++) if (marks[i]) runs.add(i);
       runs.send(position);
@@ -529,6 +543,15 @@ export class Deformer {
       this.shove(t, position.array as Float32Array);
       runs.send(position);
     }
+    return true;
+  }
+
+  /** Bend one skin as its nodes have moved. Returns whether any of it was touched. */
+  private fold(skin: Skin) {
+    const { position, normal } = skin.geometry.attributes, at = position.array as Float32Array;
+    if (!this.press(skin, at)) return false;
+    if (this.brittle) this.shatter(skin, at);
+    smooth(at, normal.array as Float32Array, skin.geometry.index!.array, skin);
     return true;
   }
 
@@ -781,14 +804,35 @@ export class Deformer {
     });
   }
 
-  /** Follow another body for as long as `play` lasts, one of the same kind, and be as before after that */
-  rehearse(body: Bodywork, play: () => void) {
-    const own = this.body;
+  /**
+   * Follow another body for as long as `play` lasts, one of the same kind, and be as before after that. Then the smallest parts are
+   * bent and cut out over and over: the browser compiles a function for good once it has been called often, however long its loops.
+   */
+  rehearse(body: Bodywork, panels: readonly { at: THREE.Vector3; thick: number; spring: number }[], play: () => void) {
+    const own = this.body, none = new THREE.Vector3();
     this.body = body;
     this.seen = -1;
     play();
+    // As crumpled as it is by now, everything comes off once
+    panels.forEach(({ at, thick, spring }, i) => { this.cut(i, at, none, thick, spring); this.finish(); });
+    this.mend();
+    const size = (i: number) => this.panels.get(i)!.pieces.reduce((n, { tris }) => n + tris.length, 0);
+    const [small] = [...this.panels.keys()].filter((i) => this.panels.get(i)!.back).sort((a, b) => size(a) - size(b));
+    if (small !== undefined) for (let n = 0, made = this.panels.get(small)!; n < CUTS; n++) {
+      this.shape(made, panels[small].at, none, panels[small].spring);
+      this.line(made);
+    }
+    const least = <T extends { geometry: THREE.BufferGeometry }>(all: T[]) => all.reduce((a, b) => (b.geometry.index!.count < a.geometry.index!.count ? b : a), all[0]);
+    const skin = least(this.skins), trim = least(this.trims);
+    this.stirred.fill(1);
+    for (let n = 0; n < BENDS; n++) {
+      this.runs.begin();
+      if (skin) this.fold(skin);
+      if (trim) this.shove(trim, trim.geometry.attributes.position.array as Float32Array);
+    }
     this.body = own;
     this.seen = -1;
+    this.wasIntact = false;
     this.mend();
     this.update();
   }

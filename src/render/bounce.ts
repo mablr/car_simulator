@@ -102,10 +102,23 @@ float bounceDay() {
 /** Share of the sky there, for light mirrored from this direction. The coarser the surface, the wider it looks. */
 float bounceOpen( vec3 way, float rough ) {
 	float seen = clamp( ( bounceSky.w + dot( bounceSky.xyz, way ) ) / max( 0.5 + 0.5 * way.y, 0.2 ), 0.0, 1.0 );
-	return mix( smoothstep( 0.12, 0.88, seen ), seen, rough ) * smoothstep( - 0.12 - 0.6 * rough, 0.12 + 0.6 * rough, way.y );
+	float open = mix( smoothstep( 0.12, 0.88, seen ), seen, rough ) * smoothstep( - 0.12 - 0.6 * rough, 0.12 + 0.6 * rough, way.y );
+#ifdef BOUNCE_LIGHT
+	// Nothing but the sky is mirrored here, and to that share trees and houses are a haze: a puddle far off would be a patch of snow.
+	// How high they rise all around follows from how much sky there is, and on which side they do from where most of it is.
+	float rise = max( 1.0 - 2.0 * bounceSky.w - 1.57 * dot( bounceSky.xz, way.xz ) / max( length( way.xz ), 0.05 ), 0.0 );
+	// Between crowns and roofs a quarter of it still comes through.
+	open *= mix( 0.25 + 0.75 * smoothstep( 0.5 * rise - 0.06, 1.5 * rise + 0.06, way.y ), 1.0, smoothstep( 0.1, 0.45, rough ) );
+#endif
+	return open;
 }
 vec3 bounceShine( vec3 light, vec3 way, float rough ) {
-	return light * bounceOpen( way, rough ) + bounceGlow * ( RECIPROCAL_PI * max( 1.0 + 1.2 * dot( bounceWay, way ), 0.0 ) );
+	float open = bounceOpen( way, rough ), glow = max( 1.0 + 1.2 * dot( bounceWay, way ), 0.0 );
+#ifdef BOUNCE_LIGHT
+	// A mirror that looks at a house sees that house, not the mean of it and all the sky beside it
+	glow = mix( min( ( 1.0 - open ) / max( 1.0 - bounceSky.w, 0.3 ), 3.0 ), glow, smoothstep( 0.1, 0.45, rough ) );
+#endif
+	return light * open + bounceGlow * ( RECIPROCAL_PI * glow );
 }
 #endif
 `;

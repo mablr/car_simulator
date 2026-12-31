@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import { ANCHORS, levelsOf, PAIRS, weightOf } from '../src/render/blockEncoder';
-import { blocksFor, candidates, condense, Doorman, prominence, sendRest, slimShadow, swap, TextureStream } from '../src/render/textureStream';
+import { blocksFor, candidates, condense, Doorman, nearFirst, prominence, sendAhead, sendRest, slimShadow, swap, TextureStream } from '../src/render/textureStream';
 
 const data = (size: number, height = size) => {
   const t = new THREE.DataTexture(new Uint8Array(size * height * 4), size, height);
@@ -148,10 +148,52 @@ describe('packing what the game drew itself', () => {
     expect(sent[1][1]).toBeGreaterThan(sent[0][1]);
   });
 
+  /** Stands in for the card: what is on it, and which rows were sent when */
+  const card = (during = (_: number) => {}) => {
+    const held = new Map<THREE.Texture, { __webglTexture?: object }>(), strips: [number, number, boolean][] = [];
+    const of = (t: THREE.Texture) => held.get(t) ?? (held.set(t, {}), held.get(t)!);
+    const renderer = {
+      properties: { get: of },
+      initTexture: (t: THREE.Texture) => { of(t).__webglTexture = t.source; },
+      copyTextureToTexture: (_: THREE.Texture, twin: THREE.Texture, part: THREE.Box2, to: THREE.Vector2) => { strips.push([to.y, part.max.y - part.min.y, twin.generateMipmaps]); during(strips.length); },
+    } as unknown as THREE.WebGLRenderer;
+    return { renderer, strips, of };
+  };
+
+  it('sends a very large picture in strips, and hands it over once it is complete', async () => {
+    const t = data(2048), before = t.source, { renderer, strips, of } = card(() => expect(of(t).__webglTexture).toBeUndefined());
+    t.generateMipmaps = true;
+    await sendAhead(renderer, candidates([mesh({ map: t })]), new Doorman(2, async () => {}), 1 << 20);
+    expect(strips).toEqual([[0, 512, false], [512, 512, false], [1024, 512, false], [1536, 512, true]]);
+    expect(t.source).not.toBe(before);
+    expect(t.source.dataReady).toBe(true);
+    expect(of(t).__webglTexture).toBe(t.source);
+  });
+
+  it('leaves the rest to three.js if a picture is seen or drawn on while it is on its way', async () => {
+    for (const seen of [true, false]) {
+      const t = data(2048), before = t.source, { renderer, strips, of } = card((n) => { if (n === 2) { if (seen) of(t).__webglTexture = {}; else t.needsUpdate = true; } });
+      await sendAhead(renderer, candidates([mesh({ map: t })]), new Doorman(2, async () => {}), 1 << 20);
+      expect(strips).toHaveLength(2);
+      expect(t.source).toBe(before);
+    }
+  });
+
+  it('puts first what is seen most of from where the car stands', () => {
+    const scene = new THREE.Scene(), [far, near] = [data(1024), data(512)];
+    for (const [map, x] of [[far, 400], [near, 10]] as const) {
+      const m = mesh({ map });
+      m.position.x = x;
+      m.updateMatrixWorld();
+      scene.add(m);
+    }
+    expect(nearFirst(candidates([scene]), scene, new THREE.Vector3()).map((f) => [...f.textures][0])).toEqual([near, far]);
+  });
+
   it('does not freeze a picture that changed while it was being packed', async () => {
     const t = data(512);
     const stream = { blocks: 'bc7', pack: async () => { t.needsUpdate = true; return { levels: levels(512), mean: [0, 0, 0, 0] }; } } as unknown as TextureStream;
-    await condense({ initTexture() {} } as unknown as THREE.WebGLRenderer, [mesh({ map: t })], stream, new Doorman(2, async () => {}));
+    await condense({ initTexture() {} } as unknown as THREE.WebGLRenderer, candidates([mesh({ map: t })]), stream, new Doorman(2, async () => {}));
     expect((t as THREE.Texture & { isCompressedTexture?: boolean }).isCompressedTexture).toBeFalsy();
   });
 });

@@ -650,6 +650,9 @@ export class Debris {
     this.churn.curtain.tell(movers);
   }
 
+  /** What flies right beside the car would be seen in its paint as if it were as far away as the houses, and huge */
+  get unmirrored(): THREE.Object3D[] { return [this.churn.earth.group, this.churn.curtain.mesh]; }
+
   /** Stones, sods and lumps in the air */
   get gravelCount() {
     return this.churn.earth.airborne;
