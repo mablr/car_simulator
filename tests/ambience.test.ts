@@ -54,8 +54,13 @@ describe('sounds of the place', () => {
 
     const sub = [60, 80, 100, 130];
     const spray = [1500, 2200, 3200, 4200];
-    const deepBright = bandTone(deep, spray) / Math.max(1e-9, bandTone(deep, sub));
-    const roadBright = bandTone(road, spray) / Math.max(1e-9, bandTone(road, sub));
+    // Each take is another roll of the dice, and single tones in noise jump about: a dozen takes of each
+    const bright = (make: (rate: number) => Float32Array) => {
+      let high = 0, low = 0;
+      for (let i = 0; i < 12; i++) { const take = make(RATE); high += bandTone(take, spray); low += bandTone(take, sub); }
+      return high / low;
+    };
+    const deepBright = bright(splash), roadBright = bright(puddle);
     expect(roadBright).toBeGreaterThan(deepBright * 2);
   });
 });

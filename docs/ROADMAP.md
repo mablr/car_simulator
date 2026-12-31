@@ -1,80 +1,53 @@
-# Feuille de route : deux fois plus rapide, et bien plus beau
+# Feuille de route
 
-État des lieux du 30 décembre 2026, tiré d'un audit du code (sept domaines, constats relus une seconde fois pour tenter de les réfuter) et de mesures.
+État au 31 décembre 2026. Les mesures comparent cette version à la version `91b18ad` du 30 décembre, par paires, sur des machines **sans carte graphique**. La colonne « processeur » vaut pour de vraies machines ; le « dessin » vient d'un rendu logiciel, qui permet de comparer deux versions mais **pas** de prédire des images par seconde.
 
-## Où passe le temps aujourd'hui
+## Fait
 
-Mesuré avec `npm run bench`, graphismes « High », 960 × 540, avant toute modification. La machine n'a pas de carte graphique : la colonne « dessin » vient d'un rendu logiciel. Elle permet de comparer deux versions, **pas** de prédire des images par seconde.
+- **Lumière** : ciel, soleil et brume tirés d'un même air physique ; nuages en volume et leurs ombres ; lumière renvoyée par le sol et les murs ; phares et lampadaires reflétés dans la route mouillée.
+- **Eau** : vagues d'un spectre mesuré, flaques qui se vident sous les roues, murs d'eau, nuage d'aérosol des F1 selon la vitesse et l'aérodynamique de chaque voiture.
+- **Terre** : boue, cailloux, sable et poussière arrachés selon le pneu, le sol et la vitesse ; carrosserie et pneus qui se salissent et se nettoient.
+- **Voitures** : peinture mesurée, cockpits avec rétroviseurs, essuie-glaces et instruments éclairés, dégâts avec de vrais morceaux.
+- **Décor** : arbres tous différents, façades en relief avec pièces et vitrines, public modelé, herbe de plusieurs sortes.
+- **Chocs** : tout ce dont un choc a besoin est préparé pendant le chargement. Plus aucun shader n'est construit au moment du choc ; la pire image va de 11 à 57 ms selon le cas, contre 30 à 503 ms.
 
-| Carte | Appels de dessin | Triangles | Processeur, ms | dont simulation | Dessin (logiciel), ms |
-|---|---:|---:|---:|---:|---:|
-| Paris | 564 | 1 153 000 | 17,0 | 0,4 | 1073 |
-| Spa | 312 | 1 034 000 | 12,4 | 0,3 | 951 |
-| Portugal | 368 | 1 104 000 | 11,4 | 0,3 | 733 |
-| Copacabana | 644 | 3 107 000 | 17,2 | 0,4 | 1304 |
-| Piste d'essai | 310 | 338 000 | 8,5 | 0,2 | 473 |
+## Mesures, graphismes « High »
 
-Ce que cela dit :
+| Carte | Processeur | Dessin (logiciel) |
+|---|---|---|
+| Portugal, sec | ×1,40 plus rapide | ×0,77, plus lent |
+| Portugal, pluie | ×0,95 à ×0,99, un peu plus lent | ×0,47, plus lent |
+| Spa, sec | ×1,08 à ×1,34 | ×1,07 |
+| Spa, pluie | ×1,04 à ×1,38 | ×0,82, plus lent |
 
-- **Les pixels coûtent le plus cher.** Un pixel de sol calcule 16 à 26 bruits procéduraux, sur deux couches qui font le même travail, puis lit 12 à 24 fois les ombres. La conversion en couleurs d'écran est refaite pour chaque fragment, même caché ensuite.
-- **À Paris, le reflet dans la Seine redessine 199 objets à chaque image**, même quand l'eau n'est pas visible.
-- **La physique est presque gratuite** (0,2 à 0,4 ms). Il y a de la place pour l'enrichir.
-- **La résolution adaptative ne fait rien sur un écran ordinaire** (densité 1), et ailleurs elle vise 53 images/s, jamais 120 ou 144.
+Mesuré avec deux petites optimisations qui ne sont pas encore dans le jeu. Les autres cartes et « Low » restent à mesurer sur cette version.
+
+## À faire
+
+### Vitesse
+
+- Dessin sous la pluie : trouver ce qui coûte (route mouillée, miroir des flaques, boue, nuage, herbe) et le ramener sous la version de départ.
+- Première pluie et changement d'heure : une image peut bloquer 2 à 4 s en rendu logiciel.
+- Chargement en « Low » : environ 10 s de plus au Portugal et à Copacabana en rendu logiciel.
+- Mesurer sur de vraies cartes graphiques et de vrais téléphones.
+
+### Image
+
+- Boue : des gerbes plus massives, avec des bords doux et déchirés.
+- Nuage d'aérosol en « Low » : du relief au lieu d'une nappe lisse.
+- Intérieur de la Quattro trop sombre sous la pluie ; console de l'A110 trop claire.
+
+### Conduite
+
+- Une voiture peut être projetée en l'air au bord du quai, à Paris.
+- Une F1 coincée entre deux obstacles continue de pousser au lieu de s'arrêter.
+- Après un saut, des débris peuvent entrer de quelques centimètres dans la voiture.
+
+### Code
+
+- `startGame()` est une seule fonction de plus de mille lignes, à découper.
+- Le fichier principal du jeu dépasse 1 Mo.
 
 ## Choix technique : rester sur WebGL2
 
-Three.js ne prend en charge ni `ShaderMaterial` ni `onBeforeCompile` avec WebGPU. Le jeu en compte 22 et 23, plus des modifications globales des shaders : ce serait une réécriture de plusieurs mois, pour un moteur aujourd'hui plus lent côté processeur (ticket three.js nº 30560). On y reviendra quand ce ticket sera fermé.
-
-## Chantiers
-
-Chaque chantier est terminé quand son critère est mesuré, pas quand le code est écrit.
-
-### 1. Vitesse
-
-| Quoi | Critère |
-|---|---|
-| Bruits procéduraux remplacés par une texture précalculée, une seule couche de détail | Dessin nettement plus court à résolution égale |
-| Une seule conversion en couleurs d'écran, à la fin | Aucun matériau ne fait plus le tone mapping sur « High » |
-| Reflet dans l'eau seulement si l'eau est visible, sans herbe ni pluie, une image sur deux | 0 appel « water mirror » dans les rues de Paris |
-| Résolution interne séparée de l'écran, pilotée par le temps réel et la fréquence de l'écran, avec agrandissement de qualité | Fonctionne à densité 1, vise 60 à 240 Hz |
-| Spectateurs, bordures et grillages de Spa découpés par secteur, avec niveaux de détail | Moins de 600 000 triangles à Spa |
-| Arbres : une seule sélection par image, ombres de contact limitées aux arbres proches | Moins d'envois à la carte |
-
-### 2. Lumière et image
-
-- Image en haute dynamique (HDR) : halos, éblouissement et reflets gardent leur vraie intensité.
-- Occlusion ambiante, pour que voitures, murs et trottoirs soient posés au sol.
-- Exposition automatique, brume mélangée en lumière linéaire.
-- Reflets des phares et lampadaires sur route mouillée ; filtrage du scintillement des surfaces brillantes.
-- Peinture : correction de l'indice de réfraction, suppression de la lueur ajoutée la nuit.
-- La voiture se reflète dans l'eau.
-
-### 3. Variation systématique
-
-- Un seul générateur aléatoire à graine, partagé par le monde et les shaders : varié d'un endroit à l'autre, identique d'un chargement à l'autre.
-- Pavage hexagonal des surfaces irrégulières, pour supprimer la répétition des photos.
-- Plusieurs silhouettes par essence d'arbre, au lieu d'une.
-- Façades, vitrines et véhicules garés : usure, saleté et détails propres à chacun.
-
-### 4. Conduite et projections
-
-- Pas de temps calé sur l'image : aujourd'hui la voiture avance de 6 ou 7 ms par image à 144 Hz, ce qui se voit.
-- Contrôle de stabilité qui connaît la pluie et la bonne inertie ; effet gyroscopique des roues ; freins qui chauffent ; pincement ; effet de sol lié à la garde au sol.
-- Route avec un relief réaliste (ISO 8608) au lieu d'un asphalte parfaitement lisse.
-- Sol meuble : enfoncement et résistance (Bekker-Wong), limite de traction (Janosi-Hanamoto). Aquaplanage par roue, selon la vitesse et l'eau.
-- Cailloux et mottes calculés par la carte graphique, bien plus nombreux, qui retombent et rebondissent.
-- **Carrosserie qui se salit et se mouille** : poussière, boue, eau. Rien n'existe aujourd'hui.
-
-### 5. Dettes
-
-- `startGame()` est une seule fonction de 1 220 lignes.
-- `rb19Model.ts` et `f12023Models.ts` ont environ 1 400 lignes en commun.
-- Chaque F1 adverse crée ses propres textures (environ 44 Mo) et ne les libère pas en partant.
-- Le jeu tient en un seul fichier de 1,5 Mo, toutes cartes et voitures comprises.
-- Un test dépend de délais de 30 ms et échoue sous charge. Les tests de shaders cherchent des mots dans le texte sans jamais compiler.
-- Les textures sont servies « immuables un an » sans version dans leur nom : les joueurs du serveur Node garderaient les anciennes.
-- Anglais et français se mélangent à l'écran.
-
-## Plus tard
-
-Textures compressées (KTX2) en tableaux, imposteurs octaédriques pour les arbres lointains, anti-crénelage temporel, réflexions en espace écran, tampon de profondeur inversé, géométrie des cartes préparée à la compilation.
+Three.js ne prend en charge ni `ShaderMaterial` ni `onBeforeCompile` avec WebGPU, et tout le rendu du jeu en dépend. Ce serait une réécriture de plusieurs mois. On y reviendra quand le ticket three.js nº 30560 sera fermé.
