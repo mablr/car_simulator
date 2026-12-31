@@ -27,7 +27,7 @@ export function showHome() {
   home.id = 'home';
   home.innerHTML = `
     <h1>Car Simulator</h1>
-    <section><h2>${t('Map')}</h2><div class="cards" id="home-maps">${MAPS.map((m) => card('map', m.id, said(m.name.split(/,| — /)[0]), said(m.place))).join('')}</div><div id="home-own"><button type="button" id="home-add">${t('Add a map')}</button></div><p id="home-problem" role="alert" hidden></p></section>
+    <section><h2>${t('Map')}</h2><div class="cards" id="home-maps">${MAPS.map((m) => card('map', m.id, said(m.name.replace('Circuit de ', '').split(/,| — /)[0]), said(m.place))).join('')}<button type="button" class="card" id="home-add"><i aria-hidden="true">+</i><b>${t('Add a map')}</b><small>${t('.carmap file')}</small></button></div><div id="home-own"></div><p id="home-problem" role="alert" hidden></p></section>
     <section class="last">
       <div><h2>${t('Car')}</h2><div class="cards">${CARS.map((c) => card('car', c.id, c.name)).join('')}</div></div>
       <div>
@@ -41,7 +41,6 @@ export function showHome() {
       </div>
     </section>`;
 
-  const addButton = home.querySelector<HTMLElement>('#home-add')!;
   const problem = home.querySelector<HTMLElement>('#home-problem')!;
   const qualityNote = home.querySelector<HTMLElement>('#home-quality-note')!;
   const mpCountBadge = home.querySelector<HTMLElement>('#home-mp-count')!;
@@ -84,7 +83,7 @@ export function showHome() {
       const b = Object.assign(document.createElement('button'), { type: 'button', textContent: m.name });
       b.dataset.map = localId(m.key);
       return b;
-    }), addButton);
+    }));
     if (own.some((m) => localId(m.key) === wanted)) map = wanted!;
     mark();
   };

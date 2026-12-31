@@ -41,7 +41,7 @@ On a phone, use the buttons, slide a thumb or tilt. Gamepads work too, and your 
 
 ## Drive in your own town
 
-In the game, open **Maps**, choose **Create a map with AI** and give the copied [instructions](public/make-a-map.md) to an AI agent. Drop the `.carmap` file it makes on the game. It stays in your browser and is never uploaded.
+In the game, open **Menu**, then **Maps**, choose **Create a map with AI** and give the copied [instructions](public/make-a-map.md) to an AI agent. Drop the `.carmap` file it makes on the game. It stays in your browser and is never uploaded.
 
 ## Development
 

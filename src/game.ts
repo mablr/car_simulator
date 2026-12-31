@@ -219,7 +219,7 @@ export async function startGame(mpSession?: SpaRaceSession): Promise<void> {
       case 'KeyG': hud.toggle('telemetry'); break;
       case 'KeyJ': hud.nextMoment(); break;
       case 'KeyK': hud.nextWeather(); break;
-      case 'KeyL': hud.toggle('maps'); break;
+      case 'KeyL': hud.toggle('menu', 'Maps'); break;
       case 'KeyH': hud.toggle('menu'); break;
       case 'Escape': hud.escape(); break;
     }

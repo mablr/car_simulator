@@ -9,7 +9,7 @@ const STORE = 'car-simulator-lang';
 
 const FRENCH = {
   // The start page
-  Map: 'Carte', Car: 'Voiture', Graphics: 'Graphismes', Drive: 'Conduire', 'Add a map': 'Ajouter une carte',
+  Map: 'Carte', Car: 'Voiture', Graphics: 'Graphismes', Drive: 'Conduire', 'Add a map': 'Ajouter une carte', '.carmap file': 'Fichier .carmap',
   Low: 'Basse', High: 'Haute',
   'Multiplayer': 'Multijoueur',
   'Online': 'En ligne',
@@ -19,7 +19,7 @@ const FRENCH = {
   'Checking the map…': 'Vérification de la carte…',
   'This file could not be read.': 'Ce fichier est illisible.',
   Paris: 'Paris', 'Rio de Janeiro': 'Rio de Janeiro', 'Gravel stage, Fafe': 'Spéciale sur terre, Fafe', 'Ardennes, Belgium': 'Ardennes, Belgique',
-  'Room to crash': 'De la place pour se crasher', 'Test track': "Piste d'essai",
+  'Room to crash': 'De quoi se crasher', 'Test track': "Piste d'essai",
 
   // Turning the phone
   'Go landscape': 'Passer en horizontal',
@@ -48,7 +48,7 @@ const FRENCH = {
   Torque: 'Couple', Power: 'Puissance', '{n} rpm': '{n} tr/min',
   Damage: 'Dégâts', Bodywork: 'Carrosserie', Engine: 'Moteur', Cooling: 'Refroidissement', Suspension: 'Suspension', Tyres: 'Pneus',
   'Repair car': 'Réparer la voiture',
-  Maps: 'Cartes',
+  Maps: 'Cartes', Settings: 'Réglages', Controls: 'Commandes', 'Close the menu': 'Fermer le menu',
   'A <b>.carmap</b> file from your device. It stays in this browser.': 'Un fichier <b>.carmap</b> de votre appareil. Il reste dans ce navigateur.',
   'Copy for your AI agent': 'Copier pour votre agent IA',
   'Create a map with AI': "Créer une carte avec l'IA",

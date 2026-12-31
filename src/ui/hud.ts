@@ -64,10 +64,11 @@ export interface HudSetup {
   onPhoneWheelStop?: () => void;
 }
 
-const PANES = ['telemetry', 'damage', 'maps', 'menu'] as const;
+const PANES = ['telemetry', 'damage', 'menu'] as const;
 type Pane = (typeof PANES)[number];
-/** Panes to stop and read, rather than to glance at while driving */
-const covers = (pane: Pane | null) => pane === 'menu' || pane === 'maps';
+/** Pages of the menu, by their titles */
+const PAGES = ['Driving', 'Maps', 'Settings', 'Controls'] as const;
+type Page = (typeof PAGES)[number];
 
 const icon = (path: string) => `<svg viewBox="0 0 24 24" aria-hidden="true">${path}</svg>`;
 const ICONS = {
@@ -75,7 +76,6 @@ const ICONS = {
   telemetry: icon('<path d="M3 12h4l3-8 4 16 3-8h4"/>'),
   damage: icon('<path d="M4 16v-4l2.2-5.2A2 2 0 0 1 8 5.5h8a2 2 0 0 1 1.8 1.3L20 12v4zM4 12h16"/><path d="M6 16v2.5M18 16v2.5"/>'),
   camera: icon('<path d="M4 8h3l1.5-2.5h7L17 8h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="3.5"/>'),
-  maps: icon('<path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11z"/><circle cx="12" cy="10" r="2.4"/>'),
   menu: icon('<path d="M4 7h16M4 12h16M4 17h16"/>'),
 };
 
@@ -198,6 +198,7 @@ export class Hud {
   private cachedCrush = 0;
 
   private pane: Pane | null = null;
+  private page: Page = 'Driving';
   private mapShown = true;
   private adding = false;
   /** Where the car would go: the point picked on the large map, moved to where it fits */
@@ -263,63 +264,73 @@ export class Hud {
         <button id="repair" type="button" class="solid">${t('Repair car')}</button>
       </div>
 
-      <div class="pane glass" id="maps" hidden>
-        <h2>${t('Maps')}</h2>
-        <nav id="map-list" aria-label="${t('Maps')}"></nav>
-        <button type="button" id="maps-add" class="solid">${t('Add a map')}</button>
-        <p>${t('A <b>.carmap</b> file from your device. It stays in this browser.')}</p>
-        <div id="maps-problem" role="alert" hidden><p></p><button type="button" id="problem-copy" class="soft">${t('Copy for your AI agent')}</button></div>
-        <details id="maps-ai">
-          <summary>${t('Create a map with AI')}</summary>
-          <p>${t('Name a place. Paste the instructions into an AI agent that can browse and run code, then add the file it makes.')}</p>
-          <label>${t('Place')} <input id="ai-place" type="text" maxlength="120" placeholder="${t('Town, area or address')}" autocomplete="off" /></label>
-          <button type="button" id="ai-copy" class="solid">${t('Copy instructions')}</button>
-          <a href="./make-a-map.md" target="_blank" rel="noopener">${t('Read them first')}</a>
-        </details>
-      </div>
-
-      <div class="pane glass" id="menu" hidden>
-        <section>
+      <div class="pane glass" id="menu" role="dialog" aria-label="${t('Menu')}" hidden>
+        <div class="pages" role="tablist">
+          ${PAGES.map((p) => `<button type="button" role="tab" data-open="${p}">${t(p)}</button>`).join('')}
+          <button type="button" id="menu-close" aria-label="${t('Close the menu')}">×</button>
+        </div>
+        <section data-page="Driving" role="tabpanel" aria-label="${t('Driving')}">
+          <h2>${t('Car')}</h2>
+          <div class="choice" id="cars">${CARS.map(({ id, name }) => `<button type="button" data-car="${id}" aria-pressed="${id === carId}">${name}</button>`).join('')}</div>
+          <h2>${t('Time')} ${key('KeyJ')}</h2>
+          <div class="choice" id="moments">${Object.entries(MOMENTS).map(([m, label]) => `<button type="button" data-moment="${m}">${t(label)}</button>`).join('')}</div>
+          <h2>${t('Weather')} ${key('KeyK')}</h2>
+          <div class="choice" id="weathers">${Object.entries(WEATHERS).map(([w, label]) => `<button type="button" data-weather="${w}">${t(label)}</button>`).join('')}</div>
+          <h2>${t('Camera')} ${key('KeyC')}</h2>
+          <div class="choice" id="views">${Object.entries(VIEWS).map(([v, label]) => `<button type="button" data-view="${v}">${t(label)}</button>`).join('')}</div>
+          <div class="actions">
+            <button type="button" id="restart" class="solid">${t('Back to start')} ${key('KeyR')}</button>
+            <button type="button" id="menu-repair" class="solid">${t('Repair car')} ${key('KeyP')}</button>
+            <a class="soft" id="home-link" href="./">${t('Main menu')}</a>
+          </div>
+        </section>
+        <section id="maps" data-page="Maps" role="tabpanel" aria-label="${t('Maps')}">
+          <nav id="map-list" aria-label="${t('Maps')}"></nav>
+          <button type="button" id="maps-add" class="solid">${t('Add a map')}</button>
+          <p>${t('A <b>.carmap</b> file from your device. It stays in this browser.')}</p>
+          <div id="maps-problem" role="alert" hidden><p></p><button type="button" id="problem-copy" class="soft">${t('Copy for your AI agent')}</button></div>
+          <details id="maps-ai">
+            <summary>${t('Create a map with AI')}</summary>
+            <p>${t('Name a place. Paste the instructions into an AI agent that can browse and run code, then add the file it makes.')}</p>
+            <label>${t('Place')} <input id="ai-place" type="text" maxlength="120" placeholder="${t('Town, area or address')}" autocomplete="off" /></label>
+            <button type="button" id="ai-copy" class="solid">${t('Copy instructions')}</button>
+            <a href="./make-a-map.md" target="_blank" rel="noopener">${t('Read them first')}</a>
+          </details>
+        </section>
+        <section data-page="Settings" role="tabpanel" aria-label="${t('Settings')}">
           <div class="for-touch">
             <h2>${t('Steering')}</h2>
             <div class="choice">${Object.entries(STEERING).map(([s, label]) => `<button type="button" data-steering="${s}">${t(label)}</button>`).join('')}</div>
             <p id="steering-hint"></p>
           </div>
-          <h2>${t('Time')} ${key('KeyJ')}</h2>
-          <div class="choice" id="moments">${Object.entries(MOMENTS).map(([m, label]) => `<button type="button" data-moment="${m}">${t(label)}</button>`).join('')}</div>
-          <h2>${t('Weather')} ${key('KeyK')}</h2>
-          <div class="choice" id="weathers">${Object.entries(WEATHERS).map(([w, label]) => `<button type="button" data-weather="${w}">${t(label)}</button>`).join('')}</div>
           <h2>${t('Graphics')}</h2>
           <div class="choice" id="graphics">${Object.entries(QUALITIES).map(([q, label]) => `<button type="button" data-quality="${q}" aria-pressed="${q === chosenQuality()}">${said(label)}</button>`).join('')}</div>
-          <h2>${t('Car')}</h2>
-          <div class="choice" id="cars">${CARS.map(({ id, name }) => `<button type="button" data-car="${id}" aria-pressed="${id === carId}">${name}</button>`).join('')}</div>
-          <h2>${t('Camera')} ${key('KeyC')}</h2>
-          <div class="choice" id="views">${Object.entries(VIEWS).map(([v, label]) => `<button type="button" data-view="${v}">${t(label)}</button>`).join('')}</div>
           ${Object.entries(GROUPS).filter(([group]) => options.some((o) => o.group === group)).map(([group, title]) => `<h2>${t(title)}</h2>${options.map((o, i) => (o.group === group ? `<button type="button" role="switch" class="option" data-option="${i}"><span>${said(o.label)}</span>${o.key ? key(o.key) : ''}<i></i></button>` : '')).join('')}`).join('')}
         </section>
-        <section>
-          <h2>${t('Driving')}</h2>
+        <section data-page="Controls" role="tabpanel" aria-label="${t('Controls')}">
           <dl class="keys for-touch">
             <dt>${t('Reverse')}</dt><dd>${t('Hold brake when stopped')}</dd>
             <dt>${t('Look around')}</dt><dd>${t('Drag the view')}</dd>
             <dt>${t('Zoom')}</dt><dd>${t('Pinch the view')}</dd>
             <dt>${t('Go somewhere')}</dt><dd>${t('Open the map, tap a place')}</dd>
           </dl>
-          <dl class="keys for-keys">
+          <div class="for-keys columns">
+            <div><h2>${t('Driving')}</h2><dl class="keys">
             <dt>${t('Accelerate, brake')}</dt><dd><kbd>↑</kbd> <kbd>↓</kbd></dd>
             <dt>${t('Steer')}</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd>
             <dt>${t('Handbrake')}</dt><dd><kbd>${t('Space')}</kbd></dd>
             <dt>${t('Shift down, up')}</dt><dd>${key('KeyQ', 'KeyE')}</dd>
             <dt>${t('Reverse')}</dt><dd>${t('Hold brake when stopped')}</dd>
-          </dl>
-          <h2 class="for-keys">${t('View')}</h2>
-          <dl class="keys for-keys">
+            </dl></div>
+            <div><h2>${t('View')}</h2><dl class="keys">
             <dt>${t('Look around, zoom')}</dt><dd>${t('Drag, scroll')}</dd>
             <dt>${t('Large map, click to go there')}</dt><dd>${key('KeyV')}</dd>
+            <dt>${t('Camera')}</dt><dd>${key('KeyC')}</dd>
             <dt>${t('Telemetry')}</dt><dd>${key('KeyG')}</dd>
             <dt>${t('Maps')}</dt><dd>${key('KeyL')}</dd>
             <dt>${t('Menu')}</dt><dd>${t('{a} or {b}', { a: key('KeyH'), b: '<kbd>Esc</kbd>' })}</dd>
-          </dl>
+            </dl></div>
+          </div>
           <h2 class="for-keys">${t('Phone wheel')}</h2>
           <div class="for-keys" id="phone-wheel">
             <button type="button" id="phone-wheel-btn" class="soft">${t('Use iPhone as wheel')}</button>
@@ -331,11 +342,6 @@ export class Hud {
                 <button type="button" id="phone-wheel-stop" class="soft">${t('Disconnect')}</button>
               </div>
             </div>
-          </div>
-          <div class="actions">
-            <a class="soft" id="home-link" href="./">${t('Main menu')}</a>
-            <button type="button" id="restart" class="solid">${t('Back to start')} ${key('KeyR')}</button>
-            <button type="button" id="menu-repair" class="solid">${t('Repair car')} ${key('KeyP')}</button>
           </div>
         </section>
       </div>
@@ -351,7 +357,6 @@ export class Hud {
             ${tab('telemetry', t('Telemetry'))}
             ${tab('damage', t('Damage'))}
             <button type="button" id="camera">${ICONS.camera}<span>${t('Camera')}</span></button>
-            ${tab('maps', t('Maps'))}
             ${tab('menu', t('Menu'))}
           </div>
         </div>
@@ -396,13 +401,11 @@ export class Hud {
     this.paneEls = {
       telemetry: this.el<HTMLElement>('telemetry'),
       damage: this.el<HTMLElement>('damage'),
-      maps: this.el<HTMLElement>('maps'),
       menu: this.el<HTMLElement>('menu'),
     };
     this.paneTabs = {
       telemetry: this.root.querySelector<HTMLElement>('[data-pane="telemetry"]')!,
       damage: this.elDamageTab,
-      maps: this.root.querySelector<HTMLElement>('[data-pane="maps"]')!,
       menu: this.root.querySelector<HTMLElement>('[data-pane="menu"]')!,
     };
     this.menuSteerBtns = [...this.root.querySelectorAll<HTMLElement>('[data-steering]')];
@@ -459,7 +462,7 @@ export class Hud {
       e.preventDefault();
       const file = e.dataTransfer?.files[0];
       if (!file) return;
-      if (this.pane !== 'maps') this.toggle('maps');
+      if (this.pane !== 'menu' || this.page !== 'Maps') this.toggle('menu', 'Maps');
       void this.load(file);
     });
     click('map-toggle', () => this.toggleMap());
@@ -471,6 +474,8 @@ export class Hud {
     });
     this.el('map-canvas').addEventListener('click', (e) => this.pick(e.offsetX, e.offsetY));
     for (const b of this.root.querySelectorAll<HTMLElement>('[data-pane]')) b.addEventListener('click', () => this.toggle(b.dataset.pane as Pane));
+    for (const b of this.root.querySelectorAll<HTMLElement>('[data-open]')) b.addEventListener('click', () => this.turnTo(b.dataset.open as Page));
+    click('menu-close', () => this.closeMenu());
     for (const b of this.root.querySelectorAll<HTMLElement>('[data-view]')) b.addEventListener('click', () => rig.show(b.dataset.view as View));
     for (const b of this.root.querySelectorAll<HTMLElement>('[data-option]')) {
       const o = options[Number(b.dataset.option)];
@@ -613,7 +618,7 @@ export class Hud {
     const name = (code: string) => this.root.querySelector(`kbd[data-code="${code}"]`)?.textContent ?? '';
     const n = this.el<HTMLElement>('toast');
     n.textContent = this.touch.shown ? this.touch.hint : t('Drive with the arrow keys. Drag to look around. {key} for the menu.', { key: name('KeyH') });
-    n.classList.add('show');
+    n.classList.add('show', 'tip');
     this.toastTimer = Infinity;
   }
 
@@ -624,7 +629,7 @@ export class Hud {
   /** The game's maps, then the player's own. Names come from files, so they are only ever set as text. */
   private async listMaps() {
     const own = await localMaps().catch(() => []); // private windows may refuse
-    const rows = [...MAPS.map((m) => ({ id: m.id, name: m.name, key: 0 })), ...own.map((m) => ({ id: localId(m.key), name: m.name, key: m.key }))];
+    const rows = [...MAPS.map((m) => ({ id: m.id, name: said(m.name), key: 0 })), ...own.map((m) => ({ id: localId(m.key), name: m.name, key: m.key }))];
     this.el<HTMLElement>('map-list').replaceChildren(...rows.map(({ id, name, key }) => {
       const row = document.createElement('div');
       const link = Object.assign(document.createElement('a'), { href: `?map=${id}`, textContent: name });
@@ -669,15 +674,23 @@ export class Hud {
     }
   }
 
-  /** One pane at a time keeps the road in view */
-  toggle(pane: Pane) {
-    this.pane = this.pane === pane ? null : pane;
-    if (this.pane === 'maps') void this.listMaps();
+  /** One pane at a time keeps the road in view. The menu can be opened at one of its pages. */
+  toggle(pane: Pane, page = this.page) {
+    this.pane = this.pane === pane && page === this.page ? null : pane;
+    if (this.pane === 'menu') this.turnTo(page);
     if (this.pane) {
       this.minimap.large = false;
       this.paneEls[this.pane].scrollTop = 0;
     }
     this.show();
+  }
+
+  private turnTo(page: Page) {
+    this.page = page;
+    if (page === 'Maps') void this.listMaps();
+    for (const n of this.root.querySelectorAll<HTMLElement>('[data-page]')) n.hidden = n.dataset.page !== page;
+    for (const b of this.root.querySelectorAll<HTMLElement>('[data-open]')) b.setAttribute('aria-selected', String(b.dataset.open === page));
+    this.paneEls.menu.scrollTop = 0;
   }
 
   /** Close the menu pane if it is currently open (e.g. when a phone wheel connects). */
@@ -690,11 +703,7 @@ export class Hud {
 
   /** Open the Menu pane scrolled directly to the iPhone steering wheel pairing section. */
   openPhoneWheel() {
-    if (this.pane !== 'menu') {
-      this.pane = 'menu';
-      this.minimap.large = false;
-      this.show();
-    }
+    if (this.pane !== 'menu' || this.page !== 'Controls') this.toggle('menu', 'Controls');
     this.el<HTMLElement>('phone-wheel').scrollIntoView?.({ block: 'nearest' });
   }
 
@@ -793,8 +802,8 @@ export class Hud {
     const { large } = this.minimap;
     if (!large) this.target = this.minimap.pin = null;
     // Nothing to press by accident behind the menu
-    document.body.classList.toggle('covered', covers(this.pane) || large);
-    if (covers(this.pane) || large) this.touch.release();
+    document.body.classList.toggle('covered', this.pane === 'menu' || large);
+    if (this.pane === 'menu' || large) this.touch.release();
     for (const id of PANES) {
       this.paneEls[id].hidden = this.pane !== id;
       this.paneTabs[id].setAttribute('aria-expanded', String(this.pane === id));
@@ -837,6 +846,7 @@ export class Hud {
 
   toast(text: string, seconds = 1.4) {
     this.elToast.textContent = said(text);
+    this.elToast.classList.remove('tip');
     this.elToast.classList.add('show');
     this.toastTimer = seconds;
   }
@@ -941,7 +951,7 @@ export class Hud {
       const hint = HINTS[this.touch.steering];
       if (hint !== this.lastSteeringHint) {
         this.lastSteeringHint = hint;
-        this.elSteeringHint.textContent = hint;
+        this.elSteeringHint.textContent = t(hint);
       }
       for (let i = 0; i < this.menuSteerBtns.length; i++) {
         const b = this.menuSteerBtns[i];
