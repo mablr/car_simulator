@@ -518,6 +518,7 @@ export function enhanceCarPaint<T extends THREE.MeshPhysicalMaterial | THREE.Mes
     // Not `reflectivity` as well: that is another name for the same thing, and would undo this
     mat.ior = 1.5;
   }
+  mat.userData.bodywork = true;
   const flop = { value: 0.85 * (options.flopStrength ?? 1.0) };
 
   return chainOnBeforeCompile<T>(mat, 'car-paint-clearcoat-v2', (shader) => {

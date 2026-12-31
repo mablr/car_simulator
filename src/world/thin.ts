@@ -50,6 +50,9 @@ export class Thin {
     if (mesh.geometry.index && mesh.geometry.index.count >= LEAST * 3) this.waiting.push({ mesh, box, steps: ground ? GROUND : STEPS });
   }
 
+  /** Whether shorter lists are still to come for it */
+  takes(mesh: THREE.Mesh) { return this.waiting.some((w) => w.mesh === mesh); }
+
   /** @param x where the car is: what gains most comes first */
   start(x: number, z: number) {
     if (this.worker) return;

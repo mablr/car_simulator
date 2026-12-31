@@ -324,12 +324,12 @@ describe('on the page', () => {
     for (const x of [0, 2000]) { const m = new THREE.Mesh(new THREE.PlaneGeometry(100, 100).rotateX(-Math.PI / 2), new THREE.MeshStandardMaterial()); m.position.x = x; group.add(m); }
     const told: Order[] = [], copied: number[][] = [];
     const worker = { postMessage: (o: Order) => told.push(o), terminate: vi.fn(), onmessage: undefined as unknown as (e: { data: Reply }) => void };
-    const renderer = { copyTextureToTexture: (_a: unknown, _b: unknown, box: THREE.Box3, to: THREE.Vector3) => copied.push([...to.toArray(), ...box.max.toArray()]) };
+    const chip = new EventTarget(), renderer = { domElement: chip, copyTextureToTexture: (_a: unknown, _b: unknown, box: THREE.Box3, to: THREE.Vector3) => copied.push([...to.toArray(), ...box.max.toArray()]) };
     const b = new Bounce(renderer as unknown as THREE.WebGLRenderer, { group } as unknown as World, { spots: 32, rays: 8 }, () => worker as unknown as Worker);
     const light = new Climate('morning', 'clear').light, eye = new THREE.Vector3(), sun = new THREE.DirectionalLight();
     const run = (n = 20) => { for (let i = 0; i < n; i++) b.update(eye, light, 0.1, sun); };
     const ready = (x: number, all = true) => { const { trip } = told.filter((t) => t.to).at(-1)!; for (const level of [0, 1]) worker.onmessage({ data: { level, middle: [x, 0], trip: trip!, all } }); };
-    return { b, told, copied, worker, eye, sun, run, ready };
+    return { b, told, copied, worker, eye, sun, run, ready, chip };
   }
 
   it('hands over what is near, forgets what is far behind, and says where to go', () => {
@@ -350,14 +350,21 @@ describe('on the page', () => {
   });
 
   it('shows nothing before a grid is whole, then fades it in, and shadows get as dark as they are', () => {
-    const { copied, worker, sun, run, ready } = page();
+    const { copied, worker, sun, run, ready, chip, b } = page();
     run();
     expect([BOUNCE[0], BOUNCE[1]]).toEqual([0, 0]);
     worker.onmessage({ data: { level: 1, x: 8, z: 16, w: 2, d: 1, data: new Uint16Array(2 * SHEETS * 4).fill(half(0.25)) } });
     run();
     expect(copied).toEqual([[8, 16, SHEETS, 2, 1, SHEETS]]);
     const { data } = BOUNCE_UNIFORMS.uBounceField.value.image as unknown as { data: Uint16Array };
-    expect(data.reduce((n, v) => n + +(v === half(0.25)), 0)).toBe(2 * SHEETS * 4);
+    const counted = (light: number) => data.reduce((n, v) => n + +(v === half(light)), 0);
+    // Only when the graphics chip forgets everything is it needed here: the last there was of each place, and where it belongs
+    worker.onmessage({ data: { level: 1, x: 8, z: 16, w: 2, d: 1, data: new Uint16Array(2 * SHEETS * 4).fill(half(0.5)) } });
+    run(1);
+    expect(counted(0.5)).toBe(0);
+    chip.dispatchEvent(new Event('webglcontextlost'));
+    expect([counted(0.25), counted(0.5)]).toEqual([0, 2 * SHEETS * 4]);
+    for (let k = 0; k < SHEETS; k++) for (const c of [0, 7]) expect(data[(((SHEETS + k) * 32 + 16) * 32 + 8) * 4 + c]).toBe(half(0.5));
     expect(BOUNCE[1]).toBe(0);
     expect(sun.shadow.intensity).toBeCloseTo(0.9, 5);
     ready(0);
@@ -367,6 +374,10 @@ describe('on the page', () => {
     run(60);
     expect(BOUNCE[0]).toBeCloseTo(1, 2);
     expect(sun.shadow.intensity).toBeCloseTo(1, 2);
+    b.dispose();
+    data.fill(0);
+    chip.dispatchEvent(new Event('webglcontextlost'));
+    expect(counted(0.5)).toBe(0);
   });
 
   it('at a steady hour, whatever the weather, the worker is left alone', () => {

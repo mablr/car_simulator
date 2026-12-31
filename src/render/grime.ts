@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { sameForAll } from './send';
 import type { Vehicle } from '../physics/vehicle';
 import { clamp, smoothstep } from '../physics/util';
 import { chance, stream } from '../random';
@@ -264,6 +265,7 @@ export class Grime {
       uGrimeMean: { value: new THREE.Vector4(0, 0, 0, 0) }, uGrimeOn: { value: 0 }, uGrimeWheels: { value: this.wheels },
       uGrimeTreads: { value: this.treads }, uGrimeTyres: { value: [new THREE.Vector3(0.33, 0.12, 0), new THREE.Vector3(0.33, 0.12, 0)] },
     };
+    sameForAll(this.uniforms);
     this.wear(model);
   }
 

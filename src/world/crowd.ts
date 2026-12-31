@@ -9,31 +9,35 @@ export interface Level { upTo: number; pieces: Piece[] }
 export interface Member { at: THREE.Matrix4; color?: THREE.Color }
 
 interface One extends Member { x: number; z: number; mark: number; shown: boolean; level: number; /** Where it is written down: at which level, and as the how manyth there */ drawn: number; slot: number; square: Square }
-interface Drawn { meshes: THREE.InstancedMesh[]; places: THREE.InstancedBufferAttribute; colors?: THREE.InstancedBufferAttribute; marks?: THREE.InstancedBufferAttribute }
+interface Drawn { meshes: THREE.InstancedMesh[]; /** Whoever is drawn so, in the order they are written down */ who: One[]; places: THREE.InstancedBufferAttribute; colors?: THREE.InstancedBufferAttribute; marks?: THREE.InstancedBufferAttribute }
 interface Square { x0: number; x1: number; z0: number; z1: number; all: One[]; levels: Drawn[]; sphere: THREE.Sphere; seen: boolean; way: number; stale: boolean }
 
 /** Side of the squares that are skipped when out of view, m */
 const SQUARE = 320;
+/** With no more corners than this, seen from afar, a crowd is cut into squares as wide as it can be seen: to draw what is behind the camera as well costs the graphics card less than each call costs the processor */
+const FEW = 60000;
+/** So many stretches of a list are sent on their own. With more, all from the first to the last. */
+const STRETCHES = 6;
 /** The shaded area reaches this far from the car, corners included, m */
 const SHADE_SQ = 205 * 205;
 
-/** Only what has been written: the buffer has room for all of a square at every level */
-function send(a: THREE.InstancedBufferAttribute, from: number, count: number) {
-  // Out of sight nothing is taken away: once it is seen again, all of it
-  if (a.updateRanges.length > 15) {
-    a.clearUpdateRanges();
-    from = 0;
-    count = a.array.length;
-  }
-  a.addUpdateRange(from, count);
+/** This place in the list has been written, and is to be sent: with its neighbours, if they wait as well */
+function send(a: THREE.InstancedBufferAttribute, slot: number) {
+  const { itemSize: size, updateRanges: waits } = a, from = slot * size, to = from + size;
   a.needsUpdate = true;
-}
-
-/** From the first that has changed to the last that is drawn, and with it whatever still waits to be sent */
-function sendFrom(a: THREE.InstancedBufferAttribute, from: number, to: number) {
-  for (const waits of a.updateRanges) from = Math.min(from, waits.start / a.itemSize);
+  for (const w of waits) {
+    if (from > w.start + w.count || to < w.start) continue;
+    const end = Math.max(to, w.start + w.count);
+    w.start = Math.min(from, w.start);
+    w.count = end - w.start;
+    return;
+  }
+  a.addUpdateRange(from, size);
+  if (waits.length <= STRETCHES) return;
+  let first = Infinity, last = 0;
+  for (const w of waits) { first = Math.min(first, w.start); last = Math.max(last, w.start + w.count); }
   a.clearUpdateRanges();
-  if (from < to) send(a, from * a.itemSize, (to - from) * a.itemSize);
+  a.addUpdateRange(first, last - first);
 }
 
 /** Many things of one kind. Each is drawn in the detail that can be made out from where the car is. */
@@ -43,9 +47,6 @@ export class Crowd {
   private readonly squares: Square[] = [];
   private readonly geometries = new Set<THREE.BufferGeometry>();
   private readonly radius: number;
-  private readonly counts: number[];
-  /** The first of each level that is not where it was */
-  private readonly fresh: number[];
   /** How far each level goes, squared */
   private readonly ends: Float64Array;
 
@@ -57,13 +58,13 @@ export class Crowd {
       this.geometries.add(geometry);
     }
     this.radius = radius;
-    this.counts = levels.map(() => 0);
-    this.fresh = levels.map(() => 0);
     this.ends = Float64Array.from(levels, (l) => l.upTo * l.upTo);
-    const squares = new Map<string, Square>();
+    const squares = new Map<string, Square>(), corners = levels.at(-1)!.pieces.reduce((n, p) => n + p.geometry.attributes.position.count, 0) * members.length;
+    const side = corners < FEW ? Math.max(SQUARE, levels.at(-1)!.upTo * 1.5) : SQUARE;
+    const [west, north] = [12, 14].map((k) => (side === SQUARE ? 0 : members.reduce((least, m) => Math.min(least, m.at.elements[k]), Infinity)));
     for (const m of members) {
       const [x, z] = [m.at.elements[12], m.at.elements[14]];
-      const key = `${Math.floor(x / SQUARE)}/${Math.floor(z / SQUARE)}`;
+      const key = `${Math.floor((x - west) / side)}/${Math.floor((z - north) / side)}`;
       let square = squares.get(key);
       if (!square) squares.set(key, (square = { x0: Infinity, x1: -Infinity, z0: Infinity, z1: -Infinity, all: [], levels: [], sphere: new THREE.Sphere(), seen: false, way: -1, stale: true }));
       const one: One = { ...m, x, z, mark: 0, shown: true, level: -1, drawn: -1, slot: -1, square };
@@ -82,7 +83,7 @@ export class Crowd {
 
   private meshes(pieces: Piece[], { all, sphere }: Square): Drawn {
     const room = (size: number) => new THREE.InstancedBufferAttribute(new Float32Array(all.length * size), size);
-    const drawn: Drawn = { meshes: [], places: room(16) };
+    const drawn: Drawn = { meshes: [], who: [], places: room(16) };
     for (const p of pieces) {
       let { geometry } = p;
       if (p.marked) {
@@ -123,9 +124,9 @@ export class Crowd {
     const centre = square.sphere.center;
     square.sphere.radius = Math.max(square.sphere.radius, Math.hypot(one.x - centre.x, at.elements[13] - centre.y, one.z - centre.z) + this.radius);
     if (one.slot < 0) return;
-    const { places } = square.levels[one.level];
+    const { places } = square.levels[one.drawn];
     place(places, one.slot, at);
-    send(places, one.slot * 16, 16);
+    send(places, one.slot);
   }
 
   /** Take one out of the picture, or put it back */
@@ -140,8 +141,7 @@ export class Crowd {
     const one = this.ones[index];
     if (one.mark === value) return;
     one.mark = value;
-    one.slot = -1;
-    this.fill(one.square);
+    if (one.slot >= 0) this.write(one.square.levels[one.drawn], one);
   }
 
   marked(index: number) {
@@ -182,42 +182,44 @@ export class Crowd {
         const { meshes } = s.levels[l], { pieces } = this.levels[l];
         for (let i = 0; i < meshes.length; i++) {
           meshes[i].visible = s.seen && meshes[i].count > 0;
-          meshes[i].castShadow = !!pieces[i].casts && d2 < SHADE_SQ;
+          // Of one large square only those levels that begin within it
+          meshes[i].castShadow = !!pieces[i].casts && d2 < SHADE_SQ && (l === 0 || ends[l - 1] < SHADE_SQ);
         }
       }
     }
   }
 
+  private write({ places, colors, marks }: Drawn, one: One) {
+    const { slot } = one;
+    place(places, slot, one.at);
+    send(places, slot);
+    if (colors) { one.color!.toArray(colors.array, slot * 3); send(colors, slot); }
+    if (marks) { marks.array[slot] = one.mark; send(marks, slot); }
+  }
+
+  /** Everyone to the level they belong to. Who leaves one makes room for the last in it, so that hardly anything has to be written. */
   private fill(s: Square) {
     // Out of sight since the start: done once it comes near
     if (s.all[0].level < 0) return;
     s.stale = false;
-    const { counts, fresh } = this;
-    counts.fill(0);
-    fresh.fill(Infinity);
     for (const one of s.all) {
-      if (!one.shown) { one.slot = -1; continue; }
-      const { level } = one, slot = counts[level]++;
-      // Most stay where they are when one of them goes over to another level
-      if (one.slot === slot && one.drawn === level) continue;
-      one.slot = slot;
-      one.drawn = level;
-      if (slot < fresh[level]) fresh[level] = slot;
-      const { places, colors, marks } = s.levels[level];
-      place(places, slot, one.at);
-      if (colors) one.color!.toArray(colors.array, slot * 3);
-      if (marks) marks.array[slot] = one.mark;
-    }
-    for (let l = 0; l < s.levels.length; l++) {
-      const { meshes, places, colors, marks } = s.levels[l], many = counts[l];
-      for (const mesh of meshes) {
-        mesh.count = many;
-        mesh.visible = s.seen && many > 0;
+      const to = one.shown ? one.level : -1;
+      if (one.drawn === to) continue;
+      if (one.drawn >= 0) {
+        const from = s.levels[one.drawn], last = from.who.pop()!;
+        if (last !== one) {
+          from.who[one.slot] = last;
+          last.slot = one.slot;
+          this.write(from, last);
+        }
       }
-      if (fresh[l] >= many) continue;
-      sendFrom(places, fresh[l], many);
-      if (colors) sendFrom(colors, fresh[l], many);
-      if (marks) sendFrom(marks, fresh[l], many);
+      one.drawn = to;
+      one.slot = to < 0 ? -1 : s.levels[to].who.push(one) - 1;
+      if (to >= 0) this.write(s.levels[to], one);
+    }
+    for (const { meshes, who } of s.levels) for (const mesh of meshes) {
+      mesh.count = who.length;
+      mesh.visible = s.seen && who.length > 0;
     }
   }
 

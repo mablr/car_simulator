@@ -20,7 +20,15 @@
 | Spa, sec | ×1,08 à ×1,34 | ×1,07 |
 | Spa, pluie | ×1,04 à ×1,38 | ×0,82, plus lent |
 
-Mesuré avec deux petites optimisations qui ne sont pas encore dans le jeu. Les autres cartes et « Low » restent à mesurer sur cette version.
+Ce tableau date de la livraison du 31 décembre au matin. Depuis, les blocs d'un même matériau sont dessinés en une fois et la profondeur des grandes surfaces proches est écrite avant de peindre. Gain par rapport à cette livraison :
+
+| Carte | Processeur | Dessin (logiciel) |
+|---|---|---|
+| Paris, sec | ×1,23 | ×1,18 |
+| Spa, sec | ×1,21 | ×1,12 |
+| Portugal, pluie | ×1,04, dans le bruit de mesure | ×1,01, avec plus de boue à l'écran |
+
+Copacabana, la piste d'essai et « Low » restent à mesurer.
 
 ## À faire
 
@@ -33,19 +41,16 @@ Mesuré avec deux petites optimisations qui ne sont pas encore dans le jeu. Les 
 
 ### Image
 
-- Boue : des gerbes plus massives, avec des bords doux et déchirés.
-- Nuage d'aérosol en « Low » : du relief au lieu d'une nappe lisse.
+- Boue : des gerbes encore plus massives, avec des bords doux et déchirés.
 - Intérieur de la Quattro trop sombre sous la pluie ; console de l'A110 trop claire.
 
 ### Conduite
 
-- Une voiture peut être projetée en l'air au bord du quai, à Paris.
-- Une F1 coincée entre deux obstacles continue de pousser au lieu de s'arrêter.
 - Après un saut, des débris peuvent entrer de quelques centimètres dans la voiture.
 
 ### Code
 
-- `startGame()` est une seule fonction de plus de mille lignes, à découper.
+- `startGame()` assemble encore le jeu en une fonction de 450 lignes ; la course, le volant, la boucle et les chocs ont chacun leur fichier dans `src/run`.
 - Le fichier principal du jeu dépasse 1 Mo.
 
 ## Choix technique : rester sur WebGL2

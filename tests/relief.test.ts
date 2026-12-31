@@ -190,4 +190,12 @@ describe('walls', () => {
     expect(normals.length).toBeGreaterThan(2);
     for (const n of normals) expect(n[2]).toBeCloseTo(1, 1);
   });
+
+  it('are painted before what they hide, as are roads and hills; what has holes, or lies flat, is not', () => {
+    const m = new Mesher(), white = new THREE.Color(1, 1, 1), group = new THREE.Group(), ragged = new THREE.MeshStandardMaterial();
+    for (const kind of ['render', 'asphalt', 'field', 'walk', 'paint', 'mountainMeadow'] as const) m.quad(kind, [[0, 0, 0], [4, 0, 0], [4, 2, 0], [0, 2, 0]], [0, 0, 1, 0, 1, 1, 0, 1], white);
+    ragged.userData.ragged = true;
+    m.build(((kind: string) => (kind === 'mountainMeadow' ? ragged : new THREE.MeshStandardMaterial({ transparent: kind === 'paint' }))) as never, group, [-10, -10, 10, 10], []);
+    expect(group.children.filter((o) => o.userData.hides).map((o) => o.name).sort()).toEqual(['city:asphalt', 'city:field', 'city:render']);
+  });
 });

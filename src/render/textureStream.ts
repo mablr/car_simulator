@@ -448,7 +448,8 @@ export async function sendShapes(renderer: THREE.WebGLRenderer, root: THREE.Obje
     const sent = (g: THREE.BufferGeometry) => !!listener && g.hasEventListener('dispose', listener as never);
     const list: { o: THREE.Mesh; far: number; bytes: number }[] = [], seen = new Set<THREE.BufferGeometry>(), at = new THREE.Vector3();
     root.traverse((x) => {
-      const o = x as THREE.Mesh, g = o.geometry;
+      // Blocks drawn in one go have one shape for many: see strands.ts
+      const o = (x.userData.page ?? x) as THREE.Mesh, g = o.geometry;
       if (!g?.attributes?.position || seen.has(g) || sent(g)) return;
       seen.add(g);
       let bytes = g.index?.array.byteLength ?? 0;

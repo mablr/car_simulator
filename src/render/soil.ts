@@ -43,7 +43,7 @@ export interface Soil {
 export const createSoil = (): Soil => ({ colour: new THREE.Color(), sand: 0 });
 
 /** What lies between the stones of a track, and flies as dust and grit: a stone alone may be of any colour, all of them together have that of the road */
-const OCHRE = new THREE.Color(0xb48e5c);
+const OCHRE = new THREE.Color(0xa89170);
 const PALE = new THREE.Color(0xb0a58d);
 const SAND = new THREE.Color(0xbba675);
 const GRIT = new THREE.Color(0xb1a58d);

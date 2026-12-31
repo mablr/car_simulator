@@ -29,6 +29,7 @@ import {
 import { enhanceCarPaint } from './shaders';
 import { curve, loft, type Point, Projector, range, smoothNormals, type View } from './surface';
 import { lettering } from './texture';
+import { hides } from './underlay';
 
 /** Continuous, seam-free metric UVs across a lofted car body skin so clearcoat micro-flake tiles cleanly everywhere. */
 function assignBodyUvs(geo: THREE.BufferGeometry): THREE.BufferGeometry {
@@ -660,6 +661,7 @@ function merged(
     })));
     const mesh = new THREE.Mesh(geometry, material);
     mesh.castShadow = group.some((m) => m.castShadow);
+    hides(mesh, !!mat.userData.bodywork);
     // What surrounds the driver comes last in the list, so that it can be left out
     const { array } = geometry.index!;
     const { position } = geometry.attributes;

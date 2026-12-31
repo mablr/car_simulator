@@ -184,7 +184,7 @@ export function trimmings(tongue: Tongue) {
   const scale = isHandheld() ? 0.5 : 1;
   const map = drawn(SIZE * scale, SIZE * scale, (ctx) => { ctx.scale(scale, scale); paint(ctx, tongue); }, isHandheld() ? 2 : 8);
   map.wrapS = THREE.RepeatWrapping;
-  const mat = new THREE.MeshStandardMaterial({ map, transparent: true, alphaTest: 0.03, roughness: 0.62, side: THREE.DoubleSide, vertexColors: true, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -4 });
+  const mat = new THREE.MeshStandardMaterial({ map, transparent: true, alphaTest: 0.03, roughness: 0.62, side: THREE.DoubleSide, forceSinglePass: true, vertexColors: true, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -4 });
   const [signs, end] = [1 - CELLS.sign[1] / SIZE, 1 - (CELLS.sign[1] + CELLS.sign[3]) / SIZE];
   const [names, below] = [1 - CELLS.name[1] / SIZE, 1 - (CELLS.name[1] + CELLS.name[3] * CELLS.name[5]) / SIZE];
   // Signs and some of the names are lit from behind for as long as shops are open

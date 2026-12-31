@@ -98,7 +98,12 @@ void main() {
 		vec4 stretch1 = trailAt( bell );
 		vec4 tint = vec4( mix( vec3( 0.94, 0.95, 0.97 ), vec3( 0.6, 0.52, 0.43 ), trailWind.w ), 0.0 );
 		vec3 middle = stretch1.xyz;
-		float size = 0.5 * ( bell.y + bell.z ) * 1.6, luck = fract( trailFrom.w * 7.31 + trailFrom.x * 0.37 ), turn = luck * 6.283, foot = trailFrom.y, erode = 0.0, quad = floor( luck * 3.999 ), thick = stretch1.w;
+		float luck = fract( trailFrom.w * 7.31 + trailFrom.x * 0.37 ), other = fract( luck * 17.3 ), foot = trailFrom.y;
+		// It rises from the wheels, low and narrow at first; and no two billows are as large and as high: all alike they would be a tube
+		float grown = smoothstep( - 0.03, 0.2, uTrailNow.x - trailFrom.w ), billow = mix( 0.72, 1.24, other ) * mix( 0.5, 1.0, grown );
+		bell.yz *= billow;
+		middle.y = foot + ( middle.y - foot ) * mix( 0.45, 1.0, grown ) * mix( 0.78, 1.22, luck );
+		float size = 0.5 * ( bell.y + bell.z ) * 1.6, turn = luck * 6.283, erode = 0.0, quad = floor( luck * 3.999 ), thick = stretch1.w * min( billow, 1.0 ) * grown;
 		vec2 slope = vec2( 0.0 );
 	#elif defined( PLUME_HAZE )
 		float age = uNow - hazeFrom.w, t = age / hazeLook.y;
@@ -303,7 +308,7 @@ void main() {
 	vec3 bulge = vec3( puff.rg * 2.0 - 1.0, 0.45 );
 	#ifdef PLUME_CLOUD
 		// One body: were each veil rounded for itself, their rims would show as rings one inside the other
-		bulge.xy *= 0.12;
+		bulge.xy *= 0.5;
 		cover = 0.5;
 	#endif
 	bulge *= inversesqrt( dot( bulge, bulge ) );
@@ -312,6 +317,10 @@ void main() {
 	float lit = max( facing * 0.62 + 0.38, 0.0 ) * ( 1.0 - 0.3 * cover * ( 0.5 - 0.5 * facing ) );
 	float rim = ( 0.34 + 0.66 * ( 1.0 - smoothstep( 0.16, 0.84, cover ) ) + 0.22 * puff.b ) * ( 1.0 - 0.38 * cover );
 	vec3 colour = vSun.rgb * lit + mix( vGround, vSky, 0.5 + 0.5 * dot( bulge.xy, vUp ) ) + vGlow * rim;
+	#ifdef PLUME_CLOUD
+		// Heads of cloud with darker creases between them, and the darker the closer to the road
+		colour *= mix( 0.62, 1.2, smoothstep( 0.15, 0.85, 0.65 * puff.b + 0.35 * puff.a ) ) * mix( 0.8, 1.06, clamp( vPuff.w * 0.3, 0.0, 1.0 ) );
+	#endif
 	gl_FragColor = vec4( colour, alpha );
 	#include <tonemapping_fragment>
 	#include <colorspace_fragment>

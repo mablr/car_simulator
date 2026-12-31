@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
-import { drawFresh, inARow, Pass } from '../src/render/pass';
+import { before, begun, drawFresh, finished, forget, inARow, Pass } from '../src/render/pass';
 
 describe('a pass over a texture', () => {
   it('has nothing worked out anew that never moves', () => {
@@ -85,5 +85,35 @@ describe('a pass over a texture', () => {
     drawFresh(renderer);
     expect(drawn).toHaveLength(2);
     pass.dispose();
+  });
+
+  it('waits for the next picture if nobody needs it sooner, is drawn once, and leaves all as it was', () => {
+    let target = 'cube', at = [3, 1];
+    const log: string[] = [];
+    const renderer = {
+      autoClear: true, shadowMap: { autoUpdate: true, needsUpdate: false }, getRenderTarget: () => target, getActiveCubeFace: () => at[0], getActiveMipmapLevel: () => at[1],
+      setRenderTarget: (t: string, face = 0, level = 0) => { target = t; at = [face, level]; },
+      render: (scene: THREE.Scene, camera: THREE.Camera) => { log.push('row'); (scene.onAfterRender as (...a: unknown[]) => void)(renderer, scene, camera); },
+    };
+    const gl = renderer as unknown as THREE.WebGLRenderer, clouds = {}, tracks = {};
+    const work = (name: string) => () => { log.push(name); renderer.setRenderTarget(name); };
+    before(gl, clouds, work('clouds'));
+    before(gl, tracks, work('tracks'));
+    expect(log).toEqual([]);
+    begun(gl);
+    begun(gl);
+    // Without a row of their own, and the side of the cube that is being drawn is still the one
+    expect(log).toEqual(['clouds', 'tracks']);
+    expect([target, ...at]).toEqual(['cube', 3, 1]);
+    finished(gl, clouds);
+    expect(log).toHaveLength(2);
+    // Two steps between two pictures: the first before its numbers change, and all that waits with it, in this order
+    before(gl, clouds, work('clouds'));
+    before(gl, tracks, work('tracks 1'));
+    before(gl, tracks, work('tracks 2'));
+    expect(log.slice(2)).toEqual(['row', 'clouds', 'tracks 1']);
+    forget(tracks);
+    begun(gl);
+    expect(log).toHaveLength(5);
   });
 });

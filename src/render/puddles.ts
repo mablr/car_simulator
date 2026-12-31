@@ -4,7 +4,7 @@ import type { Vehicle } from '../physics/vehicle';
 import { createGroundSample, type Ground } from '../physics/ground';
 import { CLIMATE } from './climate';
 import { dipField, noiseMap } from './noise';
-import { Pass } from './pass';
+import { before, finished, forget, Pass } from './pass';
 
 /** Side of the piece of ground whose dips are drawn; beyond it they repeat, m */
 const TILE = 80;
@@ -243,6 +243,7 @@ void main() {
     let first = true;
     while (this.due >= 1 / 60) {
       this.due -= 1 / 60;
+      finished(this.renderer, this);
       const press = u.uPress.value as THREE.Vector4;
       press.set(0, 0, 0, 0);
       if (first) for (let i = 0; i < 4; i++) {
@@ -260,7 +261,8 @@ void main() {
       (u.uShift.value as THREE.Vector2).set((x - at.x) / SQUARE, (z - at.y) / SQUARE);
       (u.uMiddle.value as THREE.Vector2).set(x, z);
       at.set(x, z);
-      pass.run(this.renderer, sheets[1]);
+      const [, next] = sheets;
+      before(this.renderer, this, () => pass.run(this.renderer, next));
       sheets.reverse();
     }
     PUDDLES.uRipple.value = sheets[0].texture;
@@ -271,6 +273,7 @@ void main() {
   warm() { this.pass.warm(this.renderer, this.sheets[0]); }
 
   dispose() {
+    forget(this);
     for (const s of this.sheets) s.dispose();
     this.pass.dispose();
   }

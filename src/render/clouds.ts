@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { HASH_GLSL } from '../random';
 import { CLIMATE, CLOUD_EDGE, CLOUD_HIGH, CLOUD_TILE } from './climate';
-import { Pass } from './pass';
+import { before, finished, forget, Pass } from './pass';
 
 const FULL = 'varying vec2 vAt; void main() { vAt = uv; gl_Position = vec4( position.xy * 2.0, 0.0, 1.0 ); }';
 /** Side of the field on which clouds stand, dots; and of the block of noise they are carved with */
@@ -313,7 +313,8 @@ export class Clouds {
         const { x, y } = CLIMATE.uCloudShift.value, gone = Math.abs(x) + Math.abs(y);
         // Whoever races along sees them from elsewhere before long; and after a jump across the map at once
         if (gone > 1.5) this.hurry ||= 1;
-        for (let n = this.hurry ? 8 : gone > 0.15 ? 3 : 1; n > 0 && this.done < this.tiles; n--) this.step();
+        const from = this.done, to = this.done = Math.min(this.tiles, from + (this.hurry ? 8 : gone > 0.15 ? 3 : 1)), sheet = 1 - this.newer;
+        before(this.renderer, this, () => { for (let i = from; i < to; i++) this.tileOf(i, sheet); });
       }
       if (this.done >= this.tiles) this.show(0);
     }
@@ -325,13 +326,14 @@ export class Clouds {
   finish(eye: THREE.Vector3) {
     this.at.set(eye.x, eye.z, CLIMATE.uCloudAt.value.x, CLIMATE.uCloudAt.value.y);
     this.begin();
-    while (this.done < this.tiles) this.step();
+    for (; this.done < this.tiles; this.done++) this.tileOf(this.done, 1 - this.newer);
     this.show(1);
     this.hurry = 0;
     this.shift();
   }
 
   private begin() {
+    finished(this.renderer, this);
     const u = this.march.material.uniforms, c = CLIMATE, { x, y, z, w } = this.at;
     const cover = c.uCloudCover.value, closed = THREE.MathUtils.smoothstep(cover, 0.6, 1.05);
     this.done = 0;
@@ -348,13 +350,12 @@ export class Clouds {
     u.uTime.value = this.time * 0.0003;
   }
 
-  private step() {
+  private tileOf(i: number, sheet: number) {
     // From the middle of the sky outwards or not makes no difference: nobody sees it before it is done
-    const row = Math.floor(this.done / 16), x = (this.done % 16) * this.tile + (1 - this.newer) * this.side, y = row * this.tile;
-    this.dome.viewport.set((1 - this.newer) * this.side, 0, this.side, this.side);
+    const row = Math.floor(i / 16), x = (i % 16) * this.tile + sheet * this.side, y = row * this.tile;
+    this.dome.viewport.set(sheet * this.side, 0, this.side, this.side);
     this.dome.scissor.set(x, y, this.tile, this.tile);
     this.march.run(this.renderer, this.dome);
-    this.done++;
   }
 
   private show(fade: number) {
@@ -370,6 +371,7 @@ export class Clouds {
   }
 
   dispose() {
+    forget(this);
     this.field.dispose();
     this.block.dispose();
     this.dome.dispose();

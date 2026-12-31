@@ -61,9 +61,9 @@ describe('things drawn in the detail that shows', () => {
     const asDrawn = () => { for (const m of meshes) for (const a of [m.instanceMatrix, m.instanceColor!, m.geometry.attributes.aMark as THREE.InstancedBufferAttribute]) a.clearUpdateRanges(); };
     asDrawn();
     const before = meshes.map((m) => m.instanceMatrix.version);
-    // From 5 m to 11 m: the first goes over to the second level, where it takes the first place
+    // From 5 m to 11 m: the first goes over to the second level, behind the one that is there
     crowd.look(-5, 0);
-    expect(sent().filter((r) => r.length)).toEqual([[[0, 2]]]);
+    expect(sent().filter((r) => r.length)).toEqual([[[1, 1]]]);
     expect(meshes.filter((m, i) => m.instanceMatrix.version !== before[i])).toHaveLength(1);
     asDrawn();
     // Nobody has gone anywhere
@@ -87,6 +87,24 @@ describe('things drawn in the detail that shows', () => {
       other.look(x, 0);
       expect(drawn(crowd), String(x)).toEqual(drawn(other));
     }
+  });
+
+  it('lets the last one in a list take the place of whoever leaves it, and sends far stretches apart', () => {
+    const many = Array.from({ length: 60 }, (_, i) => [i * 6, 0]), box = new THREE.BoxGeometry(1, 1, 1);
+    const crowd = new Crowd([{ upTo: 100, pieces: [{ geometry: box, material }] }, { upTo: 900, pieces: [{ geometry: box.clone(), material }] }], many.map(([x, z]) => ({ at: at(x, z) })));
+    const [near, far] = crowd.group.children as THREE.InstancedMesh[], m = new THREE.Matrix4();
+    const where = () => [near, far].flatMap((mesh) => Array.from({ length: mesh.count }, (_, i) => { mesh.getMatrixAt(i, m); return m.elements[12]; })).sort((a, b) => a - b);
+    // So few corners need no squares
+    expect(crowd.group.children).toHaveLength(2);
+    for (let x = 0; x < 360; x += 2) {
+      for (const mesh of [near, far]) mesh.instanceMatrix.clearUpdateRanges();
+      crowd.look(x, 0);
+      expect(where()).toEqual(many.map(([v]) => v));
+      if (x) expect(near.instanceMatrix.updateRanges.concat(far.instanceMatrix.updateRanges).reduce((n, r) => n + r.count / 16, 0)).toBeLessThanOrEqual(4);
+    }
+    // Not sent for long: it does not become a list of its own
+    for (let x = 0; x < 360; x += 2) crowd.look(x, 0);
+    expect(near.instanceMatrix.updateRanges.length).toBeLessThanOrEqual(6);
   });
 
   it('writes places down itself: the way three.js has for it is slow once it has seen many kinds of lists', () => {

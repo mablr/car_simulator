@@ -78,6 +78,8 @@ export interface World {
   readonly lamps?: { at: readonly [number, number][]; tall: number };
   /** Whether there are bales of straw that may burst */
   readonly bales?: boolean;
+  /** Somebody is about to look at it: the driver, a mirror, or the water */
+  view?(camera: THREE.Camera): void;
   /** The first picture is on the screen: work that nobody has to wait for can begin */
   opened?(): void;
   /** Release GPU geometries, materials and textures when leaving a map */

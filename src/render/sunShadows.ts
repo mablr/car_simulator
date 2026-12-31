@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { begun } from './pass';
 import { CAR_LAYER, ShadowSquare, SPARE_LAYER } from './nearShadow';
 import { CAR, COARSE, FAR, FINE, PLAN, WIDE } from './softShadows';
 import type { StillScene } from './stillScene';
@@ -258,6 +259,7 @@ void main() {
     this.hooked = shadowMap;
     this.stock = shadowMap.render.bind(shadowMap) as unknown as Draw;
     (shadowMap as unknown as { render: Draw }).render = (lights, scene, camera) => {
+      begun(this.renderer);
       if (!shadowMap.enabled || (!shadowMap.autoUpdate && !shadowMap.needsUpdate)) return;
       // Another scene, such as the sky on its own, has nothing to do with these
       if (!lights.includes(this.sun)) return;

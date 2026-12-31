@@ -4,6 +4,7 @@ import { ALPINE_A110 } from '../src/physics/carSpec';
 import { FLAT, type Ground, type GroundSample } from '../src/physics/ground';
 import { ObstacleSet } from '../src/physics/obstacles';
 import { Vehicle, type Controls } from '../src/physics/vehicle';
+import { stream } from '../src/random';
 import { Debris } from '../src/render/debris';
 import { lining } from '../src/render/deform';
 import { GRAVEL, SkidMarks } from '../src/render/skidMarks';
@@ -203,9 +204,18 @@ describe('debris', () => {
       expect(debris.moving).toBe(false);
       return all.length;
     };
-    expect(broken(0.1)).toBe(0);
-    expect(broken(0.4)).toBeGreaterThan(3);
-    expect(broken(1)).toBe(30);
+    // A piece that finds no room five times over is left out, in 1 of 2600 crashes: with loaded dice that is no matter of luck
+    const random = vi.spyOn(Math, 'random');
+    try {
+      for (let seed = 0; seed < 8; seed++) {
+        random.mockImplementation(stream(`debris ${seed}`));
+        expect(broken(0.1)).toBe(0);
+        expect(broken(0.4)).toBeGreaterThan(3);
+        expect(broken(1)).toBe(30);
+      }
+    } finally {
+      random.mockRestore();
+    }
   });
 
   it('gives a torn-off panel a closed back', () => {

@@ -148,21 +148,26 @@ float gritSeen() {
 	if ( dense < 0.003 ) return 0.0;
 	gritUneven = texture2D( uSlurry, vGrit.xy * vec2( 0.31, 0.47 ) ).b;
 	// It ends in fingers, some long and some short, and nowhere along a line
-	float finger = texture2D( uSlurry, vec2( vGrit.x * 0.07 + ( vSpot.x < 0.0 ? 0.4 : 0.0 ), vGrit.y * 0.7 ) ).b, reach = 0.4 + 0.66 * finger;
-	float rim = 1.0 - smoothstep( reach - 0.55, reach + 0.05, abs( vSpot.x ) + 0.12 * ( 0.5 - gritUneven ) );
+	float finger = texture2D( uSlurry, vec2( vGrit.x * 0.07 + ( vSpot.x < 0.0 ? 0.4 : 0.0 ), vGrit.y * 0.7 ) ).b, reach = 0.62 + 0.5 * finger;
+	// and thins out on the way there: as dense at its tip as at its root, a finger would stand there like a fir tree
+	float rim = 1.0 - smoothstep( reach - 0.75, reach + 0.05, abs( vSpot.x ) + 0.35 * ( 0.5 - gritUneven ) );
 	// What is by itself is torn at its ends too; the others take over from each other
 	float ends = min( vSpot.y, 1.0 - vSpot.y ), torn = 0.6 * ( 1.0 - gritUneven );
 	gritFades = mix( min( ends * ${((1 + 2 * JOINS) / (2 * JOINS)).toFixed(3)}, 1.0 ), 1.0, vLit.z );
 	rim *= mix( 1.0, smoothstep( 0.0, 0.6, ends * 7.0 - torn * 0.8 ), vLit.z );
 	// Between and around all of it hangs what is too fine to be told apart: dust, or a mist of slurry
 	float soft = 1.0 - vSpot.x * vSpot.x * ${(REACHES ** -2).toFixed(3)};
-	gritVeil = ( 1.0 - exp( - dense * mix( 0.6, 0.9, vSpot.w ) * ( 0.35 + 0.9 * gritUneven ) ) ) * soft * mix( 0.45, 0.75, vSpot.w ) * mix( 1.0, smoothstep( 0.0, 0.3, ends ), vLit.z ) * gritFades;
-	gritCovers = ( 1.0 - exp( - dense * ( 0.25 + 2.1 * gritUneven * gritUneven ) ) ) * rim;
+	gritVeil = ( 1.0 - exp( - dense * mix( 0.6, 0.9, vSpot.w ) * ( 0.35 + 0.9 * gritUneven ) * 1.5 ) ) * soft * mix( 0.45, 0.85, vSpot.w ) * mix( 1.0, smoothstep( 0.0, 0.3, ends ), vLit.z ) * gritFades;
+	gritCovers = ( 1.0 - exp( - dense * ( 0.6 + 2.6 * gritUneven * gritUneven ) ) ) * rim;
+	// Its rim lets light through
+	gritFades *= smoothstep( 0.0, 0.45, rim );
 	gritAt = vGrit.xy * mix( 2.4, 2.5, vSpot.w ) * vec2( 1.0, 0.85 );
 	gritHere = texture2D( uSlurry, gritAt );
 	gritHigh = mix( gritHere.g, gritHere.r, vSpot.w );
 	float edge = clamp( fwidth( gritHigh ) * 0.8, 0.012, 0.5 );
-	return smoothstep( 1.0 - gritCovers - edge, 1.0 - gritCovers + edge, gritHigh ) * gritFades;
+	// So does slurry wherever it gets thin: cut off at one height it would look like torn paper
+	float thins = mix( 0.05, 0.2, vSpot.w );
+	return smoothstep( 1.0 - gritCovers - edge - thins, 1.0 - gritCovers + edge + 0.5 * thins, gritHigh ) * gritFades;
 }
 `;
 
@@ -196,14 +201,16 @@ ${shader.fragmentShader}`
 		vec4 lit = texture2D( uSlurry, gritAt + vLit.xy ), small = texture2D( uSlurry, gritAt * 2.7 + 0.31 ), least = texture2D( uSlurry, gritAt * 6.1 + 0.57 );
 		float relief = gritHigh - mix( lit.g, lit.r, wet ), tiny = mix( small.g, small.r, wet ), dots = mix( least.g, least.r, wet );
 		vec2 fine = clamp( fwidth( vec2( tiny, dots ) ) * 0.8, 0.012, 0.5 );
-		vec2 more = smoothstep( cut - fine, cut + fine, vec2( tiny - 0.04, dots - 0.02 ) ) * vec2( 0.9, 0.8 );
+		vec2 more = smoothstep( cut - fine - 0.06, cut + fine + 0.06, vec2( tiny - 0.04, dots - 0.02 ) ) * vec2( 0.9, 0.8 );
 		seen = 1.0 - ( 1.0 - seen ) * ( 1.0 - max( more.x, more.y ) * gritFades );
 		float all = 1.0 - ( 1.0 - seen ) * ( 1.0 - gritVeil );
 		// Lumps are as dark as the ground they come from, and where they are wet and face the sky they shine; the finest of it lets light through and is far paler
 		float thick = clamp( ( gritHigh - cut ) / max( gritCovers, 0.05 ), 0.0, 1.0 ) * gritCovers;
 		vec3 lump = vTint * ( 1.2 - ( 0.12 + 0.42 * thick ) * wet ) * clamp( 1.0 + relief * 2.2, 0.5, 1.6 ) * ( 0.84 + 0.32 * gritHere.a );
+		// Below, and where it is hollow, it lies in its own shade
+		lump *= ( 0.72 + 0.38 * smoothstep( 0.0, 1.3, vSpot.z ) ) * ( 0.75 + 0.5 * gritUneven );
 		lump = mix( lump, vec3( 0.42 ), wet * 0.2 * smoothstep( 0.1, 0.4, relief ) );
-		diffuseColor.rgb = mix( mix( vTint * 1.45, vTint * 2.1 + 0.11, wet ), lump, min( seen / max( all, 0.01 ), 1.0 ) );
+		diffuseColor.rgb = mix( mix( vTint * 1.45, vTint * 2.1 + 0.08, wet ), lump, min( seen / max( all, 0.01 ), 1.0 ) * mix( 1.0, 0.4 + 0.6 * smoothstep( 0.1, 0.7, gritCovers ), wet ) );
 		diffuseColor.a = min( all, 0.97 );
 		// Too thin to be seen: a chip works on after a discard, but not after this. Nothing below compares a dot with those beside it.
 		if ( max( gritCovers, gritVeil ) < 0.006 || diffuseColor.a < 0.01 ) { gl_FragColor = vec4( 0.0 ); return; }

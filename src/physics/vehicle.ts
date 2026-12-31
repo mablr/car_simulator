@@ -54,6 +54,10 @@ export class Wheel {
   splash = 0;
   /** Unevenness of what it rolls on, 1 = class A */
   rough = 0;
+  /** How far the ground reached into the tyre in the last step, m; negative in the air */
+  private reached = 0;
+  /** What of that is a step in the ground beside it, which it has not been pressed on to, m */
+  private ledge = 0;
   /** Hub height in car axes at zero travel */
   readonly hubY: number;
 
@@ -63,12 +67,37 @@ export class Wheel {
     const load = sprungLoad + axle.unsprungMass * G;
     this.hubY = axle.tire.radius - load / axle.tire.verticalStiffness - cgHeight;
   }
+
+  /**
+   * How far the tyre is squashed where the ground reaches `into` it. At the edge of a quay, or beside a bridge, that grows by
+   * metres from one step to the next: a tyre squashed that far would throw the car over the houses. It is let up at walking pace.
+   */
+  squash(into: number, dt: number) {
+    if (into > 0 && into - this.reached > LEDGE) this.ledge += into - Math.max(0, this.reached);
+    this.reached = into;
+    if (this.ledge > 0) this.ledge = Math.min(this.ledge - SHOW_OUT * dt, into);
+    if (this.ledge < 0) this.ledge = 0;
+    return into - this.ledge;
+  }
+
+  /** It has been put down somewhere else */
+  settle() {
+    this.reached = this.ledge = 0;
+  }
 }
 
 /** Longest step the tyres and hubs are computed with, s */
 const STEP = 1 / 1000;
 /** How quickly bushes give way, s. Also keeps the toe they cause from chasing the force that causes it within one step. */
 const BUSH = 0.005;
+/** Speed at which something leaves what it should never have got into, m/s */
+const SHOW_OUT = 0.4;
+/** Ground that rises more than this in one step was not driven on to: nothing goes that fast, m */
+const LEDGE = 0.15;
+/** A wreck that gets no further than this, m and as the sine of half an angle, in so many seconds has come to rest... */
+const [LINGERS, TURNS, WHILE] = [0.02, 0.02, 0.4];
+/** ...unless something pushes it harder than this, m/s², and more than friction can hold */
+const HOLDS = 1;
 /** Bottom of the brake disc below the hub, which a car without that wheel slides on */
 const DISC_RADIUS = 0.15;
 /** Slope that counts as an edge, as the upward part of its normal */
@@ -260,6 +289,8 @@ export class Vehicle {
     );
     this.tires = this.wheels.map((w) => w.tire);
     this.bodywork = new Bodywork(spec.cgHeight, spec.bodyProfile);
+    this._pressed = new Float64Array(2 * this.bodywork.nodes.length);
+    this._pressedAt = new Int32Array(2 * this.bodywork.nodes.length).fill(-2);
     this._inside = new Int32Array(this.bodywork.nodes.length);
     this.damage = new Damage(
       this.bodywork,
@@ -349,6 +380,7 @@ export class Vehicle {
       w.groundKind = g.kind;
       w.tire.slipX = w.tire.slipY = 0;
       w.tire.plowingDrag = 0;
+      w.settle();
       w.tire.cool();
       w.soil.clear();
       w.rough = g.rough ?? 0;
@@ -552,7 +584,7 @@ export class Vehicle {
       const clearance = (hwy - level) * gny;
       if (index < 2) heightF += 0.5 * (clearance - wheel.travel - wheel.hubY);
       else heightR += 0.5 * (clearance - wheel.travel - wheel.hubY);
-      const squash = axle.tire.radius - harm.sag - clearance;
+      const squash = wheel.squash(axle.tire.radius - harm.sag - clearance, dt);
       const sidewall = axle.tire.radius - axle.tire.rimRadius;
       wheel.sinceEdge = squash > 0 && steep ? 0 : wheel.sinceEdge + dt;
       // Worn through, or cut between a kerb and the rim
@@ -929,15 +961,16 @@ export class Vehicle {
     }
 
     // --- Integrate the body (semi-implicit Euler)
-    vel.x += (ux * accX + vx * accY + wx * accZ) * dt;
-    vel.y += (uy * accX + vy * accY + wy * accZ) * dt;
-    vel.z += (uz * accX + vz * accY + wz * accZ) * dt;
+    const calm = this.calm(controls, accX, accY, accZ, alphaX, alphaY, alphaZ, dt);
+    vel.x = (vel.x + (ux * accX + vx * accY + wx * accZ) * dt) * calm;
+    vel.y = (vel.y + (uy * accX + vy * accY + wy * accZ) * dt) * calm;
+    vel.z = (vel.z + (uz * accX + vz * accY + wz * accZ) * dt) * calm;
     pos.x += vel.x * dt;
     pos.y += vel.y * dt;
     pos.z += vel.z * dt;
-    const nwX = angX + alphaX * dt;
-    const nwY = angY + alphaY * dt;
-    const nwZ = angZ + alphaZ * dt;
+    const nwX = (angX + alphaX * dt) * calm;
+    const nwY = (angY + alphaY * dt) * calm;
+    const nwZ = (angZ + alphaZ * dt) * calm;
     w.x = nwX;
     w.y = nwY;
     w.z = nwZ;
@@ -960,6 +993,40 @@ export class Vehicle {
 
     this.obstacles.step(this.ground, dt);
     this.parts.step(this.pulse, this.ground, this.obstacles, dt);
+  }
+
+  /**
+   * Metal that rubs holds nothing in place here, it only slows it down. So a wreck wedged between two things would creep or tremble
+   * for good, and shake whatever lies on it. Once it gets nowhere any more and nothing pushes it, it is brought to rest.
+   * @returns what is left of its speed after this step
+   */
+  private calm(controls: Controls, ax: number, ay: number, az: number, bx: number, by: number, bz: number, dt: number) {
+    const { _net: net, _stood: at, _stoodTurned: turned, position: p, orientation: q, spec } = this;
+    // Trembling pushes to and fro. What is left on average is what would move it.
+    const share = dt / 0.05;
+    net[0] += (ax - net[0]) * share; net[1] += (ay - net[1]) * share; net[2] += (az - net[2]) * share;
+    net[3] += (bx - net[3]) * share; net[4] += (by - net[4]) * share; net[5] += (bz - net[5]) * share;
+    // Friction holds up to a share of what presses: metal against metal, and tyres that do not turn
+    let rubs = this._rubs;
+    if (controls.brake > 0.1 || controls.handbrake > 0.1) for (const w of this.wheels) rubs += 1.5 * w.load;
+    net[6] += (rubs - net[6]) * share;
+    // At rest it has no speed left, unless somebody else has given it some
+    const pushed = this.lingered >= 3 * WHILE && this.velocity.lengthSq() + this.angularVelocity.lengthSq() > 1e-6;
+    const holds = HOLDS + net[6] / spec.mass, turns = HOLDS + net[6] / spec.inertia.x;
+    if (
+      pushed || this.sinceContact > 0.1 || controls.throttle > 0.02 || this.velocity.lengthSq() > 1 || this.angularVelocity.lengthSq() > 1 ||
+      net[0] ** 2 + net[1] ** 2 + net[2] ** 2 > holds ** 2 || net[3] ** 2 + net[4] ** 2 + net[5] ** 2 > turns ** 2 ||
+      at.distanceToSquared(p) > LINGERS ** 2 || 1 - turned.dot(q) ** 2 > TURNS ** 2
+    ) {
+      this.lingered = 0;
+      at.copy(p);
+      turned.copy(q);
+      return 1;
+    }
+    this.lingered += dt;
+    if (this.lingered < WHILE) return 1;
+    // Gently at first, so that a spring still under load can find its place, and then not at all
+    return this.lingered < 3 * WHILE ? Math.exp(-dt * 4 * 2 ** ((this.lingered - WHILE) * 10)) : 0;
   }
 
   /** Hub centre in car axes, including suspension travel and crash damage */
@@ -1102,6 +1169,17 @@ export class Vehicle {
   private _tnVbz = 0;
   private _tnNarrow = 0;
   private _tnDt = 0;
+  /** How far each node is pressed in, in this step and the one before, m, and in which step that was */
+  private readonly _pressed: Float64Array;
+  private readonly _pressedAt: Int32Array;
+  private _stepNo = 0;
+  /** Since when it has got nowhere, s, and where that is */
+  private lingered = 0;
+  private readonly _stood = new Vector3();
+  private readonly _stoodTurned = new Quaternion();
+  /** What accelerates and turns it, car axes, and what friction could hold, N, averaged */
+  private readonly _net = new Float64Array(7);
+  private _rubs = 0;
 
   private touchNode(node: CrushNode, obstacle: Obstacle | null, touchIdx: number) {
     const atX = this._tnAtX;
@@ -1153,7 +1231,18 @@ export class Vehicle {
     const massStiff = mass * 4000;
     const stiffness = baseStiff < massStiff ? baseStiff : massStiff;
     const vn = rvx * nbx + rvy * nby + rvz * nbz;
-    const spring = this.bodywork.press(node, depth, stiffness, normalBody, narrow);
+    // A spring holds what was pressed into it and no more: where a node turns up deep in something all at once, it is only shown out
+    const { _pressed: pressed, _pressedAt: pressedAt } = this;
+    const slot = 2 * node.index + (this._stepNo & 1), before = 2 * node.index + (~this._stepNo & 1);
+    const known = pressedAt[before] === this._stepNo - 1 ? pressed[before] : 0;
+    const most = known + ((vn < 0 ? -vn : 0) * 1.5 + SHOW_OUT) * dt;
+    // Of a felled tree everything beyond the stick is in the way, so that is as it should be
+    const sudden = depth > most && !(obstacle instanceof Timber);
+    const leaving = sudden && vn > SHOW_OUT;
+    const felt = leaving ? 0 : sudden ? most : depth;
+    if (pressedAt[slot] !== this._stepNo || pressed[slot] < felt) pressed[slot] = felt;
+    pressedAt[slot] = this._stepNo;
+    const spring = leaving ? 0 : this.bodywork.press(node, felt, stiffness, normalBody, narrow);
     // Crumpled metal gives back little of what it absorbed.
     const recovery = vn > 0.05 ? 0.4 : 1;
     const damp = mass * 8 < 2500 ? mass * 8 : 2500;
@@ -1176,6 +1265,7 @@ export class Vehicle {
     this._force.x += fx;
     this._force.y += fy;
     this._force.z += fz;
+    this._rubs += friction * push;
     this._torque.x += atY * fz - atZ * fy;
     this._torque.y += atZ * fx - atX * fz;
     this._torque.z += atX * fy - atY * fx;
@@ -1383,6 +1473,8 @@ export class Vehicle {
     const vby = this._pack[1];
     const vbz = this._pack[2];
     const dt = this._pack[3];
+    this._stepNo++;
+    this._rubs = 0;
     if (this.sinceSearch-- <= 0) {
       this.sinceSearch = 20;
       this.obstacles.nearInto(this.position.x, this.position.z, 4, this.nearby);

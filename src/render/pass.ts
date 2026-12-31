@@ -112,14 +112,50 @@ export function drawFresh(renderer: THREE.WebGLRenderer) {
   fresh.clear();
 }
 
+/** What only has to be there once the next picture is drawn, and whose it is */
+const waiting = new Map<object, () => void>();
+
+/**
+ * Passes that the next picture looks at. They are drawn along with it, as soon as it has begun: it is ready for that then,
+ * and they cost next to nothing. Whatever they are made of must stay as it is until then: see `finished`.
+ */
+export function before(renderer: THREE.WebGLRenderer, whose: object, passes: () => void) {
+  finished(renderer, whose);
+  waiting.set(whose, passes);
+}
+
+/** Nothing of that one waits any more. To be asked before anything is changed that its passes are made of. */
+export function finished(renderer: THREE.WebGLRenderer, whose: object) {
+  if (waiting.has(whose)) inARow(renderer, drawWaiting);
+}
+
+/** Nobody wants them any more */
+export const forget = (whose: object) => { waiting.delete(whose); };
+
+function drawWaiting() {
+  const all = [...waiting.values()];
+  waiting.clear();
+  for (const passes of all) passes();
+}
+
+/** A picture has begun: called where three.js draws its shadows, before anything of the picture itself */
+export function begun(renderer: THREE.WebGLRenderer) {
+  if (!waiting.size || rowing) return;
+  const target = renderer.getRenderTarget(), face = renderer.getActiveCubeFace(), level = renderer.getActiveMipmapLevel();
+  rowing = renderer;
+  try { drawWaiting(); } finally { rowing = undefined; }
+  renderer.setRenderTarget(target, face, level);
+}
+
 /** One pass over a texture */
 export class Pass {
   private readonly scene = new THREE.Scene();
   private readonly camera = new THREE.Camera();
-  private readonly quad: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
+  private readonly quad: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
 
-  constructor(readonly material: THREE.ShaderMaterial) {
-    this.quad = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), material);
+  /** @param geometry what it draws, if not all of it. @param clears whether what was there is taken away before */
+  constructor(readonly material: THREE.ShaderMaterial, geometry: THREE.BufferGeometry = new THREE.PlaneGeometry(1, 1), private readonly clears = !material.transparent) {
+    this.quad = new THREE.Mesh(geometry, material);
     this.quad.frustumCulled = false;
     this.scene.add(this.quad);
     // Nothing here ever moves, and a dozen of these are drawn in every picture
@@ -134,7 +170,7 @@ export class Pass {
     renderer.shadowMap.autoUpdate = renderer.shadowMap.needsUpdate = false;
     // What is laid over something must find it still there
     const { autoClear } = renderer;
-    renderer.autoClear = !this.material.transparent;
+    renderer.autoClear = this.clears;
     renderer.setRenderTarget(target, layer);
     renderer.render(this.scene, this.camera);
     renderer.autoClear = autoClear;
@@ -153,7 +189,7 @@ export class Pass {
     if (!this.known(renderer).drawn || target?.samples || target?.texture.generateMipmaps) return false;
     const { material, quad } = this, { buffers } = renderer.state;
     renderer.setRenderTarget(target);
-    if (!material.transparent) {
+    if (this.clears) {
       buffers.depth.setTest(true);
       buffers.depth.setMask(true);
       buffers.color.setMask(true);

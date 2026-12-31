@@ -11,6 +11,8 @@ import { isHandheld } from '../render/quality';
 import { mirrorStreet } from '../render/reflections';
 import { chainOnBeforeCompile, enhanceBackdropMaterial } from '../render/shaders';
 import { loadLeaves } from '../render/foliage';
+import { Strands } from '../render/strands';
+import { hides } from '../render/underlay';
 import { type Berth, mooring } from './boats';
 import { Breakage, type PostPart } from './breakage';
 import { readCity } from './cityFile';
@@ -726,6 +728,7 @@ export class Mesher {
 
   /** `casters` collects what throws shadows */
   build(materials: Materials, group: THREE.Group, shadowBounds: CityMap['bounds'] = [-1e9, -1e9, 1e9, 1e9], casters: Caster[] = [], trims: Caster[] = [], thin?: Thin) {
+    const all: THREE.Mesh[] = [];
     const kinds = new Map<string, Part[]>();
     const spans = new Map<Part, Traced['spans']>();
     for (const t of this.traces) for (const s of t.spans) spans.set(s.part!, [...(spans.get(s.part!) ?? []), s]);
@@ -748,9 +751,12 @@ export class Mesher {
         // The far hills lie beyond the reach of shadows
         mesh.receiveShadow = !(isHorizon && (box.x1 < shadowBounds[0] - pad || box.x0 > shadowBounds[2] + pad || box.z1 < shadowBounds[1] - pad || box.z0 > shadowBounds[3] + pad));
         mesh.castShadow = casts;
+        // Pavements and kerbs hide nothing to speak of; a hill or a road does
+        hides(mesh, !trim && !isHorizon && (casts || material === 'field' || material === 'asphalt') && !mat.transparent && !mat.userData.ragged);
         mesh.matrixAutoUpdate = false;
         mesh.updateMatrix();
         group.add(mesh);
+        all.push(mesh);
         let start = 0;
         for (const p of square) {
           for (const s of spans.get(p) ?? []) Object.assign(s, { part: null, from: s.from + start, to: s.to + start, mesh });
@@ -762,6 +768,7 @@ export class Mesher {
       }
     }
     this.parts.clear();
+    return all;
   }
 }
 
@@ -781,6 +788,7 @@ const WARM = new THREE.Color(0xb8a184);
 
 /** Grass and rock give way to what lies below them in tufts and tongues, not along the sides of triangles */
 function raggedEdge(mat: THREE.Material) {
+  mat.userData.ragged = true;
   chainOnBeforeCompile(mat, 'ragged-edge', (shader) => {
     shader.vertexShader = `attribute float aBare;\nvarying vec3 vBare;\n${shader.vertexShader}`
       .replace('#include <begin_vertex>', '#include <begin_vertex>\n\tvBare = vec3( aBare, position.xz );');
@@ -1099,6 +1107,7 @@ export class City implements World {
   private readonly casters: Caster[] = [];
   private readonly trims: (Caster & { seen?: number })[] = [];
   private readonly thin = new Thin();
+  private readonly strands: Strands;
   /** For `strew`: STREWN_SIZE numbers for each */
   private readonly stones: number[] = [];
   private pebbles?: Strewn;
@@ -1180,7 +1189,8 @@ export class City implements World {
     for (const line of map.hedge) this.hedge(m, line);
     this.markings(m);
     if (spa) this.circuit(m, spa.SPA_SCENERY_DATA.trackLoop);
-    m.build(materials, this.group, map.bounds, this.casters, this.trims, this.thin);
+    this.strands = new Strands(m.build(materials, this.group, map.bounds, this.casters, this.trims, this.thin), (mesh) => this.thin.takes(mesh), this.handheld);
+    this.group.add(this.strands.group, this.strands.stock);
     this.bridges(materials('stone'));
 
     if (map.backdrop?.length) this.buildBackdrop(map.backdrop);
@@ -2129,8 +2139,11 @@ export class City implements World {
     return this.streetIndex.at(x, z);
   }
 
+  view(camera: THREE.Camera) { this.strands.view(camera); }
+
   dispose() {
     this.thin.stop();
+    this.strands.dispose();
     this.trees?.dispose();
     this.breakage.dispose();
     for (const l of this.lines) l.dispose();

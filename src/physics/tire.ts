@@ -222,7 +222,8 @@ export class Tire {
       rho = Math.sqrt(nx * nx + ny * ny);
 
       const sensitivity = clamp(1 - s.loadSensitivity * overload, 0.5, 1.2);
-      const camberLoss = 1 - 1.2 * camber * camber;
+      // On its shoulder, or on its side, a tyre still slides like rubber. Below zero it would push the way it slides.
+      const camberLoss = Math.max(1 - 1.2 * camber * camber, 0.4);
       const worn = 1 - 0.12 * smoothstep(0.6, 1, this.wear);
       const warmth = this.warmth * this.hold;
       // A locked or spinning tyre smears over the road instead of biting into it, the more the faster

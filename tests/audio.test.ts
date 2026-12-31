@@ -1,5 +1,5 @@
 import { Vector3 } from 'three';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { CarAudio } from '../src/audio/carAudio';
 import { arc, crash, dicePour, laminatedCrack, leaves, metalClang, rip, rubble, shatter, straw, temperedBurst, treeFall, wireSnap, woodCrack, woodKnock } from '../src/audio/shots';
 import { CarVoice, SILENT, type SoundState } from '../src/audio/voice';
@@ -8,9 +8,12 @@ import { FLAT, type Ground, type GroundSample } from '../src/physics/ground';
 import { Vehicle, type Controls } from '../src/physics/vehicle';
 
 const RATE = 48000;
+const { random } = Math;
+/** No spy: that keeps a record of every call, and noise asks once for every sample */
 function seededRandom(seed = 1) {
   let n = seed;
-  return vi.spyOn(Math, 'random').mockImplementation(() => (n = (n * 16807) % 2147483647) / 2147483647);
+  Math.random = () => (n = (n * 16807) % 2147483647) / 2147483647;
+  return { mockRestore() { Math.random = random; } };
 }
 /** The second second of a steady sound */
 function listen(state: Partial<SoundState>) {
@@ -22,11 +25,14 @@ function listen(state: Partial<SoundState>) {
 const loudness = (x: Float32Array) => Math.sqrt(x.reduce((s, v) => s + v * v, 0) / x.length);
 /** Strength of one frequency */
 function tone(x: Float32Array, frequency: number) {
-  let [re, im] = [0, 0];
-  x.forEach((v, i) => {
-    re += v * Math.cos((2 * Math.PI * frequency * i) / RATE);
-    im += v * Math.sin((2 * Math.PI * frequency * i) / RATE);
-  });
+  // A pointer that turns by the same angle each time: a sine and a cosine for every sample would take most of the time of these tests
+  const turn = (2 * Math.PI * frequency) / RATE, dc = Math.cos(turn), ds = Math.sin(turn);
+  let [re, im, c, s] = [0, 0, 1, 0];
+  for (let i = 0; i < x.length; i++) {
+    re += x[i] * c;
+    im += x[i] * s;
+    [c, s] = [c * dc - s * ds, s * dc + c * ds];
+  }
   return Math.hypot(re, im) / x.length;
 }
 /** Average spectral magnitude across a set of probe frequencies */
@@ -40,9 +46,9 @@ describe('sound', () => {
   });
 
   it('breaks a car window with a bang and a crunch, not with the ringing of a jar', () => {
-    seededRandom(5);
+    const rand = seededRandom(5);
     const [jar, side, screen, dice] = [shatter(RATE), temperedBurst(RATE), laminatedCrack(RATE), dicePour(RATE)];
-    vi.restoreAllMocks();
+    rand.mockRestore();
     // A ring repeats itself from one wave to the next; a dry tick does not
     const ringing = (x: Float32Array) => {
       let best = 0;
@@ -71,9 +77,9 @@ describe('sound', () => {
   });
 
   it('tells wood, leaves and metal apart', () => {
-    seededRandom(9);
+    const rand = seededRandom(9);
     const takes = { knock: woodKnock(RATE), crack: woodCrack(RATE), fall: treeFall(RATE), leaves: leaves(RATE), metal: metalClang(RATE), wire: wireSnap(RATE) };
-    vi.restoreAllMocks();
+    rand.mockRestore();
     for (const [name, x] of Object.entries(takes)) {
       expect(x.every((v) => Math.abs(v) <= 1), name).toBe(true);
       expect(Math.max(...x.map(Math.abs)), name).toBeCloseTo(1, 3);
@@ -89,9 +95,9 @@ describe('sound', () => {
   });
 
   it('an arc spits, tape rips, and a bale lands with a thud before it rustles', () => {
-    seededRandom(5);
+    const rand = seededRandom(5);
     const takes = { arc: arc(RATE), straw: straw(RATE), rip: rip(RATE) };
-    vi.restoreAllMocks();
+    rand.mockRestore();
     for (const [name, x] of Object.entries(takes)) {
       expect(x.every((v) => Math.abs(v) <= 1), name).toBe(true);
       expect(Math.max(...x.map(Math.abs)), name).toBeCloseTo(1, 3);

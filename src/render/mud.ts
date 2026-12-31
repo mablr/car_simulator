@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { Vehicle } from '../physics/vehicle';
 import { clamp, smoothstep } from '../physics/util';
 import { CLIMATE } from './climate';
+import { before, finished, forget, Pass } from './pass';
 import { PUDDLES } from './puddles';
 
 /** Side of a dot of the height map, m */
@@ -165,10 +166,9 @@ export class Mud {
   private readonly press: THREE.ShaderMaterial;
   private readonly keep: THREE.ShaderMaterial;
   private readonly geometry = new THREE.InstancedBufferGeometry();
-  private readonly scene = new THREE.Scene();
-  private readonly camera = new THREE.Camera();
-  private readonly mesh: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.ShaderMaterial>;
-  private readonly before = [0, 1, 2, 3].map(() => new THREE.Vector2(NaN, NaN));
+  private readonly pressing: Pass;
+  private readonly keeping: Pass;
+  private readonly last = [0, 1, 2, 3].map(() => new THREE.Vector2(NaN, NaN));
   private readonly along = [0, 0, 0, 0];
   private readonly axle = new THREE.Vector3();
   private readonly colour = new THREE.Color();
@@ -268,17 +268,17 @@ void main() {
     this.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0]), 3));
     this.geometry.setIndex([0, 1, 2, 1, 3, 2]);
     this.geometry.instanceCount = 16;
-    this.mesh = new THREE.Mesh(this.geometry, this.press);
-    this.mesh.frustumCulled = false;
-    this.scene.add(this.mesh);
+    this.pressing = new Pass(this.press, this.geometry, false);
+    this.keeping = new Pass(this.keep, this.geometry, false);
     this.clear();
   }
 
   /** Untouched ground again */
   clear() {
+    forget(this);
     this.known.fill(0);
     this.cells.needsUpdate = true;
-    for (const b of this.before) b.x = NaN;
+    for (const b of this.last) b.x = NaN;
     this.sink = 0;
     this.wipe(0, 0, this.size);
   }
@@ -329,7 +329,8 @@ void main() {
 
   update(dt: number, car: Vehicle) {
     if (dt <= 0) return;
-    const { press, before, along, axle } = this;
+    const { press, last, along, axle } = this;
+    finished(this.renderer, this);
     this.follow(car.position.x, car.position.z);
     const wet = smoothstep(0.15, 0.7, CLIMATE.uWet.value);
     const boxes = press.uniforms.uBox.value as THREE.Vector4[], paths = press.uniforms.uPath.value as THREE.Vector4[];
@@ -339,7 +340,7 @@ void main() {
     press.uniforms.uSlump.value = 1 - Math.exp(-16.5 * dt);
     let any = false, sunk = 0;
     for (let i = 0; i < 4; i++) {
-      const w = car.wheels[i], b = before[i];
+      const w = car.wheels[i], b = last[i];
       boxes[i].set(0, 0, 0, 0);
       softs[i].set(0, 0, 0, 0);
       // Tracks are made of gravel, rolled firm; the soft earth is where the grass grows
@@ -380,25 +381,19 @@ void main() {
   warm() {
     for (const b of this.press.uniforms.uBox.value as THREE.Vector4[]) b.set(0, 0, 0, 0);
     this.draw();
+    finished(this.renderer, this);
   }
 
   private draw() {
-    const { renderer, mesh } = this, target = renderer.getRenderTarget();
-    const { autoClear, shadowMap: { autoUpdate, needsUpdate } } = renderer;
-    renderer.shadowMap.autoUpdate = renderer.shadowMap.needsUpdate = renderer.autoClear = false;
-    mesh.material = this.press;
-    renderer.setRenderTarget(this.scratch);
-    renderer.render(this.scene, this.camera);
-    mesh.material = this.keep;
-    renderer.setRenderTarget(this.sheet);
-    renderer.render(this.scene, this.camera);
-    renderer.setRenderTarget(target);
-    renderer.autoClear = autoClear;
-    renderer.shadowMap.autoUpdate = autoUpdate;
-    renderer.shadowMap.needsUpdate = needsUpdate;
+    const { renderer } = this;
+    before(renderer, this, () => {
+      this.pressing.run(renderer, this.scratch);
+      this.keeping.run(renderer, this.sheet);
+    });
   }
 
   dispose() {
+    forget(this);
     MUD.uMudAt.value.z = 0;
     this.sheet.dispose();
     this.scratch.dispose();

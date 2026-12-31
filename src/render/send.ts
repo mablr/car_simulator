@@ -8,8 +8,14 @@ interface Slot {
   setValue(gl: WebGL2RenderingContext, value: unknown, textures?: Places): void;
   /** Ours: what the program has been told, where its texture goes, and how three.js puts it there */
   there?: Float32Array; place?: number; look?: Slot['setValue'];
+  /** Ours, for lamps and textures: what was handed in last, and in which picture. For a texture also whether the program knows its place */
+  from?: unknown; when?: number; knows?: boolean; tell?: Slot['setValue'];
+  /** Ours, for what all share: see Common */
+  told?: Told;
 }
-interface Program { getUniforms(): { seq: Slot[] } }
+interface Program { getUniforms(): { seq: Slot[] }; id: number; told?: Told }
+/** What three.js keeps for a material: what its program is told, in turn, and where to read it */
+interface Kept { uniformsList?: Slot[] & { known?: number }; uniforms?: Record<string, THREE.IUniform>; currentProgram?: Program }
 type Sends = 'uniform1fv' | 'uniform2fv' | 'uniform3fv' | 'uniform4fv' | 'uniformMatrix3fv' | 'uniformMatrix4fv';
 
 /** Numbers in each and how they are sent, by what WebGL calls the type */
@@ -114,23 +120,102 @@ const setFour: Setter = function (gl, value) {
   there[0] = x; there[1] = y; there[2] = z; there[3] = w;
   gl.uniform4f(this.addr!, x, y, z, w);
 };
+/** What lies at each place for textures right now, as far as we know: which one, which state of it, and since which picture */
+const lies = Array.from({ length: PLACES }, () => ({ texture: null as unknown, version: -1, when: -1 }));
 const setPlaced: Setter = function (gl, value, textures) {
-  textures!.setTextureUnits(this.place!);
+  const place = this.place!, it = (this.size === 1 && Array.isArray(value) ? value[0] : value) as THREE.Texture | null, at = lies[place];
+  // three.js would look up three lists to find the same
+  if (this.knows && inside && at.texture === it && at.when === picture && it && at.version === it.version) return;
+  textures!.setTextureUnits(place);
   this.look!(gl, value, textures);
+  this.knows = true;
+  if (!(this.size! > 1)) { at.texture = it; at.when = picture; at.version = it?.version ?? -1; }
 };
+
+/** Counts pictures: a new one begins with every call of render(), and once more when that is over */
+let picture = 0;
+/** How many calls of render() are under way. Between them anything may change at any time. */
+let inside = 0;
+
+/** What three.js tells every program about sun and sky. Within a picture that is the same for all, down to the object. */
+const LAMPS = /^(ambientLightColor|lightProbe|(directional|hemisphere|point|spot)(Lights|LightShadows|ShadowMatrix))$/;
+const setLamp: Setter = function (gl, value, textures) {
+  if (inside && this.when === picture && this.from === value) return;
+  this.when = picture;
+  this.from = value;
+  this.tell!(gl, value, textures);
+};
+
+/** Values that nobody changes while a picture is drawn, and what holds them. three.js makes new holders for its own materials, but leaves lists of numbers as they are. */
+const steady = new WeakSet<object>();
+const isSteady = (u: THREE.IUniform) => steady.has(u) || (ArrayBuffer.isView(u.value) && steady.has(u.value));
+
+/**
+ * These are the same for everything in a picture, and change only between two of them. A program that has been told once is
+ * not told again when its next material comes up: that alone was a third of all that is looked at.
+ */
+export function sameForAll(...uniforms: Record<string, THREE.IUniform>[]) {
+  for (const all of uniforms) for (const u of Object.values(all)) { steady.add(u); if (ArrayBuffer.isView(u.value)) steady.add(u.value); }
+}
+
+/** Which of its Commons a program has heard last, and in which picture */
+interface Told { by?: Common; when: number }
+/** Stands in the list of a material for all it shares with the others. It goes by the name of one of them: three.js asks for a value before it calls. */
+class Common implements Slot {
+  readonly type = 0;
+  constructor(readonly id: string, private readonly slots: Slot[], private readonly holders: THREE.IUniform[], readonly told: Told) {}
+
+  setValue(gl: WebGL2RenderingContext, _: unknown, textures?: Places) {
+    const { told, slots, holders } = this;
+    if (inside && told.when === picture && told.by === this) return;
+    told.when = picture;
+    told.by = this;
+    for (let i = 0; i < slots.length; i++) slots[i].setValue(gl, holders[i].value, textures);
+  }
+
+  covers(slots: Slot[], holders: THREE.IUniform[]) {
+    return this.slots.length === slots.length && this.slots.every((s, i) => s === slots[i] && (this.holders[i] === holders[i] || (steady.has(holders[i].value) && this.holders[i].value === holders[i].value)));
+  }
+}
+const commons = new WeakMap<Program, Common[]>();
+
+/** Puts what a material shares with the others into one line of its list. Textures stay: their places are not the program's own. */
+function sort(kept: Kept) {
+  const list = kept.uniformsList!, uniforms = kept.uniforms!, program = kept.currentProgram!;
+  const slots: Slot[] = [], holders: THREE.IUniform[] = [], own: Slot[] = [];
+  for (const s of list) {
+    if (s.place === undefined && !SAMPLERS.has(s.type) && isSteady(uniforms[s.id])) { slots.push(s); holders.push(uniforms[s.id]); } else own.push(s);
+  }
+  let all = commons.get(program);
+  if (!all) commons.set(program, (all = []));
+  let common = all.find((c) => c.covers(slots, holders));
+  // Also one that shares nothing needs its line, or the next one would not notice that something was told in between
+  if (!common) all.push((common = new Common(list[0].id, slots, holders, all[0]?.told ?? { when: -1 })));
+  const next: Kept['uniformsList'] = [common, ...own];
+  next.known = 2;
+  kept.uniformsList = next;
+}
 const SINGLE = [setNumber, setPair, setThree, setFour];
 
 function teach(slots: Slot[]) {
   for (const slot of slots) {
     // A lamp has parts with names, and is a list of its own
-    if (slot.seq) { teach(slot.seq); continue; }
-    const kind = KINDS[slot.type], many = slot.size ?? 1;
-    if (!kind || many * kind[0] > scratch.length) continue;
-    if (slot.size === undefined && kind[0] > 4) continue;
-    // Nothing is equal to these
-    slot.there = new Float32Array(many * kind[0]).fill(NaN);
-    slot.setValue = slot.size === undefined ? SINGLE[kind[0] - 1] : setList;
+    if (slot.seq) teach(slot.seq);
+    if (LAMPS.test(slot.id) && !slot.tell) {
+      if (!slot.seq) learn(slot);
+      slot.tell = slot.setValue;
+      slot.setValue = setLamp;
+    } else if (!slot.seq) learn(slot);
   }
+}
+
+/** Has a slot remember what it has been told */
+function learn(slot: Slot) {
+  const kind = KINDS[slot.type], many = slot.size ?? 1;
+  if (!kind || many * kind[0] > scratch.length || (slot.size === undefined && kind[0] > 4)) return;
+  // Nothing is equal to these
+  slot.there = new Float32Array(many * kind[0]).fill(NaN);
+  slot.setValue = slot.size === undefined ? SINGLE[kind[0] - 1] : setList;
 }
 
 /** The same place for the same texture in every program. three.js counts from zero in each, and has to bind them all over again. */
@@ -192,4 +277,36 @@ export function sendLess(renderer: THREE.WebGLRenderer) {
     }
     return Array.prototype.push.apply(programs, made);
   };
+  remember(renderer);
 }
+
+/** Whatever is said once in a picture for all: when a picture begins, and what has been put in the places for textures */
+function remember(renderer: THREE.WebGLRenderer) {
+  const { render, renderBufferDirect: draw } = renderer, state = renderer.state as unknown as { bindTexture(kind: number, texture: unknown, at?: number): void };
+  picture++;
+  if (state) {
+    const bind = state.bindTexture;
+    // Somebody else is about to put something there
+    state.bindTexture = function (kind, texture, at) {
+      if (at === undefined) for (const l of lies) l.when = -1;
+      else if (at >= 0x84c0 && at < 0x84c0 + PLACES) lies[at - 0x84c0].when = -1;
+      bind.call(this, kind, texture, at);
+    };
+  }
+  if (!render || (render as { ours?: boolean }).ours) return;
+  renderer.render = Object.assign(function (this: THREE.WebGLRenderer, scene: THREE.Object3D, camera: THREE.Camera) {
+    inside++;
+    picture++;
+    try { render.call(this, scene, camera); } finally { inside--; picture++; }
+  }, { ours: true });
+  renderer.renderBufferDirect = function (camera, scene, geometry, material, object, group) {
+    draw.call(this, camera, scene, geometry, material, object, group);
+    const kept = renderer.properties.get(material) as Kept, list = kept.uniformsList;
+    if (!list || list.known === 2 || !list.length) return;
+    // Not at the first sight: some change their program back and forth, and with it their list
+    if (list.known) sort(kept); else list.known = 1;
+    (material as Ranked).rank = kept.currentProgram!.id * 65536 + material.id;
+  };
+}
+/** Of the same program next to one another, and then of the same material: see order.ts */
+export interface Ranked { id: number; rank?: number }

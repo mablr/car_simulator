@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { Vehicle } from '../src/physics/vehicle';
 import { Mud, MUD } from '../src/render/mud';
+import { begun } from '../src/render/pass';
 
 const SIZE = 1024, CELLS = SIZE / 32, SIDE = 32 * 0.025;
 
@@ -9,6 +10,7 @@ const SIZE = 1024, CELLS = SIZE / 32, SIDE = 32 * 0.025;
 const drawn = { times: 0 };
 const renderer = {
   getRenderTarget: () => null, setRenderTarget() {}, getClearAlpha: () => 1, getClearColor: (c: THREE.Color) => c, setClearColor() {}, clear() {},
+  getActiveCubeFace: () => 0, getActiveMipmapLevel: () => 0, properties: { get: () => ({}) },
   render() { drawn.times++; }, autoClear: true, shadowMap: { autoUpdate: false, needsUpdate: false },
 } as unknown as THREE.WebGLRenderer;
 
@@ -24,7 +26,8 @@ const marked = () => cells().reduce((n, v) => n + Number(v > 0), 0);
 describe('ruts', () => {
   let mud: Mud;
   beforeEach(() => { mud = new Mud(renderer, SIZE); drawn.times = 0; });
-  const drive = (c: ReturnType<typeof car>, from: number, to: number) => { for (let z = from; z <= to; z += 0.25) { c.to(z); mud.update(1 / 60, c.body); } };
+  const picture = (c: ReturnType<typeof car>) => { mud.update(1 / 60, c.body); begun(renderer); };
+  const drive = (c: ReturnType<typeof car>, from: number, to: number) => { for (let z = from; z <= to; z += 0.25) { c.to(z); picture(c); } };
 
   it('are left in earth and grass, not on a road, and cost nothing there', () => {
     drive(car('asphalt'), 0, 5);
@@ -38,7 +41,7 @@ describe('ruts', () => {
     const c = car('dirt');
     drive(c, 0, 2);
     drawn.times = 0;
-    for (let i = 0; i < 30; i++) mud.update(1 / 60, c.body);
+    for (let i = 0; i < 30; i++) picture(c);
     expect(drawn.times).toBe(0);
   });
 

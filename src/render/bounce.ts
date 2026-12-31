@@ -255,8 +255,8 @@ export class Bounce {
   private readonly part = new THREE.Data3DTexture(neutral, 1, 1, 1);
   private readonly region = new THREE.Box3();
   private readonly spot = new THREE.Vector3();
-  /** The numbers of the field, two in one */
-  private kept: Uint32Array = new Uint32Array(0);
+  /** What hangs in each place of the field */
+  private readonly hung = new Map<number, Patch>();
   private readonly arrived: Patch[] = [];
   /** Where the grids have been sent, in blocks of the fine one, and whether they have got there */
   private readonly asked = { x: NaN, z: NaN, trip: 0 };
@@ -301,6 +301,7 @@ export class Bounce {
     field.dispose();
     field.image = { data: data, width: n, height: n, depth: DEPTH } as typeof field.image;
     field.needsUpdate = true;
+    renderer.domElement?.addEventListener('webglcontextlost', this.gather);
     this.send({ open: { ...options, bed: world.water ? world.water.level : -1e4 }, lamps: (world.lamps?.at ?? []) as [number, number][], crowns }, [crowns.buffer]);
   }
 
@@ -405,24 +406,32 @@ export class Bounce {
       this.want[l] = 1;
       return;
     }
-    const { part, region, spot } = this, { data, width: n } = field.image as unknown as { data: Uint16Array; width: number }, from = p.level * SHEETS;
-    // Kept here as well, for the day the graphics chip forgets everything. Two numbers at a time.
-    if (this.kept.buffer !== data.buffer) this.kept = new Uint32Array(data.buffer, data.byteOffset, data.length / 2);
-    const { kept } = this, fresh = new Uint32Array(p.data.buffer, p.data.byteOffset, p.data.length / 2), row = p.w * 2;
-    for (let k = 0, at = 0; k < SHEETS; k++) for (let j = 0; j < p.d; j++) {
-      const to = ((from + k) * n * n + (p.z + j) * n + p.x) * 2;
-      for (let c = 0; c < row; c++) kept[to + c] = fresh[at++];
-    }
+    const { part, region, spot } = this, from = p.level * SHEETS;
+    // Kept as well, for the day the graphics chip forgets everything: only then is it put together
+    // The last to come is the last in it, as their rims lie over each other
+    const place = (p.level * 1024 + p.z) * 1024 + p.x;
+    this.hung.delete(place);
+    this.hung.set(place, p);
     part.image = { data: p.data, width: p.w, height: p.d, depth: SHEETS } as typeof part.image;
     region.min.set(0, 0, 0);
     region.max.set(p.w, p.d, SHEETS);
     this.renderer.copyTextureToTexture(part, field, region, spot.set(p.x, p.z, from));
   }
 
+  /** The graphics chip has forgotten everything: `field` is about to be sent again, with all that hangs in it. Two numbers at a time. */
+  private readonly gather = () => {
+    const { data, width: n } = field.image as unknown as { data: Uint16Array; width: number }, all = new Uint32Array(data.buffer, data.byteOffset, data.length / 2);
+    for (const p of this.hung.values()) {
+      const fresh = new Uint32Array(p.data.buffer, p.data.byteOffset, p.data.length / 2), row = p.w * 2;
+      for (let k = 0, at = 0; k < SHEETS; k++) for (let j = 0; j < p.d; j++, at += row) all.set(fresh.subarray(at, at + row), ((p.level * SHEETS + k) * n * n + (p.z + j) * n + p.x) * 2);
+    }
+  };
+
   /** Everything is lit as in an open field again */
   dispose() { this.stop(); }
 
   private stop() {
+    this.renderer.domElement?.removeEventListener('webglcontextlost', this.gather);
     this.worker?.terminate();
     this.broken = true;
     this.arrived.length = 0;
